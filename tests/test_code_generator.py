@@ -50,7 +50,7 @@ local x = 5
 
     # Should have variable declaration
     assert 'TValue_t gc x = T_NULL;' in result
-    assert '_set(&x, TNUM(5));' in result
+    assert '_set(&x, TINT(5));' in result
 
 
 def test_function_with_params():
@@ -72,7 +72,7 @@ end
     assert 'TValue_t b = (args.num > 1) ? args.elems[1] : T_NULL;' in result
 
     # Should have addition
-    assert '_add(' in result
+    assert '_add_fast(' in result
 
     # Should have return
     assert 'return' in result
@@ -80,16 +80,31 @@ end
 
 def test_binary_operations():
     code = """
-local x = 5 + 10
+local x = g + 10
 local y = x * 2
 """
     result = generate_code(code)
 
     # Should have _add call
-    assert '_add(' in result
+    assert '_add_fast(' in result
 
     # Should have _mult call
-    assert '_mult(' in result
+    assert '_mult_fast(' in result
+
+
+def test_numeric_literal_arithmetic_is_folded():
+    code = """
+local x = 5 + 10 * 2
+local y = -(1 / 2)
+local z = 3 < 4
+"""
+    result = generate_code(code)
+
+    assert '_set(&x, TINT(25));' in result
+    assert '_set(&y, TFIX(-1, 0x8000));' in result
+    assert '_set(&z, T_TRUE);' in result
+    assert '_add_fast(' not in result
+    assert '_lt_fast(' not in result
 
 
 def test_if_statement():
@@ -103,7 +118,7 @@ end
     result = generate_code(code)
 
     # Should have if statement with __bool
-    assert 'if (__bool(' in result
+    assert 'if (__bool_fast(' in result
     assert '} else {' in result
 
 
@@ -116,7 +131,7 @@ end
     result = generate_code(code)
 
     # Should have while loop
-    assert 'while (__bool(' in result
+    assert 'while (__bool_fast(' in result
 
 
 def test_function_call():
@@ -137,7 +152,7 @@ local x = a < b
     result = generate_code(code)
 
     # Should use _lt
-    assert '_lt(' in result
+    assert '_lt_fast(' in result
 
 
 def test_table_access():
@@ -156,8 +171,10 @@ local s = "hello"
 """
     result = generate_code(code)
 
-    # Strings are now hoisted and initialized with TSTRi
-    assert 'TSTRi(_store_str_at_or_die(CONSTSTR("hello")' in result
+    # Strings are hoisted into a static table registered by _lua_main
+    assert 'static const TValue_t __str_ct_hello_0 = {.tag = STR, .str_idx = 0};' in result
+    assert 'CONSTSTR("hello"),' in result
+    assert '_store_const_strs(__str_consts, 1);' in result
     assert '__str_ct_hello' in result
 
 
@@ -216,7 +233,7 @@ local u = {a=123}
 
     # Should set field value on temp variable (string is now hoisted)
     assert 'set_tabvalue(_tmp0, __str_ct_a' in result
-    assert 'TNUM(123))' in result
+    assert 'TINT(123))' in result
 
     # Should assign temp to u
     assert '_set(&u, _tmp0);' in result
@@ -232,9 +249,9 @@ local t = {1, 2, 3}
     assert 'TTAB(make_table(3))' in result
 
     # Should set array elements with numeric keys on temp variable
-    assert 'set_tabvalue(_tmp0, TNUM(1), TNUM(1))' in result
-    assert 'set_tabvalue(_tmp0, TNUM(2), TNUM(2))' in result
-    assert 'set_tabvalue(_tmp0, TNUM(3), TNUM(3))' in result
+    assert 'set_tabvalue(_tmp0, TINT(1), TINT(1))' in result
+    assert 'set_tabvalue(_tmp0, TINT(2), TINT(2))' in result
+    assert 'set_tabvalue(_tmp0, TINT(3), TINT(3))' in result
 
     # Should assign temp to t
     assert '_set(&t, _tmp0);' in result
@@ -250,11 +267,11 @@ local m = {10, 20, x=30}
     assert 'TTAB(make_table(3))' in result
 
     # Should set both array and named fields on temp variable
-    assert 'set_tabvalue(_tmp0, TNUM(1), TNUM(10))' in result
-    assert 'set_tabvalue(_tmp0, TNUM(2), TNUM(20))' in result
+    assert 'set_tabvalue(_tmp0, TINT(1), TINT(10))' in result
+    assert 'set_tabvalue(_tmp0, TINT(2), TINT(20))' in result
     # String "x" is now hoisted
     assert 'set_tabvalue(_tmp0, __str_ct_x' in result
-    assert 'TNUM(30))' in result
+    assert 'TINT(30))' in result
 
     # Should assign temp to m
     assert '_set(&m, _tmp0);' in result
@@ -270,6 +287,6 @@ foo({x=1})
     assert 'TTAB(make_table(1))' in result
     # String "x" is now hoisted
     assert 'set_tabvalue(_tmp0, __str_ct_x' in result
-    assert 'TNUM(1))' in result
+    assert 'TINT(1))' in result
     # The temp variable should be passed to the function call
     assert 'CALL(foo' in result

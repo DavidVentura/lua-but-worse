@@ -1,0 +1,69 @@
+import sys
+sys.path.insert(0, ".")
+import pytest
+import const_fold
+from const_fold import Fix32
+
+
+def parts(value: Fix32) -> tuple[int, int]:
+    return (value.integer, value.fraction)
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("5", (5, 0)),
+    ("32767", (32767, 0)),
+    ("32768", (-32768, 0)),
+    ("65535", (-1, 0)),
+    ("0x5f2c", (0x5f2c, 0)),
+    ("0xffff", (-1, 0)),
+    ("0x1e", (0x1e, 0)),
+    ("0b101", (5, 0)),
+    ("0x.8", (0, 0x8000)),
+    ("0x0.7fff", (0, 0x7fff)),
+    ("0b1.01", (1, 0x4000)),
+    ("0x1.123456", (1, 0x1234)),
+    (".5", (0, 0x8000)),
+    ("1.5", (1, 0x8000)),
+    ("32125.5", (32125, 0x8000)),
+    # float32(0.1) * 65536 = 6553.6000976..., truncated
+    ("0.1", (0, 6553)),
+    # float32 rounds 1.0001 up to 1.00010001659393310546875
+    ("1.0001", (1, 6)),
+])
+def test_literal(text, expected):
+    assert parts(const_fold.literal(text)) == expected
+
+
+def test_negate_wraps():
+    assert parts(const_fold.negate(const_fold.literal("1.5"))) == (-2, 0x8000)
+    assert parts(const_fold.negate(const_fold.literal("32768"))) == (-32768, 0)
+
+
+@pytest.mark.parametrize("op, a, b, expected", [
+    ("+", "32767", "1", (-32768, 0)),
+    ("-", "0", "0.5", (-1, 0x8000)),
+    ("*", "1.5", "2", (3, 0)),
+    ("*", "200", "200", (-25536, 0)),
+    ("/", "1", "2", (0, 0x8000)),
+    ("/", "1", "3", (0, 0x5555)),
+    ("/", "1", "0", (32767, 0xffff)),
+    ("/", "7", "1", (7, 0)),
+    ("%", "7", "5", (2, 0)),
+    ("%", "7", "0", (7, 0)),
+    ("\\", "11", "5", (2, 0)),
+])
+def test_arithmetic(op, a, b, expected):
+    assert parts(const_fold.ARITHMETIC[op](const_fold.literal(a), const_fold.literal(b))) == expected
+
+
+def test_division_rounds_towards_zero_like_c():
+    minus_one = const_fold.negate(const_fold.literal("1"))
+    assert parts(const_fold.ARITHMETIC["/"](minus_one, const_fold.literal("3"))) == (-1, 0xaaab)
+    assert parts(const_fold.ARITHMETIC["/"](minus_one, const_fold.literal("0"))) == (-32768, 0x0001)
+
+
+def test_comparison_uses_signed_16_16_order():
+    minus_half = const_fold.negate(const_fold.literal("0.5"))
+    assert const_fold.COMPARISON["<"](minus_half, const_fold.literal("0"))
+    assert const_fold.COMPARISON[">="](const_fold.literal("1.5"), const_fold.literal("1.5"))
+    assert not const_fold.COMPARISON["~="](const_fold.literal("0x.8"), const_fold.literal(".5"))

@@ -10,12 +10,12 @@ TValue_t _lua_main(TVSlice_t args);
 
 TValue_t main(TVSlice_t args) {
     TValue_t gc a = T_NULL;
-    _set(&a, TNUM(5));
+    _set(&a, TINT(5));
     TValue_t gc b = T_NULL;
-    _set(&b, TNUM(7));
-    _move(&c, _mult(a, b));
+    _set(&b, TINT(7));
+    _move(&c, _mult_fast(a, b));
     printh(c);
-    _return(TNUM(0));
+    _return(TINT(0));
 }
 
 TValue_t _lua_main(TVSlice_t args) {

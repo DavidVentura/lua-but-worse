@@ -16,12 +16,12 @@ TValue_t something(TVSlice_t args) {
 TValue_t main(TVSlice_t args) {
     {
         TValue_t gc _tmp = T_NULL;
-        _move(&_tmp, CALL(something, ((TVSlice_t){(TValue_t[]){TNUM(5)}, 1})));
+        _move(&_tmp, CALL(something, ((TVSlice_t){(TValue_t[]){TINT(5)}, 1})));
     }
     TValue_t gc _tmp0 = T_NULL;
-    _move(&_tmp0, CALL(something, ((TVSlice_t){(TValue_t[]){TNUM(6)}, 1})));
+    _move(&_tmp0, CALL(something, ((TVSlice_t){(TValue_t[]){TINT(6)}, 1})));
     printh(_tmp0);
-    _return(TNUM(0));
+    _return(TINT(0));
 }
 
 TValue_t _lua_main(TVSlice_t args) {

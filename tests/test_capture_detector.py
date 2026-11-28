@@ -565,9 +565,9 @@ end
     assert b_var in level4_scope.captures, "Innermost should capture 'b' from level2"
     assert c_var in level4_scope.captures, "Innermost should capture 'c' from level3"
 
-    # Intermediate levels shouldn't capture what they don't use
-    assert len(level3_scope.captures) == 0, "level3 doesn't reference outer parameters"
-    assert len(level2_scope.captures) == 0, "level2 doesn't reference outer parameters"
+    # Intermediate levels capture what inner functions use, so they have a slot to pass it down
+    assert list(level3_scope.captures) == [a_var, b_var], "level3 forwards 'a' and 'b' to level4"
+    assert list(level2_scope.captures) == [a_var], "level2 forwards 'a' to level3"
 
 
 def test_parameter_shadowing():

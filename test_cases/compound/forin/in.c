@@ -3,17 +3,31 @@
 #include "lua_table.h"
 #include "stdlib.h"
 
-TValue_t __str_ct_a_0;
-TValue_t __str_ct_b_1;
-TValue_t __str_ct_c_2;
-TValue_t __str_ct_d_3;
-TValue_t __str_ct_e_4;
-TValue_t __str_ct_f_5;
-TValue_t __str_ct_ipairs_o_6;
-TValue_t __str_ct_ipairs_o_7;
-TValue_t __str_ct_n_8;
-TValue_t __str_ct_x_9;
-TValue_t __str_ct_y_10;
+static const TValue_t __str_ct_a_0 = {.tag = STR, .str_idx = 0};
+static const TValue_t __str_ct_b_1 = {.tag = STR, .str_idx = 1};
+static const TValue_t __str_ct_c_2 = {.tag = STR, .str_idx = 2};
+static const TValue_t __str_ct_d_3 = {.tag = STR, .str_idx = 3};
+static const TValue_t __str_ct_e_4 = {.tag = STR, .str_idx = 4};
+static const TValue_t __str_ct_f_5 = {.tag = STR, .str_idx = 5};
+static const TValue_t __str_ct_ipairs_o_6 = {.tag = STR, .str_idx = 6};
+static const TValue_t __str_ct_ipairs_o_7 = {.tag = STR, .str_idx = 7};
+static const TValue_t __str_ct_n_8 = {.tag = STR, .str_idx = 8};
+static const TValue_t __str_ct_x_9 = {.tag = STR, .str_idx = 9};
+static const TValue_t __str_ct_y_10 = {.tag = STR, .str_idx = 10};
+
+static const Str_t __str_consts[] = {
+    CONSTSTR("a"),
+    CONSTSTR("b"),
+    CONSTSTR("c"),
+    CONSTSTR("d"),
+    CONSTSTR("e"),
+    CONSTSTR("f"),
+    CONSTSTR("ipairs over fib table"),
+    CONSTSTR("ipairs over num table"),
+    CONSTSTR("n"),
+    CONSTSTR("x"),
+    CONSTSTR("y"),
+};
 
 TValue_t main(TVSlice_t args);
 TValue_t _lua_main(TVSlice_t args);
@@ -21,12 +35,12 @@ TValue_t _lua_main(TVSlice_t args);
 TValue_t main(TVSlice_t args) {
     TValue_t gc _tmp0 = T_NULL;
     _move(&_tmp0, TTAB(make_table(6)));
-    set_tabvalue(_tmp0, __str_ct_a_0, TNUM(1));
-    set_tabvalue(_tmp0, __str_ct_b_1, TNUM(1));
-    set_tabvalue(_tmp0, __str_ct_c_2, TNUM(2));
-    set_tabvalue(_tmp0, __str_ct_d_3, TNUM(3));
-    set_tabvalue(_tmp0, __str_ct_e_4, TNUM(5));
-    set_tabvalue(_tmp0, __str_ct_f_5, TNUM(8));
+    set_tabvalue(_tmp0, __str_ct_a_0, TINT(1));
+    set_tabvalue(_tmp0, __str_ct_b_1, TINT(1));
+    set_tabvalue(_tmp0, __str_ct_c_2, TINT(2));
+    set_tabvalue(_tmp0, __str_ct_d_3, TINT(3));
+    set_tabvalue(_tmp0, __str_ct_e_4, TINT(5));
+    set_tabvalue(_tmp0, __str_ct_f_5, TINT(8));
     TValue_t gc tab = T_NULL;
     _set(&tab, _tmp0);
     {
@@ -50,7 +64,7 @@ TValue_t main(TVSlice_t args) {
             int16_t tmp_1 = _sequential_until(_iter);
             for (int16_t __i = 1; (__i <= tmp_1); __i++) {
                         TValue_t gc k = T_NULL;
-                        _set(&k, TNUM(__i));
+                        _set(&k, TINT(__i));
                         TValue_t gc v = T_NULL;
                         _move(&v, get_tabvalue(_iter, k));
                         printh(k);
@@ -60,12 +74,12 @@ TValue_t main(TVSlice_t args) {
     printh(__str_ct_ipairs_o_7);
     TValue_t gc _tmp1 = T_NULL;
     _move(&_tmp1, TTAB(make_table(6)));
-    set_tabvalue(_tmp1, TNUM(1), TNUM(123));
-    set_tabvalue(_tmp1, TNUM(2), TNUM(456));
-    set_tabvalue(_tmp1, __str_ct_n_8, TNUM(42));
-    set_tabvalue(_tmp1, __str_ct_x_9, TNUM(100));
-    set_tabvalue(_tmp1, __str_ct_y_10, TNUM(200));
-    set_tabvalue(_tmp1, TNUM(3), TNUM(789));
+    set_tabvalue(_tmp1, TINT(1), TINT(123));
+    set_tabvalue(_tmp1, TINT(2), TINT(456));
+    set_tabvalue(_tmp1, __str_ct_n_8, TINT(42));
+    set_tabvalue(_tmp1, __str_ct_x_9, TINT(100));
+    set_tabvalue(_tmp1, __str_ct_y_10, TINT(200));
+    set_tabvalue(_tmp1, TINT(3), TINT(789));
     TValue_t gc numtab = T_NULL;
     _set(&numtab, _tmp1);
     {
@@ -74,28 +88,17 @@ TValue_t main(TVSlice_t args) {
             int16_t tmp_2 = _sequential_until(_iter);
             for (int16_t __i = 1; (__i <= tmp_2); __i++) {
                         TValue_t gc k = T_NULL;
-                        _set(&k, TNUM(__i));
+                        _set(&k, TINT(__i));
                         TValue_t gc v = T_NULL;
                         _move(&v, get_tabvalue(_iter, k));
                         printh(v);
                     }
         }
-    _return(TNUM(0));
+    _return(TINT(0));
 }
 
 TValue_t _lua_main(TVSlice_t args) {
-    _grow_strings_to(11);
-    _set(&__str_ct_a_0, TSTRi(_store_str_at_or_die(CONSTSTR("a"), 0)));
-    _set(&__str_ct_b_1, TSTRi(_store_str_at_or_die(CONSTSTR("b"), 1)));
-    _set(&__str_ct_c_2, TSTRi(_store_str_at_or_die(CONSTSTR("c"), 2)));
-    _set(&__str_ct_d_3, TSTRi(_store_str_at_or_die(CONSTSTR("d"), 3)));
-    _set(&__str_ct_e_4, TSTRi(_store_str_at_or_die(CONSTSTR("e"), 4)));
-    _set(&__str_ct_f_5, TSTRi(_store_str_at_or_die(CONSTSTR("f"), 5)));
-    _set(&__str_ct_ipairs_o_6, TSTRi(_store_str_at_or_die(CONSTSTR("ipairs over fib table"), 6)));
-    _set(&__str_ct_ipairs_o_7, TSTRi(_store_str_at_or_die(CONSTSTR("ipairs over num table"), 7)));
-    _set(&__str_ct_n_8, TSTRi(_store_str_at_or_die(CONSTSTR("n"), 8)));
-    _set(&__str_ct_x_9, TSTRi(_store_str_at_or_die(CONSTSTR("x"), 9)));
-    _set(&__str_ct_y_10, TSTRi(_store_str_at_or_die(CONSTSTR("y"), 10)));
+    _store_const_strs(__str_consts, 11);
 
     return T_NULL;
 }

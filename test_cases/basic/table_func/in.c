@@ -3,9 +3,15 @@
 #include "lua_table.h"
 #include "stdlib.h"
 
-TValue_t __str_ct_x_0;
-TValue_t __str_ct_y_1;
-TValue_t __str_ct_new_2;
+static const TValue_t __str_ct_x_0 = {.tag = STR, .str_idx = 0};
+static const TValue_t __str_ct_y_1 = {.tag = STR, .str_idx = 1};
+static const TValue_t __str_ct_new_2 = {.tag = STR, .str_idx = 2};
+
+static const Str_t __str_consts[] = {
+    CONSTSTR("x"),
+    CONSTSTR("y"),
+    CONSTSTR("new"),
+};
 
 TValue_t vector;
 
@@ -29,19 +35,16 @@ TValue_t vector_new(TVSlice_t args) {
 
 TValue_t main(TVSlice_t args) {
     TValue_t gc zero = T_NULL;
-    _move(&zero, CALL(get_tabvalue(vector, __str_ct_new_2), ((TVSlice_t){(TValue_t[]){TNUM(0), TNUM(0)}, 2})));
+    _move(&zero, CALL(get_tabvalue(vector, __str_ct_new_2), ((TVSlice_t){(TValue_t[]){TINT(0), TINT(0)}, 2})));
     TValue_t gc one = T_NULL;
-    _move(&one, CALL(get_tabvalue(vector, __str_ct_new_2), ((TVSlice_t){(TValue_t[]){TNUM(1), TNUM(1)}, 2})));
+    _move(&one, CALL(get_tabvalue(vector, __str_ct_new_2), ((TVSlice_t){(TValue_t[]){TINT(1), TINT(1)}, 2})));
     printh(get_tabvalue(zero, __str_ct_x_0));
     printh(get_tabvalue(one, __str_ct_x_0));
-    _return(TNUM(0));
+    _return(TINT(0));
 }
 
 TValue_t _lua_main(TVSlice_t args) {
-    _grow_strings_to(3);
-    _set(&__str_ct_x_0, TSTRi(_store_str_at_or_die(CONSTSTR("x"), 0)));
-    _set(&__str_ct_y_1, TSTRi(_store_str_at_or_die(CONSTSTR("y"), 1)));
-    _set(&__str_ct_new_2, TSTRi(_store_str_at_or_die(CONSTSTR("new"), 2)));
+    _store_const_strs(__str_consts, 3);
 
     TValue_t gc _tmp0 = T_NULL;
     _move(&_tmp0, TTAB(make_table(0)));

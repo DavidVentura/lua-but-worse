@@ -22,8 +22,8 @@ TValue_t main(TVSlice_t args) {
     setmetatable(t, t1);
     TValue_t gc _tmp3 = T_NULL;
     _move(&_tmp3, getmetatable(t));
-    printh(_equal(_tmp3, t1));
-    _return(TNUM(0));
+    printh(_equal_fast(_tmp3, t1));
+    _return(TINT(0));
 }
 
 TValue_t _lua_main(TVSlice_t args) {

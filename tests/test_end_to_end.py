@@ -50,9 +50,9 @@ end
     assert '#include "lua.h"' in c_code
     assert 'TValue_t fib(TVSlice_t args)' in c_code
     assert 'TValue_t n = (args.num > 0) ? args.elems[0] : T_NULL;' in c_code
-    assert 'if (__bool(_leq(' in c_code
-    assert '_sub(' in c_code
-    assert '_add(' in c_code
+    assert 'if (__bool_fast(_leq_fast(' in c_code
+    assert '_sub_fast(' in c_code
+    assert '_add_fast(' in c_code
 
     # Print for inspection
     print("\nGenerated C code for fibonacci:")

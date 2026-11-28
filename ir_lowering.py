@@ -1,4 +1,6 @@
 import string
+import const_fold
+from const_fold import Fix32
 from ast_nodes import *
 from ir_nodes import *
 
@@ -19,8 +21,10 @@ class IRLowering:
         self.next_temp = 0
         self.globals: list[str] = []
         self.no_return_builtins = {"printh", "set_tabvalue", "setmetatable", "foreach", "__internal_debug_assert_eq"}
-        self.underscore_builtins = {"sqrt", "ceil", "sin", "cos", "atan2", "abs", "time", "min", "max"}
-        self.direct_call_builtins = {"flr", "printh", "setmetatable", "getmetatable", "all", "pairs", "ipairs", "add", "del", "foreach", "__internal_debug_assert_eq", "__internal_debug_tables_used", "tostring"} | self.underscore_builtins
+        self.underscore_builtins = {"sqrt", "ceil", "sin", "cos", "atan2", "abs", "time"}
+        # varargs runtime builtins take a TVSlice_t, so their arguments are packed like a regular CALL
+        self.varargs_builtins = {"min": "_min", "max": "_max"}
+        self.direct_call_builtins = {"flr", "shl", "shr", "printh", "setmetatable", "getmetatable", "all", "pairs", "ipairs", "add", "del", "foreach", "__internal_debug_assert_eq", "__internal_debug_tables_used", "tostring"} | self.underscore_builtins
         self.string_constants: dict[str, str] = {}  # value -> var_name mapping
         self.capture_indices: dict[tuple[int, str], str] = {}  # (scope_id, var_name) -> capture_idx_var
         self.captured_ptr_vars: dict[int, set[str]] = {}  # scope_id -> set of captured pointer var names
@@ -67,6 +71,58 @@ class IRLowering:
         self.next_temp += 1
         return name
 
+    def _const_number(self, expr: Expr) -> Optional[Fix32]:
+        """The value of expr if it is arithmetic on numeric literals only, None otherwise."""
+        match expr:
+            case Number(value):
+                return const_fold.literal(value)
+            case UnOp('-', operand):
+                value = self._const_number(operand)
+                return None if value is None else const_fold.negate(value)
+            case BinOp(op, left, right) if op in const_fold.ARITHMETIC:
+                left_value = self._const_number(left)
+                right_value = self._const_number(right)
+                if left_value is None or right_value is None:
+                    return None
+                return const_fold.ARITHMETIC[op](left_value, right_value)
+        return None
+
+    def _number_literal(self, value: Fix32) -> CLiteral:
+        if value.fraction == 0:
+            return CLiteral(f"TINT({value.integer})", TVALUE)
+        return CLiteral(f"TFIX({value.integer}, 0x{value.fraction:04x})", TVALUE)
+
+    def _capture_index_expr(self, var_info: VarInfo) -> CExpr:
+        """Expression for the captured-cell index of var_info, as seen from the function being lowered.
+
+        A variable declared in this function has its own _cap_idx_ local. A variable this function
+        itself captured from an outer one only exists here as one of its own capture slots.
+        """
+        current_function = self._enclosing_function_scope(self.scopes[self.current_scope_id])
+        if self._enclosing_function_scope(self.scopes[var_info.scope_id]) is current_function:
+            key = (var_info.scope_id, var_info.name)
+            assert key in self.capture_indices, f"captured variable {var_info.name} was never allocated a captured cell"
+            return CVarRef(CVar(self.capture_indices[key], CType("uint16_t")))
+
+        captures = list(current_function.captures)
+        assert var_info in captures, f"{var_info.name} is neither declared in nor captured by the enclosing function"
+        return CLiteral(f"_func->captured_indices[{captures.index(var_info)}]", CType("uint16_t"))
+
+    def _enclosing_function_scope(self, scope: Scope) -> Scope:
+        while not scope.is_function and scope.parent is not None:
+            scope = scope.parent
+        return scope
+
+    def _set_closure_captures(self, closure_var: str, scope: Scope) -> list:
+        return [
+            CExprStmt(CFunctionCall("set_closure_arg", [
+                CVarRef(CVar(closure_var, TVALUE)),
+                CLiteral(str(idx), CType("uint8_t")),
+                self._capture_index_expr(captured_var_info),
+            ]), needs_cleanup=False)
+            for idx, captured_var_info in enumerate(scope.captures)
+        ]
+
     def _get_captured_vars_in_scope(self, scope_id: int) -> set[str]:
         """Get all variables from this scope that are captured by any descendant functions"""
         if scope_id is None:
@@ -83,18 +139,42 @@ class IRLowering:
 
         return captured_vars
 
-    def _get_var_info(self, lua_name: str) -> VarInfo:
-        """Look up VarInfo for a variable by its Lua name in the current scope"""
-        if self.current_scope_id is None:
-            return self.global_scope.vars[lua_name]
+    def _function_local_scopes(self):
+        """The current block scope and its parents, up to and including the enclosing function's scope"""
         scope = self.scopes.get(self.current_scope_id, self.global_scope)
-        return scope.vars[lua_name]
+        while True:
+            yield scope
+            if scope.is_function or scope.parent is None:
+                return
+            scope = scope.parent
+
+    def _get_var_info(self, lua_name: str) -> VarInfo:
+        """Look up VarInfo for a variable by its Lua name, from the innermost block outwards"""
+        for scope in self._function_local_scopes():
+            if lua_name in scope.vars:
+                return scope.vars[lua_name]
+        return self.global_scope.vars[lua_name]
 
     def _get_var_type(self, c_name: str) -> CType:
         """Get the type of a variable (TVALUE or TValue_t* for captured pointers)"""
-        if self.current_scope_id in self.captured_ptr_vars and c_name in self.captured_ptr_vars[self.current_scope_id]:
-            return CType("TValue_t*")
+        # c_names are unique within a function, so any enclosing block may have declared it
+        for scope in self._function_local_scopes():
+            if c_name in self.captured_ptr_vars.get(scope.scope_id, ()):
+                return CType("TValue_t*")
         return TVALUE
+
+    def _lower_block_in_scope(self, block, scope_id: Optional[int]) -> list:
+        """Lower a block with its own scope current, so captured locals declared in it get captured cells"""
+        if scope_id is None:
+            return self._lower_block(block)
+        prev_scope = self.current_scope_id
+        self.current_scope_id = scope_id
+        stmts = self._lower_block(block)
+        self.current_scope_id = prev_scope
+        return stmts
+
+    def _in_global_function(self) -> bool:
+        return self._enclosing_function_scope(self.scopes.get(self.current_scope_id, self.global_scope)) is self.global_scope
 
     def _make_for_loop(self, idx_var: str, idx_type: CType, start: str, end_var: str, op: str, body: list[CStmt]) -> CFor:
         """Helper to create a numeric for loop: for(type idx=start; idx op end_var; idx++)"""
@@ -217,20 +297,7 @@ class IRLowering:
                             closure_expr = CLiteral(f"TCLOSURE({anon_name}, {len(scope.captures)})", TVALUE)
                             stmts.append(CDeclare(CVar(c_name, TVALUE), closure_expr, direct_init=True))
 
-                            # Set up captures
-                            for idx, captured_var_info in enumerate(scope.captures):
-                                cap_var_lua_name = captured_var_info.name
-                                cap_scope_id = captured_var_info.scope_id
-                                cap_idx_var = self.capture_indices.get((cap_scope_id, cap_var_lua_name))
-                                if cap_idx_var is None:
-                                    continue
-
-                                call = CFunctionCall("set_closure_arg", [
-                                    CVarRef(CVar(c_name, TVALUE)),
-                                    CLiteral(str(idx), CType("uint8_t")),
-                                    CVarRef(CVar(cap_idx_var, CType("uint16_t")))
-                                ])
-                                stmts.append(CExprStmt(call, needs_cleanup=False))
+                            stmts.extend(self._set_closure_captures(c_name, scope))
 
                             continue
 
@@ -301,14 +368,7 @@ class IRLowering:
                             )
                             self.c_functions.append(func_def)
 
-                            # Get capture indices
-                            cap_indices = []
-                            for cap_var_info in scope.captures:
-                                key = (cap_var_info.scope_id, cap_var_info.name)
-                                if key in self.capture_indices:
-                                    cap_indices.append(self.capture_indices[key])
-
-                            num_captures = len(cap_indices)
+                            num_captures = len(scope.captures)
 
                             # Generate assignment with TCLOSURE
                             closure_expr = CLiteral(f"TCLOSURE({anon_name}, {num_captures})", TVALUE)
@@ -338,14 +398,7 @@ class IRLowering:
                                     call = CFunctionCall("set_tabvalue", [table_expr, key_expr, CVarRef(CVar(temp_var, TVALUE))])
                                     stmts.append(CExprStmt(call, needs_cleanup=False))
 
-                            # Generate set_closure_arg calls
-                            for idx, cap_idx_var in enumerate(cap_indices):
-                                call = CFunctionCall("set_closure_arg", [
-                                    CVarRef(CVar(target_var_name, TVALUE)),
-                                    CLiteral(str(idx), CType("uint8_t")),
-                                    CVarRef(CVar(cap_idx_var, CType("uint16_t")))
-                                ])
-                                stmts.append(CExprStmt(call, needs_cleanup=False))
+                            stmts.extend(self._set_closure_captures(target_var_name, scope))
 
                             continue  # Skip normal processing
 
@@ -400,7 +453,7 @@ class IRLowering:
                     captures = [v.c_name for v in scope.captures]
 
                 # For local functions with captures, use a different C function name to avoid shadowing
-                is_local = (self.current_scope_id != self.global_scope.scope_id and len(name_parts) == 1)
+                is_local = (not self._in_global_function() and len(name_parts) == 1)
                 if is_local and captures:
                     func_name = f"{base_func_name}_fn"
                 else:
@@ -448,20 +501,7 @@ class IRLowering:
                         closure_expr = CLiteral(f"TCLOSURE({func_name}, {len(captures)})", TVALUE)
                         stmts.append(CDeclare(CVar(temp, TVALUE), closure_expr, direct_init=True))
 
-                        # Set up captures
-                        for idx, captured_var_info in enumerate(scope.captures):
-                            cap_var_name = captured_var_info.name
-                            cap_scope_id = captured_var_info.scope_id
-                            cap_idx_var = self.capture_indices.get((cap_scope_id, cap_var_name))
-                            if cap_idx_var is None:
-                                continue
-
-                            call = CFunctionCall("set_closure_arg", [
-                                CVarRef(CVar(temp, TVALUE)),
-                                CLiteral(str(idx), CType("uint8_t")),
-                                CVarRef(CVar(cap_idx_var, CType("uint16_t")))
-                            ])
-                            stmts.append(CExprStmt(call, needs_cleanup=False))
+                        stmts.extend(self._set_closure_captures(temp, scope))
 
                         # Assign to table
                         table_expr = self._lower_expr(table)
@@ -482,7 +522,7 @@ class IRLowering:
                 if len(name_parts) == 1 and captures:
                     # This is a local or global function with captures
                     # Determine if it's global or local
-                    is_global = (self.current_scope_id == self.global_scope.scope_id)
+                    is_global = self._in_global_function()
                     var_name = base_func_name
 
                     stmts = []
@@ -497,50 +537,35 @@ class IRLowering:
                         closure_expr = CLiteral(f"TCLOSURE({func_name}, {len(captures)})", TVALUE)
                         stmts.append(CDeclare(CVar(var_name, TVALUE), closure_expr, direct_init=True))
 
-                    # Set up captures
-                    for idx, captured_var_info in enumerate(scope.captures):
-                        cap_var_name = captured_var_info.name
-                        cap_scope_id = captured_var_info.scope_id
-
-                        # Get the capture index variable
-                        cap_idx_var = self.capture_indices.get((cap_scope_id, cap_var_name))
-                        if cap_idx_var is None:
-                            # This shouldn't happen, but handle it gracefully
-                            continue
-
-                        call = CFunctionCall("set_closure_arg", [
-                            CVarRef(CVar(var_name, TVALUE)),
-                            CLiteral(str(idx), CType("uint8_t")),
-                            CVarRef(CVar(cap_idx_var, CType("uint16_t")))
-                        ])
-                        stmts.append(CExprStmt(call, needs_cleanup=False))
+                    stmts.extend(self._set_closure_captures(var_name, scope))
 
                     return stmts
 
                 return []
 
-            case If(condition, then_block, elseif_parts, else_block):
+            case If(condition, then_block, elseif_parts, else_block, then_scope_id, elseif_scope_ids, else_scope_id):
                 cond_expr = self._lower_expr(condition)
-                cond_expr = CFunctionCall("__bool", [cond_expr])
+                cond_expr = CFunctionCall("__bool_fast", [cond_expr])
 
-                then_stmts = self._lower_block(then_block)
+                then_stmts = self._lower_block_in_scope(then_block, then_scope_id)
 
                 # Start with the final else block (or empty)
-                else_stmts = self._lower_block(else_block) if else_block else []
+                else_stmts = self._lower_block_in_scope(else_block, else_scope_id) if else_block else []
 
                 # Build nested ifs from elseifs in reverse order
-                for elif_cond, elif_block in reversed(elseif_parts):
+                elif_scopes = elseif_scope_ids or [None] * len(elseif_parts)
+                for (elif_cond, elif_block), elif_scope_id in reversed(list(zip(elseif_parts, elif_scopes))):
                     elif_cond_expr = self._lower_expr(elif_cond)
-                    elif_cond_expr = CFunctionCall("__bool", [elif_cond_expr])
-                    elif_then = self._lower_block(elif_block)
+                    elif_cond_expr = CFunctionCall("__bool_fast", [elif_cond_expr])
+                    elif_then = self._lower_block_in_scope(elif_block, elif_scope_id)
                     else_stmts = [CIf(elif_cond_expr, elif_then, else_stmts)]
 
                 return [CIf(cond_expr, then_stmts, else_stmts)]
 
-            case While(condition, body):
+            case While(condition, body, body_scope_id):
                 cond_expr = self._lower_expr(condition)
-                cond_expr = CFunctionCall("__bool", [cond_expr])
-                body_stmts = self._lower_block(body)
+                cond_expr = CFunctionCall("__bool_fast", [cond_expr])
+                body_stmts = self._lower_block_in_scope(body, body_scope_id)
                 return [CWhile(cond_expr, body_stmts)]
 
             case ForNum(var, start, stop, step, body, scope_id):
@@ -566,10 +591,6 @@ class IRLowering:
                         self.captured_ptr_vars[scope_id] = set()
                     self.captured_ptr_vars[scope_id].add(var)
 
-                    # Save current scope and switch to loop scope
-                    prev_scope = self.current_scope_id
-                    self.current_scope_id = scope_id
-
                     stmts.append(CDeclare(
                         CVar(cap_idx_var, CType("uint16_t")),
                         CFunctionCall("_alloc_captured", [start_expr]),
@@ -589,18 +610,14 @@ class IRLowering:
                 stmts.append(CDeclare(CVar(stop_var, TVALUE, CVarQualifier.GC), stop_expr))
 
                 # Condition: var <= stop (or >= if step < 0)
-                var_type = self._get_var_type(var) if scope_id and scope_id == self.current_scope_id else TVALUE
+                var_type = CType("TValue_t*") if var in captured_vars else TVALUE
                 cond = CFunctionCall("_leq", [CVarRef(CVar(var, var_type)), CVarRef(CVar(stop_var, TVALUE))])
-                cond = CFunctionCall("__bool", [cond])
+                cond = CFunctionCall("__bool_fast", [cond])
 
-                body_stmts = self._lower_block(body)
+                body_stmts = self._lower_block_in_scope(body, scope_id)
                 # Increment: var = var + step
                 increment = CFunctionCall("_add", [CVarRef(CVar(var, var_type)), step_expr])
                 body_stmts.append(CAssign(CVar(var, var_type), increment))
-
-                # Restore scope if we changed it
-                if var in captured_vars:
-                    self.current_scope_id = prev_scope
 
                 stmts.append(CWhile(cond, body_stmts))
                 # Wrap in a block to avoid variable redefinition across multiple loops
@@ -671,7 +688,7 @@ class IRLowering:
                         ))
 
                         # Original loop body
-                        if_body.extend(self._lower_block(body))
+                        if_body.extend(self._lower_block_in_scope(body, scope_id))
 
                         for_body.append(CIf(if_condition, if_body, []))
 
@@ -693,7 +710,7 @@ class IRLowering:
                         # k = TNUM(__i)
                         for_body.append(CDeclare(
                             CVar(key_var, TVALUE, CVarQualifier.GC),
-                            CLiteral(f"TNUM({idx_var})", TVALUE)
+                            CLiteral(f"TINT({idx_var})", TVALUE)
                         ))
 
                         # v = get_tabvalue(_iter, k)
@@ -703,7 +720,7 @@ class IRLowering:
                         ))
 
                         # Original loop body
-                        for_body.extend(self._lower_block(body))
+                        for_body.extend(self._lower_block_in_scope(body, scope_id))
 
                         stmts.append(self._make_for_loop(idx_var, CType("int16_t"), "1", max_var, "<=", for_body))
 
@@ -724,12 +741,12 @@ class IRLowering:
                         CVar(item_var, TVALUE, CVarQualifier.GC),
                         CFunctionCall("get_tabvalue", [
                             CVarRef(CVar(iter_var, TVALUE)),
-                            CLiteral(f"TNUM({idx_var})", TVALUE)
+                            CLiteral(f"TINT({idx_var})", TVALUE)
                         ])
                     ))
 
                     # Original loop body
-                    for_body.extend(self._lower_block(body))
+                    for_body.extend(self._lower_block_in_scope(body, scope_id))
 
                     stmts.append(self._make_for_loop(idx_var, CType("int16_t"), "1", max_var, "<=", for_body))
 
@@ -767,30 +784,7 @@ class IRLowering:
                 return CVarRef(CVar(c_name, self._get_var_type(c_name)))
 
             case Number(value):
-                # Check if it's a hexadecimal floating point literal (e.g., 0x0.8000)
-                if value.lower().startswith('0x') and '.' in value:
-                    parts = value.split('.')
-                    integer_part = parts[0]
-                    frac_part = parts[1].lower().rstrip('f')
-
-                    int_val = int(integer_part, 16)
-                    # Fractional part is left-aligned in 16 bits
-                    # 0x1 becomes 0x1000, 0x8000 stays 0x8000
-                    frac_bits = int(frac_part, 16) << (16 - len(frac_part) * 4)
-
-                    return CLiteral(f"TNUM(fix32_from_parts({int_val}, 0x{frac_bits:04x}))", TVALUE)
-
-                elif value.lower().startswith('0b') and '.' in value:
-                    parts = value.split('.')
-                    integer_part = parts[0]
-                    frac_part = parts[1]
-
-                    return CLiteral(f"TNUM(fix32_from_parts({integer_part}, 0b{frac_part:<016}))", TVALUE)
-
-                elif '.' in value or 'e' in value.lower():
-                    return CLiteral(f"TNUM(fix32_from_float({value}f))", TVALUE)
-                else:
-                    return CLiteral(f"TNUM({value})", TVALUE)
+                return self._number_literal(const_fold.literal(value))
 
             case String(value):
                 # Use hoisted string constant
@@ -805,37 +799,23 @@ class IRLowering:
                 return CLiteral("T_NULL", TVALUE)
 
             case BinOp(op, left, right):
+                constant = self._const_number(expr)
+                if constant is not None:
+                    return self._number_literal(constant)
+                if op in const_fold.COMPARISON:
+                    left_value = self._const_number(left)
+                    right_value = self._const_number(right)
+                    if left_value is not None and right_value is not None:
+                        return CLiteral("T_TRUE" if const_fold.COMPARISON[op](left_value, right_value) else "T_FALSE", TVALUE)
                 left_expr = self._lower_expr(left)
                 right_expr = self._lower_expr(right)
                 return self._lower_binop(op, left_expr, right_expr)
 
             case UnOp(op, operand):
                 # Optimize unary minus on numeric literals at compile time
-                if op == '-' and isinstance(operand, Number):
-                    value = operand.value
-                    # Add minus sign to the literal
-                    # Check if it's a hexadecimal floating point literal
-                    if value.lower().startswith('0x') and '.' in value:
-                        parts = value.split('.')
-                        integer_part = parts[0]
-                        frac_part = parts[1].lower().rstrip('f')
-
-                        int_val = int(integer_part, 16)
-                        frac_bits = int(frac_part, 16) << (16 - len(frac_part) * 4)
-
-                        return CLiteral(f"TNUM(fix32_from_parts(-{int_val}, 0x{frac_bits:04x}))", TVALUE)
-
-                    elif value.lower().startswith('0b') and '.' in value:
-                        parts = value.split('.')
-                        integer_part = parts[0]
-                        frac_part = parts[1]
-
-                        return CLiteral(f"TNUM(fix32_from_parts(-{integer_part}, 0b{frac_part:<016}))", TVALUE)
-
-                    elif '.' in value or 'e' in value.lower():
-                        return CLiteral(f"TNUM(fix32_from_float(-{value}f))", TVALUE)
-                    else:
-                        return CLiteral(f"TNUM(-{value})", TVALUE)
+                constant = self._const_number(expr)
+                if constant is not None:
+                    return self._number_literal(constant)
 
                 operand_expr = self._lower_expr(operand)
                 return self._lower_unop(op, operand_expr)
@@ -853,6 +833,9 @@ class IRLowering:
 
             case FunctionCall(func, args):
                 arg_exprs = [self._lower_expr(arg) for arg in args]
+
+                if isinstance(func, NameRef) and func.name in self.varargs_builtins:
+                    return CFunctionCall("CALL", [CLiteral(self.varargs_builtins[func.name], TVALUE)] + arg_exprs)
 
                 if isinstance(func, NameRef) and func.name in self.direct_call_builtins:
                     func_name = f"_{func.name}" if func.name in self.underscore_builtins else func.name
@@ -908,24 +891,25 @@ class IRLowering:
     def _lower_binop(self, op: str, left: CExpr, right: CExpr) -> CExpr:
         """Lower binary operation to runtime call"""
         op_map = {
-            '+': '_add',
-            '-': '_sub',
-            '*': '_mult',
+            '+': '_add_fast',
+            '-': '_sub_fast',
+            '*': '_mult_fast',
             '/': '_div',
             '%': '_mod',
             '\\': '_floor_div',
             '^': '_pow',
             '..': '_concat',
-            '==': '_equal',
+            '==': '_equal_fast',
             '~=': '_notequal',
-            '<': '_lt',
-            '<=': '_leq',
-            '>': '_gt',
-            '>=': '_geq',
+            '!=': '_notequal',
+            '<': '_lt_fast',
+            '<=': '_leq_fast',
+            '>': '_gt_fast',
+            '>=': '_geq_fast',
         }
 
-        func_name = op_map.get(op, f'_binop_{op}')
-        return CFunctionCall(func_name, [left, right])
+        assert op in op_map, f"binary operator {op!r} has no runtime implementation"
+        return CFunctionCall(op_map[op], [left, right])
 
     def _lower_unop(self, op: str, operand: CExpr) -> CExpr:
         """Lower unary operation to runtime call"""
@@ -935,5 +919,5 @@ class IRLowering:
             '#': '_length',
         }
 
-        func_name = op_map.get(op, f'_unop_{op}')
-        return CFunctionCall(func_name, [operand])
+        assert op in op_map, f"unary operator {op!r} has no runtime implementation"
+        return CFunctionCall(op_map[op], [operand])

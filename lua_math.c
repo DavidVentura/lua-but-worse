@@ -49,7 +49,10 @@ TValue_t _min(TVSlice_t varargs){
 }
 
 TValue_t _max(TVSlice_t varargs){
-	assert(false);
+	fix32_t first  = __get_num(varargs, 0);
+	fix32_t second = __opt_num(varargs, 1, fix32_from_parts(0, 0));
+	if(fix32_gt(first, second)) return TNUM(first);
+	return TNUM(second);
 }
 TValue_t  mid(TValue_t a, TValue_t b, TValue_t c){
 	assert(a.tag == NUM);
@@ -90,10 +93,10 @@ TValue_t rnd(TVSlice_t varargs){
 	if (varargs.elems[0].tag == TAB) {
 		int16_t seq_until = _sequential_until(varargs.elems[0]);
 		if (seq_until == 0) return T_NULL;
-		return get_tabvalue(varargs.elems[0], TNUM((rand() % seq_until)+1));
+		return get_tabvalue(varargs.elems[0], TINT((rand() % seq_until)+1));
 		// rand() returns [0, n), but we need [1, n], adding 1 to the original range we get [1, n+1) which is the same
 
 	}
-	return TNUM(0);
+	return TINT(0);
 }
 

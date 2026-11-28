@@ -96,6 +96,7 @@ function_call: "(" [expr_list] ")"
              | ":" any_name "(" [expr_list] ")"
 
 primary: NUMBER
+       | BUTTON_GLYPH
        | STRING
        | BOOLEAN
        | NIL
@@ -149,6 +150,9 @@ NIL.2: "nil"
 ?keyword: FUNCTION | LOCAL | IF | THEN | ELSEIF | ELSE | END | DO | WHILE | FOR | IN | RETURN | AND | OR | NOT | BREAK
 
 NAME: /[a-zA-Z_][a-zA-Z0-9_]*/
+
+// pico-8 predefines the button glyphs as globals holding the button index; the emoji variation selector is optional
+BUTTON_GLYPH: /(\u2b05|\u27a1|\u2b06|\u2b07|\U0001f17e|\u274e)\ufe0f?/
 
 COMMENT: /--[^\n]*/
 C_COMMENT: /\/\/[^\n]*/

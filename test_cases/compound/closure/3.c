@@ -3,11 +3,19 @@
 #include "lua_table.h"
 #include "stdlib.h"
 
-TValue_t __str_ct_enclosin_0;
-TValue_t __str_ct_not_wrap_1;
-TValue_t __str_ct_x_2;
-TValue_t __str_ct_wrapped_3;
-TValue_t __str_ct_a_4;
+static const TValue_t __str_ct_enclosin_0 = {.tag = STR, .str_idx = 0};
+static const TValue_t __str_ct_not_wrap_1 = {.tag = STR, .str_idx = 1};
+static const TValue_t __str_ct_x_2 = {.tag = STR, .str_idx = 2};
+static const TValue_t __str_ct_wrapped_3 = {.tag = STR, .str_idx = 3};
+static const TValue_t __str_ct_a_4 = {.tag = STR, .str_idx = 4};
+
+static const Str_t __str_consts[] = {
+    CONSTSTR("enclosing arg overlap"),
+    CONSTSTR("not wrapped"),
+    CONSTSTR("x"),
+    CONSTSTR("wrapped"),
+    CONSTSTR("a"),
+};
 
 TValue_t wrapped_fn(TVSlice_t args);
 TValue_t wrapper(TVSlice_t args);
@@ -53,7 +61,7 @@ TValue_t test_enclosing_table_index(TVSlice_t args) {
     printh(__str_ct_enclosin_0);
     {
         TValue_t gc _tmp = T_NULL;
-        _move(&_tmp, CALL(wrapper, ((TVSlice_t){(TValue_t[]){TNUM(5), __str_ct_a_4}, 2})));
+        _move(&_tmp, CALL(wrapper, ((TVSlice_t){(TValue_t[]){TINT(5), __str_ct_a_4}, 2})));
     }
     return T_NULL;
 }
@@ -67,12 +75,7 @@ TValue_t main(TVSlice_t args) {
 }
 
 TValue_t _lua_main(TVSlice_t args) {
-    _grow_strings_to(5);
-    _set(&__str_ct_enclosin_0, TSTRi(_store_str_at_or_die(CONSTSTR("enclosing arg overlap"), 0)));
-    _set(&__str_ct_not_wrap_1, TSTRi(_store_str_at_or_die(CONSTSTR("not wrapped"), 1)));
-    _set(&__str_ct_x_2, TSTRi(_store_str_at_or_die(CONSTSTR("x"), 2)));
-    _set(&__str_ct_wrapped_3, TSTRi(_store_str_at_or_die(CONSTSTR("wrapped"), 3)));
-    _set(&__str_ct_a_4, TSTRi(_store_str_at_or_die(CONSTSTR("a"), 4)));
+    _store_const_strs(__str_consts, 5);
 
     return T_NULL;
 }

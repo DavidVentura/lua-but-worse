@@ -34,9 +34,15 @@ class CCodeGenerator:
         code.append('')
 
         # Declare string constants
-        for value, var_name in self.string_constants.items():
-            code.append(f"TValue_t {var_name};")
+        for idx, var_name in enumerate(self.string_constants.values()):
+            code.append(f"static const TValue_t {var_name} = {{.tag = STR, .str_idx = {idx}}};")
         if self.string_constants:
+            code.append('')
+            code.append("static const Str_t __str_consts[] = {")
+            for value in self.string_constants:
+                escaped = value.replace('\\', '\\\\').replace('"', '\\"')
+                code.append(f'    CONSTSTR("{escaped}"),')
+            code.append("};")
             code.append('')
 
         for var_name in globals:
@@ -98,14 +104,8 @@ class CCodeGenerator:
 
         # Initialize string constants in _lua_main
         if func.name == "_lua_main" and self.string_constants:
-            # Grow string table to accommodate all constants
-            lines.append(self._indent(f'_grow_strings_to({len(self.string_constants)});'))
-            for idx, (value, var_name) in enumerate(self.string_constants.items()):
-                escaped = value.replace('\\', '\\\\').replace('"', '\\"')
-                lines.append(self._indent(
-                    f'_set(&{var_name}, TSTRi(_store_str_at_or_die(CONSTSTR("{escaped}"), {idx})));'
-                ))
-            lines.append("")  # Blank line after string init
+            lines.append(self._indent(f'_store_const_strs(__str_consts, {len(self.string_constants)});'))
+            lines.append("")
 
         # Generate function body
         for stmt in func.body:

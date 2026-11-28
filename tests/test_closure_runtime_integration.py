@@ -49,7 +49,7 @@ TValue_t closure_func(TVSlice_t args) {
 
 // Test function without captures
 TValue_t simple_func(TVSlice_t args) {
-    return TNUM(42);
+    return TINT(42);
 }
 
 TValue_t main(TVSlice_t args) {
@@ -59,7 +59,7 @@ TValue_t main(TVSlice_t args) {
     printh(result1);
 
     // Test 2: Function with one capture
-    uint16_t cap_idx = _alloc_captured(TNUM(123));
+    uint16_t cap_idx = _alloc_captured(TINT(123));
 
     TValue_t gc f2 = TCLOSURE(closure_func, 1);
     set_closure_arg(f2, 0, cap_idx);
@@ -67,7 +67,7 @@ TValue_t main(TVSlice_t args) {
     printh(result2);
 
     // Test 3: Modify captured variable
-    _captured.captured[cap_idx].value = TNUM(456);
+    _captured.captured[cap_idx].value = TINT(456);
     TValue_t result3 = CALL(f2, ((TVSlice_t){NULL, 0}));
     printh(result3);
 
@@ -109,8 +109,8 @@ TValue_t closure_with_two_captures(TVSlice_t args) {
 
 TValue_t main(TVSlice_t args) {
     // Allocate two captured variables
-    uint16_t cap_idx1 = _alloc_captured(TNUM(10));
-    uint16_t cap_idx2 = _alloc_captured(TNUM(20));
+    uint16_t cap_idx1 = _alloc_captured(TINT(10));
+    uint16_t cap_idx2 = _alloc_captured(TINT(20));
 
     TValue_t gc f = TCLOSURE(closure_with_two_captures, 2);
     set_closure_arg(f, 0, cap_idx1);
@@ -119,7 +119,7 @@ TValue_t main(TVSlice_t args) {
     printh(result);
 
     // Modify first captured variable
-    _captured.captured[cap_idx1].value = TNUM(100);
+    _captured.captured[cap_idx1].value = TINT(100);
     TValue_t result2 = CALL(f, ((TVSlice_t){NULL, 0}));
     printh(result2);
 
@@ -148,7 +148,7 @@ TValue_t get_captured(TVSlice_t args) {
 }
 
 TValue_t main(TVSlice_t args) {
-    uint16_t cap_idx = _alloc_captured(TNUM(99));
+    uint16_t cap_idx = _alloc_captured(TINT(99));
 
     // Create closure in a scope
     {

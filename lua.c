@@ -1,5 +1,4 @@
 #define _GNU_SOURCE
-#include <dlfcn.h> // debug symbols from functions
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -30,6 +29,9 @@ Str_t _concat_buf = {.len=0, .data=NULL};
  *
  */
 
+// backtrace()/dladdr() are glibc-only; on other targets (esp32) the abort from assert prints the backtrace
+#ifdef __GLIBC__
+#include <dlfcn.h> // debug symbols from functions
 #include <execinfo.h>
 void print_trace (void) {
   void *array[5];
@@ -53,6 +55,9 @@ void _debug_callstack(Func_t f) {
 	dladdr(f, &info);
 	printf("eeey %s:%s\n", info.dli_fname, info.dli_sname);
 }
+#else
+void print_trace (void) {}
+#endif
 inline TValue_t __direct_call(Func_t f, TVSlice_t args) {
 	// can never be closure
 #ifdef DEBUG
@@ -481,7 +486,7 @@ uint16_t make_table(uint16_t size) {
 	assert(retval != UINT16_MAX);
 
 	//printf("found slot at %d, using bitmap %d with idx %d\n", retval, retval / 32, retval % 32);
-	_tables.free_tables[retval / 32] ^= (1 << (retval % 32));
+	_tables.free_tables[retval / 32] ^= (1u << (retval % 32));
 
 	Table_t* tp = &_tables.tables[retval];
 	if (tp->kvp.kvs == NULL && size > 0) {
@@ -570,6 +575,16 @@ uint16_t _store_str_at_or_die(Str_t s, uint16_t idx) {
 	return idx;
 }
 
+void _store_const_strs(const Str_t* strs, uint16_t n) {
+	_grow_strings_to(n);
+	for(uint16_t i=0; i<n; i++) {
+		_store_str_at_or_die(strs[i], i);
+		// the cart's static TValue_t for each constant holds a reference that is
+		// never released, so the const data can never reach refcount 0 and be freed
+		_strings.strings[i].refcount++;
+	}
+}
+
 void _grow_strings_to(uint16_t new_len) {
 	if (_strings.strings == NULL) {
 		DEBUG2_PRINT("Initializing strings with size %d\n", new_len);
@@ -640,10 +655,12 @@ uint16_t make_fun(Func_t f, uint8_t num_captures) {
 		}
 	}
 	if (first_null == UINT16_MAX) {
+		uint16_t old_len = _funcs.len;
 		_funcs.funcs = realloc(_funcs.funcs, new_len * sizeof(TFunc_t));
-		memset(_funcs.funcs+_funcs.len, 0, (new_len-_funcs.len)*sizeof(TFunc_t));
+		memset(_funcs.funcs+old_len, 0, (new_len-old_len)*sizeof(TFunc_t));
 		_funcs.len = new_len;
-		first_null = 0;
+		// every slot below old_len is in use, the first new one is free
+		first_null = old_len;
 	}
 
 	_funcs.funcs[first_null] = t;
@@ -669,10 +686,12 @@ uint16_t _alloc_captured(TValue_t initial) {
 	}
 
 	if (first_null == UINT16_MAX) {
+		uint16_t old_len = _captured.len;
 		_captured.captured = realloc(_captured.captured, new_len * sizeof(CapturedVar_t));
-		memset(_captured.captured + _captured.len, 0, (new_len - _captured.len) * sizeof(CapturedVar_t));
+		memset(_captured.captured + old_len, 0, (new_len - old_len) * sizeof(CapturedVar_t));
 		_captured.len = new_len;
-		first_null = _captured.len;
+		// every slot below old_len is in use, the first new one is free
+		first_null = old_len;
 	}
 
 	_captured.captured[first_null].value = initial;
@@ -761,7 +780,7 @@ void _tab_decref(Table_t* t, uint16_t cur_idx) {
 		memset(t->mm, 0, sizeof(Metamethod_t));
 	}
 
-	_tables.free_tables[cur_idx / 32] |= (1 << (cur_idx % 32));
+	_tables.free_tables[cur_idx / 32] |= (1u << (cur_idx % 32));
 	_tables.used--;
 	// this memset will set the `tag` on `key` and `value` to NUL
 	// which means that the backing array can later be assigned to a new
@@ -938,7 +957,7 @@ TValue_t _concat(TValue_t a, TValue_t b) {
 }
 
 TValue_t __internal_debug_str_len() {
-	return TNUM(_strings.len);
+	return TINT(_strings.len);
 }
 
 TValue_t __internal_debug_str_used() {
@@ -946,7 +965,7 @@ TValue_t __internal_debug_str_used() {
 	for(uint16_t i = 0; i<_strings.len; i++) {
 		if(_strings.strings[i].refcount != 0) ret++;
 	}
-	return TNUM(ret);
+	return TINT(ret);
 }
 
 TValue_t __internal_debug_tables_used() {
@@ -954,7 +973,7 @@ TValue_t __internal_debug_tables_used() {
 	for(uint16_t i = 0; i<_tables.len; i++) {
 		if(_tables.tables[i].refcount != 0) ret++;
 	}
-	return TNUM(ret);
+	return TINT(ret);
 }
 
 TValue_t tostring(TValue_t v) {
@@ -1096,7 +1115,7 @@ TValue_t sub(TVSlice_t args) {
 TValue_t _length(TValue_t arg) {
 	assert(arg.tag == STR || arg.tag == TAB);
 	if (arg.tag == STR) {
-		return TNUM(GETSTR(arg).len);
+		return TINT(GETSTR(arg).len);
 	}
-	return TNUM(GETTAB(arg)->count);
+	return TINT(GETTAB(arg)->count);
 }

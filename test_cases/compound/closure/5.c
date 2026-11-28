@@ -3,7 +3,11 @@
 #include "lua_table.h"
 #include "stdlib.h"
 
-TValue_t __str_ct_captured_0;
+static const TValue_t __str_ct_captured_0 = {.tag = STR, .str_idx = 0};
+
+static const Str_t __str_consts[] = {
+    CONSTSTR("captured args"),
+};
 
 TValue_t captures_5;
 TValue_t captures_6;
@@ -35,8 +39,8 @@ TValue_t f(TVSlice_t args) {
 
 TValue_t test_function_args_captured(TVSlice_t args) {
     printh(__str_ct_captured_0);
-    _move(&captures_5, CALL(f, ((TVSlice_t){(TValue_t[]){TNUM(5)}, 1})));
-    _move(&captures_6, CALL(f, ((TVSlice_t){(TValue_t[]){TNUM(6)}, 1})));
+    _move(&captures_5, CALL(f, ((TVSlice_t){(TValue_t[]){TINT(5)}, 1})));
+    _move(&captures_6, CALL(f, ((TVSlice_t){(TValue_t[]){TINT(6)}, 1})));
     {
         TValue_t gc _tmp = T_NULL;
         _move(&_tmp, CALL(captures_5, ((TVSlice_t){NULL, 0})));
@@ -61,8 +65,7 @@ TValue_t main(TVSlice_t args) {
 }
 
 TValue_t _lua_main(TVSlice_t args) {
-    _grow_strings_to(1);
-    _set(&__str_ct_captured_0, TSTRi(_store_str_at_or_die(CONSTSTR("captured args"), 0)));
+    _store_const_strs(__str_consts, 1);
 
     return T_NULL;
 }

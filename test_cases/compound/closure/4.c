@@ -3,7 +3,11 @@
 #include "lua_table.h"
 #include "stdlib.h"
 
-TValue_t __str_ct_newCount_0;
+static const TValue_t __str_ct_newCount_0 = {.tag = STR, .str_idx = 0};
+
+static const Str_t __str_consts[] = {
+    CONSTSTR("newCounter"),
+};
 
 TValue_t c1;
 TValue_t c2;
@@ -43,12 +47,12 @@ TValue_t _anon_0(TVSlice_t args) {
 
     TValue_t* i = &_captured.captured[_func->captured_indices[0]].value;
 
-    _move(i, _add(*i, TNUM(1)));
+    _move(i, _add_fast(*i, TINT(1)));
     _return(*i);
 }
 
 TValue_t newCounter(TVSlice_t args) {
-    uint16_t _cap_idx_i = _alloc_captured(TNUM(0));
+    uint16_t _cap_idx_i = _alloc_captured(TINT(0));
     TValue_t* i = &_captured.captured[_cap_idx_i].value;
     TValue_t _tmp5 = TCLOSURE(_anon_0, 1);
     set_closure_arg(_tmp5, 0, _cap_idx_i);
@@ -64,8 +68,7 @@ TValue_t main(TVSlice_t args) {
 }
 
 TValue_t _lua_main(TVSlice_t args) {
-    _grow_strings_to(1);
-    _set(&__str_ct_newCount_0, TSTRi(_store_str_at_or_die(CONSTSTR("newCounter"), 0)));
+    _store_const_strs(__str_consts, 1);
 
     return T_NULL;
 }

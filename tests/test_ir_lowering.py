@@ -81,7 +81,7 @@ end
 
 def test_binary_operation():
     code = """
-local x = 5 + 10
+local x = g + 10
 """
     functions = lower_code(code)
 
@@ -93,7 +93,7 @@ local x = 5 + 10
     assert isinstance(decl, CDeclare)
     assert decl.var.name == "x"
     assert isinstance(decl.init, CFunctionCall)
-    assert decl.init.func_name == "_add"
+    assert decl.init.func_name == "_add_fast"
 
 
 def test_if_statement():

@@ -2,6 +2,9 @@ from lark import Transformer, Token
 from ast_nodes import *
 
 
+BUTTON_GLYPH_INDEX = {"\u2b05": 0, "\u27a1": 1, "\u2b06": 2, "\u2b07": 3, "\U0001f17e": 4, "\u274e": 5}
+
+
 class ASTBuilder(Transformer):
     """Transform Lark parse tree to our AST"""
 
@@ -10,6 +13,8 @@ class ASTBuilder(Transformer):
         if isinstance(token, Token):
             if token.type == 'NUMBER':
                 return Number(token.value)
+            elif token.type == 'BUTTON_GLYPH':
+                return Number(str(BUTTON_GLYPH_INDEX[token.value[0]]))
             elif token.type == 'STRING':
                 return String(token.value[1:-1])
             elif token.type == 'BOOLEAN':

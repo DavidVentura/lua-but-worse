@@ -4,7 +4,7 @@
 TValue_t count(TVSlice_t args) {
 	Table_t* tab = __get_tab(args, 0);
 	TValue_t val = __opt_value(args, 1, T_NULL);
-	if(val.tag == NUL) return TNUM(tab->count);
+	if(val.tag == NUL) return TINT(tab->count);
 	assert(false);
 }
 
@@ -32,7 +32,7 @@ int16_t _sequential_until(TValue_t tab) {
 	// Returns 0 if `1` is not in the table.
 	int16_t wanted = 1;
 	while(true) {
-		if(get_tabvalue(tab, TNUM(wanted)).tag == NUL) {
+		if(get_tabvalue(tab, TINT(wanted)).tag == NUL) {
 			break;
 		}
 		wanted++;
@@ -47,7 +47,7 @@ TValue_t add(TValue_t tab, TValue_t v) {
 		return T_NULL;
 	}
 	int16_t wanted = _sequential_until(tab) + 1;
-	set_tabvalue(tab, TNUM(wanted), v);
+	set_tabvalue(tab, TINT(wanted), v);
 	_return(v);
 }
 
@@ -58,7 +58,7 @@ TValue_t del(TValue_t tab, TValue_t v) {
 	TValue_t last_contiguous_key = T_NULL;
 	TValue_t found_value = T_NULL;
 	while(true) {
-		TValue_t key = TNUM(wanted);
+		TValue_t key = TINT(wanted);
 		TValue_t val = get_tabvalue(tab, key);
 		if(val.tag == NUL) { // missing key
 			break;
@@ -102,27 +102,27 @@ TValue_t deli(TVSlice_t varargs) {
 	}
 
 	// Get the value to remove
-	TValue_t removed = get_tabvalue(tab, TNUM(idx));
+	TValue_t removed = get_tabvalue(tab, TINT(idx));
 	if (removed.tag == NUL) return T_NULL;
 	// get_tabvalue already incremented refcount via _return(), so removed is owned
 
 	// Shift all subsequent elements down, similar to del()
 	int16_t last_key = idx;
 	for (int16_t i = idx + 1; ; i++) {
-		TValue_t val = get_tabvalue(tab, TNUM(i));
+		TValue_t val = get_tabvalue(tab, TINT(i));
 		if (val.tag == NUL) {
 			// No more elements
 			break;
 		}
 		// set_tabvalue will incref val, and val will be decreffed when it goes out of scope
 		// This is correct - set_tabvalue adds a reference, val's ownership is transferred to the scope
-		set_tabvalue(tab, TNUM(last_key), val);
+		set_tabvalue(tab, TINT(last_key), val);
 		__decref(&val);  // Release the reference from get_tabvalue
 		last_key = i;
 	}
 
 	// Remove the last element (which is now a duplicate), or the original element if no shift occurred
-	TValue_t duplicate = del_tabvalue(tab, TNUM(last_key));
+	TValue_t duplicate = del_tabvalue(tab, TINT(last_key));
 	// del_tabvalue transfers ownership, but we don't want this value, so decref it
 	__decref(&duplicate);
 
@@ -173,7 +173,7 @@ KV_t* ipairs(TValue_t t) {
 	KV_t* ret = calloc(tab->count+1, sizeof(KV_t));
 	int16_t wanted = 1;
 	while(true) {
-		TValue_t _key = TNUM(wanted);
+		TValue_t _key = TINT(wanted);
 		TValue_t _val = get_tabvalue(t, _key);
 		if(_val.tag == NUL) {
 			break;

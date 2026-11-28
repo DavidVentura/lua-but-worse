@@ -29,8 +29,10 @@
 // memset(0) or calloc() and those zeroes are abused to 
 // ensure the containers are full of T_NULL
 // The remaining values don't need to be in any particular order
-enum typetag_t {NUL=0, STR=1, TAB=2, FUN=3, NUM=4, BOOL=5} __attribute__ ((__packed__));
-_Static_assert(sizeof(enum typetag_t) == 1, "too big");
+enum typetag_t {NUL=0, STR=1, TAB=2, FUN=3, NUM=4, BOOL=5};
+// A full-word tag occupies a whole register when a TValue_t is passed by value,
+// so tag checks are a plain compare with no masking of padding bytes
+_Static_assert(sizeof(enum typetag_t) == 4, "tag must fill a 32-bit word");
 
 typedef struct TValue_s {
 	union {
@@ -42,7 +44,10 @@ typedef struct TValue_s {
 	enum typetag_t tag; // 3 bits used only
 } TValue_t;
 
-_Static_assert(sizeof(TValue_t) == 6, "too big"); // 4 for fix32, 1 for enum, 1 for padding?
+// 4 for the payload union, 4 for the tag, no padding; 4-byte alignment lets a by-value
+// TValue_t be loaded into two registers with plain word loads
+_Static_assert(sizeof(TValue_t) == 8, "too big");
+_Static_assert(_Alignof(TValue_t) == 4, "TValue_t must be word aligned");
 
 typedef struct TVSlice_s {
 	TValue_t* elems;
@@ -67,7 +72,7 @@ _Static_assert(sizeof(TFunc_t) <= 24, "too big"); // 8 for func pointer, 8 for c
 #endif
 
 #if UINTPTR_MAX == UINT32_MAX
-_Static_assert(sizeof(TFunc_t) <= 8, "too big"); // 4 for pointer on 32bit, 2 for env, 2 for padding.
+_Static_assert(sizeof(TFunc_t) <= 12, "too big"); // 4 for func pointer, 4 for captured_indices, 2 for refcount, 1 for num_captures, padding
 #endif
 
 
@@ -146,13 +151,18 @@ typedef struct CArena_s {
 
 
 #define TNUM(x)        ((TValue_t){.tag = NUM,  .num = (x)})
-#define TNUM8(x)       ((TValue_t){.tag = NUM,  .num = (fix32_from_int8(x))})
-#define TNUM16(x)      ((TValue_t){.tag = NUM,  .num = (fix32_from_int16(x))})
+// integers are the integer part of a fix32; these are constant expressions so that
+// literals cost no call into fix32.c
+#define TINT(x)        ((TValue_t){.tag = NUM,  .num = {.i = (int16_t)(x), .f = 0}})
+#define TNUM8(x)       ((TValue_t){.tag = NUM,  .num = {.i = (int8_t)(x), .f = 0}})
+#define TNUM16(x)      ((TValue_t){.tag = NUM,  .num = {.i = (int16_t)(x), .f = 0}})
+// a constant expression, so that folded fractional literals cost no call into fix32.c
+#define TFIX(ipart, fpart) ((TValue_t){.tag = NUM,  .num = {.f = (uint16_t)(fpart), .i = (int16_t)(ipart)}})
 #define TSTR(x)        ((TValue_t){.tag = STR,  .str_idx = (make_str(x))})
 #define TSTRi(i)       ((TValue_t){.tag = STR,  .str_idx = (i)})
 #define CONSTSTR(x)    ((Str_t){.data = (uint8_t*)(x), .len=(sizeof((x))-1), .refcount=1})
 // CONSTSTR has .refcount=1 because it must operate on `const char*`
-#define TBOOL(x)       ((TValue_t){.tag = BOOL, .num = (fix32_from_int8(x))})
+#define TBOOL(x)       ((TValue_t){.tag = BOOL, .num = {.i = (int8_t)(x), .f = 0}})
 
 #ifdef DEBUG
 #define TFUN(x)        ((TValue_t){.tag = FUN,  .fun_idx = (make_fun(x, 0, #x))})
@@ -255,6 +265,7 @@ uint16_t _find_str_index(Str_t s);
 uint16_t _store_str(Str_t s);
 uint16_t _store_str_at_or_die(Str_t s, uint16_t idx);
 void _grow_strings_to(uint16_t new_len);
+void _store_const_strs(const Str_t* strs, uint16_t n);
 uint16_t make_str(char* c);
 #ifdef DEBUG
 uint16_t make_fun(Func_t f, uint8_t num_captures, const char* name);
@@ -298,4 +309,56 @@ TFunc_t* GETTFUN(TValue_t x);
 Table_t GETMETATAB(Table_t x);
 
 extern CArena_t _captured;
+
+// Number-only fast paths that the compiler emits instead of the runtime functions, so the
+// common case is a few inline instructions; every other case goes to the out-of-line function.
+// The arithmetic goes through uint32_t because 16.16 overflow wraps, like fix32.c, and
+// signed overflow would be undefined.
+static inline TValue_t _add_fast(TValue_t a, TValue_t b) {
+	if (a.tag != NUM || b.tag != NUM) return _add(a, b);
+	return (TValue_t){.tag = NUM, .num = {.bits = (int32_t)((uint32_t)a.num.bits + (uint32_t)b.num.bits)}};
+}
+
+static inline TValue_t _sub_fast(TValue_t a, TValue_t b) {
+	if (a.tag != NUM || b.tag != NUM) return _sub(a, b);
+	return (TValue_t){.tag = NUM, .num = {.bits = (int32_t)((uint32_t)a.num.bits - (uint32_t)b.num.bits)}};
+}
+
+static inline TValue_t _mult_fast(TValue_t a, TValue_t b) {
+	if (a.tag != NUM || b.tag != NUM) return _mult(a, b);
+	return (TValue_t){.tag = NUM, .num = {.bits = (int32_t)(((int64_t)a.num.bits * b.num.bits) >> 16)}};
+}
+
+static inline TValue_t _lt_fast(TValue_t a, TValue_t b) {
+	if (a.tag != NUM || b.tag != NUM) return _lt(a, b);
+	return TBOOL(a.num.bits < b.num.bits);
+}
+
+static inline TValue_t _leq_fast(TValue_t a, TValue_t b) {
+	if (a.tag != NUM || b.tag != NUM) return _leq(a, b);
+	return TBOOL(a.num.bits <= b.num.bits);
+}
+
+static inline TValue_t _gt_fast(TValue_t a, TValue_t b) {
+	if (a.tag != NUM || b.tag != NUM) return _gt(a, b);
+	return TBOOL(a.num.bits > b.num.bits);
+}
+
+static inline TValue_t _geq_fast(TValue_t a, TValue_t b) {
+	if (a.tag != NUM || b.tag != NUM) return _geq(a, b);
+	return TBOOL(a.num.bits >= b.num.bits);
+}
+
+static inline TValue_t _equal_fast(TValue_t a, TValue_t b) {
+	if (a.tag != NUM || b.tag != NUM) return _equal(a, b);
+	return TBOOL(a.num.bits == b.num.bits);
+}
+
+// Not inlined: every condition calls this, and inlining it into each one costs more cart
+// IRAM than the call saves. It is still a cart-local copy because calling the firmware's
+// exported __bool from position-independent cart code takes more instructions per call site.
+static __attribute__((noinline, unused)) bool __bool_fast(TValue_t a) {
+	if (a.tag == BOOL) return a.num.i != 0;
+	return a.tag != NUL;
+}
 #endif

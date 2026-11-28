@@ -8,13 +8,13 @@ TValue_t _lua_main(TVSlice_t args);
 
 TValue_t main(TVSlice_t args) {
     TValue_t gc a = T_NULL;
-    _set(&a, TNUM(5));
+    _set(&a, TINT(5));
     TValue_t gc _tmp0 = T_NULL;
     _move(&_tmp0, TTAB(make_table(4)));
-    set_tabvalue(_tmp0, TNUM(1), TNUM(1));
-    set_tabvalue(_tmp0, TNUM(2), TNUM(2));
-    set_tabvalue(_tmp0, TNUM(3), TNUM(3));
-    set_tabvalue(_tmp0, TNUM(4), TNUM(4));
+    set_tabvalue(_tmp0, TINT(1), TINT(1));
+    set_tabvalue(_tmp0, TINT(2), TINT(2));
+    set_tabvalue(_tmp0, TINT(3), TINT(3));
+    set_tabvalue(_tmp0, TINT(4), TINT(4));
     TValue_t gc t = T_NULL;
     _set(&t, _tmp0);
     {
@@ -23,11 +23,11 @@ TValue_t main(TVSlice_t args) {
             int16_t tmp_0 = _sequential_until(_iter);
             for (int16_t __i = 1; (__i <= tmp_0); __i++) {
                         TValue_t gc item = T_NULL;
-                        _move(&item, get_tabvalue(_iter, TNUM(__i)));
+                        _move(&item, get_tabvalue(_iter, TINT(__i)));
                         printh(item);
                     }
         }
-    _return(TNUM(0));
+    _return(TINT(0));
 }
 
 TValue_t _lua_main(TVSlice_t args) {

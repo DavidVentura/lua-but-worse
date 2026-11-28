@@ -5,10 +5,20 @@
 #include <stdbool.h>
 #include <stdio.h>
 
-typedef struct __attribute__((__packed__))fix32_s {
-	int16_t i;
-	uint16_t f;
+#if __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+#error "fix32_t overlays its 16.16 parts on `bits`, which assumes a little-endian target"
+#endif
+
+// The parts overlay `bits` so that 16.16 arithmetic is plain 32-bit integer arithmetic
+// on a naturally aligned word, with no shifting or masking to assemble it
+typedef union fix32_u {
+	struct {
+		uint16_t f;
+		int16_t i;
+	};
+	int32_t bits;
 } fix32_t;
+_Static_assert(sizeof(fix32_t) == 4, "fix32_t must be exactly one 32-bit word");
 
 
 #define MAX_STR_LEN_FIX32 12
@@ -47,5 +57,16 @@ fix32_t fix32_mod(fix32_t a, fix32_t b);
 fix32_t fix32_sqrt(fix32_t v);
 fix32_t fix32_cos(fix32_t x);
 fix32_t fix32_sin(fix32_t n);
+fix32_t fix32_fdiv(fix32_t a, fix32_t b);
+fix32_t fix32_band(fix32_t a, fix32_t b);
+fix32_t fix32_bor(fix32_t a, fix32_t b);
+fix32_t fix32_bxor(fix32_t a, fix32_t b);
+fix32_t fix32_bnot(fix32_t a);
+fix32_t fix32_shl(fix32_t a, fix32_t b);
+fix32_t fix32_shr(fix32_t a, fix32_t b);
+fix32_t fix32_lshr(fix32_t a, fix32_t b);
+fix32_t fix32_rotl(fix32_t a, fix32_t b);
+fix32_t fix32_rotr(fix32_t a, fix32_t b);
+fix32_t fix32_sign(fix32_t a);
 void print_fix32(fix32_t num, char* buf);
 #endif

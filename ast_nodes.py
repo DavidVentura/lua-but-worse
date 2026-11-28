@@ -223,5 +223,6 @@ class Scope:
     is_function: bool = False
     is_loop: bool = False
     vars: dict[str, VarInfo] = field(default_factory=dict)
-    captures: set[VarInfo] = field(default_factory=set)
+    # insertion-ordered so closure capture slots, and the generated C, are deterministic across runs
+    captures: dict[VarInfo, None] = field(default_factory=dict)
     used_c_names: set[str] = field(default_factory=set)  # Track all c_names used in this scope

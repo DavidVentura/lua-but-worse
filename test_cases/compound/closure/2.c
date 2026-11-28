@@ -3,7 +3,11 @@
 #include "lua_table.h"
 #include "stdlib.h"
 
-TValue_t __str_ct_enclosin_0;
+static const TValue_t __str_ct_enclosin_0 = {.tag = STR, .str_idx = 0};
+
+static const Str_t __str_consts[] = {
+    CONSTSTR("enclosing fornum iterator"),
+};
 
 TValue_t func_fn(TVSlice_t args);
 TValue_t test_enclosing_fornum_iterator(TVSlice_t args);
@@ -24,11 +28,11 @@ TValue_t func_fn(TVSlice_t args) {
 TValue_t test_enclosing_fornum_iterator(TVSlice_t args) {
     printh(__str_ct_enclosin_0);
     {
-            uint16_t _cap_idx_i = _alloc_captured(TNUM(1));
+            uint16_t _cap_idx_i = _alloc_captured(TINT(1));
             TValue_t* i = &_captured.captured[_cap_idx_i].value;
             TValue_t gc tmp_0 = T_NULL;
-            _set(&tmp_0, TNUM(2));
-            while (__bool(_leq(*i, tmp_0))) {
+            _set(&tmp_0, TINT(2));
+            while (__bool_fast(_leq(*i, tmp_0))) {
                         TValue_t func = TCLOSURE(func_fn, 1);
                         set_closure_arg(func, 0, _cap_idx_i);
                         {
@@ -50,8 +54,7 @@ TValue_t main(TVSlice_t args) {
 }
 
 TValue_t _lua_main(TVSlice_t args) {
-    _grow_strings_to(1);
-    _set(&__str_ct_enclosin_0, TSTRi(_store_str_at_or_die(CONSTSTR("enclosing fornum iterator"), 0)));
+    _store_const_strs(__str_consts, 1);
 
     return T_NULL;
 }

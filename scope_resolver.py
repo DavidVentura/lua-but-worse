@@ -124,7 +124,9 @@ class ScopeResolver:
                     func_name = name_parts[0]
                     current_scope = self._current_scope()
                     if current_scope == self.global_scope:
-                        self._declare_var(func_name, VarKind.GLOBAL)
+                        # `function f` assigns f; an earlier reference may already have created the global,
+                        # and declaring it again would give the same global a second C name
+                        self._resolve_var(func_name)
                     else:
                         self._declare_var(func_name)
 

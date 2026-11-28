@@ -35,7 +35,6 @@ class CaptureDetector:
 
         if var_info.scope_id != current_scope.scope_id:
             # Walk up the scope stack to find where the variable is defined
-            found_function_boundary = False
             for scope_id in reversed(self.current_scope_stack):
                 scope = self.scopes[scope_id]
 
@@ -43,11 +42,10 @@ class CaptureDetector:
                 if scope.scope_id == var_info.scope_id:
                     break
 
-                # Only mark as captured if we cross a function boundary
+                # Every function between the use and the definition must capture the variable,
+                # otherwise an intermediate closure has no capture slot to hand down to the inner one
                 if scope.is_function:
-                    found_function_boundary = True
-                    scope.captures.add(var_info)
-                    break
+                    scope.captures[var_info] = None
 
     def _visit_block(self, block: Block):
         for stmt in block.stmts:

@@ -8,7 +8,7 @@ TValue_t main(TVSlice_t args);
 TValue_t _lua_main(TVSlice_t args);
 
 TValue_t b(TVSlice_t args) {
-    printh(TNUM(5));
+    printh(TINT(5));
     return T_NULL;
 }
 
@@ -17,7 +17,7 @@ TValue_t main(TVSlice_t args) {
         TValue_t gc _tmp = T_NULL;
         _move(&_tmp, CALL(b, ((TVSlice_t){NULL, 0})));
     }
-    _return(TNUM(0));
+    _return(TINT(0));
 }
 
 TValue_t _lua_main(TVSlice_t args) {
