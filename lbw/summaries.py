@@ -6,7 +6,7 @@ as 0. Calls between functions make it a fixed point over the call graph: a funct
 and takes what its returns give, so recursion works out. Anything that can't be counted, such as calls through
 values or builtins, makes it unknown.
 """
-from typing import Optional
+from typing import Callable, Optional
 
 from . import ast
 from .resolve import FunctionInfo, GlobalRef, Resolution
@@ -66,8 +66,15 @@ def direct_callee(res: Resolution, call: ast.Expr, known_globals: dict[str, Func
     return known_globals.get(call.func.name) if isinstance(binding, GlobalRef) else None
 
 
+def single_result_builtin(res: Resolution, call: ast.Expr, is_builtin: Callable[[str], bool]) -> bool:
+    """Whether a call reaches one of SINGLE_RESULT_BUILTINS."""
+    return isinstance(call, ast.Call) and isinstance(call.func, ast.Name) \
+        and isinstance(res.binding(call.func), GlobalRef) \
+        and call.func.name in SINGLE_RESULT_BUILTINS and is_builtin(call.func.name)
+
+
 def result_counts(res: Resolution, functions: list[tuple[FunctionInfo, ast.Block]],
-                  known_globals: dict[str, FunctionInfo]) -> dict[int, int]:
+                  known_globals: dict[str, FunctionInfo], is_builtin: Callable[[str], bool]) -> dict[int, int]:
     """id of each FunctionInfo -> the number of results it always returns, or UNKNOWN."""
     returns = {id(info): _returns(body) for info, body in functions}
     falls = {id(info): _falls_through(body) for info, body in functions}
@@ -79,6 +86,8 @@ def result_counts(res: Resolution, functions: list[tuple[FunctionInfo, ast.Block
         last = r.values[-1]
         if isinstance(last, (ast.Vararg, ast.MethodCall)):
             return UNKNOWN
+        if single_result_builtin(res, last, is_builtin):
+            return len(r.values)
         if isinstance(last, ast.Call):
             callee = direct_callee(res, last, known_globals)
             if callee is None:

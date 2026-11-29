@@ -16,7 +16,7 @@ from typing import Optional
 from . import ast
 from .fix32 import ARITHMETIC, COMPARISON, Fix32, negate
 from .lexer import GLYPH_GLOBALS
-from .summaries import SINGLE_RESULT_BUILTINS, UNKNOWN, direct_callee, result_counts
+from .summaries import UNKNOWN, direct_callee, result_counts, single_result_builtin
 from .types import TypeAnalysis
 from .layout import layout
 from .resumable import resumable_functions
@@ -711,6 +711,13 @@ class FunctionGen:
         if len(values) == 1 and isinstance(values[0], (ast.Call, ast.MethodCall)):
             # a tail call writes straight into our caller's result slots
             self.call(values[0], "out", "nout")
+        elif values and self.fixed_results(values[-1]) != UNKNOWN:
+            # a trailing call known to return n values gives just those: nothing to expand
+            ops = [self.hold(self.expr(v), values[i + 1:]) for i, v in enumerate(values[:-1])]
+            ops += self.call_into_temps(values[-1], self.fixed_results(values[-1]))
+            arr = self.new_label("ret")
+            self.emit(f"rt_value {arr}[{max(len(ops), 1)}] = {{{', '.join(o.value() for o in ops) or 'RT_NIL_V'}}};")
+            self.emit(f"rt_return(out, nout, {arr}, {len(ops)});")
         elif values and isinstance(values[-1], (ast.Call, ast.MethodCall, ast.Vararg)):
             ops = [self.hold(self.expr(v), values[i + 1:]) for i, v in enumerate(values[:-1])]
             arr, count = self.expand_last(ops, values[-1])
@@ -736,15 +743,7 @@ class FunctionGen:
         last = exprs[-1]
         missing = want - len(ops)
         if missing > 1 and isinstance(last, (ast.Call, ast.MethodCall)):
-            first = None
-            slots = [self.temp() for _ in range(missing)]
-            for a, b in zip(slots, slots[1:]):
-                if b != a + 1:
-                    # temporaries reused from the free list aren't contiguous; take fresh ones
-                    slots = self.contiguous_temps(missing)
-                    break
-            self.call(last, f"&r[{slots[0]}]", str(missing))
-            ops += [Operand(f"r[{x}]", temp=x) for x in slots]
+            ops += self.call_into_temps(last, missing)
         elif missing > 1 and isinstance(last, ast.Vararg):
             base = len(self.info.params)
             for k in range(missing):
@@ -755,6 +754,20 @@ class FunctionGen:
         while len(ops) < want:
             ops.append(Operand("RT_NIL_V"))
         return ops
+
+    def call_into_temps(self, call: ast.Expr, n: int) -> list[Operand]:
+        """The call's first n results, in temporaries; none, with the call run for its effects, when n is 0."""
+        if n == 0:
+            self.call(call, "NULL", "0")
+            return []
+        slots = [self.temp() for _ in range(n)]
+        for a, b in zip(slots, slots[1:]):
+            if b != a + 1:
+                # temporaries reused from the free list aren't contiguous; take fresh ones
+                slots = self.contiguous_temps(n)
+                break
+        self.call(call, f"&r[{slots[0]}]", str(n))
+        return [Operand(f"r[{x}]", temp=x) for x in slots]
 
     def contiguous_temps(self, n: int) -> list[int]:
         slots = [self.new_slot() for _ in range(n)]
@@ -904,15 +917,10 @@ class FunctionGen:
         if not args:
             return "NULL", "0", None
         results = self.fixed_results(args[-1])
-        if results in (0, 1):
-            # a trailing call known to return one value, or none, adds just that: no results to expand
+        if results != UNKNOWN:
+            # a trailing call known to return n values adds just those: nothing to expand
             ops = [self.hold(self.expr(a), None if owned else args[i + 1:]) for i, a in enumerate(args[:-1])]
-            if results == 1:
-                slot = self.temp()
-                self.call(args[-1], f"&r[{slot}]", "1")
-                ops.append(Operand(f"r[{slot}]", temp=slot))
-            else:
-                self.call(args[-1], "NULL", "0")
+            ops += self.call_into_temps(args[-1], results)
             arr = self.new_label("a")
             self.emit(f"rt_value {arr}[{max(len(ops), 1)}] = {{{', '.join(o.value() for o in ops) or 'RT_NIL_V'}}};")
             return arr, str(len(ops)), None
@@ -934,9 +942,7 @@ class FunctionGen:
         callee = direct_callee(self.cart.res, e, self.cart.known_globals)
         if callee is not None:
             return self.cart.result_counts[id(callee)]
-        if isinstance(e, ast.Call) and isinstance(e.func, ast.Name) \
-                and isinstance(self.cart.res.binding(e.func), GlobalRef) \
-                and e.func.name in SINGLE_RESULT_BUILTINS and self.cart.is_builtin(e.func.name):
+        if single_result_builtin(self.cart.res, e, self.cart.is_builtin):
             return 1
         return UNKNOWN
 
@@ -1016,9 +1022,11 @@ class FunctionGen:
                 continue
             is_last = i == len(e.fields) - 1
             results = self.fixed_results(f.value) if is_last else UNKNOWN
-            if results == 0:
-                # a trailing call known to return nothing adds no element
-                self.call(f.value, "NULL", "0")
+            if results != UNKNOWN and results != 1:
+                # a trailing call known to return n values adds exactly those elements
+                for op in self.call_into_temps(f.value, results):
+                    n += 1
+                    self.emit(f"rt_rawset({t}, RT_INT({n}), {op.value()});")
                 continue
             n += 1
             if is_last and results != 1 and isinstance(f.value, (ast.Call, ast.MethodCall, ast.Vararg)):
@@ -1229,7 +1237,7 @@ class CartGen:
         # the global _ENV is a table only for carts that name it
         self.uses_env = any(isinstance(b, GlobalRef) and b.name == "_ENV" for b in res.bindings.values())
         self.resumable = resumable_functions(res, self.function_bodies(), self.known_globals, self.is_builtin)
-        self.result_counts = result_counts(res, self.function_bodies(), self.known_globals)
+        self.result_counts = result_counts(res, self.function_bodies(), self.known_globals, self.is_builtin)
 
     def find_known_globals(self) -> dict[str, FunctionInfo]:
         """Globals whose only assignment is a top-level `function name()`: they always hold that function.

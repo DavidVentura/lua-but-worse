@@ -13,7 +13,7 @@ def counts(src: str) -> dict[str, int]:
             info = res.function(stmt.values[0])
             functions.append((info, stmt.values[0].body))
             known[stmt.targets[0].name] = info
-    found = result_counts(res, functions, known)
+    found = result_counts(res, functions, known, is_builtin=lambda name: True)
     return {name: found[id(info)] for name, info in known.items()}
 
 
@@ -27,8 +27,10 @@ def test_returns_counted():
     function forwards(x) return one(x) end
     function adds() return 0, two() end
     function unknown(t) return t:m() end
+    function builtin(v) return flr(v / 8) end
+    function spread(t) return unpack(t) end
     """) == {"one": 1, "two": 2, "none": 0, "mixed": UNKNOWN, "falls": UNKNOWN, "forwards": 1, "adds": 3,
-             "unknown": UNKNOWN}
+             "unknown": UNKNOWN, "builtin": 1, "spread": UNKNOWN}
 
 
 def test_recursion_takes_its_base_case():
