@@ -1,8 +1,8 @@
 import sys
 sys.path.insert(0, ".")
 import pytest
-import const_fold
-from const_fold import Fix32
+from lbw import fix32 as const_fold
+from lbw.fix32 import Fix32
 
 
 def parts(value: Fix32) -> tuple[int, int]:
