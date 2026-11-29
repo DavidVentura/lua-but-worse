@@ -99,10 +99,13 @@ static void* xcalloc(size_t n, size_t size) {
 #endif
 
 #define POOL_CLASSES 9      // 16 .. 4096 bytes; larger buffers always come from the heap
-#define POOL_KEEP 128       // freed blocks kept per class, so a burst of frees can't hoard memory
+// Each class keeps as many freed blocks as were taken from it during the last frame (rt_frame_end trims the
+// rest), so a cart that rebuilds hundreds of objects every frame never goes back to the heap, while one that
+// stops doing so hands the memory back a frame later.
 
 static void* pool_free_list[POOL_CLASSES];
-static uint8_t pool_count[POOL_CLASSES];
+static uint32_t pool_count[POOL_CLASSES];
+static uint32_t pool_taken[POOL_CLASSES];
 
 // the capacity, in bytes, a buffer for `bytes` gets: its class size, or the request when it has no class
 static size_t pool_size(size_t bytes) {
@@ -115,21 +118,28 @@ static uint8_t pool_class(size_t size) {
     return __builtin_ctz(size) - 4;
 }
 
-// a zeroed buffer of pool_size(bytes)
-static void* pool_alloc(size_t bytes) {
+// a buffer of pool_size(bytes) with whatever it last held
+static void* pool_take(size_t bytes) {
     size_t size = pool_size(bytes);
     if (size <= (16u << (POOL_CLASSES - 1))) {
         uint8_t k = pool_class(size);
+        pool_taken[k]++;
         void* p = pool_free_list[k];
         if (p != NULL) {
             POOL_UNPOISON(p, size);
             pool_free_list[k] = *(void**)p;
             pool_count[k]--;
-            memset(p, 0, size);
             return p;
         }
     }
-    return xcalloc(1, size);
+    return xmalloc(size);
+}
+
+// a zeroed buffer of pool_size(bytes)
+static void* pool_alloc(size_t bytes) {
+    void* p = pool_take(bytes);
+    memset(p, 0, pool_size(bytes));
+    return p;
 }
 
 // `bytes` is what pool_alloc was asked for, which tells the block's class
@@ -141,14 +151,23 @@ static void pool_release(void* p, size_t bytes) {
         return;
     }
     uint8_t k = pool_class(size);
-    if (pool_count[k] == POOL_KEEP) {
-        free(p);
-        return;
-    }
     *(void**)p = pool_free_list[k];
     pool_free_list[k] = p;
     pool_count[k]++;
     POOL_POISON(p, size);
+}
+
+void rt_frame_end(void) {
+    for (uint8_t k = 0; k < POOL_CLASSES; k++) {
+        while (pool_count[k] > pool_taken[k]) {
+            void* p = pool_free_list[k];
+            POOL_UNPOISON(p, 16u << k);
+            pool_free_list[k] = *(void**)p;
+            pool_count[k]--;
+            free(p);
+        }
+        pool_taken[k] = 0;
+    }
 }
 
 // ======================================================================
@@ -311,8 +330,12 @@ void rt_register_const_strs(const rt_const_str* consts, uint16_t n, uint16_t* id
     }
 }
 
+// a cart's constants are handles 0..n-1 and all pinned, so whether a string is one needs no memory access
+static uint16_t cart_strs;
+
 void rt_register_cart_strs(const rt_const_str* consts, uint16_t n, uint16_t* ids) {
     rt_register_const_strs(consts, n, ids);
+    cart_strs = n;
     // the compiler laid out the cart's constructors for these handles
     for (uint16_t i = 0; i < n; i++) {
         if (ids[i] != i) rt_error("cart constant %u got string handle %u: a cart's constants must be the runtime's first strings", i, ids[i]);
@@ -363,6 +386,9 @@ typedef struct {
     uint16_t hash_filled;    // live + dead entries
     uint16_t refs;
     uint16_t meta;           // metatable handle + 1, 0 for none
+    // hash slots that may hold a key or value to release when the table dies, for tables of up to 32
+    // slots; the rest hold numbers and pinned constants, which freeing then never reads (see table_free)
+    uint32_t release_slots;
 } rt_table;
 
 static rt_table* tab(rt_value t) {
@@ -395,7 +421,7 @@ const rt_value* rt_array_span(rt_value t, int16_t first, int16_t last) {
 // rt_incref/rt_decref costs a call. Tables hold many of them (constant keys, methods copied into every
 // object), so building and freeing a table checks for them here first.
 static inline bool pinned(rt_value v) {
-    if (v.tag == RT_STR) return strs[v.idx].refs == PINNED;
+    if (v.tag == RT_STR) return v.idx < cart_strs || strs[v.idx].refs == PINNED;
     if (v.tag == RT_FUN) return ((rt_closure*)closures.items[v.idx])->refs == PINNED;
     return false;
 }
@@ -408,10 +434,18 @@ static inline void field_decref(rt_value v) {
     if (v.tag >= RT_STR && !pinned(v)) rt_decref_obj(v);
 }
 
+#define RELEASE_SLOTS 32
+static inline void mark_release(rt_table* t, uint16_t slot, rt_value key, rt_value value) {
+    bool releasable = (key.tag >= RT_STR && !pinned(key)) || (value.tag >= RT_STR && !pinned(value));
+    if (releasable && slot < RELEASE_SLOTS) t->release_slots |= 1u << slot;
+}
+
 rt_value rt_table_from_layout(const rt_layout* layout, const uint16_t* K, const rt_value* values) {
     rt_value tv = rt_table_new(0, 0);
     rt_table* t = tab(tv);
-    t->hash = pool_alloc(layout->cap * sizeof(rt_entry));
+    // only the keys of unused slots need clearing: every used slot is written in full below
+    t->hash = pool_take(layout->cap * sizeof(rt_entry));
+    for (uint16_t i = 0; i < layout->cap; i++) t->hash[i].key = RT_NIL_V;
     t->hash_cap = layout->cap;
     t->hash_filled = layout->n;
     for (uint8_t i = 0; i < layout->n; i++) {
@@ -420,6 +454,7 @@ rt_value rt_table_from_layout(const rt_layout* layout, const uint16_t* K, const 
         e->key = RT_STR_V(K[layout->keys[i]]);
         e->value = values[i];
         field_incref(values[i]);
+        mark_release(t, layout->slots[i], e->key, values[i]);
     }
     return tv;
 }
@@ -448,10 +483,21 @@ static void table_free(uint16_t idx) {
     // free first, so a cycle back to this table can't release it twice
     arena_free(&tables, idx);
     for (uint16_t i = 0; i < t->arr_len; i++) field_decref(t->arr[i]);
-    for (uint16_t i = 0; i < t->hash_cap; i++) {
-        if (t->hash[i].key.tag == RT_NIL || t->hash[i].key.tag == RT_DEAD) continue;
-        field_decref(t->hash[i].key);
-        field_decref(t->hash[i].value);
+    if (t->hash_cap > RELEASE_SLOTS) {
+        for (uint16_t i = 0; i < t->hash_cap; i++) {
+            if (t->hash[i].key.tag == RT_NIL || t->hash[i].key.tag == RT_DEAD) continue;
+            field_decref(t->hash[i].key);
+            field_decref(t->hash[i].value);
+        }
+    } else {
+        // only the slots marked as holding something to release; the buffer is often in PSRAM, so not
+        // reading it at all is what makes freeing cheap
+        for (uint32_t slots = t->release_slots; slots; slots &= slots - 1) {
+            rt_entry* e = &t->hash[__builtin_ctz(slots)];
+            if (e->key.tag == RT_NIL || e->key.tag == RT_DEAD) continue;
+            field_decref(e->key);
+            field_decref(e->value);
+        }
     }
     if (t->meta) rt_decref((rt_value){.tag = RT_TAB, .idx = t->meta - 1u});
     pool_release(t->arr, t->arr_cap * sizeof(rt_value));
@@ -496,6 +542,7 @@ static void hash_insert_owned(rt_table* t, rt_value key, rt_value value) {
     if (t->hash[i].key.tag == RT_NIL) t->hash_filled++;
     t->hash[i].key = key;
     t->hash[i].value = value;
+    mark_release(t, i, key, value);
 }
 
 static void hash_grow(rt_table* t) {
@@ -511,6 +558,8 @@ static void hash_grow(rt_table* t) {
     t->hash = pool_alloc(cap * sizeof(rt_entry));
     t->hash_cap = cap;
     t->hash_filled = 0;
+    // reinserting marks the slots in their new places
+    t->release_slots = 0;
     for (uint16_t i = 0; i < old_cap; i++) {
         if (old[i].key.tag == RT_NIL || old[i].key.tag == RT_DEAD) continue;
         if (old[i].value.tag == RT_NIL) {
@@ -589,6 +638,7 @@ void rt_rawset(rt_value tv, rt_value key, rt_value value) {
         // a cleared entry keeps its key until the next rehash, so next() can continue past it during a
         // traversal that clears fields, which Lua allows
         rt_store(&e->value, value);
+        mark_release(t, e - t->hash, e->key, value);
         return;
     }
     if (value.tag == RT_NIL) return;
@@ -1282,6 +1332,7 @@ void rt_setindex_ic(rt_value obj, rt_value key, rt_value value, rt_icache* ic) {
         // a present key never involves __newindex
         if (e != NULL) {
             rt_store(&e->value, value);
+            mark_release(t, e - t->hash, e->key, value);
             return;
         }
     }

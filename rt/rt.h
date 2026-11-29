@@ -95,6 +95,9 @@ bool rt_yield_point(rt_value* out, uint8_t nout, const rt_value* args, uint16_t 
 // ---- reference counting ----
 // reference counting for strings, tables and closures; the inline wrappers below keep every other value
 // from paying for a call, which matters because most values compiled code moves around are numbers
+// called by the engine once per frame: returns memory the runtime kept for reuse but didn't need this frame
+void rt_frame_end(void);
+
 void rt_incref_obj(rt_value v);
 void rt_decref_obj(rt_value v);
 static inline void rt_incref(rt_value v) {
