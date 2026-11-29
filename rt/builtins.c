@@ -366,9 +366,11 @@ void rt_bi_pairs(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nar
     rt_release(&results[0]);
 }
 
-static void ipairs_iter(rt_closure* self, rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
+// the entry after index i of t's sequence, and that index; `for k, v in inext, t` starts it from nil. ipairs
+// iterates with it too.
+void rt_bi_inext(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
     rt_value t = rt_arg(args, nargs, 0);
-    int16_t i = rt_arg_int(args, nargs, 1, "ipairs") + 1;
+    int16_t i = rt_arg_opt_int(args, nargs, 1, 0) + 1;
     rt_value kv[2] = {RT_INT(i), RT_NIL_V};
     rt_index(&kv[1], t, kv[0]);
     if (kv[1].tag == RT_NIL) {
@@ -377,6 +379,10 @@ static void ipairs_iter(rt_closure* self, rt_value* out, uint8_t nout, const rt_
         rt_return(out, nout, kv, 2);
     }
     rt_release(&kv[1]);
+}
+
+static void ipairs_iter(rt_closure* self, rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
+    rt_bi_inext(out, nout, args, nargs);
 }
 
 void rt_bi_ipairs(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
@@ -529,43 +535,45 @@ void rt_bi_ord(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs
     rt_scratch_free(codes, inline_buf);
 }
 
+// one piece of a split: a number when it reads as one and conversion is on, otherwise a string
+static void split_piece(rt_value t, uint16_t n, const uint8_t* data, uint16_t len, bool convert) {
+    fix32_t num;
+    rt_value part = convert && rt_parse_number(data, len, &num) ? RT_NUM_V(num) : rt_str_new(data, len);
+    rt_rawset(t, RT_INT(n), part);
+    rt_decref(part);
+}
+
 void rt_bi_split(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
-    rt_value s = rt_arg(args, nargs, 0);
-    if (s.tag != RT_STR) rt_error("bad argument #1 to 'split' (string expected, got %s)", rt_typename(s));
+    rt_value arg = rt_arg(args, nargs, 0);
+    if (arg.tag != RT_STR && arg.tag != RT_NUM) {
+        rt_error("bad argument #1 to 'split' (string expected, got %s)", rt_typename(arg));
+    }
+    // pico-8 splits a number's text
+    rt_value s = RT_NIL_V;
+    rt_tostring(&s, arg);
     rt_value sep = rt_arg(args, nargs, 1);
     bool convert = rt_arg_opt_bool(args, nargs, 2, true);
     const uint8_t* data = rt_str_data(s);
     uint16_t len = rt_str_len(s);
     rt_value t = rt_table_new(0, 0);
     uint16_t n = 0;
-    // a number separator splits into fixed-size chunks
-    if (sep.tag == RT_NUM) {
-        uint16_t size = sep.num.i > 0 ? sep.num.i : 1;
-        for (uint16_t at = 0; at < len; at += size) {
-            uint16_t chunk = len - at < size ? len - at : size;
-            rt_value part = rt_str_new(data + at, chunk);
-            rt_rawset(t, RT_INT(++n), part);
-            rt_decref(part);
-        }
+    // a number separator splits into pieces of that many characters, and an empty one into single characters
+    bool chunked = sep.tag == RT_NUM || (sep.tag == RT_STR && rt_str_len(sep) == 0);
+    if (chunked) {
+        uint16_t size = sep.tag == RT_NUM && sep.num.i > 0 ? sep.num.i : 1;
+        for (uint16_t at = 0; at < len; at += size) split_piece(t, ++n, data + at, len - at < size ? len - at : size, convert);
+        rt_release(&s);
         ret1_owned(out, nout, t);
         return;
     }
-    uint8_t sep_char = ',';
-    if (sep.tag == RT_STR && rt_str_len(sep) > 0) sep_char = rt_str_data(sep)[0];
+    uint8_t sep_char = sep.tag == RT_STR ? rt_str_data(sep)[0] : ',';
     uint16_t start = 0;
     for (uint16_t at = 0; at <= len; at++) {
         if (at < len && data[at] != sep_char) continue;
-        fix32_t num;
-        rt_value part;
-        if (convert && rt_parse_number(data + start, at - start, &num)) {
-            part = RT_NUM_V(num);
-        } else {
-            part = rt_str_new(data + start, at - start);
-        }
-        rt_rawset(t, RT_INT(++n), part);
-        rt_decref(part);
+        split_piece(t, ++n, data + start, at - start, convert);
         start = at + 1;
     }
+    rt_release(&s);
     ret1_owned(out, nout, t);
 }
 

@@ -47,7 +47,14 @@ class GlobalRef:
     name: str
 
 
-Binding = Union[LocalRef, UpvalueRef, GlobalRef]
+@dataclass(frozen=True)
+class EnvRef:
+    """A free name under a local `_ENV`: a field of that local's value rather than a global."""
+    env: Union[LocalRef, UpvalueRef]
+    name: str
+
+
+Binding = Union[LocalRef, UpvalueRef, GlobalRef, EnvRef]
 
 
 @dataclass(eq=False)
@@ -139,16 +146,23 @@ class Resolver:
 
     def _bind(self, name_node: ast.Name, assigned: bool = False):
         var = self._lookup(name_node.name)
-        if var is None:
-            self.bindings[id(name_node)] = GlobalRef(name_node.name)
+        if var is not None:
             if assigned:
-                self.assigned_globals.add(name_node.name)
+                var.reassigned = True
+            self.bindings[id(name_node)] = self._var_ref(var)
             return
+        # as in Lua 5.2, a free name is a field of the _ENV in scope; only the cart's own is the globals
+        env = self._lookup("_ENV")
+        if env is not None:
+            self.bindings[id(name_node)] = EnvRef(self._var_ref(env), name_node.name)
+            return
+        self.bindings[id(name_node)] = GlobalRef(name_node.name)
         if assigned:
-            var.reassigned = True
+            self.assigned_globals.add(name_node.name)
+
+    def _var_ref(self, var: Var) -> Union[LocalRef, UpvalueRef]:
         if var.func is self.func:
-            self.bindings[id(name_node)] = LocalRef(var)
-            return
+            return LocalRef(var)
         var.captured = True
         # every function between the use and the declaration needs the variable as an upvalue,
         # so each closure has something to hand down to the next
@@ -159,7 +173,7 @@ class Resolver:
             f = f.parent
         for f in reversed(chain):
             f.upvalue_index(var)
-        self.bindings[id(name_node)] = UpvalueRef(var, self.func.upvalue_index(var))
+        return UpvalueRef(var, self.func.upvalue_index(var))
 
     def _push(self, is_loop: bool = False) -> _Scope:
         scope = _Scope(is_loop=is_loop)

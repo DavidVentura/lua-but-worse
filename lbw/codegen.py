@@ -19,7 +19,7 @@ from .lexer import GLYPH_GLOBALS
 from .numtypes import NumericLocals
 from .layout import layout
 from .resumable import resumable_functions
-from .resolve import FunctionInfo, GlobalRef, LocalRef, Resolution, UpvalueRef, Var, is_constant_glyph
+from .resolve import EnvRef, FunctionInfo, GlobalRef, LocalRef, Resolution, UpvalueRef, Var, is_constant_glyph
 
 
 class CodegenError(Exception):
@@ -611,6 +611,10 @@ class FunctionGen:
                 # only boxed captures are ever assigned
                 assert var.boxed, f"assignment to unboxed upvalue {var.name}"
                 self.emit(f"rt_store(&self->up[{index}].box->v, {op.value()});")
+            case EnvRef(env, name):
+                self.setindex(self.env_operand(env), self.env_key(name), op)
+            case GlobalRef("_ENV"):
+                raise CodegenError("assigning the global _ENV isn't supported; declare a local _ENV instead", target.line)
             case GlobalRef(name):
                 gi = self.cart.global_index(name)
                 if op.temp is not None:
@@ -801,6 +805,12 @@ class FunctionGen:
                 return Operand(self.read_var(var))
             case UpvalueRef(var, index):
                 return Operand(self.upvalue_expr(index, var))
+            case EnvRef(env, name):
+                v = self.new_label("v")
+                self.emit(f"rt_value {v} = {self.get(self.env_operand(env), self.env_key(name))};")
+                return Operand(v, borrowed=True)
+            case GlobalRef("_ENV"):
+                return Operand("ENV")
             case GlobalRef(name):
                 if is_constant_glyph(self.cart.res, name):
                     return Operand(self.number(GLYPH_GLOBALS[name] << 16))
@@ -810,6 +820,17 @@ class FunctionGen:
                     return Operand(f"r[{slot}]", temp=slot)
                 return Operand(f"G[{self.cart.global_index(name)}]")
         raise AssertionError(f"unhandled binding {binding!r}")
+
+    def env_operand(self, env) -> Operand:
+        match env:
+            case LocalRef(var):
+                return Operand(self.read_var(var))
+            case UpvalueRef(var, index):
+                return Operand(self.upvalue_expr(index, var))
+        raise AssertionError(f"unhandled _ENV binding {env!r}")
+
+    def env_key(self, name: str) -> Operand:
+        return Operand(f"RT_STR_V(K[{self.cart.const_str(name.encode())}])")
 
     def call(self, e, out: str, nout: str):
         if isinstance(e, ast.MethodCall):
@@ -1171,6 +1192,8 @@ class CartGen:
         self.layouts: list[str] = []        # file-scope definitions of constructor layouts
         self.functions_out: list[list[str]] = []
         self.known_globals = self.find_known_globals()
+        # the global _ENV is a table only for carts that name it
+        self.uses_env = any(isinstance(b, GlobalRef) and b.name == "_ENV" for b in res.bindings.values())
         self.resumable = resumable_functions(res, self.function_bodies(), self.known_globals, self.is_builtin)
 
     def find_known_globals(self) -> dict[str, FunctionInfo]:
@@ -1272,6 +1295,8 @@ class CartGen:
             gen = FunctionGen(self, info, self.function_name(info))
             bodies.append(gen.generate())
             pending.extend(info.children)
+        # before the constants are counted: the _ENV table names every global by a cart string
+        env_lines = self.env_support() if self.uses_env else []
         # before the declarations are written: the entry code may need builtin wrappers too
         entry_lines = self.entry_points(entry_c_name, len(self.consts))
 
@@ -1279,6 +1304,9 @@ class CartGen:
         consts = sorted(self.consts.items(), key=lambda kv: kv[1])
         out.append(f"static uint16_t K[{max(len(consts), 1)}];")
         out.append(f"static rt_value G[{max(len(self.globals), 1)}];")
+        if self.uses_env:
+            # the global _ENV as a table, and the globals only ever named through it
+            out.append("static rt_value ENV, ENV_REST;")
         out.append(f"static rt_icache IC[{max(self.icaches, 1)}];")
         out += self.layouts
         out.append(f"static const rt_const_str K_SRC[{max(len(consts), 1)}] = {{")
@@ -1298,8 +1326,94 @@ class CartGen:
         for body in bodies:
             out.extend(body)
             out.append("")
+        out.extend(env_lines)
         out.extend(entry_lines)
         return "\n".join(out) + "\n"
+
+    def env_support(self) -> list[str]:
+        """The global _ENV: a table whose metamethods reach the globals' slots by name.
+
+        The compiler resolved globals to slots, so _ENV maps each cart string that names one to its slot.
+        Builtins the cart calls directly and global functions it calls without a lookup can be read but not
+        replaced, since those calls wouldn't see the new value; names the cart never uses as globals live in
+        a table of their own."""
+        for name in list(self.globals):
+            self.const_str(name.encode())
+        index_key = self.const_str(b"__index")
+        newindex_key = self.const_str(b"__newindex")
+        entries = {}
+        for name, gi in self.globals.items():
+            kind = "ENV_FIXED" if name in self.known_globals else "ENV_SLOT"
+            entries[self.consts[name.encode()]] = f"{{{kind}, {gi}}}"
+        # names can be built at runtime (forlorn splits them out of strings), so every builtin is reachable
+        builtins = sorted(n for n in self.builtins if n not in self.globals and self.is_builtin(n))
+        for name in builtins:
+            self.const_str(name.encode())
+        for i, name in enumerate(builtins):
+            entries[self.consts[name.encode()]] = f"{{ENV_BUILTIN, {i}}}"
+        wrappers = [self.builtin_wrapper(n) for n in builtins]
+        lines = [
+            "enum { ENV_NONE, ENV_SLOT, ENV_FIXED, ENV_BUILTIN };",
+            "typedef struct { uint8_t kind; uint16_t index; } env_name;",
+            f"static const env_name ENV_NAMES[{len(self.consts)}] = {{",
+        ] + [f"    [{k}] = {v}," for k, v in sorted(entries.items())] + [
+            "};",
+            f"static const rt_fn ENV_BUILTIN_FN[{max(len(wrappers), 1)}] = {{{', '.join(wrappers) or 'NULL'}}};",
+            f"static uint32_t* const ENV_BUILTIN_CACHE[{max(len(wrappers), 1)}] = {{{', '.join(f'&{w}_cache' for w in wrappers) or 'NULL'}}};",
+            "static uint32_t env_index_cache, env_newindex_cache;",
+            "",
+            "// cart strings are handles 0..K-1, so a key's handle finds its entry",
+            "static env_name env_name_of(rt_value key) {",
+            "    if (key.tag != RT_STR || key.idx >= sizeof(ENV_NAMES) / sizeof(ENV_NAMES[0])) return (env_name){ENV_NONE, 0};",
+            "    return ENV_NAMES[key.idx];",
+            "}",
+            "",
+            "static void env_index(rt_closure* self, rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {",
+            "    env_name n = env_name_of(args[1]);",
+            "    if (n.kind == ENV_SLOT || n.kind == ENV_FIXED) {",
+            "        rt_return(out, nout, &G[n.index], 1);",
+            "        return;",
+            "    }",
+            "    rt_value v = RT_NIL_V;",
+            "    if (n.kind == ENV_BUILTIN) {",
+            "        rt_closure_static(&v, ENV_BUILTIN_FN[n.index], ENV_BUILTIN_CACHE[n.index]);",
+            "    } else {",
+            "        rt_rawget(&v, ENV_REST, args[1]);",
+            "    }",
+            "    rt_return(out, nout, &v, 1);",
+            "    rt_release(&v);",
+            "}",
+            "",
+            "static void env_newindex(rt_closure* self, rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {",
+            "    env_name n = env_name_of(args[1]);",
+            "    if (n.kind == ENV_FIXED || n.kind == ENV_BUILTIN) {",
+            '        rt_error("_ENV: %.*s is called directly by the compiled cart and can\'t be replaced", rt_str_len(args[1]), rt_str_data(args[1]));',
+            "    }",
+            "    if (n.kind == ENV_SLOT) {",
+            "        rt_store(&G[n.index], args[2]);",
+            "    } else {",
+            "        rt_rawset(ENV_REST, args[1], args[2]);",
+            "    }",
+            "    rt_return(out, nout, NULL, 0);",
+            "}",
+            "",
+            "// after a restart the runtime is fresh, so the old tables are already gone",
+            "static void env_init(void) {",
+            "    ENV_REST = rt_table_new(0, 0);",
+            "    ENV = rt_table_new(0, 0);",
+            "    rt_value meta = rt_table_new(0, 2);",
+            "    rt_value f = RT_NIL_V;",
+            "    rt_closure_static(&f, env_index, &env_index_cache);",
+            f"    rt_rawset(meta, RT_STR_V(K[{index_key}]), f);",
+            "    rt_closure_static(&f, env_newindex, &env_newindex_cache);",
+            f"    rt_rawset(meta, RT_STR_V(K[{newindex_key}]), f);",
+            "    rt_release(&f);",
+            "    rt_setmetatable(ENV, meta);",
+            "    rt_release(&meta);",
+            "}",
+            "",
+        ]
+        return lines
 
     def entry_points(self, entry_c_name: str, nconsts: int) -> list[str]:
         # a cart that redefines a builtin reads the original first (`_pal = pal`), so the global starts as it;
@@ -1315,9 +1429,9 @@ class CartGen:
             "    memset(IC, 0, sizeof(IC));",
         ] + [f"    {name}_cache = 0;" for name in self.function_names.values()
         ] + [f"    {w}_cache = 0;" for w in sorted(f"bw_{self.global_safe(n)}" for n in self.used_wrappers)
-        ] + [
+        ] + (["    env_index_cache = 0;", "    env_newindex_cache = 0;"] if self.uses_env else []) + [
             f"    rt_register_cart_strs(K_SRC, {nconsts}, K);",
-        ] + seeding + [
+        ] + (["    env_init();"] if self.uses_env else []) + seeding + [
             "    cart_main(NULL, NULL, 0, NULL, 0);",
             "}",
             "",

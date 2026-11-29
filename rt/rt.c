@@ -1638,12 +1638,21 @@ void rt_peek_op(rt_value* out, uint8_t size, rt_value addr) {
 // argument helpers
 // ======================================================================
 
+// a console function's number argument: text that isn't a number reads as 0, as in pico-8 (forlorn passes pal
+// the text of a name it hasn't set yet every frame). Arithmetic stays strict.
+static bool arg_number(rt_value v, fix32_t* n) {
+    if (coerce_number(v, n)) return true;
+    if (v.tag != RT_STR) return false;
+    *n = __ZERO;
+    return true;
+}
+
 int16_t rt_arg_int_slow(const rt_value* args, uint16_t nargs, uint16_t i, const char* fname) {
     rt_value v = rt_arg(args, nargs, i);
     // pico-8 reads a missing or nil number argument as 0
     if (v.tag == RT_NIL) return 0;
     fix32_t n;
-    if (!coerce_number(v, &n)) rt_error("bad argument #%u to '%s' (number expected, got %s)", i + 1, fname, rt_typename(v));
+    if (!arg_number(v, &n)) rt_error("bad argument #%u to '%s' (number expected, got %s)", i + 1, fname, rt_typename(v));
     return n.i;
 }
 
@@ -1653,7 +1662,7 @@ int16_t rt_arg_opt_int_slow(const rt_value* args, uint16_t nargs, uint16_t i, in
     if (v.tag == RT_NIL) return dflt;
     if (v.tag == RT_BOOL) return v.b ? 1 : 0;
     fix32_t n;
-    if (!coerce_number(v, &n)) rt_error("bad argument #%u (number expected, got %s)", i + 1, rt_typename(v));
+    if (!arg_number(v, &n)) rt_error("bad argument #%u (number expected, got %s)", i + 1, rt_typename(v));
     return n.i;
 }
 
@@ -1661,7 +1670,7 @@ fix32_t rt_arg_num_slow(const rt_value* args, uint16_t nargs, uint16_t i, const 
     rt_value v = rt_arg(args, nargs, i);
     if (v.tag == RT_NIL) return __ZERO;
     fix32_t n;
-    if (!coerce_number(v, &n)) rt_error("bad argument #%u to '%s' (number expected, got %s)", i + 1, fname, rt_typename(v));
+    if (!arg_number(v, &n)) rt_error("bad argument #%u to '%s' (number expected, got %s)", i + 1, fname, rt_typename(v));
     return n;
 }
 
@@ -1669,7 +1678,7 @@ fix32_t rt_arg_opt_num_slow(const rt_value* args, uint16_t nargs, uint16_t i, fi
     rt_value v = rt_arg(args, nargs, i);
     if (v.tag == RT_NIL) return dflt;
     fix32_t n;
-    if (!coerce_number(v, &n)) rt_error("bad argument #%u (number expected, got %s)", i + 1, rt_typename(v));
+    if (!arg_number(v, &n)) rt_error("bad argument #%u (number expected, got %s)", i + 1, rt_typename(v));
     return n;
 }
 
