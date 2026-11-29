@@ -1,0 +1,221 @@
+#ifndef RT_H
+#define RT_H
+// Runtime for carts compiled by lbw.
+//
+// Ownership: every rt_value slot owns a reference to its value. Functions read their inputs as borrowed
+// references and write results through `out` pointers: a new reference is taken on the result before the
+// destination's previous value is released, so `x = x.child` style aliasing is safe.
+#include <stdbool.h>
+#include <stdint.h>
+#include "../fix32.h"
+
+typedef enum {
+    RT_NIL = 0,     // zeroed memory is nil
+    RT_BOOL,
+    RT_NUM,
+    RT_STR,
+    RT_TAB,
+    RT_FUN,
+} rt_tag;
+
+// 8 bytes, so on 32-bit targets a value travels in two registers without repacking
+typedef struct {
+    uint32_t tag;
+    union {
+        fix32_t num;
+        uint32_t b;
+        uint32_t idx;   // string id, table or closure handle
+    };
+} rt_value;
+_Static_assert(sizeof(rt_value) == 8, "rt_value must stay two words");
+
+#define RT_NIL_V          ((rt_value){.tag = RT_NIL, .idx = 0})
+#define RT_TRUE_V         ((rt_value){.tag = RT_BOOL, .b = 1})
+#define RT_FALSE_V        ((rt_value){.tag = RT_BOOL, .b = 0})
+#define RT_BOOL_V(x)      ((rt_value){.tag = RT_BOOL, .b = (x) ? 1 : 0})
+#define RT_NUM_BITS(x)    ((rt_value){.tag = RT_NUM, .num = {.bits = (int32_t)(x)}})
+#define RT_INT(x)         RT_NUM_BITS((uint32_t)(int16_t)(x) << 16)
+#define RT_NUM_V(f)       ((rt_value){.tag = RT_NUM, .num = (f)})
+#define RT_STR_V(id)      ((rt_value){.tag = RT_STR, .idx = (id)})
+
+// requested result count meaning "all of them": results go to rt_mret
+#define RT_MULTRET 255
+#define RT_MRET_MAX 32
+
+struct rt_closure;
+typedef void (*rt_fn)(struct rt_closure* self, rt_value* out, uint8_t nout, const rt_value* args, uint8_t nargs);
+// builtins have no closure; when one is used as a value the compiler wraps it in a closure
+typedef void (*rt_builtin)(rt_value* out, uint8_t nout, const rt_value* args, uint8_t nargs);
+
+// a captured variable that is assigned after capture, shared by its declaring function and closures
+typedef struct {
+    rt_value v;
+    uint16_t refs;
+} rt_box;
+
+typedef union {
+    rt_value v;     // captured variables that are never reassigned are copied in
+    rt_box* box;
+} rt_upval;
+
+typedef struct rt_closure {
+    rt_fn fn;
+    uint16_t refs;
+    uint8_t nup;
+    uint32_t boxed;     // bit i set when up[i] is a box
+    rt_upval up[];
+} rt_closure;
+
+// ---- reference counting ----
+void rt_incref(rt_value v);
+void rt_decref(rt_value v);
+// takes a new reference to src, then releases what dst held
+static inline void rt_store(rt_value* dst, rt_value src) {
+    rt_incref(src);
+    rt_value old = *dst;
+    *dst = src;
+    rt_decref(old);
+}
+// moves an owned reference into dst, releasing what dst held
+static inline void rt_move(rt_value* dst, rt_value owned) {
+    rt_value old = *dst;
+    *dst = owned;
+    rt_decref(old);
+}
+static inline void rt_release(rt_value* slot) {
+    rt_value old = *slot;
+    *slot = RT_NIL_V;
+    rt_decref(old);
+}
+
+rt_box* rt_box_new(rt_value initial);
+void rt_box_incref(rt_box* box);
+void rt_box_decref(rt_box* box);
+
+// ---- errors ----
+_Noreturn void rt_error(const char* fmt, ...);
+const char* rt_typename(rt_value v);
+
+// ---- strings ----
+typedef struct {
+    const char* data;
+    uint16_t len;
+} rt_const_str;
+// registers a cart's constant strings, which are never freed; ids[i] receives the id of strs[i]
+void rt_register_const_strs(const rt_const_str* strs, uint16_t n, uint16_t* ids);
+rt_value rt_str_new(const uint8_t* data, uint16_t len);   // owned
+const uint8_t* rt_str_data(rt_value s);
+uint16_t rt_str_len(rt_value s);
+
+// ---- tables ----
+rt_value rt_table_new(uint16_t narr, uint16_t nhash);       // owned
+void rt_rawget(rt_value* out, rt_value t, rt_value key);
+void rt_rawset(rt_value t, rt_value key, rt_value value);
+uint16_t rt_rawlen(rt_value t);
+// iteration: writes the next key/value after `key` (nil to start); returns false at the end
+bool rt_next(rt_value t, rt_value key, rt_value* out_key, rt_value* out_value);
+void rt_setmetatable(rt_value t, rt_value meta);
+rt_value rt_getmetatable(rt_value t);   // borrowed
+// appends values[0..n) at positions 1..n of a table being constructed
+void rt_table_setlist(rt_value t, uint16_t first, const rt_value* values, uint16_t n);
+
+// ---- closures and calls ----
+rt_value rt_closure_new(rt_fn fn, uint8_t nup, uint32_t boxed);   // owned; caller fills up[]
+rt_closure* rt_closure_get(rt_value f);
+// a closure without upvalues is created once per function and never freed
+void rt_closure_static(rt_value* out, rt_fn fn, uint32_t* cache);
+void rt_call(rt_value* out, uint8_t nout, rt_value f, const rt_value* args, uint8_t nargs);
+void rt_method_call(rt_value* out, uint8_t nout, rt_value obj, rt_value name, const rt_value* args, uint8_t nargs);
+
+extern rt_value rt_mret[RT_MRET_MAX];
+extern uint8_t rt_mret_n;
+// writes results into the caller's request: out[0..nout) or, for RT_MULTRET, rt_mret; `values` are borrowed
+void rt_return(rt_value* out, uint8_t nout, const rt_value* values, uint8_t n);
+
+// ---- operators ----
+void rt_index(rt_value* out, rt_value obj, rt_value key);
+void rt_setindex(rt_value obj, rt_value key, rt_value value);
+void rt_arith(rt_value* out, char op, rt_value a, rt_value b);  // op: + - * / \ % ^
+void rt_unm(rt_value* out, rt_value a);
+void rt_len(rt_value* out, rt_value a);
+void rt_concat(rt_value* out, const rt_value* parts, uint8_t n);
+bool rt_eq(rt_value a, rt_value b);
+bool rt_lt(rt_value a, rt_value b);
+bool rt_le(rt_value a, rt_value b);
+static inline bool rt_truthy(rt_value v) {
+    return !(v.tag == RT_NIL || (v.tag == RT_BOOL && !v.b));
+}
+fix32_t rt_tonumber_arith(rt_value v, const char* op);
+void rt_bitop(rt_value* out, char op, rt_value a, rt_value b);     // op: & | ^ < (shl) > (shr) l (lshr) L (rotl) R (rotr)
+void rt_bnot(rt_value* out, rt_value a);
+void rt_tostring(rt_value* out, rt_value v);
+
+// number fast paths; everything else goes through the generic functions above
+static inline void rt_add(rt_value* out, rt_value a, rt_value b) {
+    if (a.tag == RT_NUM && b.tag == RT_NUM) {
+        rt_value old = *out;
+        *out = RT_NUM_V(fix32_add(a.num, b.num));
+        rt_decref(old);
+        return;
+    }
+    rt_arith(out, '+', a, b);
+}
+static inline void rt_sub(rt_value* out, rt_value a, rt_value b) {
+    if (a.tag == RT_NUM && b.tag == RT_NUM) {
+        rt_value old = *out;
+        *out = RT_NUM_V(fix32_sub(a.num, b.num));
+        rt_decref(old);
+        return;
+    }
+    rt_arith(out, '-', a, b);
+}
+static inline bool rt_lt_fast(rt_value a, rt_value b) {
+    if (a.tag == RT_NUM && b.tag == RT_NUM) return a.num.bits < b.num.bits;
+    return rt_lt(a, b);
+}
+static inline bool rt_le_fast(rt_value a, rt_value b) {
+    if (a.tag == RT_NUM && b.tag == RT_NUM) return a.num.bits <= b.num.bits;
+    return rt_le(a, b);
+}
+static inline bool rt_eq_fast(rt_value a, rt_value b) {
+    if (a.tag != b.tag) return false;
+    if (a.tag != RT_TAB) return a.idx == b.idx;   // strings are interned, so ids compare contents
+    return rt_eq(a, b);
+}
+
+// ---- argument helpers for builtins ----
+static inline rt_value rt_arg(const rt_value* args, uint8_t nargs, uint8_t i) {
+    return i < nargs ? args[i] : RT_NIL_V;
+}
+int16_t rt_arg_int(const rt_value* args, uint8_t nargs, uint8_t i, const char* fname);
+int16_t rt_arg_opt_int(const rt_value* args, uint8_t nargs, uint8_t i, int16_t dflt);
+fix32_t rt_arg_num(const rt_value* args, uint8_t nargs, uint8_t i, const char* fname);
+fix32_t rt_arg_opt_num(const rt_value* args, uint8_t nargs, uint8_t i, fix32_t dflt);
+bool rt_arg_opt_bool(const rt_value* args, uint8_t nargs, uint8_t i, bool dflt);
+
+// ---- console hooks, implemented by the engine (or the test host) ----
+uint8_t rt_peek(uint16_t addr);
+// pico-8's @ (1 byte), % (2 bytes) and $ (4 bytes, as 16.16) peek operators
+void rt_peek_op(rt_value* out, uint8_t size, rt_value addr);
+
+// ---- debugging and tests ----
+uint16_t rt_debug_tables_used(void);
+uint16_t rt_debug_strings_used(void);
+uint16_t rt_debug_closures_used(void);
+uint16_t rt_debug_max_refcount(void);
+void rt_print_value(rt_value v);   // printh's format, with a trailing newline
+
+// Every out-of-line symbol compiled carts may reference: the ELF loader resolves carts against this list,
+// so a function added above but missing here fails to load instead of linking against garbage.
+// The static inline helpers compile into each cart; fix32_add/fix32_sub are what their fast paths call.
+#define RT_EXPORTS(X) \
+    X(rt_incref) X(rt_decref) X(rt_box_new) X(rt_box_incref) X(rt_box_decref) X(rt_error) X(rt_typename) \
+    X(rt_register_const_strs) X(rt_str_new) X(rt_str_data) X(rt_str_len) \
+    X(rt_table_new) X(rt_rawget) X(rt_rawset) X(rt_rawlen) X(rt_next) X(rt_setmetatable) X(rt_getmetatable) \
+    X(rt_table_setlist) X(rt_closure_new) X(rt_closure_get) X(rt_closure_static) X(rt_call) X(rt_method_call) \
+    X(rt_return) X(rt_index) X(rt_setindex) X(rt_arith) X(rt_unm) X(rt_len) X(rt_concat) X(rt_eq) X(rt_lt) \
+    X(rt_le) X(rt_tonumber_arith) X(rt_bitop) X(rt_bnot) X(rt_tostring) X(rt_peek_op) \
+    X(rt_arg_int) X(rt_arg_opt_int) X(rt_arg_num) X(rt_arg_opt_num) X(rt_arg_opt_bool) \
+    X(rt_mret) X(rt_mret_n) X(fix32_add) X(fix32_sub)
+
+#endif

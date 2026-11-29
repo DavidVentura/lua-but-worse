@@ -14,9 +14,10 @@ function test_del2()
 	del(t, 4)
 	printh(t[4]) -- 5
 	printh(t[5]) -- 6
+	-- del removes by value, and there is no 4 anymore
 	del(t, 4)
-	printh(t[4]) -- 6
-	printh(t[5]) -- nil
+	printh(t[4]) -- 5
+	printh(t[5]) -- 6
 end
 function test_del()
 	local t = {}

@@ -67,9 +67,8 @@ fix32_t fix32_pow(fix32_t a, fix32_t b) {
 }
 
 fix32_t fix32_sub(fix32_t a, fix32_t b) {
-	int32_t _a = fix32_to_bits(a);
-	int32_t _b = fix32_to_bits(b);
-	return fix32_from_bits(_a - _b);
+	// pico-8 numbers wrap around; signed overflow would be undefined behaviour
+	return fix32_from_bits((int32_t)((uint32_t)a.bits - (uint32_t)b.bits));
 }
 
 fix32_t fix32_ceil(fix32_t a) {
@@ -78,9 +77,8 @@ fix32_t fix32_ceil(fix32_t a) {
 }
 
 fix32_t fix32_add(fix32_t a, fix32_t b) {
-	int32_t _a = fix32_to_bits(a);
-	int32_t _b = fix32_to_bits(b);
-	return fix32_from_bits(_a + _b);
+	// pico-8 numbers wrap around; signed overflow would be undefined behaviour
+	return fix32_from_bits((int32_t)((uint32_t)a.bits + (uint32_t)b.bits));
 }
 
 fix32_t fix32_mul(fix32_t a, fix32_t b) {

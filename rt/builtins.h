@@ -1,0 +1,20 @@
+#ifndef RT_BUILTINS_H
+#define RT_BUILTINS_H
+#include "rt.h"
+
+// Every builtin is rt_bi_<name>, with the builtin calling convention. The compiler reads this list to know
+// which global names are builtins, so this is the only place that defines them.
+#define RT_BUILTINS(X) \
+    X(printh) X(tostring) X(tostr) X(tonum) X(type) X(assert) \
+    X(add) X(del) X(deli) X(count) X(foreach) X(all) X(next) X(pairs) X(ipairs) X(unpack) X(pack) X(select) \
+    X(setmetatable) X(getmetatable) X(rawget) X(rawset) X(rawequal) X(rawlen) \
+    X(sub) X(chr) X(ord) X(split) \
+    X(flr) X(ceil) X(abs) X(sgn) X(min) X(max) X(mid) X(sqrt) X(sin) X(cos) X(atan2) X(srand) X(rnd) \
+    X(band) X(bor) X(bxor) X(bnot) X(shl) X(shr) X(lshr) X(rotl) X(rotr) \
+    X(__internal_debug_tables_used) X(__internal_debug_str_used) X(__internal_debug_assert_eq)
+
+#define RT_DECLARE_BUILTIN(name) void rt_bi_##name(rt_value* out, uint8_t nout, const rt_value* args, uint8_t nargs);
+RT_BUILTINS(RT_DECLARE_BUILTIN)
+#undef RT_DECLARE_BUILTIN
+
+#endif

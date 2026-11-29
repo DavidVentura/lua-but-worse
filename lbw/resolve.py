@@ -1,0 +1,337 @@
+"""Name resolution: binds every name to a local, an upvalue or a global, and works out closure captures.
+
+A variable referenced from a nested function is captured. Captured variables that are assigned after their
+declaration need a shared box, so the declaring function and its closures see each other's writes; all other
+captured variables are copied into the closure when it is created.
+"""
+from dataclasses import dataclass, field
+from typing import Optional, Union
+
+from . import ast
+from .lexer import GLYPH_GLOBALS
+
+
+class ResolveError(Exception):
+    def __init__(self, message: str, line: int):
+        super().__init__(f"line {line}: {message}")
+        self.line = line
+
+
+@dataclass(eq=False)
+class Var:
+    name: str
+    func: "FunctionInfo"
+    line: int
+    captured: bool = False
+    # assigned anywhere besides its declaration
+    reassigned: bool = False
+
+    @property
+    def boxed(self) -> bool:
+        return self.captured and self.reassigned
+
+
+@dataclass(frozen=True)
+class LocalRef:
+    var: Var
+
+
+@dataclass(frozen=True)
+class UpvalueRef:
+    var: Var
+    index: int     # position in the referencing function's upvalue list
+
+
+@dataclass(frozen=True)
+class GlobalRef:
+    name: str
+
+
+Binding = Union[LocalRef, UpvalueRef, GlobalRef]
+
+
+@dataclass(eq=False)
+class FunctionInfo:
+    node: Optional[ast.Function]        # None for the cart's top-level chunk
+    parent: Optional["FunctionInfo"]
+    params: list[Var] = field(default_factory=list)
+    locals: list[Var] = field(default_factory=list)    # every local declared in the body, params excluded
+    # variables of enclosing functions this one needs, in order; includes ones only passed down to nested functions
+    upvalues: list[Var] = field(default_factory=list)
+    children: list["FunctionInfo"] = field(default_factory=list)
+
+    def upvalue_index(self, var: Var) -> int:
+        if var not in self.upvalues:
+            self.upvalues.append(var)
+        return self.upvalues.index(var)
+
+
+@dataclass
+class Resolution:
+    main: FunctionInfo
+    functions: dict[int, FunctionInfo]          # id(ast.Function) -> info
+    bindings: dict[int, Binding]                # id(ast.Name) -> binding
+    declarations: dict[int, list[Var]]          # id(Local / LocalFunction / for statement) -> declared vars
+    # globals assigned somewhere in the cart; predefined glyph globals that are never assigned are constants
+    assigned_globals: set[str]
+    goto_targets: dict[int, ast.Label]          # id(ast.Goto) -> label
+
+    def function(self, node: ast.Function) -> FunctionInfo:
+        return self.functions[id(node)]
+
+    def binding(self, name: ast.Name) -> Binding:
+        return self.bindings[id(name)]
+
+
+@dataclass
+class _Scope:
+    names: dict[str, Var] = field(default_factory=dict)
+    labels: dict[str, ast.Label] = field(default_factory=dict)
+    is_loop: bool = False
+
+
+class Resolver:
+    def __init__(self):
+        self.functions: dict[int, FunctionInfo] = {}
+        self.bindings: dict[int, Binding] = {}
+        self.declarations: dict[int, list[Var]] = {}
+        self.assigned_globals: set[str] = set()
+        self.goto_targets: dict[int, ast.Label] = {}
+        self.func: Optional[FunctionInfo] = None
+        # per function: stack of block scopes
+        self.scopes: list[_Scope] = []
+        # scope stacks of the enclosing functions, innermost last
+        self.outer_scopes: list[list[_Scope]] = []
+        self.pending_gotos: list[tuple[ast.Goto, list[_Scope]]] = []
+
+    def resolve(self, chunk: ast.Block) -> Resolution:
+        main = FunctionInfo(node=None, parent=None)
+        self.func = main
+        self.scopes = [_Scope()]
+        self._block_stmts(chunk)
+        self._finish_gotos()
+        return Resolution(main, self.functions, self.bindings, self.declarations, self.assigned_globals, self.goto_targets)
+
+    # ---- scopes ----
+
+    def _declare(self, name: str, line: int, is_param: bool = False) -> Var:
+        var = Var(name, self.func, line)
+        if is_param:
+            self.func.params.append(var)
+        else:
+            self.func.locals.append(var)
+        self.scopes[-1].names[name] = var
+        return var
+
+    def _lookup(self, name: str) -> Optional[Var]:
+        # innermost first, then the enclosing functions' scopes (saved on _function's call stack)
+        for scope in reversed(self.scopes):
+            if name in scope.names:
+                return scope.names[name]
+        return self._lookup_outer(name)
+
+    def _lookup_outer(self, name: str) -> Optional[Var]:
+        for scopes in reversed(self.outer_scopes):
+            for scope in reversed(scopes):
+                if name in scope.names:
+                    return scope.names[name]
+        return None
+
+    def _bind(self, name_node: ast.Name, assigned: bool = False):
+        var = self._lookup(name_node.name)
+        if var is None:
+            self.bindings[id(name_node)] = GlobalRef(name_node.name)
+            if assigned:
+                self.assigned_globals.add(name_node.name)
+            return
+        if assigned:
+            var.reassigned = True
+        if var.func is self.func:
+            self.bindings[id(name_node)] = LocalRef(var)
+            return
+        var.captured = True
+        # every function between the use and the declaration needs the variable as an upvalue,
+        # so each closure has something to hand down to the next
+        chain = []
+        f = self.func
+        while f is not var.func:
+            chain.append(f)
+            f = f.parent
+        for f in reversed(chain):
+            f.upvalue_index(var)
+        self.bindings[id(name_node)] = UpvalueRef(var, self.func.upvalue_index(var))
+
+    def _push(self, is_loop: bool = False) -> _Scope:
+        scope = _Scope(is_loop=is_loop)
+        self.scopes.append(scope)
+        return scope
+
+    def _pop(self):
+        self.scopes.pop()
+
+    def _in_loop(self) -> bool:
+        return any(s.is_loop for s in self.scopes)
+
+    # ---- statements ----
+
+    def _block(self, block: ast.Block, is_loop: bool = False, declare=()):
+        self._push(is_loop)
+        for name, line, key in declare:
+            self.declarations.setdefault(key, []).append(self._declare(name, line))
+        self._block_stmts(block)
+        self._pop()
+
+    def _block_stmts(self, block: ast.Block):
+        # labels are visible throughout their block, also to gotos before them
+        for stmt in block.stmts:
+            if isinstance(stmt, ast.Label):
+                if stmt.name in self.scopes[-1].labels:
+                    raise ResolveError(f"label '{stmt.name}' already defined", stmt.line)
+                self.scopes[-1].labels[stmt.name] = stmt
+        for stmt in block.stmts:
+            self._stmt(stmt)
+
+    def _stmt(self, s: ast.Stmt):
+        match s:
+            case ast.Local(_, names, values):
+                for v in values:
+                    self._expr(v)
+                # the new locals come into scope after their initializers
+                self.declarations[id(s)] = [self._declare(n, s.line) for n in names]
+            case ast.LocalFunction(_, name, func):
+                # in scope inside its own body, so it can recurse
+                self.declarations[id(s)] = [self._declare(name, s.line)]
+                self._function(func)
+            case ast.Assign(_, targets, values):
+                for v in values:
+                    self._expr(v)
+                for t in targets:
+                    self._target(t)
+            case ast.CompoundAssign(_, target, _, value):
+                self._expr(value)
+                self._target(target)
+            case ast.CallStmt(_, call):
+                self._expr(call)
+            case ast.Do(_, body):
+                self._block(body)
+            case ast.While(_, cond, body):
+                self._expr(cond)
+                self._block(body, is_loop=True)
+            case ast.Repeat(_, body, cond):
+                # the condition can see the body's locals
+                self._push(is_loop=True)
+                self._block_stmts(body)
+                self._expr(cond)
+                self._pop()
+            case ast.If(_, clauses, orelse):
+                for cond, body in clauses:
+                    self._expr(cond)
+                    self._block(body)
+                if orelse is not None:
+                    self._block(orelse)
+            case ast.NumericFor(_, var, start, stop, step, body):
+                for e in (start, stop, step):
+                    if e is not None:
+                        self._expr(e)
+                self._block(body, is_loop=True, declare=[(var, s.line, id(s))])
+            case ast.GenericFor(_, names, exprs, body):
+                for e in exprs:
+                    self._expr(e)
+                self._block(body, is_loop=True, declare=[(n, s.line, id(s)) for n in names])
+            case ast.Return(_, values):
+                for v in values:
+                    self._expr(v)
+            case ast.Break():
+                if not self._in_loop():
+                    raise ResolveError("'break' outside a loop", s.line)
+            case ast.Goto():
+                self.pending_gotos.append((s, list(self.scopes)))
+            case ast.Label():
+                pass
+            case _:
+                raise AssertionError(f"unhandled statement {s!r}")
+
+    def _finish_gotos(self):
+        for goto, scopes in self.pending_gotos:
+            for scope in reversed(scopes):
+                if goto.label in scope.labels:
+                    self.goto_targets[id(goto)] = scope.labels[goto.label]
+                    break
+            else:
+                raise ResolveError(f"no visible label '{goto.label}' for goto", goto.line)
+
+    def _target(self, t: ast.Expr):
+        if isinstance(t, ast.Name):
+            self._bind(t, assigned=True)
+        elif isinstance(t, ast.Index):
+            self._expr(t.obj)
+            self._expr(t.key)
+        else:
+            raise AssertionError(f"unassignable target {t!r}")
+
+    # ---- expressions ----
+
+    def _expr(self, e: ast.Expr):
+        match e:
+            case ast.Nil() | ast.Bool() | ast.Number() | ast.String():
+                pass
+            case ast.Vararg():
+                if not self._is_vararg():
+                    raise ResolveError("cannot use '...' outside a vararg function", e.line)
+            case ast.Name():
+                self._bind(e)
+            case ast.Index(_, obj, key):
+                self._expr(obj)
+                self._expr(key)
+            case ast.Call(_, func, args):
+                self._expr(func)
+                for a in args:
+                    self._expr(a)
+            case ast.MethodCall(_, obj, _, args):
+                self._expr(obj)
+                for a in args:
+                    self._expr(a)
+            case ast.Function():
+                self._function(e)
+            case ast.Table(_, fields):
+                for f in fields:
+                    if f.key is not None:
+                        self._expr(f.key)
+                    self._expr(f.value)
+            case ast.BinOp(_, _, left, right):
+                self._expr(left)
+                self._expr(right)
+            case ast.UnOp(_, _, operand):
+                self._expr(operand)
+            case ast.Paren(_, inner):
+                self._expr(inner)
+            case _:
+                raise AssertionError(f"unhandled expression {e!r}")
+
+    def _is_vararg(self) -> bool:
+        # the top-level chunk is vararg in Lua, but carts are never called with arguments
+        return self.func.node is not None and self.func.node.is_vararg
+
+    def _function(self, node: ast.Function):
+        info = FunctionInfo(node=node, parent=self.func)
+        self.func.children.append(info)
+        self.functions[id(node)] = info
+
+        saved_func, saved_scopes = self.func, self.scopes
+        self.outer_scopes = self.outer_scopes + [saved_scopes]
+        self.func = info
+        self.scopes = [_Scope()]
+        for p in node.params:
+            self._declare(p, node.line, is_param=True)
+        self._block_stmts(node.body)
+        self.func, self.scopes = saved_func, saved_scopes
+        self.outer_scopes = self.outer_scopes[:-1]
+
+
+def resolve(chunk: ast.Block) -> Resolution:
+    return Resolver().resolve(chunk)
+
+
+def is_constant_glyph(res: Resolution, name: str) -> bool:
+    """Predefined glyph globals the cart never assigns can be compiled as constants."""
+    return name in GLYPH_GLOBALS and name not in res.assigned_globals
