@@ -132,6 +132,8 @@ class FunctionGen:
         self.label_ids = 0
         self.numeric: set[int] = set()              # ids of locals proven to hold only numbers
         self.var_num: dict[int, str] = {}           # id(Var) -> C int32 expression of a numeric local
+        self.scalar: set[int] = set()               # ids of other locals that never hold a reference
+        self.var_scalar: dict[int, str] = {}        # id(Var) -> C rt_value variable of such a local
         # a function that may yield keeps its state in a heap frame and can re-enter at its suspension points
         self.resumable = id(info) in cart.resumable
         self.resume_points = 0
@@ -200,6 +202,12 @@ class FunctionGen:
 
     def declare(self, var: Var, initial: Optional[Operand]):
         """Brings a local into scope, initialized from `initial` (nil if None)."""
+        if not var.boxed and id(var) in self.scalar:
+            # it never holds a reference, so it's a plain C value: nothing to count, nothing to release
+            name = f"s{len(self.var_scalar)}"
+            self.var_scalar[id(var)] = name
+            self.emit(f"rt_value {name} = {initial.value() if initial else 'RT_NIL_V'};")
+            return
         if var.boxed:
             box = f"b{len(self.boxes)}"
             self.boxes.append(box)
@@ -229,6 +237,8 @@ class FunctionGen:
     # ---- variable access ----
 
     def read_var(self, var: Var) -> str:
+        if id(var) in self.var_scalar:
+            return self.var_scalar[id(var)]
         if id(var) in self.var_num:
             return f"RT_NUM_BITS({self.var_num[id(var)]})"
         if id(var) in self.var_borrowed:
@@ -240,6 +250,8 @@ class FunctionGen:
         raise AssertionError(f"local {var.name} has no storage in {self.c_name}")
 
     def var_lvalue(self, var: Var) -> str:
+        if id(var) in self.var_scalar:
+            return f"&{self.var_scalar[id(var)]}"
         if id(var) in self.var_box:
             return f"&{self.var_box[id(var)]}->v"
         if id(var) in self.var_slot:
@@ -258,6 +270,7 @@ class FunctionGen:
         self.types = TypeAnalysis(self.cart.res, self.cart.is_builtin).analyze(
             body, lambda stmt: self.cart.res.declarations[id(stmt)], params)
         self.numeric = self.types.numeric_vars()
+        self.scalar = self.types.scalar_vars()
         self.push_scope()
         for i, var in enumerate(params):
             arg = f"(nargs > {i} ? args[{i}] : RT_NIL_V)"
@@ -608,7 +621,9 @@ class FunctionGen:
         binding = self.cart.res.binding(target)
         match binding:
             case LocalRef(var):
-                if id(var) in self.var_slot:
+                if id(var) in self.var_scalar:
+                    self.emit(f"{self.var_scalar[id(var)]} = {op.value()};")
+                elif id(var) in self.var_slot:
                     self.store_slot(self.var_slot[id(var)], op)
                 else:
                     self.emit(f"rt_store({self.var_lvalue(var)}, {op.value()});")
@@ -1180,6 +1195,18 @@ class FunctionGen:
         return Operand(f"r[{slot}]", temp=slot)
 
     def logical(self, e: ast.BinOp) -> Operand:
+        if self.types.is_scalar(e):
+            # whichever side it gives, it's no reference: a plain C value, nothing to count or release
+            v = self.new_label("v")
+            left = self.expr(e.left)
+            self.emit(f"rt_value {v} = {left.value()};")
+            self.open(f"if ({'' if e.op == 'and' else '!'}rt_truthy({v}))")
+            mark = self.temps_mark()
+            right = self.expr(e.right)
+            self.emit(f"{v} = {right.value()};")
+            self.release_temps(mark)
+            self.close()
+            return Operand(v)
         slot = self.temp()
         left = self.expr(e.left)
         self.emit(f"rt_store(&r[{slot}], {left.value()});")

@@ -1,7 +1,8 @@
 """Type inference for a function's locals: the set of Lua types each one can hold.
 
 A type is a set of the runtime's tags (nil, boolean, number, ...), as a bitmask; the empty set is "nothing
-seen yet" and ANY is every tag. Each local's type is the union of the types of everything assigned to it,
+seen yet" and ANY is every tag. Booleans are split into true and false, so `c and x or y` knows the false
+that `c and x` can give is replaced by y. Each local's type is the union of the types of everything assigned to it,
 worked out to a fixed point starting from the empty set, so self-referencing updates like `x = x + 1` keep
 the type the rest of their assignments give them. Locals that only ever hold numbers live in raw fixed-point
 C variables.
@@ -14,9 +15,13 @@ from typing import Callable, Optional
 from . import ast
 from .resolve import GlobalRef, LocalRef, Resolution, Var, is_constant_glyph
 
-NIL, BOOL, NUM, STR, TAB, FUN, THREAD = (1 << i for i in range(7))
+NIL, FALSE, TRUE, NUM, STR, TAB, FUN, THREAD = (1 << i for i in range(8))
+BOOL = FALSE | TRUE
 ANY = NIL | BOOL | NUM | STR | TAB | FUN | THREAD
 NONE = 0
+# what holds no reference: values of these types need no counting when copied or dropped
+SCALAR = NIL | BOOL | NUM
+FALSY = NIL | FALSE
 
 # builtins (runtime or console) whose result is always a number, whatever their arguments
 NUMERIC_BUILTINS = {
@@ -72,6 +77,13 @@ class TypeAnalysis:
         """ids of the locals that only ever hold numbers."""
         return {vid for vid, t in self.var_types.items() if t == NUM}
 
+    def scalar_vars(self) -> set[int]:
+        """ids of the other locals that never hold a reference: booleans, nil, and numbers mixed with those."""
+        return {vid for vid, t in self.var_types.items() if only(t, SCALAR) and t != NUM}
+
+    def is_scalar(self, e: ast.Expr) -> bool:
+        return only(self.type_of(e), SCALAR)
+
     def is_num(self, e: ast.Expr) -> bool:
         return only(self.type_of(e), NUM)
 
@@ -81,8 +93,8 @@ class TypeAnalysis:
                 return NUM
             case ast.Nil():
                 return NIL
-            case ast.Bool():
-                return BOOL
+            case ast.Bool(_, value):
+                return TRUE if value else FALSE
             case ast.String():
                 return STR
             case ast.Table():
@@ -117,6 +129,11 @@ class TypeAnalysis:
                     return NUM
                 if op in COMPARISON:
                     return BOOL
+                # `and` gives its left side when that's falsy, `or` when it's truthy, and otherwise its right
+                if op == "and":
+                    return (self.type_of(left) & FALSY) | self.type_of(right)
+                if op == "or":
+                    return (self.type_of(left) & ~FALSY) | self.type_of(right)
                 return ANY
             case ast.Call(_, func, _):
                 if isinstance(func, ast.Name):
