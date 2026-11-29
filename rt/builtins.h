@@ -11,7 +11,7 @@ bool rt_parse_number(const uint8_t* s, uint16_t len, fix32_t* result);
     X(printh) X(tostring) X(tostr) X(tonum) X(type) X(assert) \
     X(add) X(del) X(deli) X(count) X(foreach) X(all) X(next) X(pairs) X(ipairs) X(unpack) X(pack) X(select) \
     X(setmetatable) X(getmetatable) X(rawget) X(rawset) X(rawequal) X(rawlen) \
-    X(sub) X(chr) X(ord) X(split) \
+    X(sub) X(chr) X(ord) X(split) X(cocreate) X(coresume) X(costatus) X(yield) \
     X(flr) X(ceil) X(abs) X(sgn) X(min) X(max) X(mid) X(sqrt) X(sin) X(cos) X(atan2) X(srand) X(rnd) \
     X(band) X(bor) X(bxor) X(bnot) X(shl) X(shr) X(lshr) X(rotl) X(rotr) \
     X(__internal_debug_tables_used) X(__internal_debug_str_used) X(__internal_debug_assert_eq)

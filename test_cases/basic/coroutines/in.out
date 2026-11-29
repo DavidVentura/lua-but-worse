@@ -1,0 +1,13 @@
+suspended
+true 10
+11
+13
+suspended
+true done 16
+dead
+false cannot resume dead coroutine
+step 1
+step 2
+step 3
+step [nil]
+3 3

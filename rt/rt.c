@@ -21,12 +21,13 @@ typedef struct {
 
 static arena tables;
 static arena closures;
+static arena coroutines;
 
 static uint16_t arena_alloc(arena* a, void* item) {
 #ifdef RT_DEBUG_HANDLES
     // never hand out a freed handle again, so a stale one dereferences NULL instead of an unrelated object
-    static uint16_t next_fresh[2];
-    uint16_t* fresh = &next_fresh[a == &closures];
+    static uint16_t next_fresh[3];
+    uint16_t* fresh = &next_fresh[a == &tables ? 0 : a == &closures ? 1 : 2];
     if (*fresh < a->cap) {
         uint16_t idx = (*fresh)++;
         a->used[idx / 32] |= 1u << (idx % 32);
@@ -58,7 +59,7 @@ static uint16_t arena_alloc(arena* a, void* item) {
     a->items[old_cap] = item;
     a->live++;
 #ifdef RT_DEBUG_HANDLES
-    next_fresh[a == &closures] = old_cap + 1;
+    next_fresh[a == &tables ? 0 : a == &closures ? 1 : 2] = old_cap + 1;
 #endif
     return old_cap;
 }
@@ -173,6 +174,7 @@ const char* rt_typename(rt_value v) {
         case RT_STR: return "string";
         case RT_TAB: return "table";
         case RT_FUN: return "function";
+        case RT_THREAD: return "thread";
     }
     return "?";
 }
@@ -628,6 +630,26 @@ static rt_value metamethod(rt_value v, const char* name, uint16_t* cache) {
 
 static void closure_free(uint16_t idx);
 
+// a coroutine: its body, and the frames of the resumable functions it is suspended in, bottom first
+typedef enum { CO_SUSPENDED, CO_RUNNING, CO_NORMAL, CO_DEAD } co_status;
+typedef struct {
+    rt_value body;
+    rt_frame** frames;
+    uint16_t depth;
+    uint16_t frames_cap;
+    uint16_t resume_depth;   // while resuming, the next frame to hand back
+    uint16_t refs;
+    co_status status;
+    bool started;
+    bool resuming;           // re-entering its frames, down to the yield it suspended at
+    bool suspending;         // unwinding to coresume after a yield
+    // what yield hands to coresume, or coresume to the resumed yield
+    rt_value* transfer;
+    uint16_t ntransfer;
+} rt_co;
+
+static void coroutine_free(uint16_t idx);
+
 void rt_incref_obj(rt_value v) {
     switch (v.tag) {
         case RT_STR:
@@ -647,6 +669,12 @@ void rt_incref_obj(rt_value v) {
             if (c->refs == PINNED) return;
             if (c->refs == PINNED - 1) rt_error("closure reference count overflow");
             c->refs++;
+            return;
+        }
+        case RT_THREAD: {
+            rt_co* co = coroutines.items[v.idx];
+            if (co->refs == UINT16_MAX) rt_error("coroutine reference count overflow");
+            co->refs++;
             return;
         }
         default:
@@ -670,6 +698,12 @@ void rt_decref_obj(rt_value v) {
             if (c->refs == PINNED) return;
             if (c->refs == 0) rt_error("closure released more times than referenced");
             if (--c->refs == 0) closure_free(v.idx);
+            return;
+        }
+        case RT_THREAD: {
+            rt_co* co = coroutines.items[v.idx];
+            if (co->refs == 0) rt_error("coroutine released more times than referenced");
+            if (--co->refs == 0) coroutine_free(v.idx);
             return;
         }
         default:
@@ -707,7 +741,8 @@ rt_value rt_closure_new(rt_fn fn, uint8_t nup, uint32_t boxed) {
     c->refs = 1;
     c->nup = nup;
     c->boxed = boxed;
-    return (rt_value){.tag = RT_FUN, .idx = arena_alloc(&closures, c)};
+    c->idx = arena_alloc(&closures, c);
+    return (rt_value){.tag = RT_FUN, .idx = c->idx};
 }
 
 rt_closure* rt_closure_get(rt_value f) {
@@ -809,7 +844,12 @@ void rt_return(rt_value* out, uint8_t nout, const rt_value* values, uint16_t n) 
 
 static uint16_t mm_call;
 
+// set by resumable call sites just before they dispatch, and taken by the frame of a resumable callee; any
+// other call clears it, so a frame only learns it may suspend when nothing but resumable frames lie below
+static bool co_pending_resumable;
+
 void rt_call(rt_value* out, uint8_t nout, rt_value f, const rt_value* args, uint16_t nargs) {
+    co_pending_resumable = false;
     if (f.tag == RT_FUN) {
         rt_closure* c = rt_closure_get(f);
         c->fn(c, out, nout, args, nargs);
@@ -838,6 +878,239 @@ void rt_method_call(rt_value* out, uint8_t nout, rt_value obj, rt_value name, co
     rt_call(out, nout, method, with_self, nargs + 1);
     rt_scratch_free(with_self, inline_buf);
     rt_release(&method);
+}
+
+// ======================================================================
+// coroutines
+// ======================================================================
+
+static rt_co* co_current;
+
+static void co_set_transfer(rt_co* co, const rt_value* values, uint16_t n) {
+    for (uint16_t i = 0; i < co->ntransfer; i++) rt_release(&co->transfer[i]);
+    free(co->transfer);
+    co->transfer = n ? xmalloc(n * sizeof(rt_value)) : NULL;
+    for (uint16_t i = 0; i < n; i++) {
+        co->transfer[i] = values[i];
+        rt_incref(values[i]);
+    }
+    co->ntransfer = n;
+}
+
+static void frame_free(rt_frame* f) {
+    if (f->self != NULL) rt_decref((rt_value){.tag = RT_FUN, .idx = f->self->idx});
+    free(f);
+}
+
+static void coroutine_free(uint16_t idx) {
+    rt_co* co = coroutines.items[idx];
+    arena_free(&coroutines, idx);
+    // dropped while suspended: its frames still own their values
+    for (uint16_t i = co->depth; i > 0; i--) {
+        co->frames[i - 1]->release(co->frames[i - 1]);
+        frame_free(co->frames[i - 1]);
+    }
+    free(co->frames);
+    co_set_transfer(co, NULL, 0);
+    rt_decref(co->body);
+    free(co);
+}
+
+void* rt_frame_enter(size_t size, rt_fn fn, rt_closure* self, void (*release)(rt_frame*)) {
+    rt_co* co = co_current;
+    if (co != NULL && co->resuming) {
+        rt_frame* f = co->frames[co->resume_depth++];
+        if (f->fn != fn) rt_error("coroutine resumed into the wrong function");
+        f->resumed = true;
+        return f;
+    }
+    rt_frame* f = xcalloc(1, size);
+    f->fn = fn;
+    f->self = self;
+    if (self != NULL) rt_incref((rt_value){.tag = RT_FUN, .idx = self->idx});
+    f->release = release;
+    f->may_suspend = co != NULL && co_pending_resumable;
+    co_pending_resumable = false;
+    if (co != NULL) {
+        if (co->depth == co->frames_cap) {
+            co->frames_cap = co->frames_cap ? co->frames_cap * 2 : 4;
+            co->frames = realloc(co->frames, co->frames_cap * sizeof(rt_frame*));
+            if (co->frames == NULL) rt_error("out of memory for coroutine frames");
+        }
+        co->frames[co->depth++] = f;
+    }
+    return f;
+}
+
+void rt_frame_leave(void* frame) {
+    rt_frame* f = frame;
+    rt_co* co = co_current;
+    if (co != NULL && co->depth > 0 && co->frames[co->depth - 1] == f) co->depth--;
+    frame_free(f);
+}
+
+// while resuming, a resumable call site continues its callee instead of calling anew
+static bool co_resume_callee(rt_value* out, uint8_t nout) {
+    rt_co* co = co_current;
+    rt_frame* f = co->frames[co->resume_depth];
+    co_pending_resumable = true;
+    f->fn(f->self, out, nout, NULL, 0);
+    return co->suspending;
+}
+
+static bool co_suspended(void) {
+    return co_current != NULL && co_current->suspending;
+}
+
+bool rt_rcall(rt_value* out, uint8_t nout, rt_value f, const rt_value* args, uint16_t nargs) {
+    if (co_current != NULL && co_current->resuming) return co_resume_callee(out, nout);
+    if (f.tag != RT_FUN) {
+        // a __call metamethod runs through rt_call, so it can't suspend
+        rt_call(out, nout, f, args, nargs);
+        return false;
+    }
+    rt_closure* c = rt_closure_get(f);
+    co_pending_resumable = true;
+    c->fn(c, out, nout, args, nargs);
+    return co_suspended();
+}
+
+bool rt_rmethod_call(rt_value* out, uint8_t nout, rt_value obj, rt_value name, const rt_value* args, uint16_t nargs) {
+    if (co_current != NULL && co_current->resuming) return co_resume_callee(out, nout);
+    rt_value method = RT_NIL_V;
+    rt_index(&method, obj, name);
+    if (method.tag == RT_NIL) {
+        rt_error("attempt to call method '%.*s' (a nil value)", rt_str_len(name), rt_str_data(name));
+    }
+    rt_value inline_buf[RT_EXPAND_INLINE + 1];
+    rt_value* with_self = rt_scratch(inline_buf, RT_EXPAND_INLINE + 1, (uint32_t)nargs + 1);
+    with_self[0] = obj;
+    if (nargs) memcpy(with_self + 1, args, nargs * sizeof(rt_value));
+    bool suspended = rt_rcall(out, nout, method, with_self, nargs + 1);
+    rt_scratch_free(with_self, inline_buf);
+    rt_release(&method);
+    return suspended;
+}
+
+bool rt_rcall_static(rt_fn fn, rt_closure* self, rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
+    if (co_current != NULL && co_current->resuming) return co_resume_callee(out, nout);
+    co_pending_resumable = true;
+    fn(self, out, nout, args, nargs);
+    return co_suspended();
+}
+
+bool rt_yield_point(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
+    rt_co* co = co_current;
+    if (co == NULL) rt_error("attempt to yield from outside a coroutine");
+    if (co->resuming) {
+        // back at the yield the coroutine suspended at: it returns what coresume passed
+        co->resuming = false;
+        rt_return(out, nout, co->transfer, co->ntransfer);
+        co_set_transfer(co, NULL, 0);
+        return false;
+    }
+    if (!co->frames[co->depth - 1]->may_suspend) {
+        rt_error("attempt to yield across a call that can't be resumed (a builtin or a function that can't yield)");
+    }
+    for (uint16_t i = 0; i + 1 < co->depth; i++) {
+        if (!co->frames[i + 1]->may_suspend) rt_error("attempt to yield across a call that can't be resumed");
+    }
+    co_set_transfer(co, args, nargs);
+    co->suspending = true;
+    return true;
+}
+
+void rt_bi_cocreate(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
+    rt_value body = rt_arg(args, nargs, 0);
+    if (body.tag != RT_FUN) rt_error("bad argument #1 to 'cocreate' (function expected, got %s)", rt_typename(body));
+    rt_co* co = xcalloc(1, sizeof(rt_co));
+    co->body = body;
+    rt_incref(body);
+    co->refs = 1;
+    co->status = CO_SUSPENDED;
+    rt_value v = {.tag = RT_THREAD, .idx = arena_alloc(&coroutines, co)};
+    rt_return(out, nout, &v, 1);
+    rt_decref(v);
+}
+
+void rt_bi_coresume(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
+    rt_value cov = rt_arg(args, nargs, 0);
+    if (cov.tag != RT_THREAD) rt_error("bad argument #1 to 'coresume' (coroutine expected, got %s)", rt_typename(cov));
+    rt_co* co = coroutines.items[cov.idx];
+    if (co->status != CO_SUSPENDED) {
+        rt_value failed[2] = {RT_FALSE_V, RT_NIL_V};
+        const char* msg = co->status == CO_DEAD ? "cannot resume dead coroutine" : "cannot resume non-suspended coroutine";
+        failed[1] = rt_str_new((const uint8_t*)msg, strlen(msg));
+        rt_return(out, nout, failed, 2);
+        rt_decref(failed[1]);
+        return;
+    }
+    // the coroutine stays alive while it runs, whatever its body does with the last other reference
+    rt_incref(cov);
+    rt_co* outer = co_current;
+    if (outer != NULL) outer->status = CO_NORMAL;
+    co_current = co;
+    co->status = CO_RUNNING;
+    co_set_transfer(co, nargs > 1 ? args + 1 : NULL, nargs > 1 ? nargs - 1 : 0);
+
+    rt_value results[RT_EXPAND_INLINE + 1];
+    uint16_t count;
+    if (!co->started) {
+        co->started = true;
+        // the first resume passes its values as the body's arguments
+        rt_value* call_args = co->transfer;
+        uint16_t ncall = co->ntransfer;
+        co->transfer = NULL;
+        co->ntransfer = 0;
+        co_pending_resumable = true;
+        rt_closure* c = rt_closure_get(co->body);
+        c->fn(c, NULL, RT_MULTRET, call_args, ncall);
+        for (uint16_t i = 0; i < ncall; i++) rt_release(&call_args[i]);
+        free(call_args);
+    } else {
+        co->resuming = true;
+        co->resume_depth = 0;
+        co_resume_callee(NULL, RT_MULTRET);
+    }
+    rt_value* values;
+    if (co->suspending) {
+        co->suspending = false;
+        co->status = CO_SUSPENDED;
+        // yield's values; the results of the body's last call are released unused
+        rt_value* unused = rt_expand_results(results, 0, &count);
+        rt_expand_end(unused, results, 0, count);
+        values = rt_scratch(results, RT_EXPAND_INLINE + 1, (uint32_t)co->ntransfer + 1);
+        for (uint16_t i = 0; i < co->ntransfer; i++) values[i + 1] = co->transfer[i];
+        count = co->ntransfer + 1;
+        values[0] = RT_TRUE_V;
+        rt_return(out, nout, values, count);
+        rt_scratch_free(values, results);
+        co_set_transfer(co, NULL, 0);
+    } else {
+        co->status = CO_DEAD;
+        values = rt_expand_results(results, 1, &count);
+        values[0] = RT_TRUE_V;
+        rt_return(out, nout, values, count);
+        rt_expand_end(values, results, 1, count);
+    }
+    co_current = outer;
+    if (outer != NULL) outer->status = CO_RUNNING;
+    rt_decref(cov);
+}
+
+void rt_bi_costatus(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
+    rt_value cov = rt_arg(args, nargs, 0);
+    if (cov.tag != RT_THREAD) rt_error("bad argument #1 to 'costatus' (coroutine expected, got %s)", rt_typename(cov));
+    static const char* names[] = {"suspended", "running", "normal", "dead"};
+    const char* name = names[((rt_co*)coroutines.items[cov.idx])->status];
+    rt_value s = rt_str_new((const uint8_t*)name, strlen(name));
+    rt_return(out, nout, &s, 1);
+    rt_decref(s);
+}
+
+void rt_bi_yield(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
+    // compiled yields are suspension points; reaching the builtin means yield was called as a value
+    rt_error("attempt to yield across a call that can't be resumed (yield called indirectly)");
 }
 
 // ======================================================================

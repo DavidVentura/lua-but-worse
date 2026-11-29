@@ -17,6 +17,7 @@ from . import ast
 from .fix32 import ARITHMETIC, COMPARISON, Fix32, negate
 from .lexer import GLYPH_GLOBALS
 from .numtypes import NumericLocals
+from .resumable import resumable_functions
 from .resolve import FunctionInfo, GlobalRef, LocalRef, Resolution, UpvalueRef, Var, is_constant_glyph
 
 
@@ -27,6 +28,46 @@ class CodegenError(Exception):
 
 
 RT_DIR = Path(__file__).resolve().parent.parent / "rt"
+
+# a C local the generator declared, one per line: type, name, array size, initializer
+_DECLARATION = re.compile(r"^(rt_value\*|rt_value|rt_closure\*|rt_box\*|int32_t|int64_t|bool|uint16_t)\s+(\w+)(\[[^\]]*\])?(?:\s*=\s*(.*))?;$")
+_LOOP_DECLARATION = re.compile(r"^for \((int64_t|int32_t|uint16_t) (\w+) =")
+# string and character literals, which renaming must leave alone
+_LITERAL = re.compile(r'"(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)\'')
+
+
+def _split_initializer(init: str) -> list[str]:
+    """The items of a `{a, b(c, d), ...}` initializer."""
+    assert init.startswith("{") and init.endswith("}"), init
+    items, depth, current = [], 0, ""
+    for ch in init[1:-1]:
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        if ch == "," and depth == 0:
+            items.append(current.strip())
+            current = ""
+            continue
+        current += ch
+    if current.strip():
+        items.append(current.strip())
+    return items
+
+
+def _frame_access(line: str, names: set[str]) -> str:
+    """The line with each of the function's locals read through its frame."""
+    if line.lstrip().startswith("#line"):
+        return line
+    pattern = re.compile(r"(?<![\w.>])(" + "|".join(sorted(names, key=len, reverse=True)) + r")\b")
+    parts = []
+    last = 0
+    for m in _LITERAL.finditer(line):
+        parts.append(pattern.sub(r"F->\1", line[last:m.start()]))
+        parts.append(m.group(0))
+        last = m.end()
+    parts.append(pattern.sub(r"F->\1", line[last:]))
+    return "".join(parts)
 
 
 def builtin_names(header: Path, macro: str) -> list[str]:
@@ -87,6 +128,9 @@ class FunctionGen:
         self.label_ids = 0
         self.numeric: set[int] = set()              # ids of locals proven to hold only numbers
         self.var_num: dict[int, str] = {}           # id(Var) -> C int32 expression of a numeric local
+        # a function that may yield keeps its state in a heap frame and can re-enter at its suspension points
+        self.resumable = id(info) in cart.resumable
+        self.resume_points = 0
 
     # ---- output ----
 
@@ -233,10 +277,62 @@ class FunctionGen:
         header = [f"static void {self.c_name}(rt_closure* self, rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {{"]
         if node is not None and node.name:
             header[0] = f"// {node.name} (line {node.line})\n" + header[0]
+        if self.resumable:
+            if node is not None and node.is_vararg:
+                raise CodegenError("a function with ... can't yield: its varargs wouldn't survive a resume", node.line)
+            return self.resumable_function(header)
         prologue = [f"    rt_value r[{max(self.nslots, 1)}] = {{0}};"]
         prologue += [f"    rt_box* {box} = NULL;" for box in self.boxes]
         prologue += ["    (void)self; (void)out; (void)nout; (void)args; (void)nargs;"]
         return header + prologue + self.lines + ["    return;", "}"]
+
+    def resumable_function(self, header: list[str]) -> list[str]:
+        """The function with every C local moved into a heap frame, so it can return at a suspension point and
+        later re-enter there with all its state; its slots and boxes are what the frame owns."""
+        frame = f"{self.c_name}_frame"
+        fields = [f"rt_value r[{max(self.nslots, 1)}];"] + [f"rt_box* {box};" for box in self.boxes]
+        names = {"r", *self.boxes}
+        exit_at = self.lines.index("exit:") if "exit:" in self.lines else len(self.lines)
+        body = []
+        for i, line in enumerate(self.lines):
+            stripped = line.strip()
+            m = _DECLARATION.match(stripped) if i < exit_at else None
+            loop = _LOOP_DECLARATION.match(stripped) if i < exit_at else None
+            if m:
+                ctype, name, dims, init = m.groups()
+                names.add(name)
+                fields.append(f"{ctype} {name}{dims or ''};")
+                indent = line[:len(line) - len(stripped)]
+                if init is None:
+                    continue
+                if dims:
+                    items = _split_initializer(init)
+                    body += [f"{indent}{name}[{k}] = {item};" for k, item in enumerate(items)]
+                else:
+                    body.append(f"{indent}{name} = {init};")
+                continue
+            if loop:
+                ctype, name = loop.groups()
+                names.add(name)
+                fields.append(f"{ctype} {name};")
+                line = line.replace(f"for ({ctype} {name} =", f"for ({name} =", 1)
+            body.append(line)
+        body = [_frame_access(line, names) for line in body]
+
+        out = [f"typedef struct {{", "    rt_frame base;"] + [f"    {f}" for f in fields] + [f"}} {frame};", ""]
+        out += [f"static void {self.c_name}_release(rt_frame* frame) {{",
+                f"    {frame}* F = ({frame}*)frame;",
+                f"    for (uint16_t i = 0; i < {max(self.nslots, 1)}; i++) rt_release(&F->r[i]);"]
+        out += [f"    if (F->{box}) rt_box_decref(F->{box});" for box in self.boxes]
+        out += ["}", ""]
+        prologue = [f"    {frame}* F = rt_frame_enter(sizeof({frame}), {self.c_name}, self, {self.c_name}_release);",
+                    "    (void)self; (void)out; (void)nout; (void)args; (void)nargs;",
+                    "    if (F->base.resumed) {",
+                    "        F->base.resumed = false;",
+                    "        switch (F->base.resume_at) {"]
+        prologue += [f"            case {k}: goto resume_{k};" for k in range(1, self.resume_points + 1)]
+        prologue += ["        }", "    }"]
+        return out + header + prologue + body + ["    rt_frame_leave(F);", "    return;", "}"]
 
     # ---- statements ----
 
@@ -702,12 +798,22 @@ class FunctionGen:
             obj = self.hold(self.expr(e.obj))
             name = f"RT_STR_V(K[{self.cart.const_str(e.method.encode())}])"
             arr, count, fixed = self.args(e.args, owned=True)
-            self.emit(f"rt_method_call({out}, {nout}, {obj.value()}, {name}, {arr}, {count});")
+            if self.resumable:
+                self.suspension_point(f"rt_rmethod_call({out}, {nout}, {obj.value()}, {name}, {arr}, {count})")
+            else:
+                self.emit(f"rt_method_call({out}, {nout}, {obj.value()}, {name}, {arr}, {count});")
             self.release_expanded(arr, fixed, count)
             return
         callee = None
         if isinstance(e.func, ast.Name):
             binding = self.cart.res.binding(e.func)
+            if isinstance(binding, GlobalRef) and binding.name == "yield" and self.cart.is_builtin("yield"):
+                # the analysis made every function that calls yield resumable
+                assert self.resumable
+                arr, count, fixed = self.args(e.args)
+                self.suspension_point(f"rt_yield_point({out}, {nout}, {arr}, {count})")
+                self.release_expanded(arr, fixed, count)
+                return
             if isinstance(binding, GlobalRef) and self.cart.is_builtin(binding.name):
                 callee = self.cart.builtin_symbol(binding.name)
             elif isinstance(binding, GlobalRef) and binding.name in self.cart.known_globals:
@@ -715,7 +821,11 @@ class FunctionGen:
                 arr, count, fixed = self.args(e.args, owned=True)
                 # a direct call within the cart: no global lookup, and no trip through rt_call in the firmware
                 self_arg = f"rt_closure_get(G[{self.cart.global_index(binding.name)}])" if info.upvalues else "NULL"
-                self.emit(f"{self.cart.function_name(info)}({self_arg}, {out}, {nout}, {arr}, {count});")
+                if id(info) in self.cart.resumable:
+                    assert self.resumable
+                    self.suspension_point(f"rt_rcall_static({self.cart.function_name(info)}, {self_arg}, {out}, {nout}, {arr}, {count})")
+                else:
+                    self.emit(f"{self.cart.function_name(info)}({self_arg}, {out}, {nout}, {arr}, {count});")
                 self.release_expanded(arr, fixed, count)
                 return
         # a Lua function could reassign the variable holding itself or its arguments, so those are owned;
@@ -724,9 +834,20 @@ class FunctionGen:
         arr, count, fixed = self.args(e.args, owned=callee is None)
         if callee:
             self.emit(f"{callee}({out}, {nout}, {arr}, {count});")
+        elif self.resumable:
+            self.suspension_point(f"rt_rcall({out}, {nout}, {f.value()}, {arr}, {count})")
         else:
             self.emit(f"rt_call({out}, {nout}, {f.value()}, {arr}, {count});")
         self.release_expanded(arr, fixed, count)
+
+    def suspension_point(self, call: str):
+        """A call that may suspend this function: it then records where to resume and returns; resuming jumps
+        back here and makes the call again, which re-enters the suspended callee instead of starting it."""
+        self.resume_points += 1
+        k = self.resume_points
+        # the empty statement lets the label precede a declaration
+        self.lines.append(f"resume_{k}:;")
+        self.emit(f"if ({call}) {{ F->base.resume_at = {k}; return; }}")
 
     def args(self, args, owned: bool = False) -> tuple[str, str, Optional[int]]:
         """A C array of argument values, its length, and where expanded values start (None if nothing expanded).
@@ -1006,6 +1127,7 @@ class CartGen:
         self.used_wrappers: set[str] = set()
         self.functions_out: list[list[str]] = []
         self.known_globals = self.find_known_globals()
+        self.resumable = resumable_functions(res, self.function_bodies(), self.known_globals, self.is_builtin)
 
     def find_known_globals(self) -> dict[str, FunctionInfo]:
         """Globals whose only assignment is a top-level `function name()`: they always hold that function.
@@ -1079,6 +1201,15 @@ class CartGen:
     @staticmethod
     def global_safe(name: str) -> str:
         return "".join(c if c.isalnum() or c == "_" else f"_{ord(c):x}" for c in name)
+
+    def function_bodies(self) -> list[tuple[FunctionInfo, ast.Block]]:
+        bodies = []
+        pending = [self.res.main]
+        while pending:
+            info = pending.pop()
+            bodies.append((info, info.node.body if info.node is not None else self.chunk))
+            pending.extend(info.children)
+        return bodies
 
     def function_name(self, info: FunctionInfo) -> str:
         key = id(info)

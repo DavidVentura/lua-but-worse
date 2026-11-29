@@ -16,6 +16,7 @@ typedef enum {
     RT_STR,
     RT_TAB,
     RT_FUN,
+    RT_THREAD,      // a coroutine
 } rt_tag;
 
 // 8 bytes, so on 32-bit targets a value travels in two registers without repacking
@@ -62,10 +63,34 @@ typedef union {
 typedef struct rt_closure {
     rt_fn fn;
     uint16_t refs;
+    uint16_t idx;       // its own handle, so a suspended frame can hold a reference to it
     uint8_t nup;
     uint32_t boxed;     // bit i set when up[i] is a box
     rt_upval up[];
 } rt_closure;
+
+// ---- coroutines ----
+// Compiled functions that can yield are resumable: everything they keep across a call lives in a heap frame
+// that starts with rt_frame, and they re-enter at `resume_at` when their coroutine resumes. Their calls that
+// can suspend go through rt_rcall and friends, which return true when the callee suspended; the caller then
+// records where to resume and returns too, unwinding to coresume.
+typedef struct rt_frame {
+    rt_fn fn;
+    rt_closure* self;       // referenced while the frame lives; NULL for functions without upvalues
+    void (*release)(struct rt_frame* frame);   // drops what the frame owns, for coroutines dropped while suspended
+    uint16_t resume_at;     // 0 until the function suspends
+    bool resumed;           // entered to continue from resume_at rather than to start
+    bool may_suspend;       // entered from a resumable call site, so suspending unwinds only resumable frames
+} rt_frame;
+
+// the caller's frame: a new zeroed one of `size` bytes, or, while resuming, the one it suspended in
+void* rt_frame_enter(size_t size, rt_fn fn, rt_closure* self, void (*release)(rt_frame*));
+void rt_frame_leave(void* frame);
+bool rt_rcall(rt_value* out, uint8_t nout, rt_value f, const rt_value* args, uint16_t nargs);
+bool rt_rmethod_call(rt_value* out, uint8_t nout, rt_value obj, rt_value name, const rt_value* args, uint16_t nargs);
+bool rt_rcall_static(rt_fn fn, rt_closure* self, rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs);
+// yield() in a resumable function: suspends and returns true, or, when resumed, writes the resume values
+bool rt_yield_point(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs);
 
 // ---- reference counting ----
 // reference counting for strings, tables and closures; the inline wrappers below keep every other value
@@ -270,6 +295,7 @@ void rt_print_value(rt_value v);   // printh's format, with a trailing newline
     X(rt_return) X(rt_index) X(rt_get) X(rt_setindex) X(rt_arith) X(rt_unm_slow) X(rt_len) X(rt_concat) X(rt_eq) X(rt_lt) \
     X(rt_le) X(rt_tonumber_arith) X(rt_bitop) X(rt_bnot) X(rt_tostring) X(rt_peek_op) \
     X(rt_arg_int_slow) X(rt_arg_opt_int_slow) X(rt_arg_num_slow) X(rt_arg_opt_num_slow) X(rt_arg_opt_bool) \
-    X(rt_narith) X(rt_expand_results) X(rt_expand_values) X(rt_expand_end) X(fix32_add) X(fix32_sub)
+    X(rt_narith) X(rt_expand_results) X(rt_expand_values) X(rt_expand_end) X(rt_frame_enter) X(rt_frame_leave) \
+    X(rt_rcall) X(rt_rmethod_call) X(rt_rcall_static) X(rt_yield_point) X(fix32_add) X(fix32_sub)
 
 #endif
