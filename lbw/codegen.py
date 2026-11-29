@@ -16,6 +16,7 @@ from typing import Optional
 from . import ast
 from .fix32 import ARITHMETIC, COMPARISON, Fix32, negate
 from .lexer import GLYPH_GLOBALS
+from .summaries import SINGLE_RESULT_BUILTINS, UNKNOWN, direct_callee, result_counts
 from .types import TypeAnalysis
 from .layout import layout
 from .resumable import resumable_functions
@@ -902,6 +903,19 @@ class FunctionGen:
         argument that could otherwise change during the call is copied into a temporary first."""
         if not args:
             return "NULL", "0", None
+        results = self.fixed_results(args[-1])
+        if results in (0, 1):
+            # a trailing call known to return one value, or none, adds just that: no results to expand
+            ops = [self.hold(self.expr(a), None if owned else args[i + 1:]) for i, a in enumerate(args[:-1])]
+            if results == 1:
+                slot = self.temp()
+                self.call(args[-1], f"&r[{slot}]", "1")
+                ops.append(Operand(f"r[{slot}]", temp=slot))
+            else:
+                self.call(args[-1], "NULL", "0")
+            arr = self.new_label("a")
+            self.emit(f"rt_value {arr}[{max(len(ops), 1)}] = {{{', '.join(o.value() for o in ops) or 'RT_NIL_V'}}};")
+            return arr, str(len(ops)), None
         if isinstance(args[-1], (ast.Call, ast.MethodCall, ast.Vararg)):
             # each argument must stay valid while the later ones are evaluated
             ops = [self.hold(self.expr(a), None if owned else args[i + 1:]) for i, a in enumerate(args[:-1])]
@@ -913,6 +927,18 @@ class FunctionGen:
         arr = self.new_label("a")
         self.emit(f"rt_value {arr}[{len(ops)}] = {{{', '.join(o.value() for o in ops)}}};")
         return arr, str(len(ops)), None
+
+    def fixed_results(self, e: ast.Expr) -> int:
+        """How many values a call always gives, or UNKNOWN: from the summary of a function the cart calls
+        directly, or for builtins that always return one."""
+        callee = direct_callee(self.cart.res, e, self.cart.known_globals)
+        if callee is not None:
+            return self.cart.result_counts[id(callee)]
+        if isinstance(e, ast.Call) and isinstance(e.func, ast.Name) \
+                and isinstance(self.cart.res.binding(e.func), GlobalRef) \
+                and e.func.name in SINGLE_RESULT_BUILTINS and self.cart.is_builtin(e.func.name):
+            return 1
+        return UNKNOWN
 
     def expand_last(self, ops: list[Operand], last: ast.Expr) -> tuple[str, str]:
         """An array of ops followed by every value of `last`; the expanded values are owned by the array.
@@ -988,9 +1014,14 @@ class FunctionGen:
                 self.emit(f"rt_rawset({t}, {k.value()}, {v.value()});")
                 self.release_temps(mark)
                 continue
-            n += 1
             is_last = i == len(e.fields) - 1
-            if is_last and isinstance(f.value, (ast.Call, ast.MethodCall, ast.Vararg)):
+            results = self.fixed_results(f.value) if is_last else UNKNOWN
+            if results == 0:
+                # a trailing call known to return nothing adds no element
+                self.call(f.value, "NULL", "0")
+                continue
+            n += 1
+            if is_last and results != 1 and isinstance(f.value, (ast.Call, ast.MethodCall, ast.Vararg)):
                 arr, count = self.expand_last([], f.value)
                 self.emit(f"rt_table_setlist({t}, {n}, {arr}, {count});")
                 self.release_expanded(arr, 0, count)
@@ -1198,6 +1229,7 @@ class CartGen:
         # the global _ENV is a table only for carts that name it
         self.uses_env = any(isinstance(b, GlobalRef) and b.name == "_ENV" for b in res.bindings.values())
         self.resumable = resumable_functions(res, self.function_bodies(), self.known_globals, self.is_builtin)
+        self.result_counts = result_counts(res, self.function_bodies(), self.known_globals)
 
     def find_known_globals(self) -> dict[str, FunctionInfo]:
         """Globals whose only assignment is a top-level `function name()`: they always hold that function.
