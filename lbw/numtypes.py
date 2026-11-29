@@ -82,7 +82,7 @@ class NumericLocals:
         match s:
             case ast.Local(_, _, values):
                 for i, var in enumerate(self.res.declarations[id(s)]):
-                    self._note(var, self._source(values, i))
+                    self._note(var, self._source(values, i, len(self.res.declarations[id(s)])))
             case ast.LocalFunction():
                 (var,) = self.res.declarations[id(s)]
                 self._note(var, None)
@@ -91,7 +91,7 @@ class NumericLocals:
                     if isinstance(t, ast.Name):
                         binding = self.res.binding(t)
                         if isinstance(binding, LocalRef):
-                            self._note(binding.var, self._source(values, i))
+                            self._note(binding.var, self._source(values, i, len(targets)))
             case ast.CompoundAssign(_, target, op, value):
                 if isinstance(target, ast.Name):
                     binding = self.res.binding(target)
@@ -116,6 +116,13 @@ class NumericLocals:
                 self._block(body)
 
     @staticmethod
-    def _source(values, i: int) -> Optional[ast.Expr]:
+    def _source(values, i: int, ntargets: int) -> Optional[ast.Expr]:
         # past the listed values a target gets nil or a trailing call's extra results, unknown either way
-        return values[i] if i < len(values) else None
+        if i >= len(values):
+            return None
+        # a trailing call that fills several targets is spread over them, and its first result may be nil too
+        # (peek4(a, 0) returns nothing), so it isn't the single number its builtin's type says
+        spread = i == len(values) - 1 and ntargets > len(values)
+        if spread and isinstance(values[i], (ast.Call, ast.MethodCall, ast.Vararg)):
+            return None
+        return values[i]
