@@ -569,9 +569,27 @@ class FunctionGen:
                 return FunctionGen.is_pure(inner)
         return False
 
+    def icache(self, key: Operand) -> Optional[str]:
+        """A cache for an access site whose key is a constant string, which is how fields are read and set."""
+        if not key.expr.startswith("RT_STR_V(K["):
+            return None
+        self.cart.icaches += 1
+        return f"&IC[{self.cart.icaches - 1}]"
+
+    def get(self, obj: Operand, key: Operand) -> str:
+        ic = self.icache(key)
+        return f"rt_get_ic({obj.value()}, {key.value()}, {ic})" if ic else f"rt_get({obj.value()}, {key.value()})"
+
+    def setindex(self, obj: Operand, key: Operand, value: Operand):
+        ic = self.icache(key)
+        if ic:
+            self.emit(f"rt_setindex_ic({obj.value()}, {key.value()}, {value.value()}, {ic});")
+        else:
+            self.emit(f"rt_setindex({obj.value()}, {key.value()}, {value.value()});")
+
     def store_prepared(self, lv, op: Operand):
         if lv[0] == "index":
-            self.emit(f"rt_setindex({lv[1].value()}, {lv[2].value()}, {op.value()});")
+            self.setindex(lv[1], lv[2], op)
         else:
             self.store_target(lv[1], op)
 
@@ -579,7 +597,7 @@ class FunctionGen:
         if isinstance(target, ast.Index):
             obj = self.expr(target.obj)
             key = self.expr(target.key)
-            self.emit(f"rt_setindex({obj.value()}, {key.value()}, {op.value()});")
+            self.setindex(obj, key, op)
             return
         binding = self.cart.res.binding(target)
         match binding:
@@ -607,9 +625,9 @@ class FunctionGen:
             obj = self.hold(self.expr(target.obj))
             key = self.hold(self.expr(target.key))
             current = self.temp()
-            self.emit(f"rt_index(&r[{current}], {obj.value()}, {key.value()});")
+            self.emit(f"rt_store(&r[{current}], {self.get(obj, key)});")
             result = self.binop(op, Operand(f"r[{current}]", temp=current), self.expr(value), value.line)
-            self.emit(f"rt_setindex({obj.value()}, {key.value()}, {result.value()});")
+            self.setindex(obj, key, result)
             return
         current = self.expr(target)
         result = self.binop(op, current, self.expr(value), value.line)
@@ -752,7 +770,7 @@ class FunctionGen:
                 o = self.hold(self.expr(obj), [key])
                 k = self.expr(key)
                 v = self.new_label("v")
-                self.emit(f"rt_value {v} = rt_get({o.value()}, {k.value()});")
+                self.emit(f"rt_value {v} = {self.get(o, k)};")
                 return Operand(v, borrowed=True)
             case ast.Call() | ast.MethodCall():
                 slot = self.temp()
@@ -1125,6 +1143,7 @@ class CartGen:
         self.globals: dict[str, int] = {}
         self.function_names: dict[int, str] = {}
         self.used_wrappers: set[str] = set()
+        self.icaches = 0                    # access sites with a constant string key, one rt_icache each
         self.functions_out: list[list[str]] = []
         self.known_globals = self.find_known_globals()
         self.resumable = resumable_functions(res, self.function_bodies(), self.known_globals, self.is_builtin)
@@ -1235,6 +1254,7 @@ class CartGen:
         consts = sorted(self.consts.items(), key=lambda kv: kv[1])
         out.append(f"static uint16_t K[{max(len(consts), 1)}];")
         out.append(f"static rt_value G[{max(len(self.globals), 1)}];")
+        out.append(f"static rt_icache IC[{max(self.icaches, 1)}];")
         out.append(f"static const rt_const_str K_SRC[{max(len(consts), 1)}] = {{")
         for value, _ in consts:
             out.append(f"    {{{self.c_string(value)}, {len(value)}}},")

@@ -1202,6 +1202,48 @@ void rt_index(rt_value* out, rt_value obj, rt_value key) {
     rt_error("'__index' chain too long; possible loop");
 }
 
+// the entry `key` lives in, if the site's cache still points at it
+static rt_entry* icache_hit(rt_table* t, rt_value key, const rt_icache* ic) {
+    if (ic->cap == 0 || t->hash_cap != ic->cap) return NULL;
+    rt_entry* e = &t->hash[ic->slot];
+    return key_eq(e->key, key) ? e : NULL;
+}
+
+// a miss costs the one lookup an uncached access would make, and teaches the site where the key was
+static rt_entry* icache_find(rt_table* t, rt_value key, rt_icache* ic) {
+    rt_entry* e = t->hash_cap ? hash_find(t, key) : NULL;
+    if (e == NULL || e->value.tag == RT_NIL) return NULL;
+    ic->cap = t->hash_cap;
+    ic->slot = e - t->hash;
+    return e;
+}
+
+rt_value rt_get_ic(rt_value obj, rt_value key, rt_icache* ic) {
+    if (obj.tag == RT_TAB) {
+        rt_table* t = tab(obj);
+        rt_entry* e = icache_hit(t, key, ic);
+        if (e != NULL && e->value.tag != RT_NIL) return e->value;
+        e = icache_find(t, key, ic);
+        if (e != NULL) return e->value;
+    }
+    // absent keys, __index and everything that isn't a table
+    return rt_get(obj, key);
+}
+
+void rt_setindex_ic(rt_value obj, rt_value key, rt_value value, rt_icache* ic) {
+    if (obj.tag == RT_TAB) {
+        rt_table* t = tab(obj);
+        rt_entry* e = icache_hit(t, key, ic);
+        if (e == NULL || e->value.tag == RT_NIL) e = icache_find(t, key, ic);
+        // a present key never involves __newindex
+        if (e != NULL) {
+            rt_store(&e->value, value);
+            return;
+        }
+    }
+    rt_setindex(obj, key, value);
+}
+
 void rt_setindex(rt_value obj, rt_value key, rt_value value) {
     if (obj.tag != RT_TAB) rt_error("attempt to index a %s value", rt_typename(obj));
     rt_value handler = metamethod(obj, "__newindex", &mm_newindex);

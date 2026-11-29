@@ -184,6 +184,16 @@ void rt_return(rt_value* out, uint8_t nout, const rt_value* values, uint16_t n);
 
 // ---- operators ----
 void rt_index(rt_value* out, rt_value obj, rt_value key);
+
+// Where a constant key was last found by one access site in compiled code. Tables built the same way keep a
+// key in the same hash slot, so a site that sees many such tables mostly finds it there again; checking the
+// slot's key makes a stale entry harmless. cap is 0 until the site has found the key once.
+typedef struct {
+    uint16_t cap;
+    uint16_t slot;
+} rt_icache;
+rt_value rt_get_ic(rt_value obj, rt_value key, rt_icache* ic);     // borrowed, like rt_get
+void rt_setindex_ic(rt_value obj, rt_value key, rt_value value, rt_icache* ic);
 // obj[key] as a borrowed value, valid until the table changes or user code runs: no reference is taken
 rt_value rt_get(rt_value obj, rt_value key);
 void rt_setindex(rt_value obj, rt_value key, rt_value value);
@@ -292,7 +302,7 @@ void rt_print_value(rt_value v);   // printh's format, with a trailing newline
     X(rt_register_const_strs) X(rt_str_new) X(rt_str_data) X(rt_str_len) \
     X(rt_table_new) X(rt_rawget) X(rt_rawset) X(rt_rawlen) X(rt_next) X(rt_setmetatable) X(rt_getmetatable) \
     X(rt_table_setlist) X(rt_closure_new) X(rt_closure_get) X(rt_closure_static) X(rt_call) X(rt_method_call) \
-    X(rt_return) X(rt_index) X(rt_get) X(rt_setindex) X(rt_arith) X(rt_unm_slow) X(rt_len) X(rt_concat) X(rt_eq) X(rt_lt) \
+    X(rt_return) X(rt_index) X(rt_get) X(rt_setindex) X(rt_get_ic) X(rt_setindex_ic) X(rt_arith) X(rt_unm_slow) X(rt_len) X(rt_concat) X(rt_eq) X(rt_lt) \
     X(rt_le) X(rt_tonumber_arith) X(rt_bitop) X(rt_bnot) X(rt_tostring) X(rt_peek_op) \
     X(rt_arg_int_slow) X(rt_arg_opt_int_slow) X(rt_arg_num_slow) X(rt_arg_opt_num_slow) X(rt_arg_opt_bool) \
     X(rt_narith) X(rt_expand_results) X(rt_expand_values) X(rt_expand_end) X(rt_frame_enter) X(rt_frame_leave) \
