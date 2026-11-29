@@ -17,6 +17,7 @@ from . import ast
 from .fix32 import ARITHMETIC, COMPARISON, Fix32, negate
 from .lexer import GLYPH_GLOBALS
 from .numtypes import NumericLocals
+from .layout import layout
 from .resumable import resumable_functions
 from .resolve import FunctionInfo, GlobalRef, LocalRef, Resolution, UpvalueRef, Var, is_constant_glyph
 
@@ -943,6 +944,9 @@ class FunctionGen:
         return Operand(f"r[{slot}]", temp=slot)
 
     def table(self, e: ast.Table) -> Operand:
+        keys = [f.key.value for f in e.fields if isinstance(f.key, ast.String)]
+        if keys and len(keys) == len(e.fields) and len(set(keys)) == len(keys) and len(keys) <= 192:
+            return self.table_from_layout(e, keys)
         positional = [f for f in e.fields if f.key is None]
         keyed = len(e.fields) - len(positional)
         slot = self.temp()
@@ -969,6 +973,26 @@ class FunctionGen:
             self.emit(f"rt_rawset({t}, RT_INT({n}), {v.value()});")
             self.release_temps(mark)
         return Operand(t, temp=slot)
+
+    def table_from_layout(self, e: ast.Table, keys: list[bytes]) -> Operand:
+        """A constructor of only constant string keys: the compiler already knows each key's slot, so the table
+        is built by placing keys and values there, with no hashing or probing."""
+        kidx = [self.cart.const_str(k) for k in keys]
+        cap, slots = layout(kidx)
+        n = len(self.cart.layouts)
+        self.cart.layouts += [
+            f"static const uint8_t LS{n}[] = {{{', '.join(map(str, slots))}}};",
+            f"static const uint16_t LK{n}[] = {{{', '.join(map(str, kidx))}}};",
+            f"static const rt_layout LAYOUT{n} = {{{cap}, {len(keys)}, LS{n}, LK{n}}};",
+        ]
+        # each value must stay valid while the later ones are evaluated
+        values = [f.value for f in e.fields]
+        ops = [self.hold(self.expr(v), values[i + 1:]) for i, v in enumerate(values)]
+        arr = self.new_label("a")
+        self.emit(f"rt_value {arr}[{len(ops)}] = {{{', '.join(o.value() for o in ops)}}};")
+        slot = self.temp()
+        self.emit(f"rt_move(&r[{slot}], rt_table_from_layout(&LAYOUT{n}, K, {arr}));")
+        return Operand(f"r[{slot}]", temp=slot)
 
     def fold(self, e: ast.Expr) -> Optional[ast.Expr]:
         """Constant-folds number and string literal operations."""
@@ -1144,6 +1168,7 @@ class CartGen:
         self.function_names: dict[int, str] = {}
         self.used_wrappers: set[str] = set()
         self.icaches = 0                    # access sites with a constant string key, one rt_icache each
+        self.layouts: list[str] = []        # file-scope definitions of constructor layouts
         self.functions_out: list[list[str]] = []
         self.known_globals = self.find_known_globals()
         self.resumable = resumable_functions(res, self.function_bodies(), self.known_globals, self.is_builtin)
@@ -1255,6 +1280,7 @@ class CartGen:
         out.append(f"static uint16_t K[{max(len(consts), 1)}];")
         out.append(f"static rt_value G[{max(len(self.globals), 1)}];")
         out.append(f"static rt_icache IC[{max(self.icaches, 1)}];")
+        out += self.layouts
         out.append(f"static const rt_const_str K_SRC[{max(len(consts), 1)}] = {{")
         for value, _ in consts:
             out.append(f"    {{{self.c_string(value)}, {len(value)}}},")
@@ -1278,7 +1304,7 @@ class CartGen:
     def entry_points(self, entry_c_name: str, nconsts: int) -> list[str]:
         lines = [
             "static void run_main(void) {",
-            f"    rt_register_const_strs(K_SRC, {nconsts}, K);",
+            f"    rt_register_cart_strs(K_SRC, {nconsts}, K);",
         ] + [
             # a cart that redefines a builtin reads the original first (`_pal = pal`), so the global starts as it
             f"    rt_closure_static(&G[{gi}], {self.builtin_wrapper(name)}, &{self.builtin_wrapper(name)}_cache);"

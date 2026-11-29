@@ -311,6 +311,14 @@ void rt_register_const_strs(const rt_const_str* consts, uint16_t n, uint16_t* id
     }
 }
 
+void rt_register_cart_strs(const rt_const_str* consts, uint16_t n, uint16_t* ids) {
+    rt_register_const_strs(consts, n, ids);
+    // the compiler laid out the cart's constructors for these handles
+    for (uint16_t i = 0; i < n; i++) {
+        if (ids[i] != i) rt_error("cart constant %u got string handle %u: a cart's constants must be the runtime's first strings", i, ids[i]);
+    }
+}
+
 rt_value rt_str_new(const uint8_t* data, uint16_t len) {
     return RT_STR_V(str_intern(data, len, false));
 }
@@ -383,6 +391,22 @@ const rt_value* rt_array_span(rt_value t, int16_t first, int16_t last) {
     return &tb->arr[first - 1];
 }
 
+rt_value rt_table_from_layout(const rt_layout* layout, const uint16_t* K, const rt_value* values) {
+    rt_value tv = rt_table_new(0, 0);
+    rt_table* t = tab(tv);
+    t->hash = pool_alloc(layout->cap * sizeof(rt_entry));
+    t->hash_cap = layout->cap;
+    t->hash_filled = layout->n;
+    for (uint8_t i = 0; i < layout->n; i++) {
+        // constant keys are pinned, so they need no reference
+        rt_entry* e = &t->hash[layout->slots[i]];
+        e->key = RT_STR_V(K[layout->keys[i]]);
+        e->value = values[i];
+        rt_incref(values[i]);
+    }
+    return tv;
+}
+
 rt_value rt_table_new(uint16_t narr, uint16_t nhash) {
     uint16_t idx = arena_alloc(&tables, NULL);
     rt_table* t = table_slot(idx);
@@ -417,6 +441,9 @@ static void table_free(uint16_t idx) {
     pool_release(t->hash, t->hash_cap * sizeof(rt_entry));
 }
 
+// Keys hash by handle. A cart's constant strings are the first ones the runtime interns, in order, so their
+// handles are known at compile time and the compiler can lay out constructors (lbw/layout.py); consecutive
+// handles also never collide in a small table.
 static uint32_t hash_value(rt_value k) {
     return (k.idx ^ (k.tag << 28)) * 2654435761u;
 }

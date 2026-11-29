@@ -141,12 +141,24 @@ typedef struct {
 } rt_const_str;
 // registers a cart's constant strings, which are never freed; ids[i] receives the id of strs[i]
 void rt_register_const_strs(const rt_const_str* strs, uint16_t n, uint16_t* ids);
+// a cart's own constants, which must come out as handles 0..n-1 (see hash_value in rt.c)
+void rt_register_cart_strs(const rt_const_str* consts, uint16_t n, uint16_t* ids);
 rt_value rt_str_new(const uint8_t* data, uint16_t len);   // owned
 const uint8_t* rt_str_data(rt_value s);
 uint16_t rt_str_len(rt_value s);
 
 // ---- tables ----
-rt_value rt_table_new(uint16_t narr, uint16_t nhash);       // owned
+rt_value rt_table_new(uint16_t narr, uint16_t nhash);
+
+// A constructor whose keys are all constant strings, laid out by the compiler (lbw/layout.py): the hash part
+// has `cap` entries and key i, the cart's K[keys[i]], sits at slots[i].
+typedef struct {
+    uint16_t cap;
+    uint8_t n;
+    const uint8_t* slots;
+    const uint16_t* keys;
+} rt_layout;
+rt_value rt_table_from_layout(const rt_layout* layout, const uint16_t* K, const rt_value* values);   // owned; values borrowed       // owned
 void rt_rawget(rt_value* out, rt_value t, rt_value key);
 void rt_rawset(rt_value t, rt_value key, rt_value value);
 uint16_t rt_rawlen(rt_value t);
@@ -299,8 +311,8 @@ void rt_print_value(rt_value v);   // printh's format, with a trailing newline
 // The static inline helpers compile into each cart; fix32_add/fix32_sub are what their fast paths call.
 #define RT_EXPORTS(X) \
     X(rt_incref_obj) X(rt_decref_obj) X(rt_box_new) X(rt_box_incref) X(rt_box_decref) X(rt_error) X(rt_typename) \
-    X(rt_register_const_strs) X(rt_str_new) X(rt_str_data) X(rt_str_len) \
-    X(rt_table_new) X(rt_rawget) X(rt_rawset) X(rt_rawlen) X(rt_next) X(rt_setmetatable) X(rt_getmetatable) \
+    X(rt_register_const_strs) X(rt_register_cart_strs) X(rt_str_new) X(rt_str_data) X(rt_str_len) \
+    X(rt_table_new) X(rt_table_from_layout) X(rt_rawget) X(rt_rawset) X(rt_rawlen) X(rt_next) X(rt_setmetatable) X(rt_getmetatable) \
     X(rt_table_setlist) X(rt_closure_new) X(rt_closure_get) X(rt_closure_static) X(rt_call) X(rt_method_call) \
     X(rt_return) X(rt_index) X(rt_get) X(rt_setindex) X(rt_get_ic) X(rt_setindex_ic) X(rt_arith) X(rt_unm_slow) X(rt_len) X(rt_concat) X(rt_eq) X(rt_lt) \
     X(rt_le) X(rt_tonumber_arith) X(rt_bitop) X(rt_bnot) X(rt_tostring) X(rt_peek_op) \
