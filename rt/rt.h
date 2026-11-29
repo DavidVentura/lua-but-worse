@@ -208,11 +208,17 @@ void rt_index(rt_value* out, rt_value obj, rt_value key);
 // key in the same hash slot, so a site that sees many such tables mostly finds it there again; checking the
 // slot's key makes a stale entry harmless. cap is 0 until the site has found the key once.
 typedef struct {
+    // the string handle of the field the site reads or sets, which the compiler fills in
+    uint16_t key;
     uint16_t cap;
     uint16_t slot;
 } rt_icache;
-rt_value rt_get_ic(rt_value obj, rt_value key, rt_icache* ic);     // borrowed, like rt_get
-void rt_setindex_ic(rt_value obj, rt_value key, rt_value value, rt_icache* ic);
+// A cart's field access sites, numbered by the compiler: site n reads or sets field sites[n].key through the
+// cache beside it. The cart registers its sites before it runs, so each site in its code passes only its
+// number, and the key is read along with the cache.
+void rt_register_sites(rt_icache* sites);
+rt_value rt_get_site(rt_value obj, uint16_t site);                 // borrowed, like rt_get
+void rt_setindex_site(rt_value obj, uint16_t site, rt_value value);
 // obj[key] as a borrowed value, valid until the table changes or user code runs: no reference is taken
 rt_value rt_get(rt_value obj, rt_value key);
 void rt_setindex(rt_value obj, rt_value key, rt_value value);
@@ -321,7 +327,7 @@ void rt_print_value(rt_value v);   // printh's format, with a trailing newline
     X(rt_register_const_strs) X(rt_register_cart_strs) X(rt_str_new) X(rt_str_data) X(rt_str_len) \
     X(rt_table_new) X(rt_table_from_layout) X(rt_rawget) X(rt_rawset) X(rt_rawlen) X(rt_next) X(rt_setmetatable) X(rt_getmetatable) \
     X(rt_table_setlist) X(rt_closure_new) X(rt_closure_get) X(rt_closure_static) X(rt_call) X(rt_method_call) \
-    X(rt_return) X(rt_index) X(rt_get) X(rt_setindex) X(rt_get_ic) X(rt_setindex_ic) X(rt_arith) X(rt_unm_slow) X(rt_len) X(rt_concat) X(rt_eq) X(rt_lt) \
+    X(rt_return) X(rt_index) X(rt_get) X(rt_setindex) X(rt_register_sites) X(rt_get_site) X(rt_setindex_site) X(rt_arith) X(rt_unm_slow) X(rt_len) X(rt_concat) X(rt_eq) X(rt_lt) \
     X(rt_le) X(rt_tonumber_arith) X(rt_bitop) X(rt_bnot) X(rt_tostring) X(rt_peek_op) \
     X(rt_arg_int_slow) X(rt_arg_opt_int_slow) X(rt_arg_num_slow) X(rt_arg_opt_num_slow) X(rt_arg_opt_bool) \
     X(rt_narith) X(rt_expand_results) X(rt_expand_values) X(rt_expand_end) X(rt_frame_enter) X(rt_frame_leave) \

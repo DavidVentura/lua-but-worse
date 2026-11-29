@@ -93,6 +93,8 @@ class Operand:
     temp: Optional[int] = None
     # read without taking a reference: valid only until user code runs or the source table changes
     borrowed: bool = False
+    # a cart string constant: its index, which is also its string handle (rt_register_cart_strs)
+    const_str: Optional[int] = None
 
     def value(self) -> str:
         return f"RT_BOOL_V({self.expr})" if self.is_cbool else self.expr
@@ -570,21 +572,22 @@ class FunctionGen:
                 return FunctionGen.is_pure(inner)
         return False
 
-    def icache(self, key: Operand) -> Optional[str]:
-        """A cache for an access site whose key is a constant string, which is how fields are read and set."""
-        if not key.expr.startswith("RT_STR_V(K["):
+    def site(self, key: Operand) -> Optional[int]:
+        """A numbered access site for a constant string key, which is how fields are read and set: the runtime
+        finds its key and cache from the number (rt_register_sites), so the site passes nothing else."""
+        if key.const_str is None:
             return None
-        self.cart.icaches += 1
-        return f"&IC[{self.cart.icaches - 1}]"
+        self.cart.site_keys.append(key.const_str)
+        return len(self.cart.site_keys) - 1
 
     def get(self, obj: Operand, key: Operand) -> str:
-        ic = self.icache(key)
-        return f"rt_get_ic({obj.value()}, {key.value()}, {ic})" if ic else f"rt_get({obj.value()}, {key.value()})"
+        site = self.site(key)
+        return f"rt_get_site({obj.value()}, {site})" if site is not None else f"rt_get({obj.value()}, {key.value()})"
 
     def setindex(self, obj: Operand, key: Operand, value: Operand):
-        ic = self.icache(key)
-        if ic:
-            self.emit(f"rt_setindex_ic({obj.value()}, {key.value()}, {value.value()}, {ic});")
+        site = self.site(key)
+        if site is not None:
+            self.emit(f"rt_setindex_site({obj.value()}, {site}, {value.value()});")
         else:
             self.emit(f"rt_setindex({obj.value()}, {key.value()}, {value.value()});")
 
@@ -765,7 +768,8 @@ class FunctionGen:
             case ast.Number(_, bits):
                 return Operand(self.number(bits))
             case ast.String(_, value):
-                return Operand(f"RT_STR_V(K[{self.cart.const_str(value)}])")
+                index = self.cart.const_str(value)
+                return Operand(f"RT_STR_V({index})", const_str=index)
             case ast.Vararg():
                 base = len(self.info.params)
                 return Operand(f"(nargs > {base} ? args[{base}] : RT_NIL_V)")
@@ -830,13 +834,14 @@ class FunctionGen:
         raise AssertionError(f"unhandled _ENV binding {env!r}")
 
     def env_key(self, name: str) -> Operand:
-        return Operand(f"RT_STR_V(K[{self.cart.const_str(name.encode())}])")
+        index = self.cart.const_str(name.encode())
+        return Operand(f"RT_STR_V({index})", const_str=index)
 
     def call(self, e, out: str, nout: str):
         if isinstance(e, ast.MethodCall):
             # the method is user code: it could drop the last other reference to its receiver or arguments
             obj = self.hold(self.expr(e.obj))
-            name = f"RT_STR_V(K[{self.cart.const_str(e.method.encode())}])"
+            name = f"RT_STR_V({self.cart.const_str(e.method.encode())})"
             arr, count, fixed = self.args(e.args, owned=True)
             if self.resumable:
                 self.suspension_point(f"rt_rmethod_call({out}, {nout}, {obj.value()}, {name}, {arr}, {count})")
@@ -1188,7 +1193,7 @@ class CartGen:
         self.globals: dict[str, int] = {}
         self.function_names: dict[int, str] = {}
         self.used_wrappers: set[str] = set()
-        self.icaches = 0                    # access sites with a constant string key, one rt_icache each
+        self.site_keys: list[int] = []      # access sites with a constant string key: each one's key, by site
         self.layouts: list[str] = []        # file-scope definitions of constructor layouts
         self.functions_out: list[list[str]] = []
         self.known_globals = self.find_known_globals()
@@ -1307,7 +1312,7 @@ class CartGen:
         if self.uses_env:
             # the global _ENV as a table, and the globals only ever named through it
             out.append("static rt_value ENV, ENV_REST;")
-        out.append(f"static rt_icache IC[{max(self.icaches, 1)}];")
+        out.append(f"static rt_icache IC[{max(len(self.site_keys), 1)}] = {{{', '.join(f'{{.key = {k}}}' for k in self.site_keys) or '{0}'}}};")
         out += self.layouts
         out.append(f"static const rt_const_str K_SRC[{max(len(consts), 1)}] = {{")
         for value, _ in consts:
@@ -1404,9 +1409,9 @@ class CartGen:
             "    rt_value meta = rt_table_new(0, 2);",
             "    rt_value f = RT_NIL_V;",
             "    rt_closure_static(&f, env_index, &env_index_cache);",
-            f"    rt_rawset(meta, RT_STR_V(K[{index_key}]), f);",
+            f"    rt_rawset(meta, RT_STR_V({index_key}), f);",
             "    rt_closure_static(&f, env_newindex, &env_newindex_cache);",
-            f"    rt_rawset(meta, RT_STR_V(K[{newindex_key}]), f);",
+            f"    rt_rawset(meta, RT_STR_V({newindex_key}), f);",
             "    rt_release(&f);",
             "    rt_setmetatable(ENV, meta);",
             "    rt_release(&meta);",
@@ -1426,11 +1431,13 @@ class CartGen:
             "static void run_main(void) {",
             # a restarted cart runs again from nothing: the runtime was reset, so these point at freed objects
             "    memset(G, 0, sizeof(G));",
-            "    memset(IC, 0, sizeof(IC));",
+            # the sites keep their keys; only what they found is forgotten
+            f"    for (uint16_t i = 0; i < {max(len(self.site_keys), 1)}; i++) IC[i].cap = 0;",
         ] + [f"    {name}_cache = 0;" for name in self.function_names.values()
         ] + [f"    {w}_cache = 0;" for w in sorted(f"bw_{self.global_safe(n)}" for n in self.used_wrappers)
         ] + (["    env_index_cache = 0;", "    env_newindex_cache = 0;"] if self.uses_env else []) + [
             f"    rt_register_cart_strs(K_SRC, {nconsts}, K);",
+            "    rt_register_sites(IC);",
         ] + (["    env_init();"] if self.uses_env else []) + seeding + [
             "    cart_main(NULL, NULL, 0, NULL, 0);",
             "}",

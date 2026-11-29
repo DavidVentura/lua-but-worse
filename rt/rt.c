@@ -1315,7 +1315,8 @@ static rt_entry* icache_find(rt_table* t, rt_value key, rt_icache* ic) {
     return e;
 }
 
-rt_value rt_get_ic(rt_value obj, rt_value key, rt_icache* ic) {
+// inlined into rt_get_site: a call level costs every field access a windowed call and return
+static inline __attribute__((always_inline)) rt_value get_cached(rt_value obj, rt_value key, rt_icache* ic) {
     if (obj.tag == RT_TAB) {
         rt_table* t = tab(obj);
         rt_entry* e = icache_hit(t, key, ic);
@@ -1327,7 +1328,8 @@ rt_value rt_get_ic(rt_value obj, rt_value key, rt_icache* ic) {
     return rt_get(obj, key);
 }
 
-void rt_setindex_ic(rt_value obj, rt_value key, rt_value value, rt_icache* ic) {
+// inlined into rt_setindex_site
+static inline __attribute__((always_inline)) void set_cached(rt_value obj, rt_value key, rt_value value, rt_icache* ic) {
     if (obj.tag == RT_TAB) {
         rt_table* t = tab(obj);
         rt_entry* e = icache_hit(t, key, ic);
@@ -1340,6 +1342,23 @@ void rt_setindex_ic(rt_value obj, rt_value key, rt_value value, rt_icache* ic) {
         }
     }
     rt_setindex(obj, key, value);
+}
+
+// the running cart's sites, registered by its run_main
+static rt_icache* site_caches;
+
+void rt_register_sites(rt_icache* sites) {
+    site_caches = sites;
+}
+
+rt_value rt_get_site(rt_value obj, uint16_t site) {
+    rt_icache* ic = &site_caches[site];
+    return get_cached(obj, RT_STR_V(ic->key), ic);
+}
+
+void rt_setindex_site(rt_value obj, uint16_t site, rt_value value) {
+    rt_icache* ic = &site_caches[site];
+    set_cached(obj, RT_STR_V(ic->key), value, ic);
 }
 
 void rt_setindex(rt_value obj, rt_value key, rt_value value) {
@@ -1847,6 +1866,7 @@ void rt_reset(void) {
     }
     // what these held pointed into the objects just freed
     rt_mret_n = 0;
+    site_caches = NULL;
     memset(borrow_ring, 0, sizeof(borrow_ring));
     borrow_next = 0;
     co_current = NULL;
