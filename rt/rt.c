@@ -391,6 +391,23 @@ const rt_value* rt_array_span(rt_value t, int16_t first, int16_t last) {
     return &tb->arr[first - 1];
 }
 
+// Constant strings and static closures are pinned: their counts never change, but finding that out through
+// rt_incref/rt_decref costs a call. Tables hold many of them (constant keys, methods copied into every
+// object), so building and freeing a table checks for them here first.
+static inline bool pinned(rt_value v) {
+    if (v.tag == RT_STR) return strs[v.idx].refs == PINNED;
+    if (v.tag == RT_FUN) return ((rt_closure*)closures.items[v.idx])->refs == PINNED;
+    return false;
+}
+
+static inline void field_incref(rt_value v) {
+    if (v.tag >= RT_STR && !pinned(v)) rt_incref_obj(v);
+}
+
+static inline void field_decref(rt_value v) {
+    if (v.tag >= RT_STR && !pinned(v)) rt_decref_obj(v);
+}
+
 rt_value rt_table_from_layout(const rt_layout* layout, const uint16_t* K, const rt_value* values) {
     rt_value tv = rt_table_new(0, 0);
     rt_table* t = tab(tv);
@@ -402,7 +419,7 @@ rt_value rt_table_from_layout(const rt_layout* layout, const uint16_t* K, const 
         rt_entry* e = &t->hash[layout->slots[i]];
         e->key = RT_STR_V(K[layout->keys[i]]);
         e->value = values[i];
-        rt_incref(values[i]);
+        field_incref(values[i]);
     }
     return tv;
 }
@@ -430,11 +447,11 @@ static void table_free(uint16_t idx) {
     rt_table* t = tables.items[idx];
     // free first, so a cycle back to this table can't release it twice
     arena_free(&tables, idx);
-    for (uint16_t i = 0; i < t->arr_len; i++) rt_decref(t->arr[i]);
+    for (uint16_t i = 0; i < t->arr_len; i++) field_decref(t->arr[i]);
     for (uint16_t i = 0; i < t->hash_cap; i++) {
         if (t->hash[i].key.tag == RT_NIL || t->hash[i].key.tag == RT_DEAD) continue;
-        rt_decref(t->hash[i].key);
-        rt_decref(t->hash[i].value);
+        field_decref(t->hash[i].key);
+        field_decref(t->hash[i].value);
     }
     if (t->meta) rt_decref((rt_value){.tag = RT_TAB, .idx = t->meta - 1u});
     pool_release(t->arr, t->arr_cap * sizeof(rt_value));
