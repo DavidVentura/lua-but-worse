@@ -189,10 +189,11 @@ class Lexer:
                 if self._peek() == "." and self._peek(1) == ".":
                     break
                 self.pos += 1
-            if self._peek() in "eE":
-                self.pos += 1
-                if self._peek() in "+-":
-                    self.pos += 1
+            # an exponent needs its digits: carts write `x=10end` and `1else`, which pico-8 reads as a number and
+            # a keyword
+            sign = 1 if self._peek(1) in ("+", "-") else 0
+            if self._peek() in ("e", "E") and self._peek(1 + sign).isdigit():
+                self.pos += 1 + sign
                 while self._peek().isdigit():
                     self.pos += 1
         text = self.src[start:self.pos]

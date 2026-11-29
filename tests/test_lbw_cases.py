@@ -25,7 +25,7 @@ def cases():
 @pytest.mark.parametrize("lua, expected", cases())
 def test_case(lua: Path, expected: Path, tmp_path: Path):
     c = tmp_path / "cart.c"
-    c.write_text(compile_source(lua.read_text(encoding="utf-8")))
+    c.write_text(compile_source(lua.read_text(encoding="utf-8"), test_hooks=True))
     exe = tmp_path / "cart"
     subprocess.run(["gcc", "-std=gnu11", "-g", "-O0", "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
                     f"-I{ROOT / 'rt'}", str(c), str(RUNNER), *map(str, RUNTIME), "-lm", "-o", str(exe)],

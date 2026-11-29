@@ -180,7 +180,8 @@ class Parser:
     def if_stmt(self) -> ast.If:
         if_tok = self.advance()
         cond = self.expr()
-        if not self.check("then"):
+        # pico-8 also takes `do` for `then`
+        if not (self.check("then") or self.check("do")):
             return self.shorthand_if(if_tok, cond)
         self.advance()
         clauses = [(cond, self.block())]
@@ -188,7 +189,8 @@ class Parser:
         while True:
             if self.accept("elseif"):
                 c = self.expr()
-                self.expect("then", "after 'elseif' condition")
+                if not self.accept("do"):
+                    self.expect("then", "after 'elseif' condition")
                 clauses.append((c, self.block()))
             elif self.accept("else"):
                 orelse = self.block()

@@ -40,12 +40,13 @@ _Static_assert(sizeof(rt_value) == 8, "rt_value must stay two words");
 
 // requested result count meaning "all of them": results go to rt_mret
 #define RT_MULTRET 255
-#define RT_MRET_MAX 32
+// values a call site keeps on its own stack when its last argument expands; more go to the heap
+#define RT_EXPAND_INLINE 8
 
 struct rt_closure;
-typedef void (*rt_fn)(struct rt_closure* self, rt_value* out, uint8_t nout, const rt_value* args, uint8_t nargs);
+typedef void (*rt_fn)(struct rt_closure* self, rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs);
 // builtins have no closure; when one is used as a value the compiler wraps it in a closure
-typedef void (*rt_builtin)(rt_value* out, uint8_t nout, const rt_value* args, uint8_t nargs);
+typedef void (*rt_builtin)(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs);
 
 // a captured variable that is assigned after capture, shared by its declaring function and closures
 typedef struct {
@@ -124,16 +125,30 @@ rt_value rt_closure_new(rt_fn fn, uint8_t nup, uint32_t boxed);   // owned; call
 rt_closure* rt_closure_get(rt_value f);
 // a closure without upvalues is created once per function and never freed
 void rt_closure_static(rt_value* out, rt_fn fn, uint32_t* cache);
-void rt_call(rt_value* out, uint8_t nout, rt_value f, const rt_value* args, uint8_t nargs);
-void rt_method_call(rt_value* out, uint8_t nout, rt_value obj, rt_value name, const rt_value* args, uint8_t nargs);
+void rt_call(rt_value* out, uint8_t nout, rt_value f, const rt_value* args, uint16_t nargs);
+void rt_method_call(rt_value* out, uint8_t nout, rt_value obj, rt_value name, const rt_value* args, uint16_t nargs);
 
-extern rt_value rt_mret[RT_MRET_MAX];
-extern uint8_t rt_mret_n;
+// Arrays of values whose length is only known at runtime: `inline_buf` holds `inline_cap` values on the caller's
+// stack and serves any request that fits; larger ones come from the heap. rt_scratch_free takes the same buffer.
+rt_value* rt_scratch(rt_value* inline_buf, uint16_t inline_cap, uint32_t n);
+void rt_scratch_free(rt_value* values, rt_value* inline_buf);
+
+// Arguments of a call whose last expression expands. `inline_buf` has room for fixed + RT_EXPAND_INLINE values;
+// the returned array has the expanded values from index `fixed` on, owned by it, and `fixed` free slots in front
+// for the caller. rt_expand_end releases the expanded values and the array.
+rt_value* rt_expand_results(rt_value* inline_buf, uint16_t fixed, uint16_t* count);   // the pending RT_MULTRET results
+rt_value* rt_expand_values(rt_value* inline_buf, uint16_t fixed, const rt_value* values, uint16_t n, uint16_t* count);
+void rt_expand_end(rt_value* values, rt_value* inline_buf, uint16_t fixed, uint16_t count);
+
+// t[first..last] if all of it lives in t's array part, else NULL; borrowed, valid until t changes
+const rt_value* rt_array_span(rt_value t, int16_t first, int16_t last);
 // writes results into the caller's request: out[0..nout) or, for RT_MULTRET, rt_mret; `values` are borrowed
-void rt_return(rt_value* out, uint8_t nout, const rt_value* values, uint8_t n);
+void rt_return(rt_value* out, uint8_t nout, const rt_value* values, uint16_t n);
 
 // ---- operators ----
 void rt_index(rt_value* out, rt_value obj, rt_value key);
+// obj[key] as a borrowed value, valid until the table changes or user code runs: no reference is taken
+rt_value rt_get(rt_value obj, rt_value key);
 void rt_setindex(rt_value obj, rt_value key, rt_value value);
 void rt_arith(rt_value* out, char op, rt_value a, rt_value b);  // op: + - * / \ % ^
 void rt_unm(rt_value* out, rt_value a);
@@ -183,15 +198,22 @@ static inline bool rt_eq_fast(rt_value a, rt_value b) {
     return rt_eq(a, b);
 }
 
+// ---- raw fixed-point arithmetic, for values the compiler proved to be numbers ----
+static inline int32_t rt_nadd(int32_t a, int32_t b) { return (int32_t)((uint32_t)a + (uint32_t)b); }
+static inline int32_t rt_nsub(int32_t a, int32_t b) { return (int32_t)((uint32_t)a - (uint32_t)b); }
+static inline int32_t rt_nneg(int32_t a) { return (int32_t)(0u - (uint32_t)a); }
+static inline int32_t rt_nmul(int32_t a, int32_t b) { return (int32_t)(((int64_t)a * b) >> 16); }
+int32_t rt_narith(char op, int32_t a, int32_t b);   // op: / \ % ^
+
 // ---- argument helpers for builtins ----
-static inline rt_value rt_arg(const rt_value* args, uint8_t nargs, uint8_t i) {
+static inline rt_value rt_arg(const rt_value* args, uint16_t nargs, uint16_t i) {
     return i < nargs ? args[i] : RT_NIL_V;
 }
-int16_t rt_arg_int(const rt_value* args, uint8_t nargs, uint8_t i, const char* fname);
-int16_t rt_arg_opt_int(const rt_value* args, uint8_t nargs, uint8_t i, int16_t dflt);
-fix32_t rt_arg_num(const rt_value* args, uint8_t nargs, uint8_t i, const char* fname);
-fix32_t rt_arg_opt_num(const rt_value* args, uint8_t nargs, uint8_t i, fix32_t dflt);
-bool rt_arg_opt_bool(const rt_value* args, uint8_t nargs, uint8_t i, bool dflt);
+int16_t rt_arg_int(const rt_value* args, uint16_t nargs, uint16_t i, const char* fname);
+int16_t rt_arg_opt_int(const rt_value* args, uint16_t nargs, uint16_t i, int16_t dflt);
+fix32_t rt_arg_num(const rt_value* args, uint16_t nargs, uint16_t i, const char* fname);
+fix32_t rt_arg_opt_num(const rt_value* args, uint16_t nargs, uint16_t i, fix32_t dflt);
+bool rt_arg_opt_bool(const rt_value* args, uint16_t nargs, uint16_t i, bool dflt);
 
 // ---- console hooks, implemented by the engine (or the test host) ----
 uint8_t rt_peek(uint16_t addr);
@@ -213,9 +235,9 @@ void rt_print_value(rt_value v);   // printh's format, with a trailing newline
     X(rt_register_const_strs) X(rt_str_new) X(rt_str_data) X(rt_str_len) \
     X(rt_table_new) X(rt_rawget) X(rt_rawset) X(rt_rawlen) X(rt_next) X(rt_setmetatable) X(rt_getmetatable) \
     X(rt_table_setlist) X(rt_closure_new) X(rt_closure_get) X(rt_closure_static) X(rt_call) X(rt_method_call) \
-    X(rt_return) X(rt_index) X(rt_setindex) X(rt_arith) X(rt_unm) X(rt_len) X(rt_concat) X(rt_eq) X(rt_lt) \
+    X(rt_return) X(rt_index) X(rt_get) X(rt_setindex) X(rt_arith) X(rt_unm) X(rt_len) X(rt_concat) X(rt_eq) X(rt_lt) \
     X(rt_le) X(rt_tonumber_arith) X(rt_bitop) X(rt_bnot) X(rt_tostring) X(rt_peek_op) \
     X(rt_arg_int) X(rt_arg_opt_int) X(rt_arg_num) X(rt_arg_opt_num) X(rt_arg_opt_bool) \
-    X(rt_mret) X(rt_mret_n) X(fix32_add) X(fix32_sub)
+    X(rt_narith) X(rt_expand_results) X(rt_expand_values) X(rt_expand_end) X(fix32_add) X(fix32_sub)
 
 #endif

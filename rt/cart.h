@@ -8,7 +8,7 @@ typedef struct {
     void (*run_main)(void);                 // registers the cart's constants and runs its top-level code
     bool (*has_entry)(uint8_t entry);
     void (*call_entry)(uint8_t entry);
-    void (*call_global)(const char* name);  // for tests: call a global function by name
+    void (*call_global)(const char* name);  // only in carts compiled with test hooks, NULL otherwise
 } rt_cart;
 
 #endif

@@ -109,6 +109,9 @@ def test_precedence(src, expected):
     ("if (a) and b then c() end", "(if (and (paren a) b) [(call c)])"),
     ("while (a) a -= 1", "(while a [(-= a 1)])"),
     ("if a then b() elseif c then d() else e() end", "(if a [(call b)] c [(call d)] else [(call e)])"),
+    ("if a do b() elseif c do d() end", "(if a [(call b)] c [(call d)])"),
+    ("if (a) do b() end", "(if (paren a) [(call b)])"),
+    ("if a then x=10else x=2end", "(if a [(= x : 10)] else [(= x : 2)])"),
 ])
 def test_shorthand_and_if(src, expected):
     assert p(src) == expected

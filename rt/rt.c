@@ -1,4 +1,5 @@
 #include "rt.h"
+#include "builtins.h"
 
 #include <math.h>
 #include <stdarg.h>
@@ -18,8 +19,25 @@ typedef struct {
     uint16_t live;
 } arena;
 
+static arena tables;
+static arena closures;
+
 static uint16_t arena_alloc(arena* a, void* item) {
+#ifdef RT_DEBUG_HANDLES
+    // never hand out a freed handle again, so a stale one dereferences NULL instead of an unrelated object
+    static uint16_t next_fresh[2];
+    uint16_t* fresh = &next_fresh[a == &closures];
+    if (*fresh < a->cap) {
+        uint16_t idx = (*fresh)++;
+        a->used[idx / 32] |= 1u << (idx % 32);
+        a->items[idx] = item;
+        a->live++;
+        return idx;
+    }
+    for (uint16_t w = a->cap / 32; w < a->cap / 32; w++) {
+#else
     for (uint16_t w = 0; w < a->cap / 32; w++) {
+#endif
         if (a->used[w] == UINT32_MAX) continue;
         uint16_t bit = __builtin_ctz(~a->used[w]);
         uint16_t idx = w * 32 + bit;
@@ -39,6 +57,9 @@ static uint16_t arena_alloc(arena* a, void* item) {
     a->used[old_cap / 32] |= 1u;
     a->items[old_cap] = item;
     a->live++;
+#ifdef RT_DEBUG_HANDLES
+    next_fresh[a == &closures] = old_cap + 1;
+#endif
     return old_cap;
 }
 
@@ -149,7 +170,7 @@ static uint16_t intern_find(const uint8_t* data, uint16_t len, uint32_t hash) {
     for (uint16_t i = hash & mask;; i = (i + 1) & mask) {
         uint16_t id = intern[i];
         if (id == INTERN_EMPTY) return INTERN_EMPTY;
-        if (id != INTERN_DEAD && strs[id].hash == hash && strs[id].len == len && memcmp(strs[id].data, data, len) == 0) {
+        if (id != INTERN_DEAD && strs[id].hash == hash && strs[id].len == len && (len == 0 || memcmp(strs[id].data, data, len) == 0)) {
             return id;
         }
     }
@@ -265,11 +286,14 @@ typedef struct {
     uint16_t meta;           // metatable handle + 1, 0 for none
 } rt_table;
 
-static arena tables;
-static arena closures;
-
 static rt_table* tab(rt_value t) {
     return tables.items[t.idx];
+}
+
+const rt_value* rt_array_span(rt_value t, int16_t first, int16_t last) {
+    rt_table* tb = tab(t);
+    if (first < 1 || last > tb->arr_len) return NULL;
+    return &tb->arr[first - 1];
 }
 
 rt_value rt_table_new(uint16_t narr, uint16_t nhash) {
@@ -628,14 +652,60 @@ static void closure_free(uint16_t idx) {
 // calls and returns
 // ======================================================================
 
-rt_value rt_mret[RT_MRET_MAX];
-uint8_t rt_mret_n;
+// the pending RT_MULTRET results; grows to the largest result list seen and stays that size
+static rt_value* rt_mret;
+static uint16_t rt_mret_n, rt_mret_cap;
 
-void rt_return(rt_value* out, uint8_t nout, const rt_value* values, uint8_t n) {
+rt_value* rt_scratch(rt_value* inline_buf, uint16_t inline_cap, uint32_t n) {
+    if (n <= inline_cap) return inline_buf;
+    rt_value* values = malloc(n * sizeof(rt_value));
+    if (values == NULL) rt_error("out of memory for %u values", (unsigned)n);
+    return values;
+}
+
+void rt_scratch_free(rt_value* values, rt_value* inline_buf) {
+    if (values != inline_buf) free(values);
+}
+
+rt_value* rt_expand_results(rt_value* inline_buf, uint16_t fixed, uint16_t* count) {
+    rt_value* values = rt_scratch(inline_buf, fixed + RT_EXPAND_INLINE, (uint32_t)fixed + rt_mret_n);
+    // ownership moves to the array: the next rt_return must not release these again
+    // the buffer only exists once some call has returned multiple results
+    if (rt_mret_n > 0) {
+        memcpy(values + fixed, rt_mret, rt_mret_n * sizeof(rt_value));
+        memset(rt_mret, 0, rt_mret_n * sizeof(rt_value));
+    }
+    *count = fixed + rt_mret_n;
+    rt_mret_n = 0;
+    return values;
+}
+
+rt_value* rt_expand_values(rt_value* inline_buf, uint16_t fixed, const rt_value* src, uint16_t n, uint16_t* count) {
+    rt_value* values = rt_scratch(inline_buf, fixed + RT_EXPAND_INLINE, (uint32_t)fixed + n);
+    for (uint16_t i = 0; i < n; i++) {
+        values[fixed + i] = src[i];
+        rt_incref(src[i]);
+    }
+    *count = fixed + n;
+    return values;
+}
+
+void rt_expand_end(rt_value* values, rt_value* inline_buf, uint16_t fixed, uint16_t count) {
+    for (uint16_t i = fixed; i < count; i++) rt_release(&values[i]);
+    rt_scratch_free(values, inline_buf);
+}
+
+void rt_return(rt_value* out, uint8_t nout, const rt_value* values, uint16_t n) {
     if (nout == RT_MULTRET) {
-        if (n > RT_MRET_MAX) rt_error("too many return values");
-        for (uint8_t i = 0; i < rt_mret_n; i++) rt_release(&rt_mret[i]);
-        for (uint8_t i = 0; i < n; i++) rt_store(&rt_mret[i], values[i]);
+        // the new results take references first: `values` may be the old results themselves
+        for (uint16_t i = 0; i < n; i++) rt_incref(values[i]);
+        for (uint16_t i = 0; i < rt_mret_n; i++) rt_release(&rt_mret[i]);
+        if (n > rt_mret_cap) {
+            rt_mret = realloc(rt_mret, n * sizeof(rt_value));
+            if (rt_mret == NULL) rt_error("out of memory for %u results", n);
+            rt_mret_cap = n;
+        }
+        if (n > 0) memcpy(rt_mret, values, n * sizeof(rt_value));
         rt_mret_n = n;
         return;
     }
@@ -646,7 +716,7 @@ void rt_return(rt_value* out, uint8_t nout, const rt_value* values, uint8_t n) {
 
 static uint16_t mm_call;
 
-void rt_call(rt_value* out, uint8_t nout, rt_value f, const rt_value* args, uint8_t nargs) {
+void rt_call(rt_value* out, uint8_t nout, rt_value f, const rt_value* args, uint16_t nargs) {
     if (f.tag == RT_FUN) {
         rt_closure* c = rt_closure_get(f);
         c->fn(c, out, nout, args, nargs);
@@ -654,24 +724,26 @@ void rt_call(rt_value* out, uint8_t nout, rt_value f, const rt_value* args, uint
     }
     rt_value handler = metamethod(f, "__call", &mm_call);
     if (handler.tag == RT_NIL) rt_error("attempt to call a %s value", rt_typename(f));
-    rt_value with_self[RT_MRET_MAX + 1];
-    if (nargs >= RT_MRET_MAX) rt_error("too many arguments");
+    rt_value inline_buf[RT_EXPAND_INLINE + 1];
+    rt_value* with_self = rt_scratch(inline_buf, RT_EXPAND_INLINE + 1, (uint32_t)nargs + 1);
     with_self[0] = f;
     if (nargs) memcpy(with_self + 1, args, nargs * sizeof(rt_value));
     rt_call(out, nout, handler, with_self, nargs + 1);
+    rt_scratch_free(with_self, inline_buf);
 }
 
-void rt_method_call(rt_value* out, uint8_t nout, rt_value obj, rt_value name, const rt_value* args, uint8_t nargs) {
+void rt_method_call(rt_value* out, uint8_t nout, rt_value obj, rt_value name, const rt_value* args, uint16_t nargs) {
     rt_value method = RT_NIL_V;
     rt_index(&method, obj, name);
-    rt_value with_self[RT_MRET_MAX + 1];
-    if (nargs >= RT_MRET_MAX) rt_error("too many arguments");
-    with_self[0] = obj;
-    if (nargs) memcpy(with_self + 1, args, nargs * sizeof(rt_value));
     if (method.tag == RT_NIL) {
         rt_error("attempt to call method '%.*s' (a nil value)", rt_str_len(name), rt_str_data(name));
     }
+    rt_value inline_buf[RT_EXPAND_INLINE + 1];
+    rt_value* with_self = rt_scratch(inline_buf, RT_EXPAND_INLINE + 1, (uint32_t)nargs + 1);
+    with_self[0] = obj;
+    if (nargs) memcpy(with_self + 1, args, nargs * sizeof(rt_value));
     rt_call(out, nout, method, with_self, nargs + 1);
+    rt_scratch_free(with_self, inline_buf);
     rt_release(&method);
 }
 
@@ -683,8 +755,55 @@ static uint16_t mm_index, mm_newindex, mm_add, mm_sub, mm_mul, mm_div, mm_mod, m
     mm_len, mm_concat, mm_eq, mm_lt, mm_le;
 
 static void call_binary_mm(rt_value* out, rt_value handler, rt_value a, rt_value b) {
+    // compiled code may pass borrowed operands; user code in the metamethod could otherwise free them mid-call
+    rt_incref(a);
+    rt_incref(b);
+    rt_incref(handler);
     rt_value args[2] = {a, b};
     rt_call(out, 1, handler, args, 2);
+    rt_decref(handler);
+    rt_decref(b);
+    rt_decref(a);
+}
+
+// results of function __index handlers read through rt_get have no other owner; they live here until
+// overwritten, long enough for the immediate use a borrowed read is for
+#define BORROW_RING 32
+static rt_value borrow_ring[BORROW_RING];
+static uint8_t borrow_next;
+
+// pico-8 indexes strings by position: s[i] is sub(s, i, i), and any other key gives nil
+static void string_index(rt_value* out, rt_value s, rt_value key) {
+    if (key.tag != RT_NUM) {
+        rt_store(out, RT_NIL_V);
+        return;
+    }
+    rt_value args[3] = {s, key, key};
+    rt_bi_sub(out, 1, args, 3);
+}
+
+rt_value rt_get(rt_value obj, rt_value key) {
+    for (uint8_t depth = 0; depth < 100; depth++) {
+        if (obj.tag == RT_STR) {
+            rt_value* slot = &borrow_ring[borrow_next];
+            borrow_next = (borrow_next + 1) % BORROW_RING;
+            string_index(slot, obj, key);
+            return *slot;
+        }
+        if (obj.tag != RT_TAB) rt_error("attempt to index a %s value", rt_typename(obj));
+        rt_value raw = rawget_borrowed(tab(obj), key);
+        if (raw.tag != RT_NIL) return raw;
+        rt_value handler = metamethod(obj, "__index", &mm_index);
+        if (handler.tag == RT_NIL) return RT_NIL_V;
+        if (handler.tag == RT_FUN) {
+            rt_value* slot = &borrow_ring[borrow_next];
+            borrow_next = (borrow_next + 1) % BORROW_RING;
+            call_binary_mm(slot, handler, obj, key);
+            return *slot;
+        }
+        obj = handler;
+    }
+    rt_error("'__index' chain too long; possible loop");
 }
 
 void rt_index(rt_value* out, rt_value obj, rt_value key) {
@@ -708,6 +827,10 @@ void rt_index(rt_value* out, rt_value obj, rt_value key) {
             obj = handler;
             continue;
         }
+        if (obj.tag == RT_STR) {
+            string_index(out, obj, key);
+            return;
+        }
         rt_error("attempt to index a %s value", rt_typename(obj));
     }
     rt_error("'__index' chain too long; possible loop");
@@ -722,14 +845,26 @@ void rt_setindex(rt_value obj, rt_value key, rt_value value) {
     }
     if (handler.tag == RT_FUN) {
         rt_value args[3] = {obj, key, value};
+        for (uint8_t i = 0; i < 3; i++) rt_incref(args[i]);
         rt_call(NULL, 0, handler, args, 3);
+        for (uint8_t i = 0; i < 3; i++) rt_decref(args[i]);
         return;
     }
     rt_setindex(handler, key, value);
 }
 
+// numbers, and strings that spell one: lua coerces those wherever it wants a number
+static bool coerce_number(rt_value v, fix32_t* n) {
+    if (v.tag == RT_NUM) {
+        *n = v.num;
+        return true;
+    }
+    return v.tag == RT_STR && rt_parse_number(rt_str_data(v), rt_str_len(v), n);
+}
+
 fix32_t rt_tonumber_arith(rt_value v, const char* op) {
-    if (v.tag == RT_NUM) return v.num;
+    fix32_t n;
+    if (coerce_number(v, &n)) return n;
     rt_error("attempt to perform arithmetic (%s) on a %s value", op, rt_typename(v));
 }
 
@@ -764,6 +899,11 @@ void rt_arith(rt_value* out, char op, rt_value a, rt_value b) {
         rt_move(out, RT_NUM_V(r));
         return;
     }
+    fix32_t x, y;
+    if (coerce_number(a, &x) && coerce_number(b, &y)) {
+        rt_arith(out, op, RT_NUM_V(x), RT_NUM_V(y));
+        return;
+    }
     const char* name;
     uint16_t* cache;
     switch (op) {
@@ -780,14 +920,25 @@ void rt_arith(rt_value* out, char op, rt_value a, rt_value b) {
     if (handler.tag == RT_NIL) handler = metamethod(b, name, cache);
     if (handler.tag == RT_NIL) {
         char sym[2] = {op, 0};
-        rt_tonumber_arith(a.tag == RT_NUM ? b : a, sym);
+        rt_tonumber_arith(coerce_number(a, &x) ? b : a, sym);
     }
     call_binary_mm(out, handler, a, b);
+}
+
+int32_t rt_narith(char op, int32_t a, int32_t b) {
+    rt_value r = RT_NIL_V;
+    rt_arith(&r, op, RT_NUM_BITS(a), RT_NUM_BITS(b));
+    return r.num.bits;
 }
 
 void rt_unm(rt_value* out, rt_value a) {
     if (a.tag == RT_NUM) {
         rt_move(out, RT_NUM_V(fix32_invert_sign(a.num)));
+        return;
+    }
+    fix32_t x;
+    if (coerce_number(a, &x)) {
+        rt_move(out, RT_NUM_V(fix32_invert_sign(x)));
         return;
     }
     rt_value handler = metamethod(a, "__unm", &mm_unm);
@@ -985,38 +1136,42 @@ void rt_peek_op(rt_value* out, uint8_t size, rt_value addr) {
 // argument helpers
 // ======================================================================
 
-int16_t rt_arg_int(const rt_value* args, uint8_t nargs, uint8_t i, const char* fname) {
+int16_t rt_arg_int(const rt_value* args, uint16_t nargs, uint16_t i, const char* fname) {
     rt_value v = rt_arg(args, nargs, i);
     // pico-8 reads a missing or nil number argument as 0
     if (v.tag == RT_NIL) return 0;
-    if (v.tag != RT_NUM) rt_error("bad argument #%u to '%s' (number expected, got %s)", i + 1, fname, rt_typename(v));
-    return v.num.i;
+    fix32_t n;
+    if (!coerce_number(v, &n)) rt_error("bad argument #%u to '%s' (number expected, got %s)", i + 1, fname, rt_typename(v));
+    return n.i;
 }
 
-int16_t rt_arg_opt_int(const rt_value* args, uint8_t nargs, uint8_t i, int16_t dflt) {
+int16_t rt_arg_opt_int(const rt_value* args, uint16_t nargs, uint16_t i, int16_t dflt) {
     rt_value v = rt_arg(args, nargs, i);
     // pico-8 treats a missing or nil argument as the default, and coerces booleans like true -> 1
     if (v.tag == RT_NIL) return dflt;
     if (v.tag == RT_BOOL) return v.b ? 1 : 0;
-    if (v.tag != RT_NUM) rt_error("bad argument #%u (number expected, got %s)", i + 1, rt_typename(v));
-    return v.num.i;
+    fix32_t n;
+    if (!coerce_number(v, &n)) rt_error("bad argument #%u (number expected, got %s)", i + 1, rt_typename(v));
+    return n.i;
 }
 
-fix32_t rt_arg_num(const rt_value* args, uint8_t nargs, uint8_t i, const char* fname) {
+fix32_t rt_arg_num(const rt_value* args, uint16_t nargs, uint16_t i, const char* fname) {
     rt_value v = rt_arg(args, nargs, i);
     if (v.tag == RT_NIL) return __ZERO;
-    if (v.tag != RT_NUM) rt_error("bad argument #%u to '%s' (number expected, got %s)", i + 1, fname, rt_typename(v));
-    return v.num;
+    fix32_t n;
+    if (!coerce_number(v, &n)) rt_error("bad argument #%u to '%s' (number expected, got %s)", i + 1, fname, rt_typename(v));
+    return n;
 }
 
-fix32_t rt_arg_opt_num(const rt_value* args, uint8_t nargs, uint8_t i, fix32_t dflt) {
+fix32_t rt_arg_opt_num(const rt_value* args, uint16_t nargs, uint16_t i, fix32_t dflt) {
     rt_value v = rt_arg(args, nargs, i);
     if (v.tag == RT_NIL) return dflt;
-    if (v.tag != RT_NUM) rt_error("bad argument #%u (number expected, got %s)", i + 1, rt_typename(v));
-    return v.num;
+    fix32_t n;
+    if (!coerce_number(v, &n)) rt_error("bad argument #%u (number expected, got %s)", i + 1, rt_typename(v));
+    return n;
 }
 
-bool rt_arg_opt_bool(const rt_value* args, uint8_t nargs, uint8_t i, bool dflt) {
+bool rt_arg_opt_bool(const rt_value* args, uint16_t nargs, uint16_t i, bool dflt) {
     rt_value v = rt_arg(args, nargs, i);
     if (v.tag == RT_NIL) return dflt;
     return rt_truthy(v);

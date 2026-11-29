@@ -21,11 +21,11 @@ def builtins_from(apis: list[tuple[Path, str, str]]) -> dict[str, str]:
 
 
 def compile_source(src: str, apis: list[tuple[Path, str, str]] = (), entry: str = "cart_exports",
-                   source_name: str = "cart.lua") -> str:
+                   source_name: str = "cart.lua", test_hooks: bool = False) -> str:
     tree = parse(src)
     res = resolve(tree)
     headers = [h.name for h, _, _ in apis]
-    return generate(tree, res, builtins_from(list(apis)), headers, entry, source_name)
+    return generate(tree, res, builtins_from(list(apis)), headers, entry, source_name, test_hooks)
 
 
 def main():
@@ -34,12 +34,13 @@ def main():
     p.add_argument("--api", action="append", default=[],
                    help="HEADER:MACRO:PREFIX, an X-macro list of engine functions named PREFIX<name>")
     p.add_argument("--entry", default="cart_exports", help="name of the generated entry function")
+    p.add_argument("--test-hooks", action="store_true", help="also let the host call any global function by name")
     args = p.parse_args()
     apis = []
     for spec in args.api:
         header, macro, prefix = spec.split(":")
         apis.append((Path(header), macro, prefix))
-    sys.stdout.write(compile_source(args.source.read_text(encoding="utf-8"), apis, args.entry))
+    sys.stdout.write(compile_source(args.source.read_text(encoding="utf-8"), apis, args.entry, args.source.name, args.test_hooks))
 
 
 if __name__ == "__main__":

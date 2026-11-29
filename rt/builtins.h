@@ -2,6 +2,9 @@
 #define RT_BUILTINS_H
 #include "rt.h"
 
+// the number a string spells the way tonum() reads it (decimal, 0x, 0b, fractions), if it is one
+bool rt_parse_number(const uint8_t* s, uint16_t len, fix32_t* result);
+
 // Every builtin is rt_bi_<name>, with the builtin calling convention. The compiler reads this list to know
 // which global names are builtins, so this is the only place that defines them.
 #define RT_BUILTINS(X) \
@@ -13,7 +16,7 @@
     X(band) X(bor) X(bxor) X(bnot) X(shl) X(shr) X(lshr) X(rotl) X(rotr) \
     X(__internal_debug_tables_used) X(__internal_debug_str_used) X(__internal_debug_assert_eq)
 
-#define RT_DECLARE_BUILTIN(name) void rt_bi_##name(rt_value* out, uint8_t nout, const rt_value* args, uint8_t nargs);
+#define RT_DECLARE_BUILTIN(name) void rt_bi_##name(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs);
 RT_BUILTINS(RT_DECLARE_BUILTIN)
 #undef RT_DECLARE_BUILTIN
 
