@@ -109,3 +109,41 @@ def test_scalar_locals_hold_no_references():
     scalar = {v.name for v in func.locals if id(v) in analysis.scalar_vars()}
     # n is a number, which numeric locals already cover; s holds a string reference
     assert scalar == {"done", "m"}
+
+
+def summaries(src: str):
+    from lbw import ast as A
+    from lbw.types import escaping_functions, infer_summaries
+    tree = parse(src)
+    res = resolve(tree)
+    functions, known = [], {}
+    for stmt in tree.stmts:
+        if isinstance(stmt, A.Assign) and isinstance(stmt.values[0], A.Function):
+            info = res.function(stmt.values[0])
+            known[stmt.targets[0].name] = info
+    pending = [res.main]
+    while pending:
+        info = pending.pop()
+        functions.append((info, info.node.body if info.node is not None else tree))
+        pending.extend(info.children)
+    escaping = escaping_functions(res, tree, known, ("_update",), False)
+    found = infer_summaries(res, functions, known, lambda name: True, escaping)
+    return {n: found.params.get(id(i)) for n, i in known.items()}, {n: found.results[id(i)] for n, i in known.items()}, escaping
+
+
+def test_parameters_take_what_every_call_passes():
+    from lbw.types import NUM, NIL, ANY, STR
+    params, results, escaping = summaries("""
+    function scale(v, k) return v * k end
+    function show(x) return x end
+    function sum(a, b) return a end
+    function _update() scale(1, 2) sum(3) show(4) end
+    keep = show
+    """)
+    assert params["scale"] == [NUM, NUM]
+    assert results["scale"] == NUM
+    # passed as a value, so anything could call it with anything
+    assert "show" in escaping and params["show"] is None
+    assert params["sum"] == [NUM, NIL]
+    # the engine calls entry points
+    assert "_update" in escaping

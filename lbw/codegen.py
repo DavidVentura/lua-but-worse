@@ -17,7 +17,7 @@ from . import ast
 from .fix32 import ARITHMETIC, COMPARISON, Fix32, negate
 from .lexer import GLYPH_GLOBALS
 from .summaries import UNKNOWN, direct_callee, result_counts, single_result_builtin
-from .types import TypeAnalysis
+from .types import TypeAnalysis, escaping_functions, infer_summaries
 from .layout import layout
 from .resumable import resumable_functions
 from .resolve import EnvRef, FunctionInfo, GlobalRef, LocalRef, Resolution, UpvalueRef, Var, is_constant_glyph
@@ -267,14 +267,21 @@ class FunctionGen:
         node = self.info.node
         params = list(self.info.params)
         body = node.body if node is not None else self.cart.chunk
-        self.types = TypeAnalysis(self.cart.res, self.cart.is_builtin).analyze(
-            body, lambda stmt: self.cart.res.declarations[id(stmt)], params)
+        self.types = TypeAnalysis(self.cart.res, self.cart.is_builtin, self.cart.type_summaries,
+                                  self.cart.known_globals).analyze(
+            body, lambda stmt: self.cart.res.declarations[id(stmt)], params,
+            self.cart.type_summaries.params.get(id(self.info)))
         self.numeric = self.types.numeric_vars()
         self.scalar = self.types.scalar_vars()
         self.push_scope()
         for i, var in enumerate(params):
             arg = f"(nargs > {i} ? args[{i}] : RT_NIL_V)"
-            if not var.reassigned and not var.boxed:
+            if id(var) in self.numeric:
+                # every caller passes a number here, so it's there and needs no check
+                self.declare_num(var, f"args[{i}].num.bits")
+            elif not var.boxed and id(var) in self.scalar:
+                self.declare(var, Operand(arg))
+            elif not var.reassigned and not var.boxed:
                 self.var_borrowed[id(var)] = f"p{i}"
                 self.emit(f"rt_value p{i} = {arg};")
             else:
@@ -1265,6 +1272,9 @@ class CartGen:
         self.uses_env = any(isinstance(b, GlobalRef) and b.name == "_ENV" for b in res.bindings.values())
         self.resumable = resumable_functions(res, self.function_bodies(), self.known_globals, self.is_builtin)
         self.result_counts = result_counts(res, self.function_bodies(), self.known_globals, self.is_builtin)
+        escaping = escaping_functions(res, chunk, self.known_globals, ENTRY_POINTS, self.uses_env)
+        self.type_summaries = infer_summaries(res, self.function_bodies(), self.known_globals, self.is_builtin,
+                                              escaping)
 
     def find_known_globals(self) -> dict[str, FunctionInfo]:
         """Globals whose only assignment is a top-level `function name()`: they always hold that function.

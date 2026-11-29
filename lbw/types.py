@@ -10,10 +10,12 @@ C variables.
 Expressions whose type isn't known here are ANY: parameters, upvalues, globals, table fields and the results
 of calls into Lua code.
 """
+from dataclasses import dataclass, field
 from typing import Callable, Optional
 
 from . import ast
-from .resolve import GlobalRef, LocalRef, Resolution, Var, is_constant_glyph
+from .resolve import FunctionInfo, GlobalRef, LocalRef, Resolution, Var, is_constant_glyph
+from .summaries import direct_callee
 
 NIL, FALSE, TRUE, NUM, STR, TAB, FUN, THREAD = (1 << i for i in range(8))
 BOOL = FALSE | TRUE
@@ -39,23 +41,40 @@ def only(t: int, tags: int) -> bool:
     return t != NONE and t & ~tags == 0
 
 
+@dataclass
+class TypeSummaries:
+    """What calls to the cart's directly called functions pass and get back (infer_summaries)."""
+    # id(FunctionInfo) -> each parameter's type, for functions that are only ever called directly
+    params: dict[int, list[int]] = field(default_factory=dict)
+    # id(FunctionInfo) -> the type of its first result
+    results: dict[int, int] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class _Known:
+    """A source whose type is known without an expression: a parameter's, from its callers."""
+    type: int
+
+
 class TypeAnalysis:
-    def __init__(self, res: Resolution, is_builtin: Callable[[str], bool]):
+    def __init__(self, res: Resolution, is_builtin: Callable[[str], bool],
+                 summaries: Optional[TypeSummaries] = None, known_globals: Optional[dict[str, FunctionInfo]] = None):
         self.res = res
         self.is_builtin = is_builtin
+        self.summaries = summaries or TypeSummaries()
+        self.known_globals = known_globals or {}
         self.var_types: dict[int, int] = {}
 
     def analyze(self, body: ast.Block, for_vars: Callable[[ast.Stmt], list[Var]],
-                params: list[Var] = ()) -> "TypeAnalysis":
+                params: list[Var] = (), param_types: Optional[list[int]] = None) -> "TypeAnalysis":
         """Types for the function's parameters and the locals declared directly in its body (not nested
-        functions)."""
+        functions). Without param_types, a parameter is whatever a caller could pass."""
         self.for_vars = for_vars
         # var id -> the expressions assigned to it; None stands for nil or an unknown value
         self.sources: dict[int, list[Optional[ast.Expr]]] = {}
         self.vars: dict[int, Var] = {}
-        # a parameter starts as whatever the caller passed
-        for p in params:
-            self._note(p, None)
+        for i, p in enumerate(params):
+            self._note(p, _Known(param_types[i]) if param_types is not None else None)
         self._block(body)
         # captured locals that are reassigned live in shared boxes, which nested functions can write
         self.var_types = {vid: (ANY if var.boxed else NONE) for vid, var in self.vars.items()}
@@ -67,7 +86,7 @@ class TypeAnalysis:
                     continue
                 t = NONE
                 for src in self.sources[vid]:
-                    t |= ANY if src is None else self.type_of(src)
+                    t |= ANY if src is None else src.type if isinstance(src, _Known) else self.type_of(src)
                 if t != self.var_types[vid]:
                     self.var_types[vid] = t
                     changed = True
@@ -140,6 +159,9 @@ class TypeAnalysis:
                     binding = self.res.binding(func)
                     if isinstance(binding, GlobalRef) and binding.name in NUMERIC_BUILTINS and self.is_builtin(binding.name):
                         return NUM
+                callee = direct_callee(self.res, e, self.known_globals)
+                if callee is not None and id(callee) in self.summaries.results:
+                    return self.summaries.results[id(callee)]
                 return ANY
         return ANY
 
@@ -201,3 +223,101 @@ class TypeAnalysis:
         if spread and isinstance(values[i], (ast.Call, ast.MethodCall, ast.Vararg)):
             return None
         return values[i]
+
+
+def _own_calls_and_returns(body: ast.Block) -> tuple[list[ast.Call], list[ast.Return]]:
+    """The calls and returns of this function's own body; nested functions have theirs."""
+    calls: list[ast.Call] = []
+    returns: list[ast.Return] = []
+
+    def walk(node):
+        if isinstance(node, ast.Function):
+            return
+        if isinstance(node, (list, tuple)):
+            for x in node:
+                walk(x)
+            return
+        if isinstance(node, ast.Call):
+            calls.append(node)
+        if isinstance(node, ast.Return):
+            returns.append(node)
+        if hasattr(node, "__dataclass_fields__"):
+            for f in node.__dataclass_fields__:
+                walk(getattr(node, f))
+
+    walk(body.stmts)
+    return calls, returns
+
+
+def escaping_functions(res: Resolution, chunk: ast.Block, known_globals: dict[str, FunctionInfo],
+                       entry_points: tuple[str, ...], uses_env: bool) -> set[str]:
+    """Known global functions that can be called other than directly: named anywhere but as a call's function,
+    called by the engine, or reachable through the global _ENV."""
+    if uses_env:
+        return set(known_globals)
+    escaping = {name for name in entry_points if name in known_globals}
+    called: set[int] = set()
+
+    def walk(node):
+        if isinstance(node, (list, tuple)):
+            for x in node:
+                walk(x)
+            return
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            called.add(id(node.func))
+        # a known global's one assignment is its definition, not a use
+        if isinstance(node, ast.Assign):
+            called.update(id(t) for t in node.targets if isinstance(t, ast.Name))
+        if isinstance(node, ast.Name) and node.name in known_globals and id(node) not in called \
+                and isinstance(res.bindings.get(id(node)), GlobalRef):
+            escaping.add(node.name)
+        if hasattr(node, "__dataclass_fields__"):
+            for f in node.__dataclass_fields__:
+                walk(getattr(node, f))
+
+    walk(chunk.stmts)
+    return escaping
+
+
+def infer_summaries(res: Resolution, functions: list[tuple[FunctionInfo, ast.Block]],
+                    known_globals: dict[str, FunctionInfo], is_builtin: Callable[[str], bool],
+                    escaping: set[str]) -> TypeSummaries:
+    """Each directly called function's result type and, for those only ever called directly, its parameters'
+    types: what its calls pass. A fixed point over the whole cart, since what a function gets decides what it
+    passes on and returns; everything starts as nothing seen and only grows."""
+    direct_only = {id(info) for name, info in known_globals.items() if name not in escaping}
+    infos = {id(info): info for info in known_globals.values()}
+    current = TypeSummaries(
+        params={fid: [NONE] * len(infos[fid].params) for fid in direct_only},
+        results={fid: NONE for fid in infos})
+    for_vars = lambda stmt: res.declarations[id(stmt)]
+    parts = [(info, body, *_own_calls_and_returns(body)) for info, body in functions]
+    while True:
+        params = {fid: list(types) for fid, types in current.params.items()}
+        results = dict(current.results)
+        for info, body, calls, returns in parts:
+            analysis = TypeAnalysis(res, is_builtin, current, known_globals).analyze(
+                body, for_vars, info.params, current.params.get(id(info)))
+            for call in calls:
+                callee = direct_callee(res, call, known_globals)
+                if callee is None or id(callee) not in params:
+                    continue
+                spread = bool(call.args) and isinstance(call.args[-1], (ast.Call, ast.MethodCall, ast.Vararg))
+                fixed = len(call.args) - 1 if spread else len(call.args)
+                for i in range(len(callee.params)):
+                    # a spread argument list could put anything after its fixed part; a short one passes nil
+                    t = analysis.type_of(call.args[i]) if i < fixed else ANY if spread else NIL
+                    params[id(callee)][i] |= t
+            if id(info) in results:
+                for r in returns:
+                    results[id(info)] |= analysis.type_of(r.values[0]) if r.values else NIL
+                body_falls = not body.stmts or not isinstance(body.stmts[-1], ast.Return)
+                if body_falls:
+                    results[id(info)] |= NIL
+        if params == current.params and results == current.results:
+            break
+        current = TypeSummaries(params, results)
+    # nothing seen means never called or never returning: nothing to rely on
+    return TypeSummaries(
+        params={fid: [t or ANY for t in types] for fid, types in current.params.items()},
+        results={fid: t or ANY for fid, t in current.results.items()})
