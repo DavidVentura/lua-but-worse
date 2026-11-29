@@ -68,8 +68,16 @@ typedef struct rt_closure {
 } rt_closure;
 
 // ---- reference counting ----
-void rt_incref(rt_value v);
-void rt_decref(rt_value v);
+// reference counting for strings, tables and closures; the inline wrappers below keep every other value
+// from paying for a call, which matters because most values compiled code moves around are numbers
+void rt_incref_obj(rt_value v);
+void rt_decref_obj(rt_value v);
+static inline void rt_incref(rt_value v) {
+    if (v.tag >= RT_STR) rt_incref_obj(v);
+}
+static inline void rt_decref(rt_value v) {
+    if (v.tag >= RT_STR) rt_decref_obj(v);
+}
 // takes a new reference to src, then releases what dst held
 static inline void rt_store(rt_value* dst, rt_value src) {
     rt_incref(src);
@@ -88,6 +96,10 @@ static inline void rt_release(rt_value* slot) {
     *slot = RT_NIL_V;
     rt_decref(old);
 }
+
+static inline int32_t rt_nadd(int32_t a, int32_t b) { return (int32_t)((uint32_t)a + (uint32_t)b); }
+static inline int32_t rt_nsub(int32_t a, int32_t b) { return (int32_t)((uint32_t)a - (uint32_t)b); }
+static inline int32_t rt_nneg(int32_t a) { return (int32_t)(0u - (uint32_t)a); }
 
 rt_box* rt_box_new(rt_value initial);
 void rt_box_incref(rt_box* box);
@@ -151,7 +163,16 @@ void rt_index(rt_value* out, rt_value obj, rt_value key);
 rt_value rt_get(rt_value obj, rt_value key);
 void rt_setindex(rt_value obj, rt_value key, rt_value value);
 void rt_arith(rt_value* out, char op, rt_value a, rt_value b);  // op: + - * / \ % ^
-void rt_unm(rt_value* out, rt_value a);
+void rt_unm_slow(rt_value* out, rt_value a);
+static inline void rt_unm(rt_value* out, rt_value a) {
+    if (a.tag != RT_NUM) {
+        rt_unm_slow(out, a);
+        return;
+    }
+    rt_value old = *out;
+    *out = RT_NUM_BITS(rt_nneg(a.num.bits));
+    rt_decref(old);
+}
 void rt_len(rt_value* out, rt_value a);
 void rt_concat(rt_value* out, const rt_value* parts, uint8_t n);
 bool rt_eq(rt_value a, rt_value b);
@@ -165,11 +186,12 @@ void rt_bitop(rt_value* out, char op, rt_value a, rt_value b);     // op: & | ^ 
 void rt_bnot(rt_value* out, rt_value a);
 void rt_tostring(rt_value* out, rt_value v);
 
+
 // number fast paths; everything else goes through the generic functions above
 static inline void rt_add(rt_value* out, rt_value a, rt_value b) {
     if (a.tag == RT_NUM && b.tag == RT_NUM) {
         rt_value old = *out;
-        *out = RT_NUM_V(fix32_add(a.num, b.num));
+        *out = RT_NUM_BITS(rt_nadd(a.num.bits, b.num.bits));
         rt_decref(old);
         return;
     }
@@ -178,7 +200,7 @@ static inline void rt_add(rt_value* out, rt_value a, rt_value b) {
 static inline void rt_sub(rt_value* out, rt_value a, rt_value b) {
     if (a.tag == RT_NUM && b.tag == RT_NUM) {
         rt_value old = *out;
-        *out = RT_NUM_V(fix32_sub(a.num, b.num));
+        *out = RT_NUM_BITS(rt_nsub(a.num.bits, b.num.bits));
         rt_decref(old);
         return;
     }
@@ -199,9 +221,6 @@ static inline bool rt_eq_fast(rt_value a, rt_value b) {
 }
 
 // ---- raw fixed-point arithmetic, for values the compiler proved to be numbers ----
-static inline int32_t rt_nadd(int32_t a, int32_t b) { return (int32_t)((uint32_t)a + (uint32_t)b); }
-static inline int32_t rt_nsub(int32_t a, int32_t b) { return (int32_t)((uint32_t)a - (uint32_t)b); }
-static inline int32_t rt_nneg(int32_t a) { return (int32_t)(0u - (uint32_t)a); }
 static inline int32_t rt_nmul(int32_t a, int32_t b) { return (int32_t)(((int64_t)a * b) >> 16); }
 int32_t rt_narith(char op, int32_t a, int32_t b);   // op: / \ % ^
 
@@ -209,10 +228,23 @@ int32_t rt_narith(char op, int32_t a, int32_t b);   // op: / \ % ^
 static inline rt_value rt_arg(const rt_value* args, uint16_t nargs, uint16_t i) {
     return i < nargs ? args[i] : RT_NIL_V;
 }
-int16_t rt_arg_int(const rt_value* args, uint16_t nargs, uint16_t i, const char* fname);
-int16_t rt_arg_opt_int(const rt_value* args, uint16_t nargs, uint16_t i, int16_t dflt);
-fix32_t rt_arg_num(const rt_value* args, uint16_t nargs, uint16_t i, const char* fname);
-fix32_t rt_arg_opt_num(const rt_value* args, uint16_t nargs, uint16_t i, fix32_t dflt);
+// a number argument is read inline; the slow paths handle nil, defaults, coercion and errors
+int16_t rt_arg_int_slow(const rt_value* args, uint16_t nargs, uint16_t i, const char* fname);
+int16_t rt_arg_opt_int_slow(const rt_value* args, uint16_t nargs, uint16_t i, int16_t dflt);
+fix32_t rt_arg_num_slow(const rt_value* args, uint16_t nargs, uint16_t i, const char* fname);
+fix32_t rt_arg_opt_num_slow(const rt_value* args, uint16_t nargs, uint16_t i, fix32_t dflt);
+static inline int16_t rt_arg_int(const rt_value* args, uint16_t nargs, uint16_t i, const char* fname) {
+    return i < nargs && args[i].tag == RT_NUM ? args[i].num.i : rt_arg_int_slow(args, nargs, i, fname);
+}
+static inline int16_t rt_arg_opt_int(const rt_value* args, uint16_t nargs, uint16_t i, int16_t dflt) {
+    return i < nargs && args[i].tag == RT_NUM ? args[i].num.i : rt_arg_opt_int_slow(args, nargs, i, dflt);
+}
+static inline fix32_t rt_arg_num(const rt_value* args, uint16_t nargs, uint16_t i, const char* fname) {
+    return i < nargs && args[i].tag == RT_NUM ? args[i].num : rt_arg_num_slow(args, nargs, i, fname);
+}
+static inline fix32_t rt_arg_opt_num(const rt_value* args, uint16_t nargs, uint16_t i, fix32_t dflt) {
+    return i < nargs && args[i].tag == RT_NUM ? args[i].num : rt_arg_opt_num_slow(args, nargs, i, dflt);
+}
 bool rt_arg_opt_bool(const rt_value* args, uint16_t nargs, uint16_t i, bool dflt);
 
 // ---- console hooks, implemented by the engine (or the test host) ----
@@ -231,13 +263,13 @@ void rt_print_value(rt_value v);   // printh's format, with a trailing newline
 // so a function added above but missing here fails to load instead of linking against garbage.
 // The static inline helpers compile into each cart; fix32_add/fix32_sub are what their fast paths call.
 #define RT_EXPORTS(X) \
-    X(rt_incref) X(rt_decref) X(rt_box_new) X(rt_box_incref) X(rt_box_decref) X(rt_error) X(rt_typename) \
+    X(rt_incref_obj) X(rt_decref_obj) X(rt_box_new) X(rt_box_incref) X(rt_box_decref) X(rt_error) X(rt_typename) \
     X(rt_register_const_strs) X(rt_str_new) X(rt_str_data) X(rt_str_len) \
     X(rt_table_new) X(rt_rawget) X(rt_rawset) X(rt_rawlen) X(rt_next) X(rt_setmetatable) X(rt_getmetatable) \
     X(rt_table_setlist) X(rt_closure_new) X(rt_closure_get) X(rt_closure_static) X(rt_call) X(rt_method_call) \
-    X(rt_return) X(rt_index) X(rt_get) X(rt_setindex) X(rt_arith) X(rt_unm) X(rt_len) X(rt_concat) X(rt_eq) X(rt_lt) \
+    X(rt_return) X(rt_index) X(rt_get) X(rt_setindex) X(rt_arith) X(rt_unm_slow) X(rt_len) X(rt_concat) X(rt_eq) X(rt_lt) \
     X(rt_le) X(rt_tonumber_arith) X(rt_bitop) X(rt_bnot) X(rt_tostring) X(rt_peek_op) \
-    X(rt_arg_int) X(rt_arg_opt_int) X(rt_arg_num) X(rt_arg_opt_num) X(rt_arg_opt_bool) \
+    X(rt_arg_int_slow) X(rt_arg_opt_int_slow) X(rt_arg_num_slow) X(rt_arg_opt_num_slow) X(rt_arg_opt_bool) \
     X(rt_narith) X(rt_expand_results) X(rt_expand_values) X(rt_expand_end) X(fix32_add) X(fix32_sub)
 
 #endif

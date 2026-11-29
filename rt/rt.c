@@ -628,7 +628,7 @@ static rt_value metamethod(rt_value v, const char* name, uint16_t* cache) {
 
 static void closure_free(uint16_t idx);
 
-void rt_incref(rt_value v) {
+void rt_incref_obj(rt_value v) {
     switch (v.tag) {
         case RT_STR:
             if (strs[v.idx].refs != PINNED) {
@@ -654,7 +654,7 @@ void rt_incref(rt_value v) {
     }
 }
 
-void rt_decref(rt_value v) {
+void rt_decref_obj(rt_value v) {
     switch (v.tag) {
         case RT_STR:
             str_decref(v.idx);
@@ -784,6 +784,11 @@ void rt_expand_end(rt_value* values, rt_value* inline_buf, uint16_t fixed, uint1
 }
 
 void rt_return(rt_value* out, uint8_t nout, const rt_value* values, uint16_t n) {
+    // nearly every call wants exactly one result
+    if (nout == 1) {
+        rt_store(&out[0], n > 0 ? values[0] : RT_NIL_V);
+        return;
+    }
     if (nout == RT_MULTRET) {
         // the new results take references first: `values` may be the old results themselves
         for (uint16_t i = 0; i < n; i++) rt_incref(values[i]);
@@ -971,20 +976,22 @@ static fix32_t fix32_pico8_pow(fix32_t a, fix32_t b) {
     return b.i < 0 ? fix32_div(__ONE, result) : result;
 }
 
+static fix32_t number_arith(char op, fix32_t a, fix32_t b) {
+    switch (op) {
+        case '+': return fix32_add(a, b);
+        case '-': return fix32_sub(a, b);
+        case '*': return fix32_mul(a, b);
+        case '/': return fix32_div(a, b);
+        case '\\': return fix32_fdiv(a, b);
+        case '%': return fix32_mod(a, b);
+        case '^': return fix32_pico8_pow(a, b);
+    }
+    rt_error("unknown arithmetic operator '%c'", op);
+}
+
 void rt_arith(rt_value* out, char op, rt_value a, rt_value b) {
     if (a.tag == RT_NUM && b.tag == RT_NUM) {
-        fix32_t r;
-        switch (op) {
-            case '+': r = fix32_add(a.num, b.num); break;
-            case '-': r = fix32_sub(a.num, b.num); break;
-            case '*': r = fix32_mul(a.num, b.num); break;
-            case '/': r = fix32_div(a.num, b.num); break;
-            case '\\': r = fix32_fdiv(a.num, b.num); break;
-            case '%': r = fix32_mod(a.num, b.num); break;
-            case '^': r = fix32_pico8_pow(a.num, b.num); break;
-            default: rt_error("unknown arithmetic operator '%c'", op);
-        }
-        rt_move(out, RT_NUM_V(r));
+        rt_move(out, RT_NUM_V(number_arith(op, a.num, b.num)));
         return;
     }
     fix32_t x, y;
@@ -1014,16 +1021,10 @@ void rt_arith(rt_value* out, char op, rt_value a, rt_value b) {
 }
 
 int32_t rt_narith(char op, int32_t a, int32_t b) {
-    rt_value r = RT_NIL_V;
-    rt_arith(&r, op, RT_NUM_BITS(a), RT_NUM_BITS(b));
-    return r.num.bits;
+    return number_arith(op, (fix32_t){.bits = a}, (fix32_t){.bits = b}).bits;
 }
 
-void rt_unm(rt_value* out, rt_value a) {
-    if (a.tag == RT_NUM) {
-        rt_move(out, RT_NUM_V(fix32_invert_sign(a.num)));
-        return;
-    }
+void rt_unm_slow(rt_value* out, rt_value a) {
     fix32_t x;
     if (coerce_number(a, &x)) {
         rt_move(out, RT_NUM_V(fix32_invert_sign(x)));
@@ -1224,7 +1225,7 @@ void rt_peek_op(rt_value* out, uint8_t size, rt_value addr) {
 // argument helpers
 // ======================================================================
 
-int16_t rt_arg_int(const rt_value* args, uint16_t nargs, uint16_t i, const char* fname) {
+int16_t rt_arg_int_slow(const rt_value* args, uint16_t nargs, uint16_t i, const char* fname) {
     rt_value v = rt_arg(args, nargs, i);
     // pico-8 reads a missing or nil number argument as 0
     if (v.tag == RT_NIL) return 0;
@@ -1233,7 +1234,7 @@ int16_t rt_arg_int(const rt_value* args, uint16_t nargs, uint16_t i, const char*
     return n.i;
 }
 
-int16_t rt_arg_opt_int(const rt_value* args, uint16_t nargs, uint16_t i, int16_t dflt) {
+int16_t rt_arg_opt_int_slow(const rt_value* args, uint16_t nargs, uint16_t i, int16_t dflt) {
     rt_value v = rt_arg(args, nargs, i);
     // pico-8 treats a missing or nil argument as the default, and coerces booleans like true -> 1
     if (v.tag == RT_NIL) return dflt;
@@ -1243,7 +1244,7 @@ int16_t rt_arg_opt_int(const rt_value* args, uint16_t nargs, uint16_t i, int16_t
     return n.i;
 }
 
-fix32_t rt_arg_num(const rt_value* args, uint16_t nargs, uint16_t i, const char* fname) {
+fix32_t rt_arg_num_slow(const rt_value* args, uint16_t nargs, uint16_t i, const char* fname) {
     rt_value v = rt_arg(args, nargs, i);
     if (v.tag == RT_NIL) return __ZERO;
     fix32_t n;
@@ -1251,7 +1252,7 @@ fix32_t rt_arg_num(const rt_value* args, uint16_t nargs, uint16_t i, const char*
     return n;
 }
 
-fix32_t rt_arg_opt_num(const rt_value* args, uint16_t nargs, uint16_t i, fix32_t dflt) {
+fix32_t rt_arg_opt_num_slow(const rt_value* args, uint16_t nargs, uint16_t i, fix32_t dflt) {
     rt_value v = rt_arg(args, nargs, i);
     if (v.tag == RT_NIL) return dflt;
     fix32_t n;
