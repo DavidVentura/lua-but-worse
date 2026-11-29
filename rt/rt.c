@@ -82,6 +82,75 @@ static void* xcalloc(size_t n, size_t size) {
 }
 
 // ======================================================================
+// buffer pools: tables' array and hash parts by size class (16 << k bytes), reused before going back to the
+// heap. Some carts create and drop thousands of tables a frame, and every malloc and free takes the heap's
+// lock, which costs far more on the console than the reuse does.
+// ======================================================================
+
+// pooled blocks never reach the allocator, so sanitized builds mark them unusable while they wait
+#if defined(__SANITIZE_ADDRESS__)
+#include <sanitizer/asan_interface.h>
+#define POOL_POISON(p, n) ASAN_POISON_MEMORY_REGION(p, n)
+#define POOL_UNPOISON(p, n) ASAN_UNPOISON_MEMORY_REGION(p, n)
+#else
+#define POOL_POISON(p, n) ((void)(p), (void)(n))
+#define POOL_UNPOISON(p, n) ((void)(p), (void)(n))
+#endif
+
+#define POOL_CLASSES 9      // 16 .. 4096 bytes; larger buffers always come from the heap
+#define POOL_KEEP 128       // freed blocks kept per class, so a burst of frees can't hoard memory
+
+static void* pool_free_list[POOL_CLASSES];
+static uint8_t pool_count[POOL_CLASSES];
+
+// the capacity, in bytes, a buffer for `bytes` gets: its class size, or the request when it has no class
+static size_t pool_size(size_t bytes) {
+    size_t size = 16;
+    while (size < bytes) size <<= 1;
+    return size > (16u << (POOL_CLASSES - 1)) ? bytes : size;
+}
+
+static uint8_t pool_class(size_t size) {
+    return __builtin_ctz(size) - 4;
+}
+
+// a zeroed buffer of pool_size(bytes)
+static void* pool_alloc(size_t bytes) {
+    size_t size = pool_size(bytes);
+    if (size <= (16u << (POOL_CLASSES - 1))) {
+        uint8_t k = pool_class(size);
+        void* p = pool_free_list[k];
+        if (p != NULL) {
+            POOL_UNPOISON(p, size);
+            pool_free_list[k] = *(void**)p;
+            pool_count[k]--;
+            memset(p, 0, size);
+            return p;
+        }
+    }
+    return xcalloc(1, size);
+}
+
+// `bytes` is what pool_alloc was asked for, which tells the block's class
+static void pool_release(void* p, size_t bytes) {
+    if (p == NULL) return;
+    size_t size = pool_size(bytes);
+    if (size > (16u << (POOL_CLASSES - 1))) {
+        free(p);
+        return;
+    }
+    uint8_t k = pool_class(size);
+    if (pool_count[k] == POOL_KEEP) {
+        free(p);
+        return;
+    }
+    *(void**)p = pool_free_list[k];
+    pool_free_list[k] = p;
+    pool_count[k]++;
+    POOL_POISON(p, size);
+}
+
+// ======================================================================
 // errors
 // ======================================================================
 
@@ -290,6 +359,22 @@ static rt_table* tab(rt_value t) {
     return tables.items[t.idx];
 }
 
+// Table structs live in chunks that are allocated once and never move or go back to the heap, so making a
+// table takes a free handle and its slot, with no allocation; a handle's slot is the same for its lifetime.
+#define TABLE_CHUNK 64
+static rt_table** table_chunks;
+static uint16_t table_chunk_count;
+
+static rt_table* table_slot(uint16_t idx) {
+    uint16_t chunk = idx / TABLE_CHUNK;
+    if (chunk >= table_chunk_count) {
+        table_chunks = realloc(table_chunks, (chunk + 1) * sizeof(rt_table*));
+        if (table_chunks == NULL) rt_error("out of memory for tables");
+        while (table_chunk_count <= chunk) table_chunks[table_chunk_count++] = xmalloc(TABLE_CHUNK * sizeof(rt_table));
+    }
+    return &table_chunks[chunk][idx % TABLE_CHUNK];
+}
+
 const rt_value* rt_array_span(rt_value t, int16_t first, int16_t last) {
     rt_table* tb = tab(t);
     if (first < 1 || last > tb->arr_len) return NULL;
@@ -297,19 +382,22 @@ const rt_value* rt_array_span(rt_value t, int16_t first, int16_t last) {
 }
 
 rt_value rt_table_new(uint16_t narr, uint16_t nhash) {
-    rt_table* t = xcalloc(1, sizeof(rt_table));
+    uint16_t idx = arena_alloc(&tables, NULL);
+    rt_table* t = table_slot(idx);
+    tables.items[idx] = t;
+    memset(t, 0, sizeof(*t));
     t->refs = 1;
     if (narr) {
-        t->arr = xcalloc(narr, sizeof(rt_value));
-        t->arr_cap = narr;
+        t->arr = pool_alloc(narr * sizeof(rt_value));
+        t->arr_cap = pool_size(narr * sizeof(rt_value)) / sizeof(rt_value);
     }
     if (nhash) {
         uint16_t cap = 4;
         while (cap * 3 < nhash * 4) cap *= 2;
-        t->hash = xcalloc(cap, sizeof(rt_entry));
+        t->hash = pool_alloc(cap * sizeof(rt_entry));
         t->hash_cap = cap;
     }
-    return (rt_value){.tag = RT_TAB, .idx = arena_alloc(&tables, t)};
+    return (rt_value){.tag = RT_TAB, .idx = idx};
 }
 
 static void table_free(uint16_t idx) {
@@ -323,9 +411,8 @@ static void table_free(uint16_t idx) {
         rt_decref(t->hash[i].value);
     }
     if (t->meta) rt_decref((rt_value){.tag = RT_TAB, .idx = t->meta - 1u});
-    free(t->arr);
-    free(t->hash);
-    free(t);
+    pool_release(t->arr, t->arr_cap * sizeof(rt_value));
+    pool_release(t->hash, t->hash_cap * sizeof(rt_entry));
 }
 
 static uint32_t hash_value(rt_value k) {
@@ -375,7 +462,7 @@ static void hash_grow(rt_table* t) {
     uint32_t cap = 4;
     while (cap * 3 <= (uint32_t)(live + 1) * 4) cap *= 2;
     if (cap > 0x8000) rt_error("table too large");
-    t->hash = xcalloc(cap, sizeof(rt_entry));
+    t->hash = pool_alloc(cap * sizeof(rt_entry));
     t->hash_cap = cap;
     t->hash_filled = 0;
     for (uint16_t i = 0; i < old_cap; i++) {
@@ -386,7 +473,7 @@ static void hash_grow(rt_table* t) {
         }
         hash_insert_owned(t, old[i].key, old[i].value);
     }
-    free(old);
+    pool_release(old, old_cap * sizeof(rt_entry));
 }
 
 static void array_reserve(rt_table* t, uint16_t n) {
@@ -394,10 +481,11 @@ static void array_reserve(rt_table* t, uint16_t n) {
     uint32_t cap = t->arr_cap ? t->arr_cap : 4;
     while (cap < n) cap *= 2;
     if (cap > 0xFFFF) rt_error("table array too large");
-    t->arr = realloc(t->arr, cap * sizeof(rt_value));
-    if (t->arr == NULL) rt_error("out of memory growing a table");
-    memset(t->arr + t->arr_cap, 0, (cap - t->arr_cap) * sizeof(rt_value));
-    t->arr_cap = cap;
+    rt_value* grown = pool_alloc(cap * sizeof(rt_value));
+    if (t->arr_cap) memcpy(grown, t->arr, t->arr_cap * sizeof(rt_value));
+    pool_release(t->arr, t->arr_cap * sizeof(rt_value));
+    t->arr = grown;
+    t->arr_cap = pool_size(cap * sizeof(rt_value)) / sizeof(rt_value);
 }
 
 // after the array grew by one, keys that followed it in the hash part now continue the sequence
