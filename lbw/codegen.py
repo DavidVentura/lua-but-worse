@@ -1302,14 +1302,22 @@ class CartGen:
         return "\n".join(out) + "\n"
 
     def entry_points(self, entry_c_name: str, nconsts: int) -> list[str]:
-        lines = [
-            "static void run_main(void) {",
-            f"    rt_register_cart_strs(K_SRC, {nconsts}, K);",
-        ] + [
-            # a cart that redefines a builtin reads the original first (`_pal = pal`), so the global starts as it
+        # a cart that redefines a builtin reads the original first (`_pal = pal`), so the global starts as it;
+        # built first, since naming a wrapper is what makes it one the reset below must clear
+        seeding = [
             f"    rt_closure_static(&G[{gi}], {self.builtin_wrapper(name)}, &{self.builtin_wrapper(name)}_cache);"
             for name, gi in sorted(self.globals.items(), key=lambda kv: kv[1]) if name in self.builtins
+        ]
+        lines = [
+            "static void run_main(void) {",
+            # a restarted cart runs again from nothing: the runtime was reset, so these point at freed objects
+            "    memset(G, 0, sizeof(G));",
+            "    memset(IC, 0, sizeof(IC));",
+        ] + [f"    {name}_cache = 0;" for name in self.function_names.values()
+        ] + [f"    {w}_cache = 0;" for w in sorted(f"bw_{self.global_safe(n)}" for n in self.used_wrappers)
         ] + [
+            f"    rt_register_cart_strs(K_SRC, {nconsts}, K);",
+        ] + seeding + [
             "    cart_main(NULL, NULL, 0, NULL, 0);",
             "}",
             "",

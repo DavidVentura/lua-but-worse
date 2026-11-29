@@ -22,12 +22,13 @@ typedef struct {
 static arena tables;
 static arena closures;
 static arena coroutines;
+static arena boxes;
 
 static uint16_t arena_alloc(arena* a, void* item) {
 #ifdef RT_DEBUG_HANDLES
     // never hand out a freed handle again, so a stale one dereferences NULL instead of an unrelated object
-    static uint16_t next_fresh[3];
-    uint16_t* fresh = &next_fresh[a == &tables ? 0 : a == &closures ? 1 : 2];
+    static uint16_t next_fresh[4];
+    uint16_t* fresh = &next_fresh[a == &tables ? 0 : a == &closures ? 1 : a == &coroutines ? 2 : 3];
     if (*fresh < a->cap) {
         uint16_t idx = (*fresh)++;
         a->used[idx / 32] |= 1u << (idx % 32);
@@ -59,7 +60,7 @@ static uint16_t arena_alloc(arena* a, void* item) {
     a->items[old_cap] = item;
     a->live++;
 #ifdef RT_DEBUG_HANDLES
-    next_fresh[a == &tables ? 0 : a == &closures ? 1 : 2] = old_cap + 1;
+    next_fresh[a == &tables ? 0 : a == &closures ? 1 : a == &coroutines ? 2 : 3] = old_cap + 1;
 #endif
     return old_cap;
 }
@@ -814,6 +815,7 @@ rt_box* rt_box_new(rt_value initial) {
     rt_incref(initial);
     b->v = initial;
     b->refs = 1;
+    b->idx = arena_alloc(&boxes, b);
     return b;
 }
 
@@ -825,6 +827,7 @@ void rt_box_incref(rt_box* box) {
 void rt_box_decref(rt_box* box) {
     if (--box->refs > 0) return;
     rt_value v = box->v;
+    arena_free(&boxes, box->idx);
     free(box);
     rt_decref(v);
 }
@@ -1779,4 +1782,68 @@ void rt_print_value(rt_value v) {
             printf("function: %u\n", (unsigned)v.idx);
             return;
     }
+}
+
+// ======================================================================
+// reset
+// ======================================================================
+
+// every live item of an arena, freed with `release`, and the arena emptied; the arena keeps its capacity
+static void arena_clear(arena* a, void (*release)(void* item)) {
+    for (uint16_t i = 0; i < a->cap; i++) {
+        if (a->used[i / 32] & (1u << (i % 32))) release(a->items[i]);
+        a->items[i] = NULL;
+    }
+    if (a->cap) memset(a->used, 0, a->cap / 8);
+    a->live = 0;
+}
+
+static void release_table(void* item) {
+    rt_table* t = item;
+    // straight to the heap: the pools are emptied too
+    free(t->arr);
+    free(t->hash);
+}
+
+static void release_coroutine(void* item) {
+    rt_co* co = item;
+    for (uint16_t i = 0; i < co->depth; i++) free(co->frames[i]);
+    free(co->frames);
+    free(co->transfer);
+    free(co);
+}
+
+void rt_reset(void) {
+    // table structs live in chunks that stay; everything else is its own allocation
+    arena_clear(&tables, release_table);
+    arena_clear(&closures, free);
+    arena_clear(&coroutines, release_coroutine);
+    arena_clear(&boxes, free);
+    for (uint16_t i = 0; i < strs_cap; i++) {
+        if (strs_used[i / 32] & (1u << (i % 32))) free(strs[i].data);
+    }
+    if (strs_cap) memset(strs_used, 0, strs_cap / 8);
+    strs_live = 0;
+    for (uint16_t i = 0; i < intern_cap; i++) intern[i] = INTERN_EMPTY;
+    intern_filled = 0;
+    cart_strs = 0;
+    for (uint8_t k = 0; k < POOL_CLASSES; k++) {
+        while (pool_free_list[k] != NULL) {
+            void* p = pool_free_list[k];
+            POOL_UNPOISON(p, 16u << k);
+            pool_free_list[k] = *(void**)p;
+            free(p);
+        }
+        pool_count[k] = pool_taken[k] = 0;
+    }
+    // what these held pointed into the objects just freed
+    rt_mret_n = 0;
+    memset(borrow_ring, 0, sizeof(borrow_ring));
+    borrow_next = 0;
+    co_current = NULL;
+    co_pending_resumable = false;
+    // the metamethod names were interned strings
+    mm_index = mm_newindex = mm_add = mm_sub = mm_mul = mm_div = mm_mod = mm_pow = mm_idiv = mm_unm = 0;
+    mm_len = mm_concat = mm_eq = mm_lt = mm_le = mm_call = 0;
+    rt_builtins_reset();
 }

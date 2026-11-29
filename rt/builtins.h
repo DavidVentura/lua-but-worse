@@ -2,6 +2,9 @@
 #define RT_BUILTINS_H
 #include "rt.h"
 
+// forgets the builtins' cached closures and strings, for rt_reset
+void rt_builtins_reset(void);
+
 // the number a string spells the way tonum() reads it (decimal, 0x, 0b, fractions), if it is one
 bool rt_parse_number(const uint8_t* s, uint16_t len, fix32_t* result);
 

@@ -53,6 +53,7 @@ typedef void (*rt_builtin)(rt_value* out, uint8_t nout, const rt_value* args, ui
 typedef struct {
     rt_value v;
     uint16_t refs;
+    uint16_t idx;       // its handle, so rt_reset can find every box
 } rt_box;
 
 typedef union {
@@ -97,6 +98,9 @@ bool rt_yield_point(rt_value* out, uint8_t nout, const rt_value* args, uint16_t 
 // from paying for a call, which matters because most values compiled code moves around are numbers
 // called by the engine once per frame: returns memory the runtime kept for reuse but didn't need this frame
 void rt_frame_end(void);
+// frees every object at once, whatever its count, for a cart that is restarting or being replaced: its
+// call stack was abandoned, so counts no longer add up; the runtime is then as fresh as at boot
+void rt_reset(void);
 
 void rt_incref_obj(rt_value v);
 void rt_decref_obj(rt_value v);

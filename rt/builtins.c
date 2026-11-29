@@ -31,6 +31,17 @@ static rt_value get(rt_value t, int16_t i) {
 
 // ---- output and conversion ----
 
+// closures and strings the builtins make once and reuse; their handles belong to one runtime lifetime
+static uint32_t next_cache;
+static uint32_t iter_cache;
+static uint16_t n_id;
+
+void rt_builtins_reset(void) {
+    next_cache = 0;
+    iter_cache = 0;
+    n_id = 0;
+}
+
 void rt_bi_printh(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
     rt_print_value(rt_arg(args, nargs, 0));
     rt_return(out, nout, NULL, 0);
@@ -349,7 +360,6 @@ static void next_closure(rt_closure* self, rt_value* out, uint8_t nout, const rt
 }
 
 void rt_bi_pairs(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
-    static uint32_t next_cache;
     rt_value results[3] = {RT_NIL_V, rt_arg(args, nargs, 0), RT_NIL_V};
     rt_closure_static(&results[0], next_closure, &next_cache);
     rt_return(out, nout, results, 3);
@@ -370,7 +380,6 @@ static void ipairs_iter(rt_closure* self, rt_value* out, uint8_t nout, const rt_
 }
 
 void rt_bi_ipairs(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
-    static uint32_t iter_cache;
     rt_value results[3] = {RT_NIL_V, rt_arg(args, nargs, 0), RT_INT(0)};
     rt_closure_static(&results[0], ipairs_iter, &iter_cache);
     rt_return(out, nout, results, 3);
@@ -402,7 +411,6 @@ void rt_bi_unpack(rt_value* out, uint8_t nout, const rt_value* args, uint16_t na
 void rt_bi_pack(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
     rt_value t = rt_table_new(nargs, 1);
     rt_table_setlist(t, 1, args, nargs);
-    static uint16_t n_id;
     static const rt_const_str n_name = {"n", 1};
     if (n_id == 0) {
         uint16_t id;
