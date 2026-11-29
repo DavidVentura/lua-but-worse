@@ -16,7 +16,7 @@ from typing import Optional
 from . import ast
 from .fix32 import ARITHMETIC, COMPARISON, Fix32, negate
 from .lexer import GLYPH_GLOBALS
-from .numtypes import NumericLocals
+from .types import TypeAnalysis
 from .layout import layout
 from .resumable import resumable_functions
 from .resolve import EnvRef, FunctionInfo, GlobalRef, LocalRef, Resolution, UpvalueRef, Var, is_constant_glyph
@@ -254,8 +254,9 @@ class FunctionGen:
         node = self.info.node
         params = list(self.info.params)
         body = node.body if node is not None else self.cart.chunk
-        self.numeric = NumericLocals(self.cart.res, self.cart.is_builtin).analyze(
-            body, lambda stmt: self.cart.res.declarations[id(stmt)])
+        self.types = TypeAnalysis(self.cart.res, self.cart.is_builtin).analyze(
+            body, lambda stmt: self.cart.res.declarations[id(stmt)], params)
+        self.numeric = self.types.numeric_vars()
         self.push_scope()
         for i, var in enumerate(params):
             arg = f"(nargs > {i} ? args[{i}] : RT_NIL_V)"
@@ -1047,10 +1048,7 @@ class FunctionGen:
         return None
 
     def is_num(self, e: ast.Expr) -> bool:
-        return self.num_analysis().is_num(e, self.numeric)
-
-    def num_analysis(self) -> NumericLocals:
-        return NumericLocals(self.cart.res, self.cart.is_builtin)
+        return self.types.is_num(e)
 
     def num(self, e: ast.Expr) -> str:
         """A C int32 expression with the fixed-point bits of e, which must be provably numeric."""
