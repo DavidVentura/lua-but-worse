@@ -22,15 +22,20 @@ def cases():
             yield pytest.param(lua, out, id=f"{lua.parent.parent.name}/{lua.parent.name}/{lua.stem}")
 
 
-@pytest.mark.parametrize("lua, expected", cases())
-def test_case(lua: Path, expected: Path, tmp_path: Path):
+def run_cart(src: str, tmp_path: Path) -> subprocess.CompletedProcess:
+    """Compiles `src`, builds it sanitized with the test runner and runs its main()."""
     c = tmp_path / "cart.c"
-    c.write_text(compile_source(lua.read_text(encoding="utf-8"), test_hooks=True))
+    c.write_text(compile_source(src, test_hooks=True))
     exe = tmp_path / "cart"
     subprocess.run(["gcc", "-std=gnu11", "-g", "-O0", "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
                     f"-I{ROOT / 'rt'}", str(c), str(RUNNER), *map(str, RUNTIME), "-lm", "-o", str(exe)],
                    check=True, capture_output=True, text=True)
     env = dict(os.environ, ASAN_OPTIONS="verify_asan_link_order=0:detect_leaks=0")
-    run = subprocess.run([str(exe)], capture_output=True, text=True, env=env, timeout=60)
+    return subprocess.run([str(exe)], capture_output=True, text=True, env=env, timeout=60)
+
+
+@pytest.mark.parametrize("lua, expected", cases())
+def test_case(lua: Path, expected: Path, tmp_path: Path):
+    run = run_cart(lua.read_text(encoding="utf-8"), tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.strip().splitlines() == expected.read_text().strip().splitlines()

@@ -8,6 +8,7 @@ Every token records whether a line break precedes it: shorthand `if (c) stmt` / 
 """
 from dataclasses import dataclass
 from enum import Enum, auto
+from . import p8scii
 
 
 class Kind(Enum):
@@ -164,7 +165,10 @@ class Lexer:
 
         level = self._long_bracket_level()
         if level is not None:
-            return Token(Kind.STRING, self._long_bracket(level).encode("utf-8"), line, newline_before)
+            try:
+                return Token(Kind.STRING, p8scii.encode(self._long_bracket(level)), line, newline_before)
+            except ValueError as err:
+                raise LexError(f"string has a character pico-8 can't represent: {err}", line)
 
         for op in OPERATORS:
             if self.src.startswith(op, self.pos):
@@ -215,8 +219,11 @@ class Lexer:
             if c == "\n":
                 raise LexError("unfinished string", start_line)
             if c != "\\":
-                out += c.encode("utf-8")
-                self.pos += 1
+                code, used = p8scii.code_at(self.src, self.pos)
+                if code < 0:
+                    raise LexError(f"string has a character pico-8 can't represent: {c!r} (U+{ord(c):04X})", self.line)
+                out.append(code)
+                self.pos += used
                 continue
 
             self.pos += 1
