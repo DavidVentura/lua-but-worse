@@ -3,7 +3,11 @@ import subprocess
 
 import pytest
 
-from test_lbw_cases import ROOT
+from lbw.codegen import CartGen
+from lbw.compile import builtins_from
+from lbw.parser import parse
+from lbw.resolve import resolve
+from test_lbw_cases import ROOT, RUNTIME, RUNNER, run_cart
 
 
 def runtime_probe(code, tmp_path, defines=()):
@@ -146,3 +150,46 @@ def test_shaped_table_release_handles_scalar_pinned_and_mutated_fields(tmp_path,
         return 0;
     }
     ''', tmp_path)
+
+
+def test_coroutine_scratch_preserves_parent_state_across_nested_suspensions(tmp_path):
+    run = run_cart('''
+    function part(n) local added=yield(n) return n+added end
+    function worker()
+        local a=part(1)+part(2)
+        for i=1,2 do a=a+part(i+2) end
+        return a
+    end
+    function main()
+        local co=cocreate(worker)
+        local ok,value=coresume(co)
+        printh(value)
+        for i=1,4 do ok,value=coresume(co,10) printh(value) end
+        return 0
+    end
+    ''', tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['1', '2', '3', '4', '50']
+
+
+def test_sequential_coroutine_scratch_does_not_grow_with_statement_count(tmp_path):
+    source = 'function worker() local n=0\n' + '\n'.join('n=n+flr(n)' for _ in range(100)) + '''
+        yield(n)
+    end
+    function main() local co=cocreate(worker) coresume(co) return 0 end
+    '''
+    tree = parse(source)
+    resolution = resolve(tree)
+    cart = CartGen(tree, resolution, builtins_from([]), [], 'memory.lua', True)
+    generated = cart.generate('cart_exports')
+    worker = next(info for info in resolution.functions.values() if info.node.name == 'worker')
+    frame = cart.function_name(worker) + '_frame'
+    c = tmp_path / 'cart.c'
+    c.write_text(generated + '\n_Static_assert(sizeof(' + frame + ') < 256, "coroutine scratch grew with statements");\n')
+    exe = tmp_path / 'cart'
+    subprocess.run(['gcc', '-std=gnu11', '-O0', '-g', '-fsanitize=address,undefined', f'-I{ROOT / "rt"}',
+                    str(c), str(RUNNER), *map(str, RUNTIME), '-lm', '-o', str(exe)],
+                   check=True, capture_output=True, text=True)
+    run = subprocess.run([str(exe)], capture_output=True, text=True,
+                         env=dict(os.environ, ASAN_OPTIONS='verify_asan_link_order=0:detect_leaks=0'))
+    assert run.returncode == 0, run.stdout + run.stderr

@@ -1,0 +1,74 @@
+from . import ir
+from .resolve import LocalRef, Var
+
+
+def color_locals(function: ir.Function, variables: frozenset[Var]) -> dict[Var, int]:
+    blocks = function.blocks + function.unreachable
+    uses, definitions, successors = {}, {}, {}
+    order = list(binding.var for binding in function.params if binding.var in variables)
+    for block in blocks:
+        seen, needed = set(), set()
+        for op in block.operations:
+            if not isinstance(op, (ir.Load, ir.Store)) or not isinstance(op.binding, LocalRef):
+                continue
+            var = op.binding.var
+            if var not in variables:
+                continue
+            if var not in order:
+                order.append(var)
+            if isinstance(op, ir.Load):
+                needed.update({var} - seen)
+            else:
+                seen.add(var)
+        uses[block.index], definitions[block.index] = needed, seen
+        match block.end:
+            case ir.Jump(target):
+                successors[block.index] = (target,)
+            case ir.Branch(_, yes, no):
+                successors[block.index] = (yes, no)
+            case ir.Return():
+                successors[block.index] = ()
+    live_in = {block.index: set() for block in blocks}
+    live_out = {block.index: set() for block in blocks}
+    changed = True
+    while changed:
+        changed = False
+        for block in reversed(blocks):
+            outward = set().union(*(live_in[target] for target in successors[block.index]))
+            inward = uses[block.index] | (outward - definitions[block.index])
+            if inward != live_in[block.index] or outward != live_out[block.index]:
+                live_in[block.index], live_out[block.index] = inward, outward
+                changed = True
+    graph = {var: set() for var in order}
+    for block in blocks:
+        live = set(live_out[block.index])
+        for op in reversed(block.operations):
+            if not isinstance(op, (ir.Load, ir.Store)) or not isinstance(op.binding, LocalRef):
+                continue
+            var = op.binding.var
+            if var not in variables:
+                continue
+            if isinstance(op, ir.Load):
+                live.add(var)
+                continue
+            for other in live - {var}:
+                graph[var].add(other)
+                graph[other].add(var)
+            live.discard(var)
+    live = set(live_in[0])
+    for binding in reversed(function.params):
+        var = binding.var
+        if var not in variables:
+            continue
+        for other in live - {var}:
+            graph[var].add(other)
+            graph[other].add(var)
+        live.discard(var)
+    colors = {}
+    for var in sorted(order, key=lambda v: -len(graph[v])):
+        occupied = {colors[other] for other in graph[var] if other in colors}
+        color = 0
+        while color in occupied:
+            color += 1
+        colors[var] = color
+    return colors

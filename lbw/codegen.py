@@ -16,7 +16,7 @@ from typing import Optional
 from . import ast, ir
 from .allocation import plan_allocations
 from .api import Identifier, Invocation, Number, ParseError, identifier, natural, read_macro
-from .c import Declaration as CDeclaration, Locals as CLocals, Type as CType
+from .c import Declaration as CDeclaration, Locals as CLocals, Type as CType, render_scratch
 from .fix32 import ARITHMETIC, COMPARISON, Fix32, negate
 from .lexer import GLYPH_GLOBALS
 from .summaries import UNKNOWN, argument_count, direct_callee, result_counts, fixed_builtin_results
@@ -25,6 +25,7 @@ from .effects import borrowed_loops, infer_effects
 from .storage import StorageAnalysis
 from .ir import lower as lower_functions
 from .layout import layout
+from .liveness import color_locals
 from .resumable import resumable_functions
 from .resolve import EnvRef, FunctionInfo, GlobalRef, LocalRef, Resolution, UpvalueRef, Var, is_constant_glyph
 
@@ -258,6 +259,8 @@ class FunctionGen:
         self.label_ids = 0
         self.numeric: set[int] = set()              # ids of locals proven to hold only numbers
         self.var_num: dict[int, str] = {}           # id(Var) -> C int32 expression of a numeric local
+        self.numeric_colors: dict[Var, int] = {}
+        self.scalar_colors: dict[Var, int] = {}
         self.scalar: set[int] = set()               # ids of other locals that never hold a reference
         self.var_scalar: dict[int, str] = {}        # id(Var) -> C rt_value variable of such a local
         # a function that may yield keeps its state in a heap frame and can re-enter at its suspension points
@@ -283,7 +286,7 @@ class FunctionGen:
 
     def new_label(self, hint: str) -> str:
         self.label_ids += 1
-        return self.c_locals.reference(f"L{self.label_ids}_{hint}")
+        return self.c_locals.temporary(f"L{self.label_ids}_{hint}")
 
     def target_label(self) -> str:
         self.label_ids += 1
@@ -383,7 +386,8 @@ class FunctionGen:
         """Brings a local into scope, initialized from `initial` (nil if None)."""
         if not var.boxed and id(var) in self.scalar:
             # it never holds a reference, so it's a plain C value: nothing to count, nothing to release
-            name = self.c_locals.reference(f"s{len(self.var_scalar)}")
+            index = self.scalar_colors[var] if self.resumable else len(self.var_scalar)
+            name = self.c_locals.reference(f"s{index}")
             self.var_scalar[id(var)] = name
             self.declare_c(CType.VALUE, name, initial.value() if initial else 'RT_NIL_V')
             return
@@ -402,7 +406,8 @@ class FunctionGen:
 
     def declare_num(self, var: Var, value: str):
         """Brings a numeric local into scope as a raw fixed-point C variable: no slot, no reference counting."""
-        name = self.c_locals.reference(f"n{len(self.var_num)}")
+        index = self.numeric_colors[var] if self.resumable else len(self.var_num)
+        name = self.c_locals.reference(f"n{index}")
         self.var_num[id(var)] = name
         self.declare_c(CType.NUMBER, name, value)
 
@@ -451,6 +456,10 @@ class FunctionGen:
             self.cart.lowered_functions[id(self.info)], self.cart.type_summaries.params.get(id(self.info)))
         self.numeric = self.types.numeric_vars()
         self.scalar = self.types.scalar_vars()
+        if self.resumable:
+            variables = self.info.params + self.info.locals
+            self.numeric_colors = color_locals(self.function, frozenset(v for v in variables if id(v) in self.numeric))
+            self.scalar_colors = color_locals(self.function, frozenset(v for v in variables if id(v) in self.scalar))
         self.push_scope()
         for i, var in enumerate(params):
             arg = f"(nargs > {i} ? args[{i}] : RT_NIL_V)"
@@ -552,7 +561,7 @@ class FunctionGen:
         if self.nscalar_slots:
             fields.append(CDeclaration(CType.VALUE, "q", str(self.nscalar_slots)))
         fields += self.c_locals.fields
-        out = ["typedef struct {", "    rt_frame base;"] + [f"    {item.render()};" for item in fields] + [f"}} {frame};", ""]
+        out = ["typedef struct {", "    rt_frame base;"] + [f"    {item.render()};" for item in fields] + ["    " + line for line in render_scratch(self.c_locals.scratch)] + [f"}} {frame};", ""]
         out += [f"static void {self.c_name}_release(rt_frame* frame) {{",
                 f"    {frame}* F = ({frame}*)frame;",
                 f"    for (uint16_t i = 0; i < {max(self.nslots, 1)}; i++) rt_release(&F->r[i]);"]
@@ -583,6 +592,7 @@ class FunctionGen:
             self.stmt(stmt)
 
     def stmt(self, s: ast.Stmt):
+        self.c_locals.begin_statement()
         mark = self.temps_mark()
         # debuggers and sanitizer backtraces then point at the cart's Lua source
         self.lines.append(f'#line {s.line} "{self.cart.source_name}"')
@@ -659,6 +669,7 @@ class FunctionGen:
             case _:
                 raise AssertionError(f"unhandled statement {s!r}")
         self.release_temps(mark)
+        self.c_locals.end_statement()
 
     def local_with_numbers(self, vars_, values):
         if values and len(vars_) > len(values) and isinstance(values[-1], (ast.Call, ast.MethodCall, ast.Vararg)):
