@@ -20,6 +20,7 @@ from .lexer import GLYPH_GLOBALS
 from .summaries import UNKNOWN, argument_count, direct_callee, result_counts, fixed_builtin_results
 from .types import ANY, BITWISE, NUM, SCALAR, TAB, TypeAnalysis, _own_calls_and_returns, argument_types, escaping_functions, infer_summaries, only
 from .effects import infer_effects
+from .storage import StorageAnalysis
 from .layout import layout
 from .resumable import resumable_functions
 from .resolve import EnvRef, FunctionInfo, GlobalRef, LocalRef, Resolution, UpvalueRef, Var, is_constant_glyph
@@ -130,8 +131,8 @@ class NativeEntry:
     shape: ResultShape = ResultShape.EXACT
     defaults: tuple[int, ...] = ()
 
-    def signature(self, name: str) -> str:
-        args = ["rt_closure* self"] if self.captures else []
+    def signature(self, name: str, extra: tuple[str, ...] = ()) -> str:
+        args = list(extra) + (["rt_closure* self"] if self.captures else [])
         if self.layout == ArgumentLayout.PACKED:
             args += ["const rt_value* args", "uint16_t nargs"]
         else:
@@ -260,10 +261,14 @@ class _TempMark:
 
 
 class FunctionGen:
-    def __init__(self, cart: "CartGen", info: FunctionInfo, c_name: str):
+    def __init__(self, cart: "CartGen", info: FunctionInfo, c_name: str, result_storage: Optional[str] = None):
         self.cart = cart
         self.info = info
         self.c_name = c_name
+        self.result_storage = result_storage
+        self.storage = cart.storage.function(info)
+        self.local_tables: dict[int, tuple[str, int]] = {}
+        self.local_table_bytes = 0
         self.lines: list[str] = []
         self.indent = 1
         self.nslots = 0
@@ -284,7 +289,7 @@ class FunctionGen:
         self.var_scalar: dict[int, str] = {}        # id(Var) -> C rt_value variable of such a local
         # a function that may yield keeps its state in a heap frame and can re-enter at its suspension points
         self.resumable = id(info) in cart.resumable
-        self.native_entry = cart.native_functions.get(id(info))
+        self.native_entry = (cart.storage_entries if result_storage else cart.native_functions).get(id(info))
         self.positional_entry = self.native_entry is not None and self.native_entry.layout == ArgumentLayout.POSITIONAL
         self.numeric_entry = self.native_entry is not None and self.native_entry.result == ReturnKind.NUMBER
         self.resume_points = 0
@@ -305,6 +310,22 @@ class FunctionGen:
     def new_label(self, hint: str) -> str:
         self.label_ids += 1
         return f"L{self.label_ids}_{hint}"
+
+    def table_storage(self, e: ast.Expr) -> Optional[str]:
+        if self.result_storage is not None and id(e) in self.storage.returned:
+            return self.result_storage
+        count = self.storage.local.get(id(e), 0)
+        if not count or self.resumable or self.storage.disabled:
+            return None
+        if id(e) in self.local_tables:
+            return "&" + self.local_tables[id(e)][0]
+        size = count * 8 + 32
+        if self.local_table_bytes + size > 512:
+            return None
+        name = self.new_label("table")
+        self.local_tables[id(e)] = name, count
+        self.local_table_bytes += size
+        return "&" + name
 
     # ---- slots ----
 
@@ -470,11 +491,14 @@ class FunctionGen:
         self.emit(f"for (uint16_t i = 0; i < {max(self.nslots, 1)}; i++) rt_release(&r[i]);")
         for box in self.boxes:
             self.emit(f"if ({box}) rt_box_decref({box});")
+        for name, _ in self.local_tables.values():
+            self.emit(f'if ({name}.table.tag != RT_NIL) rt_error("local table outlived its storage");')
         self.scopes.pop()
 
         header = [f"static void {self.c_name}(rt_closure* self, rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {{"]
         if self.native_entry:
-            header[0] = self.native_entry.signature(self.c_name) + " {"
+            extra = ("rt_table_storage* " + self.result_storage,) if self.result_storage else ()
+            header[0] = self.native_entry.signature(self.c_name, extra) + " {"
         if node is not None and node.name:
             header[0] = f"// {node.name} (line {node.line})\n" + header[0]
         if self.resumable:
@@ -485,12 +509,17 @@ class FunctionGen:
         if self.nscalar_slots:
             prologue.append(f"    rt_value q[{self.nscalar_slots}] = {{0}};")
         prologue += [f"    rt_box* {box} = NULL;" for box in self.boxes]
+        for name, count in self.local_tables.values():
+            prologue += [f"    rt_value {name}_fields[{count}];",
+                         f"    rt_table_storage {name} = {{.fields = {name}_fields, .capacity = {count}}};"]
         if self.native_entry:
             entry = self.native_entry
             if entry.result == ReturnKind.NUMBER:
                 prologue.append("    int32_t result;")
             elif entry.result in (ReturnKind.VALUE, ReturnKind.SCALAR):
                 prologue.append("    rt_value result = RT_NIL_V;")
+            if self.result_storage:
+                return header + prologue + self.lines + ["    return result;", "}", ""]
             wrapped = ["self"] if entry.captures else []
             if entry.layout == ArgumentLayout.PACKED:
                 wrapped += ["args", "nargs"]
@@ -1116,11 +1145,18 @@ class FunctionGen:
     def native_call(self, e: ast.Expr, demand: ResultDemand = ResultDemand.ONE) -> Optional[tuple[Operand, int]]:
         """The call made through a native entry, if it has one: its result and how many results it gives."""
         callee = direct_callee(self.cart.res, e, self.cart.known_globals)
+        storage = None
         if callee is not None:
-            entry = self.cart.native_functions.get(id(callee))
+            if id(callee) in self.cart.storage_entries:
+                storage = self.table_storage(e)
+            entry = (self.cart.storage_entries if storage else self.cart.native_functions).get(id(callee))
             if entry is None:
                 return None
-            symbol = self.cart.function_name(callee) + "_" + entry.result.value[1]
+            name = self.cart.function_name(callee)
+            if storage:
+                self.cart.used_storage_entries.add(id(callee))
+                name += "_local"
+            symbol = name + "_" + entry.result.value[1]
         elif isinstance(e, ast.Call) and isinstance(e.func, ast.Name) \
                 and isinstance(self.cart.res.binding(e.func), GlobalRef) \
                 and self.cart.is_builtin(e.func.name):
@@ -1173,7 +1209,7 @@ class FunctionGen:
                     return None
         effect = self.cart.effects.call(
             e, self.cart.res, self.cart.known_globals, self.cart.is_builtin, self.cart.type_summaries)
-        args = []
+        args = [storage] if storage else []
         if entry.captures:
             binding = self.cart.res.binding(e.func)
             args.append(f"rt_closure_get(G[{self.cart.global_index(binding.name)}])")
@@ -1586,7 +1622,10 @@ class FunctionGen:
         arr = self.new_label("a")
         self.emit(f"rt_value {arr}[{len(ops)}] = {{{', '.join(o.value() for o in ops)}}};")
         slot = self.temp()
-        self.emit(f"rt_move(&r[{slot}], rt_table_from_shape_refs(&LAYOUT{n}, {arr}, {refs}, {len(checked)}));")
+        storage = self.table_storage(e)
+        constructor = (f"rt_table_from_shape_local(&LAYOUT{n}, {arr}, {refs}, {len(checked)}, {storage})" if storage
+                       else f"rt_table_from_shape_refs(&LAYOUT{n}, {arr}, {refs}, {len(checked)})")
+        self.emit(f"rt_move(&r[{slot}], {constructor});")
         return Operand(f"r[{slot}]", temp=slot)
 
     def fold(self, e: ast.Expr) -> Optional[ast.Expr]:
@@ -1838,6 +1877,17 @@ class CartGen:
             if argument_layout == ArgumentLayout.PACKED and result == ReturnKind.VALUE:
                 continue
             self.native_functions[id(info)] = NativeEntry(result, params, bool(info.upvalues), info.node.is_vararg, argument_layout)
+        self.storage = StorageAnalysis(self.res, self.function_bodies(), self.known_globals, self.is_builtin, self.resumable)
+        self.storage_entries: dict[int, NativeEntry] = {}
+        self.used_storage_entries: set[int] = set()
+        for info, _ in self.function_bodies():
+            summary = self.storage.function(info)
+            if info.node is None or not summary.result_fields or self.result_counts[id(info)] != 1:
+                continue
+            params = tuple(self.type_summaries.params.get(id(info), [ANY] * len(info.params)))
+            words = sum(1 if t == NUM else 2 for t in params) + bool(info.upvalues) + 2 * info.node.is_vararg + 1
+            layout = ArgumentLayout.PACKED if words > MAX_NATIVE_ARG_WORDS else ArgumentLayout.POSITIONAL
+            self.storage_entries[id(info)] = NativeEntry(ReturnKind.VALUE, params, bool(info.upvalues), info.node.is_vararg, layout)
 
     def refine_builtin_counts(self) -> dict[int, int]:
         counts = {}
@@ -1982,6 +2032,14 @@ class CartGen:
             gen = FunctionGen(self, info, self.function_name(info))
             bodies.append(gen.generate())
             pending.extend(info.children)
+        completed = set()
+        infos = {id(info): info for info, _ in self.function_bodies()}
+        while self.used_storage_entries - completed:
+            for ident in sorted(self.used_storage_entries - completed):
+                info = infos[ident]
+                gen = FunctionGen(self, info, self.function_name(info) + "_local", "table_storage")
+                bodies.append(gen.generate())
+                completed.add(ident)
         # before the constants are counted: the _ENV table names every global by a cart string
         env_lines = self.env_support() if self.uses_env else []
         # before the declarations are written: the entry code may need builtin wrappers too
@@ -2006,6 +2064,8 @@ class CartGen:
             out.append(f"static void {name}(rt_closure* self, rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs);")
             if info_id in self.native_functions:
                 out.append(self.native_functions[info_id].signature(name) + ";")
+            if info_id in self.used_storage_entries:
+                out.append(self.storage_entries[info_id].signature(name + "_local", ("rt_table_storage* table_storage",)) + ";")
             out.append(f"static uint32_t {name}_cache;")
         for name in sorted(self.used_wrappers):
             w = f"bw_{self.global_safe(name)}"

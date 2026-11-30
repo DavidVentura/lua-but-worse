@@ -383,6 +383,7 @@ typedef struct {
     rt_entry* hash;
     const rt_layout* shape;
     rt_value* fields;
+    rt_table_storage* local;
     uint32_t field_release_slots;
     uint16_t arr_len;
     uint16_t arr_cap;
@@ -444,12 +445,17 @@ static inline void mark_release(uint32_t* slots, uint16_t slot, rt_value key, rt
     if (releasable && slot < RELEASE_SLOTS) *slots |= 1u << slot;
 }
 
-rt_value rt_table_from_shape_refs(const rt_layout* layout, const rt_value* values, const uint8_t* checked_slots, uint8_t nchecked) {
+static rt_value table_from_shape(const rt_layout* layout, const rt_value* values, const uint8_t* checked_slots, uint8_t nchecked, rt_table_storage* storage) {
+    if (storage && (storage->table.tag != RT_NIL || storage->capacity < layout->n)) {
+        rt_error("invalid local table storage");
+    }
     rt_value tv = rt_table_new(0, 0);
     rt_table* t = tab(tv);
     // Shared keys need no per-instance clearing; every value slot is overwritten below.
     t->shape = layout;
-    t->fields = pool_take(layout->n * sizeof(rt_value));
+    t->local = storage;
+    t->fields = storage ? storage->fields : pool_take(layout->n * sizeof(rt_value));
+    if (storage) storage->table = tv;
     memcpy(t->fields, values, layout->n * sizeof(rt_value));
     // constant keys are pinned, so they need no reference
     for (uint8_t j = 0; j < nchecked; j++) {
@@ -460,6 +466,15 @@ rt_value rt_table_from_shape_refs(const rt_layout* layout, const rt_value* value
         if (i < RELEASE_SLOTS) t->field_release_slots |= 1u << i;
     }
     return tv;
+}
+
+rt_value rt_table_from_shape_refs(const rt_layout* layout, const rt_value* values, const uint8_t* checked_slots, uint8_t nchecked) {
+    return table_from_shape(layout, values, checked_slots, nchecked, NULL);
+}
+
+rt_value rt_table_from_shape_local(const rt_layout* layout, const rt_value* values, const uint8_t* checked_slots, uint8_t nchecked, rt_table_storage* storage) {
+    if (storage == NULL) rt_error("missing local table storage");
+    return table_from_shape(layout, values, checked_slots, nchecked, storage);
 }
 
 rt_value rt_table_new(uint16_t narr, uint16_t nhash) {
@@ -493,7 +508,8 @@ static void table_free(uint16_t idx) {
                 field_decref(t->fields[__builtin_ctz(slots)]);
             }
         }
-        pool_release(t->fields, t->shape->n * sizeof(rt_value));
+        if (t->local) t->local->table = RT_NIL_V;
+        else pool_release(t->fields, t->shape->n * sizeof(rt_value));
     }
     for (uint16_t i = 0; i < t->arr_len; i++) field_decref(t->arr[i]);
     if (t->hash_cap > RELEASE_SLOTS) {
@@ -1939,7 +1955,7 @@ static void release_table(void* item) {
     // straight to the heap: the pools are emptied too
     free(t->arr);
     free(t->hash);
-    free(t->fields);
+    if (t->local == NULL) free(t->fields);
 }
 
 static void release_coroutine(void* item) {

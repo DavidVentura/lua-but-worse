@@ -1,0 +1,354 @@
+import os
+import subprocess
+
+import pytest
+
+from lbw.compile import compile_source
+from test_lbw_cases import ROOT, RUNTIME, run_cart
+
+
+def test_used_local_table_aliases_dynamic_keys_and_nonretaining_calls(tmp_path):
+    source = '''
+    function read(t,key) return t[key] end
+    function change(t,key,value) t[key]=value end
+    function main()
+        local p={x=1,y=2}
+        local alias=p
+        local key=sub("!x",2)
+        printh(read(alias,key))
+        change(alias,key,7)
+        printh(p.x)
+        for k,v in pairs(p) do p[k]=nil end
+        p[key]=9
+        printh(read(p,key))
+        return 0
+    end
+    '''
+    assert 'rt_table_from_shape_local(' in compile_source(source, test_hooks=True)
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['1', '7', '9']
+
+
+def test_local_container_retains_inner_scope_table(tmp_path):
+    source = '''
+    function put(box,value) box.item=value end
+    function get(box) return box.item end
+    function main()
+        local box={item=nil}
+        do
+            local p={x=5}
+            put(box,p)
+        end
+        printh(get(box).x)
+        return 0
+    end
+    '''
+    assert compile_source(source, test_hooks=True).count('rt_table_from_shape_local(') == 2
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['5']
+
+
+def test_fresh_result_storage_passes_through_two_returning_helpers(tmp_path):
+    source = '''
+    function make(n)
+        if n==1 then return {x=n} end
+        return {x=n,y=n+1}
+    end
+    function middle(n) return make(n) end
+    function outer(n) return middle(n) end
+    function read(p) return p.x end
+    function main()
+        for i=1,20 do
+            local p=outer(i)
+            __internal_debug_assert_eq(read(p),i)
+            p.extra={i}
+        end
+        return 0
+    end
+    '''
+    generated = compile_source(source, test_hooks=True)
+    assert '_make_local_value(rt_table_storage*' in generated
+    assert '_middle_local_value(rt_table_storage*' in generated
+    assert '_outer_local_value(rt_table_storage*' in generated
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+
+
+@pytest.mark.parametrize('escape', [
+    'saved=p',
+    'saved={p} saved=saved[1]',
+    'keep(p)',
+    'keep_box(p)',
+    'indirect(p)',
+    'local function capture() return p end saved=capture()',
+    'p.self=p saved=p',
+    'local a,b=pair(p) saved=b',
+    'take_pair(pair(p))',
+    'local box={pair(p)} saved=box[2]',
+    'saved=identity(p)',
+    'rawset(savedbox,pair(p)) saved=savedbox[0]',
+])
+def test_retained_tables_keep_persistent_storage(escape, tmp_path):
+    source = '''
+    function keep(p) saved=p end
+    function keep_box(p) saved={item=p} saved=saved.item end
+    indirect=keep
+    function pair(p) return 0,p end
+    function take_pair(a,b) saved=b end
+    function identity(...) return ... end
+    savedbox={}
+    function f()
+        local p={x=7}
+    ''' + escape + '''
+    end
+    function main() f() printh(saved.x) return 0 end
+    '''
+    assert 'rt_table_from_shape_local(' not in compile_source(source, test_hooks=True)
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['7']
+
+
+def test_loop_carried_and_iteration_local_lifetimes(tmp_path):
+    source = '''
+    function make(n) return {x=n} end
+    function main()
+        local box={}
+        for i=1,30 do
+            local retained=make(i)
+            add(box,retained)
+            local temporary={x=i}
+            __internal_debug_assert_eq(temporary.x,i)
+        end
+        local total=0
+        for p in all(box) do total+=p.x end
+        printh(total)
+        return 0
+    end
+    '''
+    generated = compile_source(source, test_hooks=True)
+    assert '_make_local_value(' not in generated
+    assert 'rt_table_from_shape_local(' in generated
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['465']
+
+
+def test_coroutine_retains_table_across_suspension(tmp_path):
+    source = '''
+    function worker()
+        local p={x=7}
+        yield(p.x)
+        yield(p.x+1)
+    end
+    function main()
+        local co=cocreate(worker)
+        local ok,value=coresume(co)
+        printh(value)
+        ok,value=coresume(co)
+        printh(value)
+        return 0
+    end
+    '''
+    assert 'rt_table_from_shape_local(' not in compile_source(source, test_hooks=True)
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['7', '8']
+
+
+@pytest.mark.parametrize('store,read', [('box.item={x=7}', 'box.item.x'), ('add(box.items,{x=7})', 'box.items[1].x')])
+def test_callee_stores_fresh_table_in_parameter(store, read, tmp_path):
+    source = '''
+    function put(box) ''' + store + ''' end
+    function main()
+        local box={}
+        box.items={}
+        put(box)
+        printh(''' + read + ''')
+        return 0
+    end
+    '''
+    assert 'rt_table_from_shape_local(' not in compile_source(source, test_hooks=True)
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['7']
+
+
+def test_local_reference_cycle_keeps_persistent_storage(tmp_path):
+    source = '''
+    function main()
+        local a={x=1}
+        local b={x=2}
+        a.other=b
+        b.other=a
+        printh(a.other.x)
+        return 0
+    end
+    '''
+    assert 'rt_table_from_shape_local(' not in compile_source(source, test_hooks=True)
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['2']
+
+
+def test_local_iterator_shadow_can_retain_argument(tmp_path):
+    source = '''
+    function f()
+        local function all(t)
+            saved=t
+            return function() return nil end
+        end
+        local p={x=7}
+        for value in all(p) do end
+    end
+    function main() f() printh(saved.x) return 0 end
+    '''
+    assert 'rt_table_from_shape_local(' not in compile_source(source, test_hooks=True)
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['7']
+
+
+def test_coexisting_return_candidates_do_not_share_one_storage(tmp_path):
+    source = '''
+    function make(n)
+        local child={x=1}
+        local parent={x=2,child=child}
+        if n==1 then return child end
+        return parent
+    end
+    function main()
+        for i=1,2 do
+            local p=make(i)
+            printh(p.x)
+        end
+        return 0
+    end
+    '''
+    assert '_make_local_value(' not in compile_source(source, test_hooks=True)
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['1', '2']
+
+
+def test_deep_returned_field_alias_remains_alive(tmp_path):
+    source = '''
+    function get(t) return t.a.b.c.d end
+    function f()
+        local p={x=7}
+        local box={a={b={c={d=p}}}}
+        saved=get(box)
+    end
+    function main() f() printh(saved.x) return 0 end
+    '''
+    assert 'rt_table_from_shape_local(' not in compile_source(source, test_hooks=True)
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['7']
+
+
+def test_runtime_reset_after_local_storage_frame_unwinds(tmp_path):
+    source = tmp_path / 'reset.c'
+    source.write_text('''
+    #include <assert.h>
+    #include <setjmp.h>
+    #include "rt.h"
+    static jmp_buf jump;
+    static const uint16_t keys[]={0};
+    static const uint8_t index_slots[]={1,0,0,0};
+    static const uint8_t checked[]={0};
+    static const rt_layout shape={4,0x8001,1,keys,index_slots};
+    uint8_t rt_peek(uint16_t addr) { return 0; }
+    static void create_and_unwind(void) {
+        rt_value fields[1];
+        rt_table_storage storage={.fields=fields,.capacity=1};
+        rt_value child=rt_table_new(0,0);
+        rt_value table=rt_table_from_shape_local(&shape,&child,checked,1,&storage);
+        rt_decref(child);
+        rt_rawset(table,RT_INT(1),RT_INT(7));
+        rt_rawset(table,RT_INT(3),RT_INT(9));
+        longjmp(jump,1);
+    }
+    int main(void) {
+        static const rt_const_str strings[]={{"x",1}};
+        uint16_t ids[1];
+        rt_register_cart_strs(strings,1,ids);
+        if (!setjmp(jump)) create_and_unwind();
+        rt_reset();
+        assert(rt_debug_tables_used()==0);
+        rt_register_cart_strs(strings,1,ids);
+        rt_value fields[1];
+        rt_table_storage storage={.fields=fields,.capacity=1};
+        rt_value value=RT_INT(7);
+        rt_value table=rt_table_from_shape_local(&shape,&value,NULL,0,&storage);
+        rt_decref(table);
+        assert(storage.table.tag==RT_NIL);
+        rt_reset();
+        return 0;
+    }
+    ''')
+    exe = tmp_path / 'reset'
+    subprocess.run(['gcc', '-std=gnu11', '-O0', '-g', '-fsanitize=address,undefined',
+                    f'-I{ROOT / "rt"}', str(source), *map(str, RUNTIME), '-lm', '-o', str(exe)],
+                   check=True, capture_output=True, text=True)
+    env = dict(os.environ, ASAN_OPTIONS='verify_asan_link_order=0:detect_leaks=0:detect_stack_use_after_return=1')
+    run = subprocess.run([str(exe)], capture_output=True, text=True, env=env)
+    assert run.returncode == 0, run.stdout + run.stderr
+
+
+@pytest.mark.parametrize('setup,escape', [
+    ('counts=setmetatable({},{__index=function() return 0 end})',
+     'counts[p]+=1 for k in pairs(counts) do end'),
+    ('store={}', 'rawset(store,p,true)'),
+    ('seen=setmetatable({},{__index=function(t,k) saved=k end})', 'local v=seen[p]'),
+    ('function iter(s,c) saved=s end', 'for v in iter,p do end'),
+    ('function keep(p) saved=p end obj={m=function() end}', 'obj:m(keep(p))'),
+    ('function keep(p) saved=p return 1 end', 'local n=1 n+=keep(p)'),
+])
+def test_tables_reaching_other_code_keep_persistent_storage(setup, escape, tmp_path):
+    source = setup + '''
+    function f()
+        local p={x=7}
+    ''' + escape + '''
+    end
+    function main()
+        f()
+        if not saved then for k in pairs(counts or store) do saved=k end end
+        printh(saved.x)
+        return 0
+    end
+    '''
+    assert 'rt_table_from_shape_local(' not in compile_source(source, test_hooks=True)
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['7']
+
+
+def test_call_storage_holds_result_beside_table_stored_in_argument(tmp_path):
+    source = '''
+    function make(box) box.item={x=1} return {y=2} end
+    function main()
+        local box={}
+        local p=make(box)
+        printh(p.y+box.item.x)
+        return 0
+    end
+    '''
+    assert '_make_local_value(rt_table_storage*' in compile_source(source, test_hooks=True)
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['3']
+
+
+def test_call_storage_refuses_escaping_result_beside_local_argument_table(tmp_path):
+    source = '''
+    function make(box) box.item={x=1} return {y=2} end
+    function f() local box={} saved=make(box) end
+    function main() f() printh(saved.y) return 0 end
+    '''
+    assert '_make_local_value(' not in compile_source(source, test_hooks=True)
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['2']
