@@ -24,6 +24,19 @@ static arena closures;
 static arena coroutines;
 static arena boxes;
 
+// for what nearly every object access touches: on the ESP32 PSRAM backs most of the heap, and each touch of it
+// can cost a cache miss, so these ask for internal RAM first; they still work from PSRAM, only slower
+#ifdef ESP_PLATFORM
+#include "esp_heap_caps.h"
+static void* hot_realloc(void* p, size_t n) {
+    return heap_caps_realloc_prefer(p, n, 2, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT, MALLOC_CAP_8BIT);
+}
+#else
+static void* hot_realloc(void* p, size_t n) {
+    return realloc(p, n);
+}
+#endif
+
 static uint16_t arena_alloc(arena* a, void* item) {
 #ifdef RT_DEBUG_HANDLES
     // never hand out a freed handle again, so a stale one dereferences NULL instead of an unrelated object
@@ -51,8 +64,8 @@ static uint16_t arena_alloc(arena* a, void* item) {
     uint16_t old_cap = a->cap;
     uint32_t new_cap = old_cap == 0 ? 64 : (uint32_t)old_cap * 2;
     if (new_cap > 0xFFFF) rt_error("out of object handles");
-    a->items = realloc(a->items, new_cap * sizeof(void*));
-    a->used = realloc(a->used, new_cap / 8);
+    a->items = hot_realloc(a->items, new_cap * sizeof(void*));
+    a->used = hot_realloc(a->used, new_cap / 8);
     if (a->items == NULL || a->used == NULL) rt_error("out of memory growing an arena");
     memset(a->used + old_cap / 32, 0, (new_cap - old_cap) / 8);
     a->cap = new_cap;
@@ -99,7 +112,8 @@ static void* xcalloc(size_t n, size_t size) {
 #define POOL_UNPOISON(p, n) ((void)(p), (void)(n))
 #endif
 
-#define POOL_CLASSES 9      // 16 .. 4096 bytes; larger buffers always come from the heap
+#define POOL_CLASSES 17     // 16, 24, 32, 48 .. 3072, 4096 bytes; larger buffers always come from the heap
+#define POOL_LARGEST 4096
 // Each class keeps as many freed blocks as were taken from it during the last frame (rt_frame_end trims the
 // rest), so a cart that rebuilds hundreds of objects every frame never goes back to the heap, while one that
 // stops doing so hands the memory back a frame later.
@@ -109,20 +123,27 @@ static uint32_t pool_count[POOL_CLASSES];
 static uint32_t pool_taken[POOL_CLASSES];
 
 // the capacity, in bytes, a buffer for `bytes` gets: its class size, or the request when it has no class
-static size_t pool_size(size_t bytes) {
-    size_t size = 16;
-    while (size < bytes) size <<= 1;
-    return size > (16u << (POOL_CLASSES - 1)) ? bytes : size;
+// Classes step by about 1.5 rather than 2: a shaped table is one block of header and fields, and powers of two
+// alone would round a 14-field table up to nearly twice its size. Class 2k is 16 << k, class 2k + 1 is 24 << k.
+static uint8_t pool_class(size_t bytes) {
+    if (bytes <= 16) return 0;
+    uint8_t q = 31 - __builtin_clz((uint32_t)bytes - 1);
+    return 2 * (q - 4) + (bytes <= (3u << (q - 1)) ? 1 : 2);
 }
 
-static uint8_t pool_class(size_t size) {
-    return __builtin_ctz(size) - 4;
+static size_t pool_class_size(uint8_t k) {
+    return (k % 2 ? 24u : 16u) << (k / 2);
+}
+
+// the capacity, in bytes, a buffer for `bytes` gets: its class size, or the request when it has no class
+static size_t pool_size(size_t bytes) {
+    return bytes > POOL_LARGEST ? bytes : pool_class_size(pool_class(bytes));
 }
 
 // a buffer of pool_size(bytes) with whatever it last held
 static void* pool_take(size_t bytes) {
     size_t size = pool_size(bytes);
-    if (size <= (16u << (POOL_CLASSES - 1))) {
+    if (size <= POOL_LARGEST) {
         uint8_t k = pool_class(size);
         pool_taken[k]++;
         void* p = pool_free_list[k];
@@ -147,7 +168,7 @@ static void* pool_alloc(size_t bytes) {
 static void pool_release(void* p, size_t bytes) {
     if (p == NULL) return;
     size_t size = pool_size(bytes);
-    if (size > (16u << (POOL_CLASSES - 1))) {
+    if (size > POOL_LARGEST) {
         free(p);
         return;
     }
@@ -164,7 +185,7 @@ void rt_frame_end(void) {
     for (uint8_t k = 0; k < POOL_CLASSES; k++) {
         while (pool_count[k] > pool_taken[k]) {
             void* p = pool_free_list[k];
-            POOL_UNPOISON(p, 16u << k);
+            POOL_UNPOISON(p, pool_class_size(k));
             pool_free_list[k] = *(void**)p;
             pool_count[k]--;
             free(p);
@@ -391,7 +412,6 @@ typedef struct {
     uint16_t arr_cap;
     uint16_t hash_cap;       // 0 or a power of two
     uint16_t hash_filled;    // live + dead entries
-    uint16_t refs;
     uint16_t meta;           // metatable handle + 1, 0 for none
     // hash slots that may hold a key or value to release when the table dies, for tables of up to 32
     // slots; the rest hold numbers and pinned constants, which freeing then never reads (see table_free)
@@ -402,11 +422,33 @@ static rt_table* tab(rt_value t) {
     return tables.items[t.idx];
 }
 
-// Table structs live in chunks that are allocated once and never move or go back to the heap, so making a
-// table takes a free handle and its slot, with no allocation; a handle's slot is the same for its lifetime.
+// What refcounting and field access touch on every table, by handle and apart from the structs: these arrays
+// stay small enough for internal RAM, while the structs and their buffers sit in PSRAM. A shaped table's layout
+// and field array are fixed for its lifetime, so the struct's copies of them never go stale.
+static uint16_t* table_refs;
+static uint16_t* table_shape;       // the layout id of a shaped table, 0 for any other
+static rt_value** table_fields;     // a shaped table's field values
+static uint16_t table_hot_cap;
+
+static void table_hot_grow(void) {
+    if (table_hot_cap >= tables.cap) return;
+    table_refs = hot_realloc(table_refs, tables.cap * sizeof(uint16_t));
+    table_shape = hot_realloc(table_shape, tables.cap * sizeof(uint16_t));
+    table_fields = hot_realloc(table_fields, tables.cap * sizeof(rt_value*));
+    if (table_refs == NULL || table_shape == NULL || table_fields == NULL) rt_error("out of memory for tables");
+    table_hot_cap = tables.cap;
+}
+
+// A shaped table that owns its fields is one pool block: its struct, then the values. Any other table's struct
+// lives in chunks that are allocated once and never move or go back to the heap, so making it takes a free
+// handle and its slot, with no allocation; a handle's slot is the same for its lifetime.
 #define TABLE_CHUNK 64
 static rt_table** table_chunks;
 static uint16_t table_chunk_count;
+
+static bool table_owns_block(const rt_table* t) {
+    return t->shape != NULL && t->local == NULL;
+}
 
 static rt_table* table_slot(uint16_t idx) {
     uint16_t chunk = idx / TABLE_CHUNK;
@@ -447,18 +489,22 @@ static inline void mark_release(uint32_t* slots, uint16_t slot, rt_value key, rt
     if (releasable && slot < RELEASE_SLOTS) *slots |= 1u << slot;
 }
 
+static rt_value table_new(uint16_t narr, uint16_t nhash, uint16_t inline_fields);
+
 static rt_value table_from_shape(const rt_layout* layout, const rt_value* values, const uint8_t* checked_slots, uint8_t nchecked, rt_table_storage* storage) {
     if (storage && (storage->table.tag != RT_NIL || storage->capacity < layout->n)) {
         rt_error("invalid local table storage");
     }
-    rt_value tv = rt_table_new(0, 0);
+    rt_value tv = table_new(0, 0, storage ? 0 : layout->n);
     rt_table* t = tab(tv);
     // Shared keys need no per-instance clearing; every value slot is overwritten below.
     t->shape = layout;
     t->local = storage;
-    t->fields = storage ? storage->fields : pool_take(layout->n * sizeof(rt_value));
+    t->fields = storage ? storage->fields : (rt_value*)(t + 1);
     if (storage) storage->table = tv;
     memcpy(t->fields, values, layout->n * sizeof(rt_value));
+    table_shape[tv.idx] = layout->id;
+    table_fields[tv.idx] = t->fields;
     // constant keys are pinned, so they need no reference
     for (uint8_t j = 0; j < nchecked; j++) {
         uint8_t i = checked_slots[j];
@@ -479,12 +525,14 @@ rt_value rt_table_from_shape_local(const rt_layout* layout, const rt_value* valu
     return table_from_shape(layout, values, checked_slots, nchecked, storage);
 }
 
-rt_value rt_table_new(uint16_t narr, uint16_t nhash) {
+static rt_value table_new(uint16_t narr, uint16_t nhash, uint16_t inline_fields) {
     uint16_t idx = arena_alloc(&tables, NULL);
-    rt_table* t = table_slot(idx);
+    rt_table* t = inline_fields ? pool_take(sizeof(rt_table) + inline_fields * sizeof(rt_value)) : table_slot(idx);
     tables.items[idx] = t;
     memset(t, 0, sizeof(*t));
-    t->refs = 1;
+    table_hot_grow();
+    table_refs[idx] = 1;
+    table_shape[idx] = 0;
     if (narr) {
         t->arr = pool_alloc(narr * sizeof(rt_value));
         t->arr_cap = pool_size(narr * sizeof(rt_value)) / sizeof(rt_value);
@@ -496,6 +544,10 @@ rt_value rt_table_new(uint16_t narr, uint16_t nhash) {
         t->hash_cap = cap;
     }
     return (rt_value){.tag = RT_TAB, .idx = idx};
+}
+
+rt_value rt_table_new(uint16_t narr, uint16_t nhash) {
+    return table_new(narr, nhash, 0);
 }
 
 static void table_free(uint16_t idx) {
@@ -511,7 +563,6 @@ static void table_free(uint16_t idx) {
             }
         }
         if (t->local) t->local->table = RT_NIL_V;
-        else pool_release(t->fields, t->shape->n * sizeof(rt_value));
     }
     for (uint16_t i = 0; i < t->arr_len; i++) field_decref(t->arr[i]);
     if (t->hash_cap > RELEASE_SLOTS) {
@@ -533,6 +584,7 @@ static void table_free(uint16_t idx) {
     if (t->meta) rt_decref((rt_value){.tag = RT_TAB, .idx = t->meta - 1u});
     pool_release(t->arr, t->arr_cap * sizeof(rt_value));
     pool_release(t->hash, t->hash_cap * sizeof(rt_entry));
+    if (table_owns_block(t)) pool_release(t, sizeof(rt_table) + t->shape->n * sizeof(rt_value));
 }
 
 // Keys hash by handle. A cart's constant strings are the first ones the runtime interns, in order, so their
@@ -859,12 +911,10 @@ void rt_incref_obj(rt_value v) {
                 strs[v.idx].refs++;
             }
             return;
-        case RT_TAB: {
-            rt_table* t = tab(v);
-            if (t->refs == UINT16_MAX) rt_error("table reference count overflow");
-            t->refs++;
+        case RT_TAB:
+            if (table_refs[v.idx] == UINT16_MAX) rt_error("table reference count overflow");
+            table_refs[v.idx]++;
             return;
-        }
         case RT_FUN: {
             rt_closure* c = closures.items[v.idx];
             if (c->refs == PINNED) return;
@@ -888,12 +938,10 @@ void rt_decref_obj(rt_value v) {
         case RT_STR:
             str_decref(v.idx);
             return;
-        case RT_TAB: {
-            rt_table* t = tab(v);
-            if (t->refs == 0) rt_error("table released more times than referenced");
-            if (--t->refs == 0) table_free(v.idx);
+        case RT_TAB:
+            if (table_refs[v.idx] == 0) rt_error("table released more times than referenced");
+            if (--table_refs[v.idx] == 0) table_free(v.idx);
             return;
-        }
         case RT_FUN: {
             rt_closure* c = closures.items[v.idx];
             if (c->refs == PINNED) return;
@@ -1406,11 +1454,10 @@ void rt_index(rt_value* out, rt_value obj, rt_value key) {
 }
 
 // the entry `key` lives in, if the site's cache still points at it
-static rt_value* icache_hit(rt_table* t, rt_value key, const rt_icache* ic) {
-    if (ic->cap > 0x8000) {
-        if (t->shape == NULL || t->shape->id != ic->cap) return NULL;
-        return &t->fields[ic->slot];
-    }
+static rt_value* icache_hit(uint16_t idx, rt_value key, const rt_icache* ic) {
+    // a shaped hit never touches the table struct
+    if (ic->cap > 0x8000) return table_shape[idx] == ic->cap ? &table_fields[idx][ic->slot] : NULL;
+    rt_table* t = tables.items[idx];
     if (ic->cap == 0 || t->hash_cap != ic->cap) return NULL;
     rt_entry* e = &t->hash[ic->slot];
     return key_eq(e->key, key) ? &e->value : NULL;
@@ -1434,9 +1481,8 @@ static rt_value* icache_find(rt_table* t, rt_value key, rt_icache* ic) {
 // inlined into rt_get_site: a call level costs every field access a windowed call and return
 static inline __attribute__((always_inline)) rt_value get_cached(rt_value obj, rt_value key, rt_icache* ic) {
     if (obj.tag == RT_TAB) {
-        rt_table* t = tab(obj);
-        rt_value* value = icache_hit(t, key, ic);
-        if (value == NULL) value = icache_find(t, key, ic);
+        rt_value* value = icache_hit(obj.idx, key, ic);
+        if (value == NULL) value = icache_find(tab(obj), key, ic);
         if (value != NULL && value->tag != RT_NIL) return *value;
     }
     // absent keys, __index and everything that isn't a table
@@ -1446,12 +1492,12 @@ static inline __attribute__((always_inline)) rt_value get_cached(rt_value obj, r
 // inlined into rt_setindex_site
 static inline __attribute__((always_inline)) void set_cached(rt_value obj, rt_value key, rt_value value, rt_icache* ic) {
     if (obj.tag == RT_TAB) {
-        rt_table* t = tab(obj);
-        rt_value* slot = icache_hit(t, key, ic);
-        if (slot == NULL) slot = icache_find(t, key, ic);
+        rt_value* slot = icache_hit(obj.idx, key, ic);
+        if (slot == NULL) slot = icache_find(tab(obj), key, ic);
         // a present key never involves __newindex
         if (slot != NULL && slot->tag != RT_NIL) {
             rt_store(slot, value);
+            rt_table* t = tab(obj);
             if (ic->cap > 0x8000) {
                 mark_release(&t->field_release_slots, ic->slot, RT_NIL_V, value);
             } else {
@@ -1472,8 +1518,8 @@ void rt_register_sites(rt_icache* sites) {
 
 rt_value rt_get_field(rt_value obj, const rt_layout* layout, uint8_t slot) {
     // the compiler's proof is checked: a wrong one would read another table's memory
-    if (obj.tag != RT_TAB || tab(obj)->shape != layout) rt_error("field read from a table of another shape");
-    rt_value value = tab(obj)->fields[slot];
+    if (obj.tag != RT_TAB || table_shape[obj.idx] != layout->id) rt_error("field read from a table of another shape");
+    rt_value value = table_fields[obj.idx][slot];
     // a nil field asks __index like any other read
     return value.tag != RT_NIL ? value : rt_get(obj, RT_STR_V(layout->keys[slot]));
 }
@@ -1882,8 +1928,7 @@ uint16_t rt_debug_max_refcount(void) {
     }
     for (uint16_t i = 0; i < tables.cap; i++) {
         if (!(tables.used[i / 32] & (1u << (i % 32)))) continue;
-        rt_table* t = tables.items[i];
-        if (t->refs > max) max = t->refs;
+        if (table_refs[i] > max) max = table_refs[i];
     }
     return max;
 }
@@ -1978,7 +2023,7 @@ static void release_table(void* item) {
     // straight to the heap: the pools are emptied too
     free(t->arr);
     free(t->hash);
-    if (t->local == NULL) free(t->fields);
+    if (table_owns_block(t)) free(t);
 }
 
 static void release_coroutine(void* item) {
@@ -1990,7 +2035,7 @@ static void release_coroutine(void* item) {
 }
 
 void rt_reset(void) {
-    // table structs live in chunks that stay; everything else is its own allocation
+    // table structs in chunks stay; everything else, shaped tables' blocks included, is its own allocation
     arena_clear(&tables, release_table);
     arena_clear(&closures, free);
     arena_clear(&coroutines, release_coroutine);
@@ -2006,7 +2051,7 @@ void rt_reset(void) {
     for (uint8_t k = 0; k < POOL_CLASSES; k++) {
         while (pool_free_list[k] != NULL) {
             void* p = pool_free_list[k];
-            POOL_UNPOISON(p, 16u << k);
+            POOL_UNPOISON(p, pool_class_size(k));
             pool_free_list[k] = *(void**)p;
             free(p);
         }
