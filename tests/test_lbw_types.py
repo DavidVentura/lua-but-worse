@@ -164,3 +164,16 @@ def test_parameters_take_what_every_call_passes():
     assert params["nested"] == [NUM]
     # the engine calls entry points
     assert "_update" in escaping
+
+
+def test_rnd_gives_a_number_unless_it_picks_from_a_table():
+    t = local_types("""
+    function f(n)
+        local a = rnd()
+        local b = rnd(128)
+        local c = rnd(flr(n))
+        local d = rnd({1, 2})
+        local e = rnd(n)
+    end""")
+    from lbw.types import NUM, ANY
+    assert (t["a"], t["b"], t["c"], t["d"], t["e"]) == (NUM, NUM, NUM, ANY, ANY)

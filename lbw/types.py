@@ -189,11 +189,14 @@ class TypeAnalysis:
                 if op == "or":
                     return (self.type_of(left) & ~FALSY) | self.type_of(right)
                 return ANY
-            case ast.Call(_, func, _):
+            case ast.Call(_, func, args):
                 if isinstance(func, ast.Name):
                     binding = self.res.binding(func)
                     if isinstance(binding, GlobalRef) and binding.name in NUMERIC_BUILTINS and self.is_builtin(binding.name):
                         return NUM
+                    if isinstance(binding, GlobalRef) and binding.name == "rnd" and self.is_builtin("rnd"):
+                        # a random number below its argument, unless that's a table to pick an element from
+                        return ANY if args and self.type_of(args[0]) & TAB else NUM
                 callee = direct_callee(self.res, e, self.known_globals)
                 if callee is not None and id(callee) in self.summaries.results:
                     return self.summaries.results[id(callee)]
