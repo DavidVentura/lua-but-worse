@@ -13,9 +13,9 @@ of calls into Lua code.
 from typing import Callable, Optional
 
 from . import ast, ir
-from .resolve import EnvRef, FunctionInfo, GlobalRef, LocalRef, Resolution
+from .resolve import FunctionInfo, GlobalRef, LocalRef, Resolution
 from .summaries import ZERO_RESULT_BUILTINS
-from .lattice import (ANY, ARITHMETIC, ARITHMETIC_METAMETHODS, BITWISE, BOOL, COMPARISON, FALSE, FALSY, FUN, METAMETHODS, NIL, NONE, NUM, NUMERIC_BUILTINS, OPERATOR_METAMETHODS, PURE_MATH_BUILTINS, SCALAR, STR, TAB, THREAD, TRUE, TypeSummaries, UNARY_METAMETHODS, constant_type, only, ANY_SHAPE, NO_SHAPES, Shapes)
+from .lattice import (ANY, ARITHMETIC, ARITHMETIC_METAMETHODS, BOOL, COMPARISON, FALSE, FALSY, FUN, METAMETHODS, NIL, NONE, NUM, NUMERIC_BUILTINS, OPERATOR_METAMETHODS, SCALAR, STR, TAB, THREAD, TRUE, TypeSummaries, UNARY_METAMETHODS, constant_type, only, ANY_SHAPE, NO_SHAPES, Shapes)
 from .typeflow import TypeFlow
 
 
@@ -44,66 +44,6 @@ class TypeAnalysis:
     def scalar_vars(self) -> set[int]:
         """ids of the other locals that never hold a reference: booleans, nil, and numbers mixed with those."""
         return {vid for vid, t in self.var_types.items() if only(t, SCALAR) and t != NUM}
-
-    def is_scalar(self, e: ast.Expr) -> bool:
-        return only(self.type_of(e), SCALAR)
-
-    def is_num(self, e: ast.Expr) -> bool:
-        return only(self.type_of(e), NUM)
-
-    def operator_runs_code(self, e: ast.BinOp | ast.UnOp) -> bool:
-        if isinstance(e, ast.BinOp):
-            if e.op in ("and", "or") or e.op in BITWISE:
-                return False
-            operands = self.type_of(e.left) | self.type_of(e.right)
-            names = OPERATOR_METAMETHODS[e.op]
-        else:
-            if e.op == "not" or e.op in ("~", "@", "%", "$"):
-                return False
-            operands = self.type_of(e.operand)
-            names = UNARY_METAMETHODS[e.op]
-        return not only(operands, SCALAR | STR) and self.summaries.may_define(*names)
-
-    def preserves_values(self, e: ast.Expr) -> bool:
-        match e:
-            case ast.Nil() | ast.Bool() | ast.Number() | ast.String() | ast.Vararg() | ast.Function():
-                return True
-            case ast.Name():
-                return not isinstance(self.res.binding(e), EnvRef) or not self.summaries.may_call_index()
-            case ast.Paren(_, inner):
-                return self.preserves_values(inner)
-            case ast.Index(_, obj, key):
-                return not self.summaries.may_call_index() and self.preserves_values(obj) and self.preserves_values(key)
-            case ast.Call(_, func, args):
-                if self.summaries.effects is not None:
-                    effect = self.summaries.effects.call(e, self.res, self.known_globals, self.is_builtin, self.summaries)
-                    return effect.preserves_values and self.preserves_values(func) \
-                        and all(self.preserves_values(a) for a in args)
-                return isinstance(func, ast.Name) and isinstance(self.res.binding(func), GlobalRef) \
-                    and func.name in PURE_MATH_BUILTINS and self.is_builtin(func.name) \
-                    and all(self.preserves_values(a) for a in args)
-            case ast.BinOp(_, op, left, right):
-                if not self.preserves_values(left) or not self.preserves_values(right):
-                    return False
-                if op in ("and", "or"):
-                    return True
-                return not self.operator_runs_code(e)
-            case ast.UnOp(_, op, operand):
-                if not self.preserves_values(operand):
-                    return False
-                if op == "not":
-                    return True
-                if op not in UNARY_METAMETHODS:
-                    return False
-                return not self.operator_runs_code(e)
-        return False
-
-    def shaped_field(self, e: ast.Index) -> Optional[tuple[tuple[bytes, ...], int]]:
-        read = self.flow.definitions.get(self.flow.function.expressions.get(id(e)))
-        if not isinstance(read, ir.LoadIndex):
-            return None
-        field = self.flow.shaped_field(read.owner, read.key)
-        return None if field is None else (self.summaries.shape_keys[field[0]], field[1])
 
     def type_of(self, e: ast.Expr) -> int:
         if isinstance(e, (ast.Nil, ast.Bool, ast.Number, ast.String)):

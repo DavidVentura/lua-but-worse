@@ -482,8 +482,6 @@ class Lowerer:
         return Source(id(e), self.region, self.repeated)
 
     def arguments(self, exprs, every: bool = True) -> Arguments:
-        """every: whether all of a trailing call's results are taken, as by a call or return, rather than only
-        the ones a declaration or assignment names."""
         if exprs and isinstance(exprs[-1], (ast.Call, ast.MethodCall, ast.Vararg)):
             prefix = tuple(self.expr(e) for e in exprs[:-1])
             return Arguments(prefix, self.every_result(exprs[-1]) if every else self.expression(exprs[-1]))

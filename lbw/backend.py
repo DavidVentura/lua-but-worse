@@ -1,12 +1,6 @@
-"""C code generation from the lowered IR.
-
-Every IR block becomes a C label and every terminator a branch, so control flow is the IR's own. Each value
-lives in C as a raw fixed-point number, a C bool, a scalar rt_value or an rt_value that may hold a reference.
-A reference is borrowed from where it was read unless something between its definition and a use could free
-it, or a use is in another block; then it is held in an owned slot `r[]`. Owned slots and the slots of locals
-are released as soon as liveness says nothing reads them again, and the epilogue releases whatever is still
-held, so an error unwinding or any exit path is leak-free.
-"""
+# Values are borrowed where they were read and only held in owned slots when something before a later use could
+# free them; slots and locals are released as soon as liveness says nothing reads them again, and the epilogue
+# releases whatever is still held, so an error or any other exit leaks nothing.
 import re
 from dataclasses import dataclass
 from enum import Enum, auto
@@ -16,6 +10,7 @@ from . import ir
 from .c import Declaration as CDeclaration, Locals as CLocals, Type as CType, render_scratch
 from .effect_facts import Effects, builtin_effects
 from .lattice import ANY, NIL, NUM, SCALAR, TAB, only
+from .liveness import color_locals
 from .resolve import FunctionInfo, GlobalRef, LocalRef, UpvalueRef, Var
 from .summaries import SINGLE_RESULT_BUILTINS, UNKNOWN, ZERO_RESULT_BUILTINS
 from .types import TypeAnalysis
@@ -49,7 +44,6 @@ class Emitted:
 
 @dataclass
 class Bundle:
-    """What a call's or vararg's results feed: single values by position, or all of them to one consumer."""
     picks: int = 0                      # how many leading results are picked
     consumer: Optional[object] = None   # the operation taking every result as its trailing arguments
     fixed: int = 0                      # how many values that consumer puts before them
@@ -79,6 +73,7 @@ class FunctionEmitter:
         self.lines: list[str] = []
         self.hoisted: list[str] = []
         self.local_names: dict[str, bool] = {}
+        self.parameter_names: set[str] = set()
         self.label_ids = 0
         self.nslots = 0
         self.free_slots: list[int] = []
@@ -98,8 +93,8 @@ class FunctionEmitter:
         self.lines.append(f"{name}:;")
 
     def new_label(self, hint: str, value: Optional[ir.Value] = None, persistent: bool = False) -> str:
-        """A C local: declared where it is set when only its own statement uses it (sharing scratch storage in a
-        coroutine frame), else at the top, since blocks aren't laid out in dominance order."""
+        # declared where set when only its own statement uses it (sharing scratch storage in a coroutine frame),
+        # else at the top, since blocks aren't laid out in dominance order
         self.label_ids += 1
         name = f"L{self.label_ids}_{hint}"
         local = not persistent and (value is None or self.value_local(value))
@@ -202,11 +197,16 @@ class FunctionEmitter:
                            if isinstance(op, ir.Call) and isinstance(op.target, (ir.Indirect, ir.Builtin))
                            and self.is_loop_step(op)}
         self.binding_kinds()
+        self.colors: dict[Var, str] = {}
+        if self.resumable:
+            # in a coroutine frame, locals whose lives never overlap share a field
+            for kind, prefix in (("num", "n"), ("scalar", "s")):
+                variables = frozenset(b.var for b, k in self.kinds.items() if k == kind and isinstance(b, LocalRef))
+                for var, color in color_locals(self.function, variables).items():
+                    self.colors[var] = f"{prefix}{color}"
         self.liveness()
 
     def find_constructors(self) -> dict[int, tuple[ir.Value, int]]:
-        """For each raw store a layout constructor makes, its constructor and slot; the constructor is emitted
-        at its last store, once every value is ready."""
         found = {}
         self.constructor_ends: dict[ir.Value, tuple[int, int]] = {}
         # a field value with and/or adds blocks, so a constructor's stores can span them
@@ -303,7 +303,6 @@ class FunctionEmitter:
         return borrows
 
     def binding_kinds(self):
-        """How each of this function's locals lives in C."""
         self.kinds: dict[object, str] = {}
         stored = {}
         for block in self.function.blocks + self.function.unreachable:
@@ -387,8 +386,6 @@ class FunctionEmitter:
         return []
 
     def find_uses(self) -> dict[ir.Value, list[tuple[int, int]]]:
-        """Where each value is used: (block, operation index), with the block's end at len(operations) and a
-        phi's input used at the end of the block it comes from."""
         uses: dict[ir.Value, list[tuple[int, int]]] = {}
         for block in self.function.blocks:
             for i, op in enumerate(block.operations):
@@ -414,7 +411,6 @@ class FunctionEmitter:
         return ()
 
     def liveness(self):
-        """Which owned values and locals each block needs on entry and leaves live on exit."""
         used_at = {b: {} for b in self.blocks}
         for value, positions in self.uses.items():
             for b, position in positions:
@@ -479,7 +475,7 @@ class FunctionEmitter:
         return Effects(unknown=True, may_error=True)
 
     def runs_code(self, op) -> bool:
-        """Whether running op could run cart code, which can reassign globals and boxes or free any table."""
+        # running cart code can reassign globals and boxes or free any table
         summaries = self.cart.type_summaries
         match op:
             case ir.Call():
@@ -497,7 +493,6 @@ class FunctionEmitter:
         return False
 
     def frees(self, op) -> bool:
-        """Whether op could free a value borrowed from a table, a global or a box."""
         if self.runs_code(op):
             return True
         match op:
@@ -509,7 +504,7 @@ class FunctionEmitter:
         return False
 
     def must_own(self, value: ir.Value, validity: Validity, source) -> bool:
-        """Whether a borrowed value has to be held in a slot to stay valid until its last use."""
+        # a borrowed value has to be held in a slot when something before its last use could free it
         if validity == Validity.ALWAYS:
             return False
         block_index, position, _ = self.definitions[value]
@@ -535,7 +530,6 @@ class FunctionEmitter:
     # ---- reading values ----
 
     def value_c(self, value: ir.Value) -> str:
-        """value as an rt_value C expression."""
         e = self.values[value]
         if e.repr == Repr.NUMBER:
             return f"RT_NUM_BITS({e.c})"
@@ -544,7 +538,6 @@ class FunctionEmitter:
         return e.c
 
     def number_c(self, value: ir.Value, op: str = "arith") -> str:
-        """value's fixed-point bits: it is proven a number, or arithmetic converts it or raises Lua's error."""
         e = self.values[value]
         if e.repr == Repr.NUMBER:
             return e.c
@@ -566,7 +559,6 @@ class FunctionEmitter:
 
     def define(self, value: ir.Value, repr: Repr, c: str, validity: Validity = Validity.ALWAYS, source=None,
                pinned: bool = False):
-        """A borrowed value, or one copied into a slot when it can't stay borrowed until its last use."""
         if repr == Repr.VALUE and only(self.flow.get(value), SCALAR):
             repr = Repr.SCALAR
         if repr in (Repr.VALUE, Repr.SCALAR) and not pinned and validity != Validity.ALWAYS \
@@ -587,7 +579,6 @@ class FunctionEmitter:
         self.values[value] = Emitted(repr, c, validity=validity, source=source, pinned=pinned)
 
     def define_owned(self, value: ir.Value, call: str):
-        """A value a runtime call returns with a reference the caller now holds."""
         if only(self.flow.get(value), SCALAR):
             name = self.new_label("v", value)
             self.declare(CType.VALUE, name, call)
@@ -598,7 +589,6 @@ class FunctionEmitter:
         self.values[value] = Emitted(Repr.VALUE, self.slot_ref(slot), owned=slot)
 
     def result_slot(self, value: ir.Value) -> str:
-        """Where a runtime call writing through an out pointer puts value: a slot, or a plain scalar."""
         if only(self.flow.get(value), SCALAR):
             name = self.new_label("v", value)
             self.declare(CType.VALUE, name, "RT_NIL_V")
@@ -652,7 +642,6 @@ class FunctionEmitter:
             self.emit(f"if ({name}) {{ rt_box_decref({name}); {name} = NULL; }}")
 
     def block_liveness(self, block: ir.Block) -> list[set]:
-        """What is live after each operation of block, from a backward scan of its effective uses."""
         count = len(block.operations)
         uses_at: list[set] = [set() for _ in range(count + 1)]
         for value, positions in self.uses.items():
@@ -687,7 +676,6 @@ class FunctionEmitter:
         return result
 
     def release_after(self, op, live_after: set, used: set):
-        """Releases what op used or defined that nothing reads again."""
         items = self.with_sources(set(ir.results(op)) | used | self.binding_uses(op) | self.binding_definitions(op))
         for item in sorted(items - live_after, key=self.sort_key):
             if isinstance(item, ir.Value):
@@ -696,8 +684,7 @@ class FunctionEmitter:
                 self.release_binding(item)
 
     def edge(self, source: ir.Block, target: int, dying: set) -> list[str]:
-        """The code run when control passes from source to target: phis take their values, then what target
-        doesn't need is released."""
+        # phis take their values before what the target doesn't need is released
         saved, self.lines = self.lines, []
         for op in self.blocks[target].operations:
             if isinstance(op, ir.Phi):
@@ -786,14 +773,14 @@ class FunctionEmitter:
             if self.positional_entry:
                 arg = f"RT_NUM_BITS(a{i})" if self.native_entry.params[i] == NUM else f"a{i}"
             if kind == "num":
-                name = self.c_locals.reference(f"n_{var.name}_{i}" if var.name.isidentifier() else f"n{i}")
+                name = self.c_locals.reference(self.colors.get(var, f"n_{var.name}_{i}" if var.name.isidentifier() else f"n{i}"))
                 self.declare(CType.NUMBER, name, f"a{i}" if self.positional_entry and self.native_entry.params[i] == NUM
                              else f"{arg}.num.bits" if self.positional_entry else f"args[{i}].num.bits")
             elif kind == "param":
                 name = self.c_locals.reference(f"p{i}")
                 self.declare(CType.VALUE, name, arg)
             elif kind == "scalar":
-                name = self.c_locals.reference(f"s{i}")
+                name = self.c_locals.reference(self.colors.get(var, f"s{i}"))
                 self.declare(CType.VALUE, name, arg)
             elif kind == "box":
                 name = self.new_box()
@@ -804,6 +791,7 @@ class FunctionEmitter:
                 name = self.slot_ref(slot)
                 self.emit(f"rt_store(&{name}, {arg});")
             self.bindings[binding] = (kind, name)
+            self.parameter_names.add(name)
 
     def new_box(self) -> str:
         box = self.c_locals.reference(f"b{len(self.boxes)}")
@@ -842,11 +830,17 @@ class FunctionEmitter:
         if binding in self.bindings:
             return self.bindings[binding]
         kind = self.kinds.get(binding, "slot")
+        color = self.colors.get(binding.var) if isinstance(binding, LocalRef) else None
+        if color and self.c_locals.reference(color) in self.parameter_names:
+            # sharing a parameter's field: the parameter's value is already there, and the local is stored before
+            # it is ever read
+            self.bindings[binding] = (kind, self.c_locals.reference(color))
+            return self.bindings[binding]
         if kind == "num":
-            name = self.new_label("n", persistent=True)
+            name = self.c_locals.reference(color) if color else self.new_label("n", persistent=True)
             self.declare(CType.NUMBER, name, "0")
         elif kind == "scalar":
-            name = self.new_label("s", persistent=True)
+            name = self.c_locals.reference(color) if color else self.new_label("s", persistent=True)
             self.declare(CType.VALUE, name, "RT_NIL_V")
         elif kind == "box":
             name = self.new_box()
@@ -1127,7 +1121,6 @@ class FunctionEmitter:
         self.values[result] = Emitted(Repr.VALUE, self.slot_ref(slot), owned=slot)
 
     def counted(self, value: ir.Value) -> bool:
-        """Whether a constructor value may be a reference the table has to count."""
         e = self.values[value]
         if e.repr in (Repr.NUMBER, Repr.BOOLEAN, Repr.SCALAR) or e.pinned or only(self.flow.get(value), SCALAR):
             return False
@@ -1309,7 +1302,6 @@ class FunctionEmitter:
         return UNKNOWN
 
     def wanted(self, op) -> int:
-        """How many results the call has to give: RT_MULTRET (UNKNOWN) when one consumer takes all of them."""
         bundle = self.bundles[op.result]
         if bundle.consumer is not None:
             count = self.result_count(op)
@@ -1366,7 +1358,6 @@ class FunctionEmitter:
                     item.owned = None
 
     def arguments_array(self, arguments: ir.Arguments) -> str:
-        """A C array of the arguments; with a trailing expansion, the expansion's own array, prefix filled in."""
         prefix = [self.value_c(v) for v in arguments.prefix]
         tail = arguments.tail
         if tail is not None and tail in self.expanded:
@@ -1417,7 +1408,6 @@ class FunctionEmitter:
         self.emit(f"rt_expand_end({array}, {self.c_locals.derived(array, '_in')}, {fixed}, {count});")
 
     def prepare_tail(self, arguments: ir.Arguments):
-        """A trailing vararg expands when its consumer runs, since nothing evaluated it earlier."""
         tail = arguments.tail
         if tail is not None and isinstance(self.definitions_of(tail), ir.Variadic) and tail not in self.expanded:
             self.expand(tail, None)
@@ -1464,7 +1454,6 @@ class FunctionEmitter:
         return Emitted(Repr.VALUE, self.slot_ref(slot), owned=slot)
 
     def call_into(self, op: ir.Call, out: str, nout: str):
-        """A call through its generic entry, writing nout results to out."""
         self.prepare_tail(op.arguments)
         match op.target:
             case ir.Method(name):
