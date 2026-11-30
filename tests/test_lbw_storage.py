@@ -24,7 +24,7 @@ def test_used_local_table_aliases_dynamic_keys_and_nonretaining_calls(tmp_path):
         return 0
     end
     '''
-    assert 'rt_table_from_shape_local(' in compile_source(source, test_hooks=True)
+    assert 'rt_table_from_shape_direct(' in compile_source(source, test_hooks=True)
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['1', '7', '9']
@@ -44,7 +44,7 @@ def test_local_container_retains_inner_scope_table(tmp_path):
         return 0
     end
     '''
-    assert compile_source(source, test_hooks=True).count('rt_table_from_shape_local(') == 2
+    assert compile_source(source, test_hooks=True).count('rt_table_from_shape_direct(') == 2
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['5']
@@ -105,7 +105,7 @@ def test_retained_tables_keep_persistent_storage(escape, tmp_path):
     end
     function main() f() printh(saved.x) return 0 end
     '''
-    assert 'rt_table_from_shape_local(' not in compile_source(source, test_hooks=True)
+    assert 'rt_table_from_shape_direct(' not in compile_source(source, test_hooks=True)
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['7']
@@ -130,7 +130,7 @@ def test_loop_carried_and_iteration_local_lifetimes(tmp_path):
     '''
     generated = compile_source(source, test_hooks=True)
     assert '_make_local_value(' not in generated
-    assert 'rt_table_from_shape_local(' in generated
+    assert 'rt_table_from_shape_direct(' in generated
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['465']
@@ -152,7 +152,7 @@ def test_coroutine_retains_table_across_suspension(tmp_path):
         return 0
     end
     '''
-    assert 'rt_table_from_shape_local(' not in compile_source(source, test_hooks=True)
+    assert 'rt_table_from_shape_direct(' not in compile_source(source, test_hooks=True)
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['7', '8']
@@ -170,7 +170,7 @@ def test_callee_stores_fresh_table_in_parameter(store, read, tmp_path):
         return 0
     end
     '''
-    assert 'rt_table_from_shape_local(' not in compile_source(source, test_hooks=True)
+    assert 'rt_table_from_shape_direct(' not in compile_source(source, test_hooks=True)
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['7']
@@ -187,7 +187,7 @@ def test_local_reference_cycle_keeps_persistent_storage(tmp_path):
         return 0
     end
     '''
-    assert 'rt_table_from_shape_local(' not in compile_source(source, test_hooks=True)
+    assert 'rt_table_from_shape_direct(' not in compile_source(source, test_hooks=True)
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['2']
@@ -205,7 +205,7 @@ def test_local_iterator_shadow_can_retain_argument(tmp_path):
     end
     function main() f() printh(saved.x) return 0 end
     '''
-    assert 'rt_table_from_shape_local(' not in compile_source(source, test_hooks=True)
+    assert 'rt_table_from_shape_direct(' not in compile_source(source, test_hooks=True)
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['7']
@@ -243,7 +243,7 @@ def test_deep_returned_field_alias_remains_alive(tmp_path):
     end
     function main() f() printh(saved.x) return 0 end
     '''
-    assert 'rt_table_from_shape_local(' not in compile_source(source, test_hooks=True)
+    assert 'rt_table_from_shape_direct(' not in compile_source(source, test_hooks=True)
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['7']
@@ -320,7 +320,7 @@ def test_tables_reaching_other_code_keep_persistent_storage(setup, escape, tmp_p
         return 0
     end
     '''
-    assert 'rt_table_from_shape_local(' not in compile_source(source, test_hooks=True)
+    assert 'rt_table_from_shape_direct(' not in compile_source(source, test_hooks=True)
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['7']
@@ -366,7 +366,7 @@ def test_table_stored_through_closure_assigned_local_keeps_persistent_storage(tm
     end
     function main() f() printh(store.item.x) return 0 end
     '''
-    assert 'rt_table_from_shape_local(' not in compile_source(source, test_hooks=True)
+    assert 'rt_table_from_shape_direct(' not in compile_source(source, test_hooks=True)
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['7']

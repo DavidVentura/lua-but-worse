@@ -1629,7 +1629,7 @@ class FunctionGen:
         self.array_c(arr, str(len(ops)), tuple(o.value() for o in ops))
         slot = self.temp()
         storage = self.table_storage(e)
-        constructor = (f"rt_table_from_shape_local(&LAYOUT{n}, {arr}, {refs}, {len(checked)}, {storage})" if storage
+        constructor = (f"rt_table_from_shape_direct(&LAYOUT{n}, {arr}, {refs}, {len(checked)}, {storage})" if storage
                        else f"rt_table_from_shape_refs(&LAYOUT{n}, {arr}, {refs}, {len(checked)})")
         self.emit(f"rt_move(&{self.owned}[{slot}], {constructor});")
         return Operand(f"{self.owned}[{slot}]", temp=slot)

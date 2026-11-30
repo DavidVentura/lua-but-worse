@@ -9,7 +9,7 @@ from .storage import FunctionStorage
 class FrameBudget:
     limit: int = 512
     value_bytes: int = 8
-    overhead_bytes: int = 32
+    overhead_bytes: int = 40
 
     def __post_init__(self):
         assert self.limit >= 0 and self.value_bytes > 0 and self.overhead_bytes > 0

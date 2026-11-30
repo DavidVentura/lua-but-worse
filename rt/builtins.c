@@ -19,7 +19,7 @@ static void ret1_owned(rt_value* out, uint8_t nout, rt_value owned) {
 
 static rt_value arg_table(const rt_value* args, uint16_t nargs, uint8_t i, const char* fname) {
     rt_value t = rt_arg(args, nargs, i);
-    if (t.tag != RT_TAB) rt_error("bad argument #%u to '%s' (table expected, got %s)", i + 1, fname, rt_typename(t));
+    if (!rt_is_table(t)) rt_error("bad argument #%u to '%s' (table expected, got %s)", i + 1, fname, rt_typename(t));
     return t;
 }
 
@@ -65,6 +65,7 @@ void rt_bi_tostr(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nar
     const char* text = NULL;
     switch (v.tag) {
         case RT_NIL: text = "[nil]"; break;
+        case RT_LOCAL_TAB:
         case RT_TAB: text = "[table]"; break;
         case RT_FUN: text = "[function]"; break;
         default: break;
@@ -486,7 +487,7 @@ void rt_bi_rawset(rt_value* out, uint8_t nout, const rt_value* args, uint16_t na
 }
 
 rt_value rt_std_rawequal(rt_value a, rt_value b) {
-    return RT_BOOL_V(a.tag == b.tag && a.idx == b.idx);
+    return RT_BOOL_V(a.tag == b.tag && (a.tag == RT_LOCAL_TAB ? a.local == b.local : a.idx == b.idx));
 }
 
 void rt_bi_rawequal(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
@@ -732,14 +733,14 @@ int32_t rt_std_rnd_number(rt_value a) {
 }
 
 rt_value rt_std_rnd(rt_value a) {
-    if (a.tag != RT_TAB) return RT_NUM_BITS(rt_std_rnd_number(a));
+    if (!rt_is_table(a)) return RT_NUM_BITS(rt_std_rnd_number(a));
     uint16_t len = rt_rawlen(a);
     return len == 0 ? RT_NIL_V : get(a, 1 + rng_next() % len);
 }
 
 void rt_bi_rnd(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
     rt_value a = rt_arg(args, nargs, 0);
-    if (a.tag == RT_TAB && rt_rawlen(a) == 0) {
+    if (rt_is_table(a) && rt_rawlen(a) == 0) {
         rt_return(out, nout, NULL, 0);
         return;
     }

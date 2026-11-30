@@ -32,7 +32,7 @@ def cart(source):
 
 
 def test_planning_assigns_buffers_before_emission_without_changing_logical_ir():
-    original, plan = planned_function([2, 2, 2], FrameBudget(limit=96))
+    original, plan = planned_function([2, 2, 2], FrameBudget(limit=112))
     assert targets(original) == [ir.HEAP_STORAGE] * 3
     assert targets(plan.normal) == [ir.FrameStorage(0, 2), ir.FrameStorage(1, 2), ir.HEAP_STORAGE]
     assert plan.normal.frame_storage == (ir.FrameStorage(0, 2), ir.FrameStorage(1, 2))
@@ -40,12 +40,12 @@ def test_planning_assigns_buffers_before_emission_without_changing_logical_ir():
 
 
 def test_frame_budget_can_fit_a_later_smaller_allocation():
-    _, plan = planned_function([10, 2], FrameBudget(limit=48))
+    _, plan = planned_function([10, 2], FrameBudget(limit=56))
     assert targets(plan.normal) == [ir.HEAP_STORAGE, ir.FrameStorage(0, 2)]
 
 
 def test_normal_and_caller_variants_have_independent_placement():
-    _, plan = planned_function([2, 2], FrameBudget(limit=48), frozenset({101}))
+    _, plan = planned_function([2, 2], FrameBudget(limit=56), frozenset({101}))
     assert targets(plan.normal) == [ir.FrameStorage(0, 2), ir.HEAP_STORAGE]
     assert plan.caller is not None
     assert plan.caller.result_storage == ir.CallerStorage(2)
@@ -132,7 +132,7 @@ def test_c_generation_only_renders_the_completed_allocation_plan(monkeypatch):
         pytest.fail('C generation consulted escape analysis')
     monkeypatch.setattr(compiler.storage, 'function_id', unexpected_analysis)
     generated = compiler.generate('cart_exports')
-    assert 'rt_table_from_shape_local(' in generated
+    assert 'rt_table_from_shape_direct(' in generated
     assert '_make_local_value(rt_table_storage*' in generated
 
 
@@ -141,5 +141,5 @@ def test_zero_frame_budget_is_a_planner_decision():
     compiler.allocations = plan_allocations(compiler.lowered_functions, compiler.storage.summaries,
                                            frozenset(compiler.storage_entries), FrameBudget(limit=0))
     generated = compiler.generate('cart_exports')
-    assert 'rt_table_from_shape_local(' not in generated
+    assert 'rt_table_from_shape_direct(' not in generated
     assert 'rt_table_from_shape_refs(' in generated

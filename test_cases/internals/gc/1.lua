@@ -6,7 +6,7 @@ end
 function returned_tables()
 	__internal_debug_assert_eq(__internal_debug_tables_used(), 0)
 	local t = returned_tables_1()
-	__internal_debug_assert_eq(__internal_debug_tables_used(), 1)
+	__internal_debug_assert_eq(__internal_debug_tables_used(), 0)
 end
 
 function main()

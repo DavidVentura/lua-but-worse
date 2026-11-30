@@ -80,7 +80,7 @@ def test_shaped_tables_keep_fields_arrays_and_hash_entries_together(tmp_path, lo
         rt_register_cart_strs(strings,3,ids);
         rt_value initial[]={RT_INT(7),RT_INT(8)},fields[2];
         rt_table_storage storage={.fields=fields,.capacity=2};
-        rt_value table=''' + ('rt_table_from_shape_local(&layout,initial,NULL,0,&storage)' if local
+        rt_value table=''' + ('rt_table_from_shape_direct(&layout,initial,NULL,0,&storage)' if local
                              else 'rt_table_from_shape_refs(&layout,initial,NULL,0)') + ''';
         assert(tab(table)->shaped.extra==NULL);
         rt_rawset(table,RT_STR_V(2),RT_NIL_V);
@@ -123,7 +123,7 @@ def test_shaped_table_release_handles_scalar_pinned_and_mutated_fields(tmp_path,
             rt_value initial[]={RT_INT(7),RT_STR_V(2)},fields[2];
             rt_table_storage storage={.fields=fields,.capacity=2};
             const uint8_t checked[]={1};
-            rt_value table=''' + ('rt_table_from_shape_local(&layout,initial,checked,1,&storage)' if local
+            rt_value table=''' + ('rt_table_from_shape_direct(&layout,initial,checked,1,&storage)' if local
                                  else 'rt_table_from_shape_refs(&layout,initial,checked,1)') + ''';
             assert(tab(table)->shaped.release_slots==0 && tab(table)->shaped.extra==NULL);
             rt_value meta=rt_table_new(0,0);
@@ -147,6 +147,73 @@ def test_shaped_table_release_handles_scalar_pinned_and_mutated_fields(tmp_path,
             assert(rt_debug_strings_used()==3);
         }
         rt_reset();
+        return 0;
+    }
+    ''', tmp_path)
+
+
+@pytest.mark.parametrize('defines', [(), ('-DRT_DEBUG_HANDLES',)])
+def test_local_table_values_pass_through_generic_calls_without_handles(tmp_path, defines):
+    runtime_probe('''
+    static const rt_const_str strings[]={{"x",1},{"y",1}};
+    static const uint16_t keys[]={0,1};
+    static const uint8_t indices[]={1,2,0,0};
+    static const rt_layout layout={4,0x8001,2,keys,indices};
+    static rt_value read_x(rt_value table) {
+        assert(rt_is_table(table));
+        return rt_get_site(table,0);
+    }
+    int main(void) {
+        uint16_t ids[2];
+        rt_register_cart_strs(strings,2,ids);
+        rt_icache sites[]={{.key=0}};
+        rt_register_sites(sites);
+        rt_value fields[2],initial[]={RT_INT(7),RT_INT(8)};
+        rt_table_storage storage={.fields=fields,.capacity=2};
+        for (unsigned i=0;i<40000;i++) {
+            rt_value table=rt_table_from_shape_direct(&layout,initial,NULL,0,&storage);
+            assert(table.tag==RT_LOCAL_TAB && table.local==&storage);
+            assert(tables.slots.cap==0 && table_hot_cap==0 && table_chunk_count==0);
+            assert(read_x(table).num.i==7 && strcmp(rt_typename(table),"table")==0);
+            rt_value alias=RT_NIL_V;
+            rt_store(&alias,table);
+            assert(storage.refs==2 && rt_eq_fast(table,alias));
+            rt_setindex_site(alias,0,RT_INT(9));
+            rt_decref(table);
+            assert(storage.refs==1 && read_x(alias).num.i==9);
+            rt_release(&alias);
+            assert(storage.refs==0 && storage.table.tag==RT_NIL);
+        }
+        rt_reset();
+        return 0;
+    }
+    ''', tmp_path, defines)
+
+
+def test_reset_reclaims_local_sidecars_after_their_frame_is_abandoned(tmp_path):
+    runtime_probe('''
+    static const rt_const_str strings[]={{"x",1},{"y",1},{"extra",5}};
+    static const uint16_t keys[]={0,1};
+    static const uint8_t indices[]={1,2,0,0};
+    static const rt_layout layout={4,0x8001,2,keys,indices};
+    static void abandon(void) {
+        rt_value fields[2],initial[]={RT_INT(7),RT_INT(8)};
+        rt_table_storage storage={.fields=fields,.capacity=2};
+        rt_value table=rt_table_from_shape_direct(&layout,initial,NULL,0,&storage);
+        rt_value child=rt_table_new(0,0);
+        rt_rawset(table,RT_INT(1),child);
+        rt_rawset(table,RT_STR_V(2),child);
+        rt_decref(child);
+        assert(local_parts!=NULL);
+    }
+    int main(void) {
+        for(unsigned pass=0;pass<3;pass++) {
+            uint16_t ids[3];
+            rt_register_cart_strs(strings,3,ids);
+            abandon();
+            rt_reset();
+            assert(local_parts==NULL && tables.slots.cap==0);
+        }
         return 0;
     }
     ''', tmp_path)

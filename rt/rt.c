@@ -259,7 +259,8 @@ const char* rt_typename(rt_value v) {
         case RT_BOOL: return "boolean";
         case RT_NUM: return "number";
         case RT_STR: return "string";
-        case RT_TAB: return "table";
+        case RT_TAB:
+        case RT_LOCAL_TAB: return "table";
         case RT_FUN: return "function";
         case RT_THREAD: return "thread";
     }
@@ -437,43 +438,16 @@ static void str_decref(uint16_t id) {
 // tables: an array part for keys 1..arr_len, and an open-addressing hash part for everything else
 // ======================================================================
 
-typedef struct {
+struct rt_entry {
     rt_value key;   // RT_NIL: empty slot; RT_DEAD: deleted
     rt_value value;
-} rt_entry;
+};
 
 #define RT_DEAD 0xFF
 
-typedef struct {
-    rt_value* arr;
-    rt_entry* hash;
-    uint16_t arr_len;
-    uint16_t arr_cap;
-    uint16_t hash_cap;       // 0 or a power of two
-    uint16_t hash_filled;    // live + dead entries
-    // hash slots that may hold a key or value to release when the table dies, for tables of up to 32
-    // slots; the rest hold numbers and pinned constants, which freeing then never reads (see table_free)
-    uint32_t release_slots;
-} rt_table_parts;
-
-typedef enum __attribute__((packed)) { TABLE_DICTIONARY, TABLE_SHAPED } table_kind;
-
-typedef struct {
-    uint16_t meta;           // metatable handle + 1, 0 for none
-    table_kind kind;
-    union {
-        rt_table_parts dictionary;
-        struct {
-            const rt_layout* layout;
-            rt_table_storage* local;
-            rt_table_parts* extra;
-            uint32_t release_slots;
-        } shaped;
-    };
-} rt_table;
-
 #if UINTPTR_MAX == UINT32_MAX
 _Static_assert(sizeof(rt_table) == 24, "table metadata must fit six words");
+_Static_assert(sizeof(rt_table_storage) == 40, "local table storage must match the compiler frame budget");
 #endif
 
 static const rt_table_parts* table_read_parts(const rt_table* t) {
@@ -482,9 +456,27 @@ static const rt_table_parts* table_read_parts(const rt_table* t) {
     return t->shaped.extra ? t->shaped.extra : &empty;
 }
 
+typedef struct rt_local_parts {
+    rt_table_parts parts;
+    struct rt_local_parts* next;
+    struct rt_local_parts** previous;
+} rt_local_parts;
+
+static rt_local_parts* local_parts;
+
 static rt_table_parts* table_write_parts(rt_table* t) {
     if (t->kind == TABLE_DICTIONARY) return &t->dictionary;
-    if (!t->shaped.extra) t->shaped.extra = pool_alloc(sizeof(rt_table_parts));
+    if (t->shaped.extra) return t->shaped.extra;
+    if (!t->shaped.local || t->shaped.local->table.tag != RT_LOCAL_TAB) {
+        t->shaped.extra = pool_alloc(sizeof(rt_table_parts));
+        return t->shaped.extra;
+    }
+    rt_local_parts* extra = pool_alloc(sizeof(rt_local_parts));
+    extra->next = local_parts;
+    extra->previous = &local_parts;
+    if (local_parts) local_parts->previous = &extra->next;
+    local_parts = extra;
+    t->shaped.extra = &extra->parts;
     return t->shaped.extra;
 }
 
@@ -498,7 +490,7 @@ static rt_value* table_values(rt_table* t) {
 }
 
 static rt_table* tab(rt_value t) {
-    return tables.items[t.idx];
+    return t.tag == RT_LOCAL_TAB ? &t.local->header : tables.items[t.idx];
 }
 
 // What refcounting and field access touch on every table, by handle and apart from the structs: these arrays
@@ -518,8 +510,8 @@ static void table_hot_grow(void) {
     table_hot_cap = tables.slots.cap;
 }
 
-// A shaped table that owns its fields is one pool block: its struct, then the values. Any other table's struct
-// lives in chunks that are allocated once and never move or go back to the heap, so making it takes a free
+// A shaped table that owns its fields is one pool block: its struct, then the values. Other handled tables' structs
+// live in chunks that are allocated once and never move or go back to the heap, so making one takes a free
 // handle and its slot, with no allocation.
 #define TABLE_CHUNK 64
 static rt_table** table_chunks;
@@ -571,12 +563,21 @@ static inline void mark_release(uint32_t* slots, uint16_t slot, rt_value key, rt
 
 static rt_value table_new(uint16_t narr, uint16_t nhash, uint16_t inline_fields);
 
-static rt_value table_from_shape(const rt_layout* layout, const rt_value* values, const uint8_t* checked_slots, uint8_t nchecked, rt_table_storage* storage) {
+typedef enum { TABLE_HANDLE, TABLE_DIRECT } table_reference;
+
+static rt_value table_from_shape(const rt_layout* layout, const rt_value* values, const uint8_t* checked_slots, uint8_t nchecked, rt_table_storage* storage, table_reference reference) {
     if (storage && (storage->table.tag != RT_NIL || storage->capacity < layout->n)) {
         rt_error("invalid local table storage");
     }
-    rt_value tv = table_new(0, 0, storage ? 0 : layout->n);
+    rt_value tv = reference == TABLE_DIRECT ? (rt_value){.tag = RT_LOCAL_TAB, .local = storage}
+        : table_new(0, 0, storage ? 0 : layout->n);
     rt_table* t = tab(tv);
+    if (reference == TABLE_DIRECT) {
+        storage->refs = 1;
+        t->meta = 0;
+        t->shaped.extra = NULL;
+        t->shaped.release_slots = 0;
+    }
     // Shared keys need no per-instance clearing; every value slot is overwritten below.
     t->kind = TABLE_SHAPED;
     t->shaped.layout = layout;
@@ -584,8 +585,10 @@ static rt_value table_from_shape(const rt_layout* layout, const rt_value* values
     rt_value* fields = table_values(t);
     if (storage) storage->table = tv;
     memcpy(fields, values, layout->n * sizeof(rt_value));
-    table_shape[tv.idx] = layout->id;
-    table_fields[tv.idx] = fields;
+    if (reference == TABLE_HANDLE) {
+        table_shape[tv.idx] = layout->id;
+        table_fields[tv.idx] = fields;
+    }
     // constant keys are pinned, so they need no reference
     for (uint8_t j = 0; j < nchecked; j++) {
         uint8_t i = checked_slots[j];
@@ -598,12 +601,17 @@ static rt_value table_from_shape(const rt_layout* layout, const rt_value* values
 }
 
 rt_value rt_table_from_shape_refs(const rt_layout* layout, const rt_value* values, const uint8_t* checked_slots, uint8_t nchecked) {
-    return table_from_shape(layout, values, checked_slots, nchecked, NULL);
+    return table_from_shape(layout, values, checked_slots, nchecked, NULL, TABLE_HANDLE);
 }
 
 rt_value rt_table_from_shape_local(const rt_layout* layout, const rt_value* values, const uint8_t* checked_slots, uint8_t nchecked, rt_table_storage* storage) {
     if (storage == NULL) rt_error("missing local table storage");
-    return table_from_shape(layout, values, checked_slots, nchecked, storage);
+    return table_from_shape(layout, values, checked_slots, nchecked, storage, TABLE_HANDLE);
+}
+
+rt_value rt_table_from_shape_direct(const rt_layout* layout, const rt_value* values, const uint8_t* checked_slots, uint8_t nchecked, rt_table_storage* storage) {
+    if (storage == NULL) rt_error("missing local table storage");
+    return table_from_shape(layout, values, checked_slots, nchecked, storage, TABLE_DIRECT);
 }
 
 static rt_value table_new(uint16_t narr, uint16_t nhash, uint16_t inline_fields) {
@@ -654,12 +662,8 @@ static void table_parts_free(const rt_table_parts* parts) {
     pool_release(parts->hash, parts->hash_cap * sizeof(rt_entry));
 }
 
-static void table_free(uint16_t idx) {
-    rt_table* t = tables.items[idx];
-    // free first, so a cycle back to this table can't release it twice
-    arena_free(&tables, idx);
-    table_shape[idx] = 0;
-    table_fields[idx] = NULL;
+static void table_destroy(rt_table* t) {
+    bool direct = t->kind == TABLE_SHAPED && t->shaped.local && t->shaped.local->table.tag == RT_LOCAL_TAB;
     if (t->kind == TABLE_SHAPED) {
         const rt_layout* layout = t->shaped.layout;
         if (layout->n > RELEASE_SLOTS) {
@@ -672,7 +676,14 @@ static void table_free(uint16_t idx) {
         if (t->shaped.local) t->shaped.local->table = RT_NIL_V;
         if (t->shaped.extra) {
             table_parts_free(t->shaped.extra);
-            pool_release(t->shaped.extra, sizeof(rt_table_parts));
+            if (direct) {
+                rt_local_parts* extra = (rt_local_parts*)t->shaped.extra;
+                *extra->previous = extra->next;
+                if (extra->next) extra->next->previous = extra->previous;
+                pool_release(extra, sizeof(*extra));
+            } else {
+                pool_release(t->shaped.extra, sizeof(rt_table_parts));
+            }
         }
     } else {
         table_parts_free(&t->dictionary);
@@ -681,15 +692,25 @@ static void table_free(uint16_t idx) {
     if (table_owns_block(t)) pool_release(t, sizeof(rt_table) + t->shaped.layout->n * sizeof(rt_value));
 }
 
+static void table_free(uint16_t idx) {
+    rt_table* t = tables.items[idx];
+    // free first, so a cycle back to this table can't release it twice
+    arena_free(&tables, idx);
+    table_shape[idx] = 0;
+    table_fields[idx] = NULL;
+    table_destroy(t);
+}
+
 // Keys hash by handle. A cart's constant strings are the first ones the runtime interns, in order, so their
 // handles are known at compile time and the compiler can lay out constructors (lbw/layout.py); consecutive
 // handles also never collide in a small table.
 static uint32_t hash_value(rt_value k) {
-    return (k.idx ^ (k.tag << 28)) * 2654435761u;
+    uint32_t bits = k.tag == RT_LOCAL_TAB ? (uint32_t)(uintptr_t)k.local : k.idx;
+    return (bits ^ (k.tag << 28)) * 2654435761u;
 }
 
 static bool key_eq(rt_value a, rt_value b) {
-    return a.tag == b.tag && a.idx == b.idx;
+    return a.tag == b.tag && (a.tag == RT_LOCAL_TAB ? a.local == b.local : a.idx == b.idx);
 }
 
 static uint16_t shape_find(const rt_layout* shape, rt_value key) {
@@ -956,7 +977,8 @@ void rt_table_setlist(rt_value tv, uint16_t first, const rt_value* values, uint1
 }
 
 void rt_setmetatable(rt_value tv, rt_value meta) {
-    if (tv.tag != RT_TAB) rt_error("setmetatable on a %s value", rt_typename(tv));
+    if (!rt_is_table(tv)) rt_error("setmetatable on a %s value", rt_typename(tv));
+    if (meta.tag == RT_LOCAL_TAB) rt_error("local table used as a metatable");
     if (meta.tag != RT_TAB && meta.tag != RT_NIL) rt_error("metatable must be a table or nil");
     rt_table* t = tab(tv);
     rt_value old = t->meta ? (rt_value){.tag = RT_TAB, .idx = t->meta - 1u} : RT_NIL_V;
@@ -966,7 +988,7 @@ void rt_setmetatable(rt_value tv, rt_value meta) {
 }
 
 rt_value rt_getmetatable(rt_value tv) {
-    if (tv.tag != RT_TAB) return RT_NIL_V;
+    if (!rt_is_table(tv)) return RT_NIL_V;
     rt_table* t = tab(tv);
     return t->meta ? (rt_value){.tag = RT_TAB, .idx = t->meta - 1u} : RT_NIL_V;
 }
@@ -1017,6 +1039,10 @@ void rt_incref_obj(rt_value v) {
                 strs[v.idx].refs++;
             }
             return;
+        case RT_LOCAL_TAB:
+            if (v.local->refs == UINT16_MAX) rt_error("table reference count overflow");
+            v.local->refs++;
+            return;
         case RT_TAB:
             if (table_refs[v.idx] == UINT16_MAX) rt_error("table reference count overflow");
             table_refs[v.idx]++;
@@ -1043,6 +1069,10 @@ void rt_decref_obj(rt_value v) {
     switch (v.tag) {
         case RT_STR:
             str_decref(v.idx);
+            return;
+        case RT_LOCAL_TAB:
+            if (v.local->refs == 0) rt_error("table released more times than referenced");
+            if (--v.local->refs == 0) table_destroy(&v.local->header);
             return;
         case RT_TAB:
             if (table_refs[v.idx] == 0) rt_error("table released more times than referenced");
@@ -1513,7 +1543,7 @@ rt_value rt_get(rt_value obj, rt_value key) {
             string_index(slot, obj, key);
             return *slot;
         }
-        if (obj.tag != RT_TAB) rt_error("attempt to index a %s value", rt_typename(obj));
+        if (!rt_is_table(obj)) rt_error("attempt to index a %s value", rt_typename(obj));
         rt_value raw = rawget_borrowed(tab(obj), key);
         if (raw.tag != RT_NIL) return raw;
         rt_value handler = metamethod(obj, "__index", &mm_index);
@@ -1532,7 +1562,7 @@ rt_value rt_get(rt_value obj, rt_value key) {
 void rt_index(rt_value* out, rt_value obj, rt_value key) {
     // bounded, so a metatable cycle errors instead of hanging
     for (uint8_t depth = 0; depth < 100; depth++) {
-        if (obj.tag == RT_TAB) {
+        if (rt_is_table(obj)) {
             rt_value raw = rawget_borrowed(tab(obj), key);
             if (raw.tag != RT_NIL) {
                 rt_store(out, raw);
@@ -1560,7 +1590,16 @@ void rt_index(rt_value* out, rt_value obj, rt_value key) {
 }
 
 // the entry `key` lives in, if the site's cache still points at it
-static rt_value* icache_hit(uint16_t idx, rt_value key, const rt_icache* ic) {
+static rt_value* icache_hit(rt_value obj, rt_value key, const rt_icache* ic) {
+    if (obj.tag == RT_LOCAL_TAB) {
+        rt_table* t = &obj.local->header;
+        if (ic->cap > 0x8000) return t->shaped.layout->id == ic->cap ? &obj.local->fields[ic->slot] : NULL;
+        const rt_table_parts* parts = table_read_parts(t);
+        if (ic->cap == 0 || parts->hash_cap != ic->cap) return NULL;
+        rt_entry* e = &parts->hash[ic->slot];
+        return key_eq(e->key, key) ? &e->value : NULL;
+    }
+    uint16_t idx = obj.idx;
     // a shaped hit never touches the table struct
     if (ic->cap > 0x8000) return table_shape[idx] == ic->cap ? &table_fields[idx][ic->slot] : NULL;
     rt_table* t = tables.items[idx];
@@ -1588,8 +1627,8 @@ static rt_value* icache_find(rt_table* t, rt_value key, rt_icache* ic) {
 
 // inlined into rt_get_site: a call level costs every field access a windowed call and return
 static inline __attribute__((always_inline)) rt_value get_cached(rt_value obj, rt_value key, rt_icache* ic) {
-    if (obj.tag == RT_TAB) {
-        rt_value* value = icache_hit(obj.idx, key, ic);
+    if (rt_is_table(obj)) {
+        rt_value* value = icache_hit(obj, key, ic);
         if (value == NULL) value = icache_find(tab(obj), key, ic);
         if (value != NULL && value->tag != RT_NIL) return *value;
     }
@@ -1599,8 +1638,8 @@ static inline __attribute__((always_inline)) rt_value get_cached(rt_value obj, r
 
 // inlined into rt_setindex_site
 static inline __attribute__((always_inline)) void set_cached(rt_value obj, rt_value key, rt_value value, rt_icache* ic) {
-    if (obj.tag == RT_TAB) {
-        rt_value* slot = icache_hit(obj.idx, key, ic);
+    if (rt_is_table(obj)) {
+        rt_value* slot = icache_hit(obj, key, ic);
         if (slot == NULL) slot = icache_find(tab(obj), key, ic);
         // a present key never involves __newindex
         if (slot != NULL && slot->tag != RT_NIL) {
@@ -1626,8 +1665,15 @@ void rt_register_sites(rt_icache* sites) {
 
 rt_value rt_get_field(rt_value obj, const rt_layout* layout, uint8_t slot) {
     // the compiler's proof is checked: a wrong one would read another table's memory
-    if (obj.tag != RT_TAB || table_shape[obj.idx] != layout->id) rt_error("field read from a table of another shape");
-    rt_value value = table_fields[obj.idx][slot];
+    if (!rt_is_table(obj)) rt_error("field read from a non-table value");
+    rt_value value;
+    if (obj.tag == RT_LOCAL_TAB) {
+        if (obj.local->header.shaped.layout->id != layout->id) rt_error("field read from a table of another shape");
+        value = obj.local->fields[slot];
+    } else {
+        if (table_shape[obj.idx] != layout->id) rt_error("field read from a table of another shape");
+        value = table_fields[obj.idx][slot];
+    }
     // a nil field asks __index like any other read
     return value.tag != RT_NIL ? value : rt_get(obj, RT_STR_V(layout->keys[slot]));
 }
@@ -1643,7 +1689,7 @@ void rt_setindex_site(rt_value obj, uint16_t site, rt_value value) {
 }
 
 void rt_setindex(rt_value obj, rt_value key, rt_value value) {
-    if (obj.tag != RT_TAB) rt_error("attempt to index a %s value", rt_typename(obj));
+    if (!rt_is_table(obj)) rt_error("attempt to index a %s value", rt_typename(obj));
     rt_value handler = metamethod(obj, "__newindex", &mm_newindex);
     if (handler.tag == RT_NIL || rawget_borrowed(tab(obj), key).tag != RT_NIL) {
         rt_rawset(obj, key, value);
@@ -1753,7 +1799,7 @@ void rt_len(rt_value* out, rt_value a) {
         rt_move(out, RT_INT(rt_str_len(a)));
         return;
     }
-    if (a.tag == RT_TAB) {
+    if (rt_is_table(a)) {
         rt_value handler = metamethod(a, "__len", &mm_len);
         if (handler.tag != RT_NIL) {
             call_binary_mm(out, handler, a, RT_NIL_V);
@@ -1833,7 +1879,7 @@ void rt_concat(rt_value* out, const rt_value* parts, uint8_t n) {
             if (i >= n) break;
         }
         for (; i < n; i++) {
-            if (acc.tag != RT_TAB && parts[i].tag != RT_TAB && acc.tag != RT_FUN) {
+            if (!rt_is_table(acc) && !rt_is_table(parts[i]) && acc.tag != RT_FUN) {
                 rt_value pair[2] = {acc, parts[i]};
                 rt_value joined = RT_NIL_V;
                 rt_concat(&joined, pair, 2);
@@ -1843,7 +1889,7 @@ void rt_concat(rt_value* out, const rt_value* parts, uint8_t n) {
             rt_value handler = metamethod(acc, "__concat", &mm_concat);
             if (handler.tag == RT_NIL) handler = metamethod(parts[i], "__concat", &mm_concat);
             if (handler.tag == RT_NIL) {
-                rt_error("attempt to concatenate a %s value", rt_typename(acc.tag == RT_TAB ? acc : parts[i]));
+                rt_error("attempt to concatenate a %s value", rt_typename(rt_is_table(acc) ? acc : parts[i]));
             }
             rt_value result = RT_NIL_V;
             call_binary_mm(&result, handler, acc, parts[i]);
@@ -1857,9 +1903,8 @@ void rt_concat(rt_value* out, const rt_value* parts, uint8_t n) {
 }
 
 bool rt_eq(rt_value a, rt_value b) {
-    if (a.tag != b.tag) return false;
-    if (a.idx == b.idx) return true;
-    if (a.tag != RT_TAB) return false;
+    if (key_eq(a, b)) return true;
+    if (!rt_is_table(a) || !rt_is_table(b)) return false;
     rt_value handler = metamethod(a, "__eq", &mm_eq);
     if (handler.tag == RT_NIL) handler = metamethod(b, "__eq", &mm_eq);
     if (handler.tag == RT_NIL) return false;
@@ -1914,6 +1959,9 @@ void rt_tostring(rt_value* out, rt_value v) {
             break;
         case RT_BOOL:
             strcpy(buf, v.b ? "true" : "false");
+            break;
+        case RT_LOCAL_TAB:
+            snprintf(buf, sizeof(buf), "table: %p", (void*)v.local);
             break;
         case RT_TAB:
             snprintf(buf, sizeof(buf), "table: %u", (unsigned)v.idx);
@@ -2103,6 +2151,9 @@ void rt_print_value(rt_value v) {
         case RT_BOOL:
             printf("%s\n", v.b ? "true" : "false");
             return;
+        case RT_LOCAL_TAB:
+            printf("table: %p\n", (void*)v.local);
+            return;
         case RT_TAB:
             printf("table: %u\n", (unsigned)v.idx);
             return;
@@ -2145,6 +2196,14 @@ static void release_coroutine(void* item) {
 }
 
 void rt_reset(void) {
+    while (local_parts) {
+        rt_local_parts* extra = local_parts;
+        local_parts = extra->next;
+        free(extra->parts.arr);
+        free(extra->parts.hash);
+        free(extra);
+    }
+
     // Unloading a cart releases its peak metadata as well as its live objects.
     arena_clear(&tables, release_table);
     arena_clear(&closures, free);

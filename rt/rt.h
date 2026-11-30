@@ -17,18 +17,24 @@ typedef enum {
     RT_TAB,
     RT_FUN,
     RT_THREAD,      // a coroutine
+    RT_LOCAL_TAB,
 } rt_tag;
 
-// 8 bytes, so on 32-bit targets a value travels in two registers without repacking
+// 8 bytes on 32-bit targets, so a value travels in two registers without repacking
 typedef struct {
     uint32_t tag;
     union {
         fix32_t num;
         uint32_t b;
         uint32_t idx;   // string id, table or closure handle
+        struct rt_table_storage* local;
     };
 } rt_value;
-_Static_assert(sizeof(rt_value) == 8, "rt_value must stay two words");
+_Static_assert(sizeof(rt_value) == 2 * sizeof(uintptr_t), "rt_value must stay two words");
+
+static inline bool rt_is_table(rt_value v) {
+    return v.tag == RT_TAB || v.tag == RT_LOCAL_TAB;
+}
 
 #define RT_NIL_V          ((rt_value){.tag = RT_NIL, .idx = 0})
 #define RT_TRUE_V         ((rt_value){.tag = RT_BOOL, .b = 1})
@@ -166,15 +172,45 @@ typedef struct {
     const uint16_t* keys;
     const uint8_t* index;
 } rt_layout;
+typedef struct rt_entry rt_entry;
+typedef struct rt_table_storage rt_table_storage;
 typedef struct {
+    rt_value* arr;
+    rt_entry* hash;
+    uint16_t arr_len;
+    uint16_t arr_cap;
+    uint16_t hash_cap;       // 0 or a power of two
+    uint16_t hash_filled;    // live + dead entries
+    // hash slots that may hold a key or value to release when the table dies, for tables of up to 32
+    // slots; the rest hold numbers and pinned constants, which freeing then never reads (see table_free)
+    uint32_t release_slots;
+} rt_table_parts;
+typedef enum __attribute__((packed)) { TABLE_DICTIONARY, TABLE_SHAPED } table_kind;
+typedef struct {
+    uint16_t meta;           // metatable handle + 1, 0 for none
+    table_kind kind;
+    union {
+        rt_table_parts dictionary;
+        struct {
+            const rt_layout* layout;
+            rt_table_storage* local;
+            rt_table_parts* extra;
+            uint32_t release_slots;
+        } shaped;
+    };
+} rt_table;
+struct rt_table_storage {
     rt_value table;
     rt_value* fields;
     uint16_t capacity;
-} rt_table_storage;
+    uint16_t refs;
+    rt_table header;
+};
 rt_value rt_table_from_shape_refs(const rt_layout* layout, const rt_value* values, const uint8_t* checked_slots, uint8_t nchecked);   // owned; values borrowed       // owned
 // borrowed; for a read the compiler proved lands on a table of this layout
 rt_value rt_get_field(rt_value t, const rt_layout* layout, uint8_t slot);
 rt_value rt_table_from_shape_local(const rt_layout* layout, const rt_value* values, const uint8_t* checked_slots, uint8_t nchecked, rt_table_storage* storage);
+rt_value rt_table_from_shape_direct(const rt_layout* layout, const rt_value* values, const uint8_t* checked_slots, uint8_t nchecked, rt_table_storage* storage);
 void rt_rawget(rt_value* out, rt_value t, rt_value key);
 void rt_rawset(rt_value t, rt_value key, rt_value value);
 uint16_t rt_rawlen(rt_value t);
@@ -284,8 +320,8 @@ static inline bool rt_le_fast(rt_value a, rt_value b) {
     return rt_le(a, b);
 }
 static inline bool rt_eq_fast(rt_value a, rt_value b) {
-    if (a.tag != b.tag) return false;
-    if (a.tag != RT_TAB) return a.idx == b.idx;   // strings are interned, so ids compare contents
+    if (a.tag != b.tag) return rt_is_table(a) && rt_is_table(b) && rt_eq(a, b);
+    if (!rt_is_table(a)) return a.idx == b.idx;   // strings are interned, so ids compare contents
     return rt_eq(a, b);
 }
 
@@ -391,6 +427,7 @@ int32_t rt_std_bnot(rt_value a0);
     X(rt_std_pack) X(rt_std_setmetatable) X(rt_std_getmetatable) X(rt_std_rawget) X(rt_std_rawset) X(rt_std_rawequal) X(rt_std_rawlen) \
     X(rt_bitop_value) X(rt_std_flr) X(rt_std_ceil) X(rt_std_abs) X(rt_std_sgn) X(rt_std_sqrt) X(rt_std_sin) X(rt_std_cos) X(rt_std_min) X(rt_std_max) X(rt_std_mid) X(rt_std_atan2) X(rt_std_band) X(rt_std_bor) X(rt_std_bxor) X(rt_std_shl) X(rt_std_shr) X(rt_std_lshr) X(rt_std_rotl) X(rt_std_rotr) X(rt_std_bnot) \
     X(fix32_flr) X(fix32_ceil) X(fix32_abs) X(fix32_sign) X(fix32_sqrt) X(fix32_sin) X(fix32_cos) \
-    X(fix32_band) X(fix32_bor) X(fix32_bxor) X(fix32_bnot) X(fix32_shl) X(fix32_shr) X(fix32_lshr) X(fix32_rotl) X(fix32_rotr)
+    X(fix32_band) X(fix32_bor) X(fix32_bxor) X(fix32_bnot) X(fix32_shl) X(fix32_shr) X(fix32_lshr) X(fix32_rotl) X(fix32_rotr) \
+    X(rt_table_from_shape_direct)
 
 #endif
