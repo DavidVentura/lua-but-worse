@@ -1,0 +1,65 @@
+from decimal import Decimal
+
+import pytest
+
+from lbw.api import Identifier, Invocation, Number, ParseError, read_macro
+from lbw.codegen import builtin_names, direct_calls
+
+
+def test_api_macro_parser_handles_comments_and_nested_parameters(tmp_path):
+    path = tmp_path / 'api.h'
+    path.write_text('''
+    // X(ignored)
+    #define API(X) \\
+        X(foo, foo_impl, NUMBER, 0, MANY, NUM(-0.5)) /* X(ignored) */ \\
+        X(bar, bar_impl, SCALAR, 1, 2, VALUE, NUM(1))
+    ''')
+    entries = read_macro(path, 'API')
+    assert entries[0].arguments[-1] == Invocation('NUM', (Number(Decimal('-0.5')),))
+    calls = direct_calls(path, 'API')
+    assert calls['foo'][0].entry.defaults == (-32768,)
+    assert calls['bar'][0].entry.defaults == (65536,)
+
+
+@pytest.mark.parametrize('body', [
+    'X(foo) unexpected',
+    'X(foo',
+    'X(foo,)',
+    'X(,foo)',
+    'X(NUM(1,))',
+])
+def test_api_parser_rejects_entire_malformed_macro(body, tmp_path):
+    path = tmp_path / 'api.h'
+    path.write_text('#define API(X) ' + body + '\n')
+    with pytest.raises(ParseError):
+        read_macro(path, 'API')
+
+
+def test_api_export_parser_validates_entry_shape(tmp_path):
+    path = tmp_path / 'api.h'
+    path.write_text('#define API(X) X(foo) X(bar)\n')
+    assert builtin_names(path, 'API') == ['foo', 'bar']
+    assert read_macro(path, 'API')[0].arguments == (Identifier('foo'),)
+    path.write_text('#define API(X) X(foo,bar)\n')
+    with pytest.raises(ParseError):
+        builtin_names(path, 'API')
+
+
+def test_api_line_splicing_precedes_comment_lexing(tmp_path):
+    path = tmp_path / 'api.h'
+    path.write_text('#define API(X) X(foo) /* comment \\\n    continued */ \\\n    X(bar)\n')
+    assert builtin_names(path, 'API') == ['foo', 'bar']
+
+
+@pytest.mark.parametrize('entry', [
+    'foo, fn, NUMBER, 0, MANY, NUM(nope)',
+    'foo, fn, NUMBER, 0, MANY, NUM(1), VALUE',
+    'foo, fn, NUMBER, 0, MANY, NUM(40000)',
+    'foo, fn, NUMBER, 3, 1',
+    'foo, fn, NUMBER, -1, MANY',
+])
+def test_direct_api_rejects_invalid_domain_arguments(entry, tmp_path):
+    path = tmp_path / 'api.h'
+    path.write_text('#define API(X) X(' + entry + ')\n')
+    with pytest.raises(ValueError):
+        direct_calls(path, 'API')

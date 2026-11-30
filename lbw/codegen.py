@@ -8,19 +8,21 @@ it, and the function epilogue releases whatever is still held, so every exit pat
 Parameters that are never assigned are read straight from `args` (borrowed, never released), and numeric for
 loops count with raw fixed-point integers.
 """
-import re
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import Optional
 
 from . import ast
+from .api import Identifier, Invocation, Number, ParseError, identifier, natural, read_macro
+from .c import Declaration as CDeclaration, Locals as CLocals, Type as CType
 from .fix32 import ARITHMETIC, COMPARISON, Fix32, negate
 from .lexer import GLYPH_GLOBALS
 from .summaries import UNKNOWN, argument_count, direct_callee, result_counts, fixed_builtin_results
 from .types import ANY, BITWISE, NUM, SCALAR, TAB, TypeAnalysis, _own_calls_and_returns, argument_types, escaping_functions, infer_summaries, only
 from .effects import infer_effects
 from .storage import StorageAnalysis
+from .ir import lower as lower_functions
 from .layout import layout
 from .resumable import resumable_functions
 from .resolve import EnvRef, FunctionInfo, GlobalRef, LocalRef, Resolution, UpvalueRef, Var, is_constant_glyph
@@ -34,54 +36,15 @@ class CodegenError(Exception):
 
 RT_DIR = Path(__file__).resolve().parent.parent / "rt"
 
-# a C local the generator declared, one per line: type, name, array size, initializer
-_DECLARATION = re.compile(r"^(rt_value\*|rt_value|rt_closure\*|rt_box\*|int32_t|int64_t|bool|uint16_t)\s+(\w+)(\[[^\]]*\])?(?:\s*=\s*(.*))?;$")
-_LOOP_DECLARATION = re.compile(r"^for \((int64_t|int32_t|uint16_t) (\w+) =")
-# string and character literals, which renaming must leave alone
-_LITERAL = re.compile(r'"(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)\'')
-
-
-def _split_initializer(init: str) -> list[str]:
-    """The items of a `{a, b(c, d), ...}` initializer."""
-    assert init.startswith("{") and init.endswith("}"), init
-    items, depth, current = [], 0, ""
-    for ch in init[1:-1]:
-        if ch in "([{":
-            depth += 1
-        elif ch in ")]}":
-            depth -= 1
-        if ch == "," and depth == 0:
-            items.append(current.strip())
-            current = ""
-            continue
-        current += ch
-    if current.strip():
-        items.append(current.strip())
-    return items
-
-
-def _frame_access(line: str, names: set[str]) -> str:
-    """The line with each of the function's locals read through its frame."""
-    if line.lstrip().startswith("#line"):
-        return line
-    pattern = re.compile(r"(?<![\w.>])(" + "|".join(sorted(names, key=len, reverse=True)) + r")\b")
-    parts = []
-    last = 0
-    for m in _LITERAL.finditer(line):
-        parts.append(pattern.sub(r"F->\1", line[last:m.start()]))
-        parts.append(m.group(0))
-        last = m.end()
-    parts.append(pattern.sub(r"F->\1", line[last:]))
-    return "".join(parts)
-
 
 def builtin_names(header: Path, macro: str) -> list[str]:
     """Names in an `#define MACRO(X) X(a) X(b) ...` list; the C headers are the single source of truth."""
-    text = header.read_text()
-    m = re.search(rf"#define\s+{macro}\(X\)((?:[^\n]*\\\n)*[^\n]*)", text)
-    if m is None:
-        raise ValueError(f"{header} has no {macro}(X) list")
-    return re.findall(r"X\((\w+)\)", m.group(1))
+    names = []
+    for entry in read_macro(header, macro):
+        if len(entry.arguments) != 1:
+            raise ParseError(f"{header}: {macro} expects one name per entry")
+        names.append(identifier(entry.arguments[0]))
+    return names
 
 
 ENTRY_POINTS = ("_init", "_update", "_update60", "_draw")
@@ -194,31 +157,36 @@ DIRECT_RESULTS = {"NONE": ReturnKind.NONE, "NUMBER": ReturnKind.NUMBER, "BOOLEAN
 
 def direct_calls(header: Path, macro: str) -> dict[str, tuple[DirectCall, ...]]:
     """The entries of an `#define MACRO(X) X(name, function, result, fewest, most, parameters...) ...` list."""
-    text = header.read_text()
-    m = re.search(rf"#define\s+{macro}\(X\)((?:[^\n]*\\\n)*[^\n]*)", text)
-    if m is None:
-        raise ValueError(f"{header} has no {macro}(X) list")
     calls: dict[str, list[DirectCall]] = {}
-    for item in re.findall(r"X\(((?:[^()]|\([^()]*\))*)\)", m.group(1)):
-        name, symbol, result, fewest, most, *params = [part.strip() for part in item.split(",")]
+    for item in read_macro(header, macro):
+        if len(item.arguments) < 5:
+            raise ParseError(f"{header}: {macro} entry needs at least five arguments")
+        name_arg, symbol_arg, result_arg, fewest_arg, most_arg, *params = item.arguments
+        name, symbol, result = identifier(name_arg), identifier(symbol_arg), identifier(result_arg)
+        fewest = natural(fewest_arg)
+        most = None if most_arg == Identifier("MANY") else natural(most_arg)
+        if most is not None and fewest > most:
+            raise ParseError(f"{header}: {symbol} has an empty argument-count range")
         if result not in DIRECT_RESULTS:
             raise ValueError(f"{header}: {symbol} has an unknown result {result}")
-        if params == ["ARGS"]:
+        if params == [Identifier("ARGS")]:
             entry = NativeEntry(DIRECT_RESULTS[result], (), layout=ArgumentLayout.PACKED)
         else:
             types, defaults = [], []
             for param in params:
-                number = re.fullmatch(r"NUM\((-?[0-9.]+)\)", param)
-                if number:
+                if isinstance(param, Invocation) and param.name == "NUM" and len(param.arguments) == 1 and isinstance(param.arguments[0], Number):
+                    bits = round(param.arguments[0].value * 65536)
+                    if not -(1 << 31) <= bits < (1 << 31):
+                        raise ParseError(f"{header}: {symbol} has an out-of-range numeric default")
                     types.append(NUM)
-                    defaults.append(round(float(number.group(1)) * 65536))
-                elif param == "VALUE" and not defaults:
+                    defaults.append(bits)
+                elif param == Identifier("VALUE") and not defaults:
                     types.append(ANY)
                 else:
                     # defaults are kept for the trailing parameters, so a VALUE can't follow a NUM
                     raise ValueError(f"{header}: {symbol} has an unsupported parameter {param}")
             entry = NativeEntry(DIRECT_RESULTS[result], tuple(types), defaults=tuple(defaults))
-        call = DirectCall(symbol, int(fewest), None if most == "MANY" else int(most), entry)
+        call = DirectCall(symbol, fewest, most, entry)
         calls.setdefault(name, []).append(call)
     return {name: tuple(entries) for name, entries in calls.items()}
 
@@ -236,6 +204,8 @@ class Operand:
     const_str: Optional[int] = None
     # never a reference (nil, a boolean or a number), so it can be copied without counting
     scalar: bool = False
+    mutable: bool = False
+    global_slot: Optional[int] = None
 
     def value(self) -> str:
         return f"RT_BOOL_V({self.expr})" if self.is_cbool else self.expr
@@ -266,7 +236,7 @@ class FunctionGen:
         self.info = info
         self.c_name = c_name
         self.result_storage = result_storage
-        self.storage = cart.storage.function(info)
+        self.storage = cart.storage.function_id(id(info))
         self.local_tables: dict[int, tuple[str, int]] = {}
         self.local_table_bytes = 0
         self.lines: list[str] = []
@@ -289,6 +259,7 @@ class FunctionGen:
         self.var_scalar: dict[int, str] = {}        # id(Var) -> C rt_value variable of such a local
         # a function that may yield keeps its state in a heap frame and can re-enter at its suspension points
         self.resumable = id(info) in cart.resumable
+        self.c_locals = CLocals("F" if self.resumable else None)
         self.native_entry = (cart.storage_entries if result_storage else cart.native_functions).get(id(info))
         self.positional_entry = self.native_entry is not None and self.native_entry.layout == ArgumentLayout.POSITIONAL
         self.numeric_entry = self.native_entry is not None and self.native_entry.result == ReturnKind.NUMBER
@@ -309,7 +280,27 @@ class FunctionGen:
 
     def new_label(self, hint: str) -> str:
         self.label_ids += 1
-        return f"L{self.label_ids}_{hint}"
+        return self.c_locals.reference(f"L{self.label_ids}_{hint}")
+
+    def target_label(self) -> str:
+        self.label_ids += 1
+        return f"L{self.label_ids}_lbl"
+
+    @property
+    def owned(self) -> str:
+        return self.c_locals.reference("r")
+
+    @property
+    def scalar_slots(self) -> str:
+        return self.c_locals.reference("q")
+
+    def declare_c(self, type: CType, name: str, value: Optional[str] = None):
+        for line in self.c_locals.declare(type, name, value):
+            self.emit(line)
+
+    def array_c(self, name: str, extent: str, values: Optional[tuple[str, ...]] = None):
+        for line in self.c_locals.array(name, extent, values):
+            self.emit(line)
 
     def table_storage(self, e: ast.Expr) -> Optional[str]:
         if self.result_storage is not None and id(e) in self.storage.returned:
@@ -346,9 +337,9 @@ class FunctionGen:
                 slot = self.nscalar_slots
                 self.nscalar_slots += 1
             self.live_scalar_temps.append(slot)
-            return Operand(f"q[{slot}]", scalar=True)
+            return Operand(f"{self.scalar_slots}[{slot}]", scalar=True)
         slot = self.temp()
-        return Operand(f"r[{slot}]", temp=slot)
+        return Operand(f"{self.owned}[{slot}]", temp=slot)
 
     def temps_mark(self) -> _TempMark:
         return _TempMark(len(self.live_temps), len(self.live_scalar_temps))
@@ -380,9 +371,9 @@ class FunctionGen:
     def release_scope(self, scope: _Scope):
         live = set(self.live_temps)
         for slot in sorted(scope.dirty_temps - live):
-            self.emit(f"rt_release(&r[{slot}]);")
+            self.emit(f"rt_release(&{self.owned}[{slot}]);")
         for slot in scope.slots:
-            self.emit(f"rt_release(&r[{slot}]);")
+            self.emit(f"rt_release(&{self.owned}[{slot}]);")
         for box in scope.boxes:
             self.emit(f"if ({box}) {{ rt_box_decref({box}); {box} = NULL; }}")
 
@@ -390,12 +381,12 @@ class FunctionGen:
         """Brings a local into scope, initialized from `initial` (nil if None)."""
         if not var.boxed and id(var) in self.scalar:
             # it never holds a reference, so it's a plain C value: nothing to count, nothing to release
-            name = f"s{len(self.var_scalar)}"
+            name = self.c_locals.reference(f"s{len(self.var_scalar)}")
             self.var_scalar[id(var)] = name
-            self.emit(f"rt_value {name} = {initial.value() if initial else 'RT_NIL_V'};")
+            self.declare_c(CType.VALUE, name, initial.value() if initial else 'RT_NIL_V')
             return
         if var.boxed:
-            box = f"b{len(self.boxes)}"
+            box = self.c_locals.reference(f"b{len(self.boxes)}")
             self.boxes.append(box)
             self.var_box[id(var)] = box
             self.emit(f"{box} = rt_box_new({initial.value() if initial else 'RT_NIL_V'});")
@@ -409,16 +400,16 @@ class FunctionGen:
 
     def declare_num(self, var: Var, value: str):
         """Brings a numeric local into scope as a raw fixed-point C variable: no slot, no reference counting."""
-        name = f"n{len(self.var_num)}"
+        name = self.c_locals.reference(f"n{len(self.var_num)}")
         self.var_num[id(var)] = name
-        self.emit(f"int32_t {name} = {value};")
+        self.declare_c(CType.NUMBER, name, value)
 
     def store_slot(self, slot: int, op: Operand):
         if op.temp is not None and op.temp != slot:
             # take the temporary's reference instead of copying it
-            self.emit(f"rt_move(&r[{slot}], r[{op.temp}]); r[{op.temp}] = RT_NIL_V;")
+            self.emit(f"rt_move(&{self.owned}[{slot}], {self.owned}[{op.temp}]); {self.owned}[{op.temp}] = RT_NIL_V;")
         elif op.temp != slot:
-            self.emit(f"rt_store(&r[{slot}], {op.value()});")
+            self.emit(f"rt_store(&{self.owned}[{slot}], {op.value()});")
 
     # ---- variable access ----
 
@@ -432,7 +423,7 @@ class FunctionGen:
         if id(var) in self.var_box:
             return f"{self.var_box[id(var)]}->v"
         if id(var) in self.var_slot:
-            return f"r[{self.var_slot[id(var)]}]"
+            return f"{self.owned}[{self.var_slot[id(var)]}]"
         raise AssertionError(f"local {var.name} has no storage in {self.c_name}")
 
     def var_lvalue(self, var: Var) -> str:
@@ -441,7 +432,7 @@ class FunctionGen:
         if id(var) in self.var_box:
             return f"&{self.var_box[id(var)]}->v"
         if id(var) in self.var_slot:
-            return f"&r[{self.var_slot[id(var)]}]"
+            return f"&{self.owned}[{self.var_slot[id(var)]}]"
         raise AssertionError(f"local {var.name} is not assignable in {self.c_name}")
 
     def upvalue_expr(self, index: int, var: Var) -> str:
@@ -471,8 +462,9 @@ class FunctionGen:
             elif not var.boxed and id(var) in self.scalar:
                 self.declare(var, Operand(arg))
             elif not var.reassigned and not var.boxed:
-                self.var_borrowed[id(var)] = f"p{i}"
-                self.emit(f"rt_value p{i} = {arg};")
+                name = self.c_locals.reference(f"p{i}")
+                self.var_borrowed[id(var)] = name
+                self.declare_c(CType.VALUE, name, arg)
             else:
                 self.declare(var, Operand(arg))
         self.block_stmts(body)
@@ -488,7 +480,7 @@ class FunctionGen:
         self.emit("exit:")
         self.indent += 1
         # every value or box still held is released on the way out, whichever path got here
-        self.emit(f"for (uint16_t i = 0; i < {max(self.nslots, 1)}; i++) rt_release(&r[i]);")
+        self.emit(f"for (uint16_t i = 0; i < {max(self.nslots, 1)}; i++) rt_release(&{self.owned}[i]);")
         for box in self.boxes:
             self.emit(f"if ({box}) rt_box_decref({box});")
         for name, _ in self.local_tables.values():
@@ -505,9 +497,9 @@ class FunctionGen:
             if node is not None and node.is_vararg:
                 raise CodegenError("a function with ... can't yield: its varargs wouldn't survive a resume", node.line)
             return self.resumable_function(header)
-        prologue = [f"    rt_value r[{max(self.nslots, 1)}] = {{0}};"]
+        prologue = [f"    rt_value {self.owned}[{max(self.nslots, 1)}] = {{0}};"]
         if self.nscalar_slots:
-            prologue.append(f"    rt_value q[{self.nscalar_slots}] = {{0}};")
+            prologue.append(f"    rt_value {self.scalar_slots}[{self.nscalar_slots}] = {{0}};")
         prologue += [f"    rt_box* {box} = NULL;" for box in self.boxes]
         for name, count in self.local_tables.values():
             prologue += [f"    rt_value {name}_fields[{count}];",
@@ -552,43 +544,16 @@ class FunctionGen:
         """The function with every C local moved into a heap frame, so it can return at a suspension point and
         later re-enter there with all its state; its slots and boxes are what the frame owns."""
         frame = f"{self.c_name}_frame"
-        fields = [f"rt_value r[{max(self.nslots, 1)}];"] + [f"rt_box* {box};" for box in self.boxes]
-        names = {"r", *self.boxes}
+        fields = [CDeclaration(CType.VALUE, "r", str(max(self.nslots, 1)))]
+        fields += [CDeclaration(CType.BOX, self.c_locals.raw(box)) for box in self.boxes]
         if self.nscalar_slots:
-            fields.append(f"rt_value q[{self.nscalar_slots}];")
-            names.add("q")
-        exit_at = self.lines.index("exit:") if "exit:" in self.lines else len(self.lines)
-        body = []
-        for i, line in enumerate(self.lines):
-            stripped = line.strip()
-            m = _DECLARATION.match(stripped) if i < exit_at else None
-            loop = _LOOP_DECLARATION.match(stripped) if i < exit_at else None
-            if m:
-                ctype, name, dims, init = m.groups()
-                names.add(name)
-                fields.append(f"{ctype} {name}{dims or ''};")
-                indent = line[:len(line) - len(stripped)]
-                if init is None:
-                    continue
-                if dims:
-                    items = _split_initializer(init)
-                    body += [f"{indent}{name}[{k}] = {item};" for k, item in enumerate(items)]
-                else:
-                    body.append(f"{indent}{name} = {init};")
-                continue
-            if loop:
-                ctype, name = loop.groups()
-                names.add(name)
-                fields.append(f"{ctype} {name};")
-                line = line.replace(f"for ({ctype} {name} =", f"for ({name} =", 1)
-            body.append(line)
-        body = [_frame_access(line, names) for line in body]
-
-        out = [f"typedef struct {{", "    rt_frame base;"] + [f"    {f}" for f in fields] + [f"}} {frame};", ""]
+            fields.append(CDeclaration(CType.VALUE, "q", str(self.nscalar_slots)))
+        fields += self.c_locals.fields
+        out = ["typedef struct {", "    rt_frame base;"] + [f"    {item.render()};" for item in fields] + [f"}} {frame};", ""]
         out += [f"static void {self.c_name}_release(rt_frame* frame) {{",
                 f"    {frame}* F = ({frame}*)frame;",
                 f"    for (uint16_t i = 0; i < {max(self.nslots, 1)}; i++) rt_release(&F->r[i]);"]
-        out += [f"    if (F->{box}) rt_box_decref(F->{box});" for box in self.boxes]
+        out += [f"    if ({box}) rt_box_decref({box});" for box in self.boxes]
         out += ["}", ""]
         prologue = [f"    {frame}* F = rt_frame_enter(sizeof({frame}), {self.c_name}, self, {self.c_name}_release);",
                     "    (void)self; (void)out; (void)nout; (void)args; (void)nargs;",
@@ -597,7 +562,7 @@ class FunctionGen:
                     "        switch (F->base.resume_at) {"]
         prologue += [f"            case {k}: goto resume_{k};" for k in range(1, self.resume_points + 1)]
         prologue += ["        }", "    }"]
-        return out + header + prologue + body + ["    rt_frame_leave(F);", "    return;", "}"]
+        return out + header + prologue + self.lines + ["    rt_frame_leave(F);", "    return;", "}"]
 
     # ---- statements ----
 
@@ -610,7 +575,7 @@ class FunctionGen:
         scope = self.scopes[-1]
         for stmt in block.stmts:
             if isinstance(stmt, ast.Label):
-                scope.labels[stmt.name] = self.new_label("lbl")
+                scope.labels[stmt.name] = self.target_label()
         for stmt in block.stmts:
             self.stmt(stmt)
 
@@ -657,7 +622,7 @@ class FunctionGen:
                 c = self.condition(cond)
                 # the body's locals are visible in the condition, so release them after it
                 done = self.new_label("until")
-                self.emit(f"bool {done} = {c};")
+                self.declare_c(CType.BOOLEAN, done, c)
                 self.pop_scope()
                 self.emit(f"if ({done}) break;")
                 self.close()
@@ -698,7 +663,7 @@ class FunctionGen:
         for i, v in enumerate(values):
             if i < len(vars_) and id(vars_[i]) in self.numeric:
                 tmp = self.new_label("v")
-                self.emit(f"int32_t {tmp} = {self.num(v)};")
+                self.declare_c(CType.NUMBER, tmp, self.num(v))
                 pending.append(("num", tmp))
             elif i < len(vars_):
                 pending.append(("val", self.hold_owned(self.expr(v))))
@@ -711,7 +676,7 @@ class FunctionGen:
                 self.declare_num(var, pending[i][1])
             else:
                 slot = pending[i][1]
-                self.declare(var, Operand(f"r[{slot}]", temp=slot))
+                self.declare(var, Operand(f"{self.owned}[{slot}]", temp=slot))
 
     def if_stmt(self, clauses, orelse):
         cond, body = clauses[0]
@@ -735,7 +700,7 @@ class FunctionGen:
         if isinstance(inner, ast.BinOp) and inner.op in ("and", "or"):
             # as a condition only truthiness matters, so short-circuit on C bools without materializing values
             c = self.new_label("c")
-            self.emit(f"bool {c} = {self.condition(inner.left)};")
+            self.declare_c(CType.BOOLEAN, c, self.condition(inner.left))
             self.open(f"if ({c if inner.op == 'and' else '!' + c})")
             self.emit(f"{c} = {self.condition(inner.right)};")
             self.close()
@@ -747,7 +712,7 @@ class FunctionGen:
         if op.is_cbool and mark == self.temps_mark():
             return op.condition()
         c = self.new_label("c")
-        self.emit(f"bool {c} = {op.condition()};")
+        self.declare_c(CType.BOOLEAN, c, op.condition())
         self.release_temps(mark)
         return c
 
@@ -777,11 +742,11 @@ class FunctionGen:
                     computed.append(Operand("RT_NIL_V"))
                 elif self.numeric_target(t):
                     tmp = self.new_label("v")
-                    self.emit(f"int32_t {tmp} = {self.num(values[i])};")
+                    self.declare_c(CType.NUMBER, tmp, self.num(values[i]))
                     computed.append(tmp)
                 else:
                     slot = self.hold_owned(self.expr(values[i]))
-                    computed.append(Operand(f"r[{slot}]", temp=slot))
+                    computed.append(Operand(f"{self.owned}[{slot}]", temp=slot))
             for extra in values[len(targets):]:
                 self.expr(extra)
             for t, lv, c in zip(targets, lvalues, computed):
@@ -797,8 +762,8 @@ class FunctionGen:
         for op in ops:
             if op.temp is None:
                 slot = self.temp()
-                self.emit(f"rt_store(&r[{slot}], {op.value()});")
-                op = Operand(f"r[{slot}]", temp=slot)
+                self.emit(f"rt_store(&{self.owned}[{slot}], {op.value()});")
+                op = Operand(f"{self.owned}[{slot}]", temp=slot)
             held.append(op)
         for lv, op in zip(lvalues, held):
             self.store_prepared(lv, op)
@@ -815,7 +780,7 @@ class FunctionGen:
 
         Only globals and boxed variables can be reassigned by other code; locals, parameters, constants and
         copied upvalues can't change while an expression is evaluated, as Lua has no assignment expressions."""
-        mutable = op.borrowed or op.expr.startswith("G[") or "->v" in op.expr and "self->up" not in op.expr or ".box->v" in op.expr
+        mutable = op.borrowed or op.mutable
         if op.temp is not None or op.is_cbool or not mutable:
             return op
         if later is not None and all(self.preserves_values(e) for e in later):
@@ -823,11 +788,11 @@ class FunctionGen:
         if op.scalar:
             # no reference to keep: a plain copy holds it
             v = self.new_label("h")
-            self.emit(f"rt_value {v} = {op.expr};")
+            self.declare_c(CType.VALUE, v, op.expr)
             return Operand(v)
         slot = self.temp()
-        self.emit(f"rt_store(&r[{slot}], {op.expr});")
-        return Operand(f"r[{slot}]", temp=slot)
+        self.emit(f"rt_store(&{self.owned}[{slot}], {op.expr});")
+        return Operand(f"{self.owned}[{slot}]", temp=slot)
 
     def preserves_values(self, e: ast.Expr) -> bool:
         """Evaluating e preserves existing Lua values; external effects and errors can still occur."""
@@ -887,7 +852,7 @@ class FunctionGen:
             case GlobalRef(name):
                 gi = self.cart.global_index(name)
                 if op.temp is not None:
-                    self.emit(f"rt_move(&G[{gi}], r[{op.temp}]); r[{op.temp}] = RT_NIL_V;")
+                    self.emit(f"rt_move(&G[{gi}], {self.owned}[{op.temp}]); {self.owned}[{op.temp}] = RT_NIL_V;")
                 else:
                     self.emit(f"rt_store(&G[{gi}], {op.value()});")
 
@@ -899,8 +864,8 @@ class FunctionGen:
             obj = self.hold(self.expr(target.obj))
             key = self.hold(self.expr(target.key))
             current = self.temp()
-            self.emit(f"rt_store(&r[{current}], {self.get(obj, key)});")
-            result = self.binop(op, Operand(f"r[{current}]", temp=current), self.expr(value), value.line)
+            self.emit(f"rt_store(&{self.owned}[{current}], {self.get(obj, key)});")
+            result = self.binop(op, Operand(f"{self.owned}[{current}]", temp=current), self.expr(value), value.line)
             self.setindex(obj, key, result)
             return
         current = self.hold(self.expr(target), [value])
@@ -916,15 +881,16 @@ class FunctionGen:
                 continue
             label = self.new_label(name)
             if self.is_num(e):
-                self.emit(f"int32_t {label} = {self.num(e)};")
+                self.declare_c(CType.NUMBER, label, self.num(e))
             else:
                 op = self.expr(e)
-                self.emit(f"int32_t {label} = rt_tonumber_arith({op.value()}, \"'for' {name}\").bits;")
+                self.declare_c(CType.NUMBER, label, f"""rt_tonumber_arith({op.value()}, "'for' {name}").bits""")
             bounds.append(label)
         start, limit, step = bounds
         i = self.new_label("i")
         # 64-bit counter: stepping past a limit near the edge of the 16.16 range must not wrap around
-        self.open(f"for (int64_t {i} = {start}; {step} > 0 ? {i} <= {limit} : {i} >= {limit}; {i} += {step})")
+        self.declare_c(CType.COUNTER, i)
+        self.open(f"for ({i} = {start}; {step} > 0 ? {i} <= {limit} : {i} >= {limit}; {i} += {step})")
         self.push_scope(is_loop=True)
         number = f"RT_NUM_BITS((int32_t){i})"
         if not var.reassigned and not var.boxed:
@@ -956,13 +922,13 @@ class FunctionGen:
             assert b == a + 1
         self.scopes[-1].slots.extend(results)
         args = self.new_label("it")
-        self.emit(f"rt_value {args}[2] = {{r[{state}], r[{control}]}};")
-        self.emit(f"rt_call(&r[{results[0]}], {len(results)}, r[{f}], {args}, 2);")
-        self.emit(f"if (r[{results[0]}].tag == RT_NIL) {{ {' '.join(f'rt_release(&r[{x}]);' for x in results)} break; }}")
-        self.emit(f"rt_store(&r[{control}], r[{results[0]}]);")
+        self.array_c(args, "2", (f"{self.owned}[{state}]", f"{self.owned}[{control}]"))
+        self.emit(f"rt_call(&{self.owned}[{results[0]}], {len(results)}, {self.owned}[{f}], {args}, 2);")
+        self.emit(f"if ({self.owned}[{results[0]}].tag == RT_NIL) {{ {' '.join(f'rt_release(&{self.owned}[{x}]);' for x in results)} break; }}")
+        self.emit(f"rt_store(&{self.owned}[{control}], {self.owned}[{results[0]}]);")
         for var, slot in zip(vars_, results):
             if var.boxed:
-                self.declare(var, Operand(f"r[{slot}]"))
+                self.declare(var, Operand(f"{self.owned}[{slot}]"))
             else:
                 self.var_slot[id(var)] = slot
         self.block(s.body)
@@ -972,24 +938,24 @@ class FunctionGen:
     def all_for(self, s: ast.GenericFor, call: ast.Call):
         array, count, fixed = self.args(call.args)
         table, last = self.temp(), self.temp()
-        self.emit(f"rt_store(&r[{table}], rt_arg({array}, {count}, 0));")
-        self.emit(f"rt_all_check(r[{table}]);")
-        self.emit(f"rt_release(&r[{last}]);")
+        self.emit(f"rt_store(&{self.owned}[{table}], rt_arg({array}, {count}, 0));")
+        self.emit(f"rt_all_check({self.owned}[{table}]);")
+        self.emit(f"rt_release(&{self.owned}[{last}]);")
         self.release_expanded(array, fixed, count)
         cursor = self.new_label("cursor")
-        self.emit(f"int32_t {cursor} = 1;")
+        self.declare_c(CType.NUMBER, cursor, '1')
         self.open("for (;;)")
         self.push_scope(is_loop=True)
         vars_ = self.cart.res.declarations[id(s)]
         results = [self.new_slot() for _ in vars_]
         self.scopes[-1].slots.extend(results)
-        self.emit(f"rt_move(&r[{results[0]}], rt_all_next(r[{table}], &{cursor}, &r[{last}]));")
-        self.emit(f"if (r[{results[0]}].tag == RT_NIL) break;")
+        self.emit(f"rt_move(&{self.owned}[{results[0]}], rt_all_next({self.owned}[{table}], &{cursor}, &{self.owned}[{last}]));")
+        self.emit(f"if ({self.owned}[{results[0]}].tag == RT_NIL) break;")
         for slot in results[1:]:
-            self.emit(f"rt_move(&r[{slot}], RT_NIL_V);")
+            self.emit(f"rt_move(&{self.owned}[{slot}], RT_NIL_V);")
         for var, slot in zip(vars_, results):
             if var.boxed:
-                self.declare(var, Operand(f"r[{slot}]"))
+                self.declare(var, Operand(f"{self.owned}[{slot}]"))
             else:
                 self.var_slot[id(var)] = slot
         self.block(s.body)
@@ -1001,7 +967,7 @@ class FunctionGen:
         if op.temp is not None:
             return op.temp
         slot = self.temp()
-        self.emit(f"rt_store(&r[{slot}], {op.value()});")
+        self.emit(f"rt_store(&{self.owned}[{slot}], {op.value()});")
         return slot
 
     def return_stmt(self, values):
@@ -1023,7 +989,7 @@ class FunctionGen:
                     self.emit(f"result = {value.value()};")
                 elif value.temp is not None:
                     self.emit(f"result = {value.value()};")
-                    self.emit(f"r[{value.temp}] = RT_NIL_V;")
+                    self.emit(f"{self.owned}[{value.temp}] = RT_NIL_V;")
                 else:
                     self.emit(f"rt_store(&result, {value.value()});")
             self.emit("goto exit;")
@@ -1036,7 +1002,7 @@ class FunctionGen:
             ops = [self.hold(self.expr(v), values[i + 1:]) for i, v in enumerate(values[:-1])]
             ops += self.call_into_temps(values[-1], self.fixed_results(values[-1]))
             arr = self.new_label("ret")
-            self.emit(f"rt_value {arr}[{max(len(ops), 1)}] = {{{', '.join(o.value() for o in ops) or 'RT_NIL_V'}}};")
+            self.array_c(arr, str(max(len(ops), 1)), tuple(o.value() for o in ops) or ("RT_NIL_V",))
             self.emit(f"rt_return(out, nout, {arr}, {len(ops)});")
         elif values and isinstance(values[-1], (ast.Call, ast.MethodCall, ast.Vararg)):
             ops = [self.hold(self.expr(v), values[i + 1:]) for i, v in enumerate(values[:-1])]
@@ -1047,7 +1013,7 @@ class FunctionGen:
             ops = [self.expr(v) for v in values]
             if ops:
                 arr = self.new_label("ret")
-                self.emit(f"rt_value {arr}[{len(ops)}] = {{{', '.join(o.value() for o in ops)}}};")
+                self.array_c(arr, str(len(ops)), tuple(o.value() for o in ops))
                 self.emit(f"rt_return(out, nout, {arr}, {len(ops)});")
             else:
                 self.emit("rt_return(out, nout, NULL, 0);")
@@ -1089,8 +1055,8 @@ class FunctionGen:
                 # temporaries reused from the free list aren't contiguous; take fresh ones
                 slots = self.contiguous_temps(n)
                 break
-        self.call(call, f"&r[{slots[0]}]", str(n))
-        return [Operand(f"r[{x}]", temp=x) for x in slots]
+        self.call(call, f"&{self.owned}[{slots[0]}]", str(n))
+        return [Operand(f"{self.owned}[{x}]", temp=x) for x in slots]
 
     def contiguous_temps(self, n: int) -> list[int]:
         slots = [self.new_slot() for _ in range(n)]
@@ -1118,7 +1084,7 @@ class FunctionGen:
                 o = self.hold(self.expr(obj), [key])
                 k = self.expr(key)
                 v = self.new_label("v")
-                self.emit(f"rt_value {v} = {self.get(o, k)};")
+                self.declare_c(CType.VALUE, v, self.get(o, k))
                 return Operand(v, borrowed=True, scalar=self.types.is_scalar(e))
             case ast.Call() | ast.MethodCall():
                 numeric = self.numeric_call(e)
@@ -1226,7 +1192,7 @@ class FunctionGen:
                 for i, t in enumerate(entry.params):
                     arg = self.new_label("a")
                     value = f"rt_arg({arr}, {size}, {i})"
-                    self.emit(f"{'int32_t' if t == NUM else 'rt_value'} {arg} = {value}{'.num.bits' if t == NUM else ''};")
+                    self.declare_c(CType.NUMBER if t == NUM else CType.VALUE, arg, value + ('.num.bits' if t == NUM else ''))
                     args.append(arg)
                 if entry.vararg:
                     base = len(entry.params)
@@ -1249,7 +1215,7 @@ class FunctionGen:
                 else:
                     value = "RT_NIL_V"
                 arg = self.new_label("a")
-                self.emit(f"{'int32_t' if t == NUM else 'rt_value'} {arg} = {value}{'.num.bits' if t == NUM else ''};")
+                self.declare_c(CType.NUMBER if t == NUM else CType.VALUE, arg, value + ('.num.bits' if t == NUM else ''))
                 args.append(arg)
             if forward_varargs:
                 base = len(self.info.params)
@@ -1259,7 +1225,7 @@ class FunctionGen:
                 tail = ops[len(entry.params):]
                 if tail:
                     array = self.new_label("va")
-                    self.emit(f"rt_value {array}[{len(tail)}] = {{{', '.join(o.value() for o in tail)}}};")
+                    self.array_c(array, str(len(tail)), tuple(o.value() for o in tail))
                     args += [array, str(len(tail))]
                 else:
                     args += ["NULL", "0"]
@@ -1275,23 +1241,23 @@ class FunctionGen:
             return Operand("RT_NIL_V", scalar=True)
         if kind == ReturnKind.NUMBER:
             result = self.new_label("n")
-            self.emit(f"int32_t {result} = {call};")
+            self.declare_c(CType.NUMBER, result, call)
             return Operand(f"RT_NUM_BITS({result})", scalar=True)
         if kind == ReturnKind.BOOLEAN:
             result = self.new_label("c")
-            self.emit(f"bool {result} = {call};")
+            self.declare_c(CType.BOOLEAN, result, call)
             return Operand(result, is_cbool=True, scalar=True)
         if kind == ReturnKind.SCALAR:
             result = self.new_label("v")
-            self.emit(f"rt_value {result} = {call};")
+            self.declare_c(CType.VALUE, result, call)
             return Operand(result, scalar=True)
         if kind == ReturnKind.BORROWED:
             result = self.new_label("v")
-            self.emit(f"rt_value {result} = {call};")
+            self.declare_c(CType.VALUE, result, call)
             return Operand(result, borrowed=True)
         slot = self.temp()
-        self.emit(f"rt_move(&r[{slot}], {call});")
-        return Operand(f"r[{slot}]", temp=slot)
+        self.emit(f"rt_move(&{self.owned}[{slot}], {call});")
+        return Operand(f"{self.owned}[{slot}]", temp=slot)
 
     def numeric_call(self, e: ast.Expr) -> Optional[Operand]:
         if not isinstance(e, ast.Call) or not isinstance(e.func, ast.Name):
@@ -1318,7 +1284,7 @@ class FunctionGen:
         args = []
         for arg in e.args:
             value = self.new_label("n")
-            self.emit(f"int32_t {value} = {self.num(arg)};")
+            self.declare_c(CType.NUMBER, value, self.num(arg))
             args.append(f"((fix32_t){{.bits = {value}}})" if fixed else value)
         result = self.new_label("n")
         if symbol in ("min", "max"):
@@ -1329,7 +1295,7 @@ class FunctionGen:
             call = f"({a} > {b} ? ({b} > {c} ? {b} : ({a} > {c} ? {c} : {a})) : ({a} > {c} ? {a} : ({b} > {c} ? {c} : {b})))"
         else:
             call = f"{symbol}({', '.join(args)})" + (".bits" if fixed else "")
-        self.emit(f"int32_t {result} = {call};")
+        self.declare_c(CType.NUMBER, result, call)
         return Operand(f"RT_NUM_BITS({result})", scalar=True)
 
     def number(self, bits: int) -> str:
@@ -1341,34 +1307,34 @@ class FunctionGen:
         binding = self.cart.res.binding(e)
         match binding:
             case LocalRef(var):
-                return Operand(self.read_var(var))
+                return Operand(self.read_var(var), mutable=var.boxed)
             case UpvalueRef(var, index):
-                return Operand(self.upvalue_expr(index, var))
+                return Operand(self.upvalue_expr(index, var), mutable=var.boxed)
             case EnvRef(env, name):
                 v = self.new_label("v")
-                self.emit(f"rt_value {v} = {self.get(self.env_operand(env), self.env_key(name))};")
+                self.declare_c(CType.VALUE, v, self.get(self.env_operand(env), self.env_key(name)))
                 return Operand(v, borrowed=True)
             case GlobalRef("_ENV"):
                 return Operand("ENV")
             case GlobalRef(name) if name in self.cart.type_summaries.globals:
                 return Operand(f"G[{self.cart.global_index(name)}]",
-                               scalar=self.types.is_scalar(e))
+                               scalar=self.types.is_scalar(e), mutable=True, global_slot=self.cart.global_index(name))
             case GlobalRef(name):
                 if is_constant_glyph(self.cart.res, name):
                     return Operand(self.number(GLYPH_GLOBALS[name] << 16))
                 if self.cart.is_builtin(name):
                     slot = self.temp()
-                    self.emit(f"rt_closure_static(&r[{slot}], {self.cart.builtin_wrapper(name)}, &{self.cart.builtin_wrapper(name)}_cache);")
-                    return Operand(f"r[{slot}]", temp=slot)
-                return Operand(f"G[{self.cart.global_index(name)}]")
+                    self.emit(f"rt_closure_static(&{self.owned}[{slot}], {self.cart.builtin_wrapper(name)}, &{self.cart.builtin_wrapper(name)}_cache);")
+                    return Operand(f"{self.owned}[{slot}]", temp=slot)
+                return Operand(f"G[{self.cart.global_index(name)}]", mutable=True, global_slot=self.cart.global_index(name))
         raise AssertionError(f"unhandled binding {binding!r}")
 
     def env_operand(self, env) -> Operand:
         match env:
             case LocalRef(var):
-                return Operand(self.read_var(var))
+                return Operand(self.read_var(var), mutable=var.boxed)
             case UpvalueRef(var, index):
-                return Operand(self.upvalue_expr(index, var))
+                return Operand(self.upvalue_expr(index, var), mutable=var.boxed)
         raise AssertionError(f"unhandled _ENV binding {env!r}")
 
     def env_key(self, name: str) -> Operand:
@@ -1383,7 +1349,7 @@ class FunctionGen:
             value, count = native
             if nout != "0":
                 result = self.new_label("ret")
-                self.emit(f"rt_value {result} = {value.value()};")
+                self.declare_c(CType.VALUE, result, value.value())
                 self.emit(f"rt_return({out}, {nout}, &{result}, {count});")
             return
         if isinstance(e, ast.MethodCall):
@@ -1458,7 +1424,7 @@ class FunctionGen:
             ops = [self.hold(self.expr(a), None if owned else args[i + 1:]) for i, a in enumerate(args[:-1])]
             ops += self.call_into_temps(args[-1], results)
             arr = self.new_label("a")
-            self.emit(f"rt_value {arr}[{max(len(ops), 1)}] = {{{', '.join(o.value() for o in ops) or 'RT_NIL_V'}}};")
+            self.array_c(arr, str(max(len(ops), 1)), tuple(o.value() for o in ops) or ("RT_NIL_V",))
             return arr, str(len(ops)), None
         if isinstance(args[-1], (ast.Call, ast.MethodCall, ast.Vararg)):
             # each argument must stay valid while the later ones are evaluated
@@ -1469,7 +1435,7 @@ class FunctionGen:
         for i, a in enumerate(args):
             ops.append(self.hold(self.expr(a), None if owned else args[i + 1:]))
         arr = self.new_label("a")
-        self.emit(f"rt_value {arr}[{len(ops)}] = {{{', '.join(o.value() for o in ops)}}};")
+        self.array_c(arr, str(len(ops)), tuple(o.value() for o in ops))
         return arr, str(len(ops)), None
 
     def fixed_results(self, e: ast.Expr) -> int:
@@ -1485,17 +1451,18 @@ class FunctionGen:
         arr = self.new_label("x")
         count = self.new_label("n")
         fixed = len(ops)
-        self.emit(f"rt_value {arr}_in[{fixed} + RT_EXPAND_INLINE];")
-        self.emit(f"uint16_t {count};")
+        inline = self.c_locals.derived(arr, "_in")
+        self.array_c(inline, f"{fixed} + RT_EXPAND_INLINE")
+        self.declare_c(CType.COUNT, count)
         if isinstance(last, ast.Vararg):
             base = len(self.info.params)
             source = "varargs" if self.positional_entry else f"(nargs > {base} ? args + {base} : NULL)"
             size = "nvarargs" if self.positional_entry else f"(nargs > {base} ? nargs - {base} : 0)"
-            self.emit(f"rt_value* {arr} = rt_expand_values({arr}_in, {fixed}, {source}, {size}, &{count});")
+            self.declare_c(CType.VALUES, arr, f'rt_expand_values({inline}, {fixed}, {source}, {size}, &{count})')
         else:
             self.call(last, "NULL", "RT_MULTRET")
             # take the results out of the shared buffer before anything else can overwrite it
-            self.emit(f"rt_value* {arr} = rt_expand_results({arr}_in, {fixed}, &{count});")
+            self.declare_c(CType.VALUES, arr, f'rt_expand_results({inline}, {fixed}, &{count})')
         for i, o in enumerate(ops):
             self.emit(f"{arr}[{i}] = {o.value()};")
         return arr, count
@@ -1503,21 +1470,22 @@ class FunctionGen:
     def release_expanded(self, arr: str, fixed: Optional[int], count: str):
         if fixed is None:
             return
-        self.emit(f"rt_expand_end({arr}, {arr}_in, {fixed}, {count});")
+        inline = self.c_locals.derived(arr, "_in")
+        self.emit(f"rt_expand_end({arr}, {inline}, {fixed}, {count});")
 
     def function_expr(self, node: ast.Function) -> Operand:
         info = self.cart.res.function(node)
         c_name = self.cart.function_name(info)
         slot = self.temp()
         if not info.upvalues:
-            self.emit(f"rt_closure_static(&r[{slot}], {c_name}, &{c_name}_cache);")
-            return Operand(f"r[{slot}]", temp=slot)
+            self.emit(f"rt_closure_static(&{self.owned}[{slot}], {c_name}, &{c_name}_cache);")
+            return Operand(f"{self.owned}[{slot}]", temp=slot)
         boxed_mask = sum(1 << i for i, v in enumerate(info.upvalues) if v.boxed)
         if len(info.upvalues) > 32:
             raise CodegenError("a closure captures more than 32 variables", node.line)
-        self.emit(f"rt_move(&r[{slot}], rt_closure_new({c_name}, {len(info.upvalues)}, 0x{boxed_mask:x}u));")
+        self.emit(f"rt_move(&{self.owned}[{slot}], rt_closure_new({c_name}, {len(info.upvalues)}, 0x{boxed_mask:x}u));")
         c = self.new_label("cl")
-        self.emit(f"rt_closure* {c} = rt_closure_get(r[{slot}]);")
+        self.declare_c(CType.CLOSURE, c, f'rt_closure_get({self.owned}[{slot}])')
         for i, var in enumerate(info.upvalues):
             if var.func is self.info:
                 if var.boxed:
@@ -1532,7 +1500,7 @@ class FunctionGen:
                     self.emit(f"rt_box_incref(self->up[{j}].box); {c}->up[{i}].box = self->up[{j}].box;")
                 else:
                     self.emit(f"{c}->up[{i}].v = self->up[{j}].v; rt_incref(self->up[{j}].v);")
-        return Operand(f"r[{slot}]", temp=slot)
+        return Operand(f"{self.owned}[{slot}]", temp=slot)
 
     def table(self, e: ast.Table) -> Operand:
         keys = [f.key.value for f in e.fields if isinstance(f.key, ast.String)]
@@ -1541,8 +1509,8 @@ class FunctionGen:
         positional = [f for f in e.fields if f.key is None]
         keyed = len(e.fields) - len(positional)
         slot = self.temp()
-        self.emit(f"rt_move(&r[{slot}], rt_table_new({len(positional)}, {keyed}));")
-        t = f"r[{slot}]"
+        self.emit(f"rt_move(&{self.owned}[{slot}], rt_table_new({len(positional)}, {keyed}));")
+        t = f"{self.owned}[{slot}]"
         n = 0
         for i, f in enumerate(e.fields):
             if f.key is not None:
@@ -1620,13 +1588,13 @@ class FunctionGen:
                 self.cart.layouts.append(f"static const uint8_t LR{p}[] = {{{', '.join(map(str, plan))}}};")
             refs = f"LR{self.cart.constructor_refs[plan]}"
         arr = self.new_label("a")
-        self.emit(f"rt_value {arr}[{len(ops)}] = {{{', '.join(o.value() for o in ops)}}};")
+        self.array_c(arr, str(len(ops)), tuple(o.value() for o in ops))
         slot = self.temp()
         storage = self.table_storage(e)
         constructor = (f"rt_table_from_shape_local(&LAYOUT{n}, {arr}, {refs}, {len(checked)}, {storage})" if storage
                        else f"rt_table_from_shape_refs(&LAYOUT{n}, {arr}, {refs}, {len(checked)})")
-        self.emit(f"rt_move(&r[{slot}], {constructor});")
-        return Operand(f"r[{slot}]", temp=slot)
+        self.emit(f"rt_move(&{self.owned}[{slot}], {constructor});")
+        return Operand(f"{self.owned}[{slot}]", temp=slot)
 
     def fold(self, e: ast.Expr) -> Optional[ast.Expr]:
         """Constant-folds number and string literal operations."""
@@ -1673,13 +1641,13 @@ class FunctionGen:
             case ast.UnOp(_, "-", operand):
                 code = f"rt_nneg({self.num(operand, '-')})"
                 value = self.new_label("n")
-                self.emit(f"int32_t {value} = {code};")
+                self.declare_c(CType.NUMBER, value, code)
                 return value
             case ast.BinOp(_, bop, left, right) if bop in ("+", "-", "*"):
                 a = self.num(left, bop)
                 b = self.num(right, bop)
                 value = self.new_label("n")
-                self.emit(f"int32_t {value} = rt_n{ {'+': 'add', '-': 'sub', '*': 'mul'}[bop] }({a}, {b});")
+                self.declare_c(CType.NUMBER, value, f"rt_n{ {'+': 'add', '-': 'sub', '*': 'mul'}[bop]}({a}, {b})")
                 return value
             case ast.BinOp(_, bop, left, right) if bop in ("/", "%", "\\", "^"):
                 op = bop
@@ -1687,7 +1655,7 @@ class FunctionGen:
                 b = self.num(right, bop)
                 code = "\\\\" if op == "\\" else op
                 value = self.new_label("n")
-                self.emit(f"int32_t {value} = rt_narith('{code}', {a}, {b});")
+                self.declare_c(CType.NUMBER, value, f"rt_narith('{code}', {a}, {b})")
                 return value
         # bitwise operators and numeric builtins go through the runtime, whose result is known to be a number
         value = self.expr(e)
@@ -1696,10 +1664,10 @@ class FunctionGen:
             value = self.hold(value)
             op_name = op.replace("\\", "\\\\")
             return f"rt_tonumber_arith({value.value()}, \"{op_name}\").bits"
-        if value.expr.startswith("G["):
+        if value.global_slot is not None:
             # read where Lua reads it: a call later in the expression could change the global
             v = self.new_label("g")
-            self.emit(f"int32_t {v} = {value.value()}.num.bits;")
+            self.declare_c(CType.NUMBER, v, f'{value.value()}.num.bits')
             return v
         return f"{value.value()}.num.bits"
 
@@ -1721,10 +1689,10 @@ class FunctionGen:
             self.flatten_concat(e, parts)
             ops = [self.hold(self.expr(p), parts[i + 1:]) for i, p in enumerate(parts)]
             arr = self.new_label("cat")
-            self.emit(f"rt_value {arr}[{len(ops)}] = {{{', '.join(o.value() for o in ops)}}};")
+            self.array_c(arr, str(len(ops)), tuple(o.value() for o in ops))
             slot = self.temp()
-            self.emit(f"rt_concat(&r[{slot}], {arr}, {len(ops)});")
-            return Operand(f"r[{slot}]", temp=slot)
+            self.emit(f"rt_concat(&{self.owned}[{slot}], {arr}, {len(ops)});")
+            return Operand(f"{self.owned}[{slot}]", temp=slot)
         left = self.hold(self.expr(e.left), [e.right])
         right = self.expr(e.right)
         return self.binop(e.op, left, right, e.line)
@@ -1771,7 +1739,7 @@ class FunctionGen:
             # whichever side it gives, it's no reference: a plain C value, nothing to count or release
             v = self.new_label("v")
             left = self.expr(e.left)
-            self.emit(f"rt_value {v} = {left.value()};")
+            self.declare_c(CType.VALUE, v, left.value())
             self.open(f"if ({'' if e.op == 'and' else '!'}rt_truthy({v}))")
             mark = self.temps_mark()
             right = self.expr(e.right)
@@ -1781,15 +1749,15 @@ class FunctionGen:
             return Operand(v)
         slot = self.temp()
         left = self.expr(e.left)
-        self.emit(f"rt_store(&r[{slot}], {left.value()});")
-        test = f"rt_truthy(r[{slot}])" if e.op == "and" else f"!rt_truthy(r[{slot}])"
+        self.emit(f"rt_store(&{self.owned}[{slot}], {left.value()});")
+        test = f"rt_truthy({self.owned}[{slot}])" if e.op == "and" else f"!rt_truthy({self.owned}[{slot}])"
         self.open(f"if ({test})")
         mark = self.temps_mark()
         right = self.expr(e.right)
-        self.emit(f"rt_store(&r[{slot}], {right.value()});")
+        self.emit(f"rt_store(&{self.owned}[{slot}], {right.value()});")
         self.release_temps(mark)
         self.close()
-        return Operand(f"r[{slot}]", temp=slot)
+        return Operand(f"{self.owned}[{slot}]", temp=slot)
 
     def unop(self, e: ast.UnOp) -> Operand:
         folded = self.fold(e)
@@ -1877,11 +1845,13 @@ class CartGen:
             if argument_layout == ArgumentLayout.PACKED and result == ReturnKind.VALUE:
                 continue
             self.native_functions[id(info)] = NativeEntry(result, params, bool(info.upvalues), info.node.is_vararg, argument_layout)
-        self.storage = StorageAnalysis(self.res, self.function_bodies(), self.known_globals, self.is_builtin, self.resumable)
+        self.lowered_functions = lower_functions(self.res, self.function_bodies(), self.known_globals,
+                                                self.is_builtin, self.type_summaries.may_define("__eq"))
+        self.storage = StorageAnalysis(self.lowered_functions, self.resumable)
         self.storage_entries: dict[int, NativeEntry] = {}
         self.used_storage_entries: set[int] = set()
         for info, _ in self.function_bodies():
-            summary = self.storage.function(info)
+            summary = self.storage.function_id(id(info))
             if info.node is None or not summary.result_fields or self.result_counts[id(info)] != 1:
                 continue
             params = tuple(self.type_summaries.params.get(id(info), [ANY] * len(info.params)))
@@ -2033,13 +2003,14 @@ class CartGen:
             bodies.append(gen.generate())
             pending.extend(info.children)
         completed = set()
-        infos = {id(info): info for info, _ in self.function_bodies()}
+        # in the cart's function order, not by id(): addresses differ between runs and would reorder the output
         while self.used_storage_entries - completed:
-            for ident in sorted(self.used_storage_entries - completed):
-                info = infos[ident]
+            for info, _ in self.function_bodies():
+                if id(info) not in self.used_storage_entries or id(info) in completed:
+                    continue
                 gen = FunctionGen(self, info, self.function_name(info) + "_local", "table_storage")
                 bodies.append(gen.generate())
-                completed.add(ident)
+                completed.add(id(info))
         # before the constants are counted: the _ENV table names every global by a cart string
         env_lines = self.env_support() if self.uses_env else []
         # before the declarations are written: the entry code may need builtin wrappers too

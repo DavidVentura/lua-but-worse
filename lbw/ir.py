@@ -1,0 +1,716 @@
+from dataclasses import dataclass
+from enum import Enum, auto
+from typing import Optional
+
+from . import ast
+from .resolve import Binding, EnvRef, GlobalRef, LocalRef, Resolution, UpvalueRef
+from .summaries import direct_callee
+
+
+@dataclass(frozen=True)
+class Value:
+    index: int
+
+
+@dataclass(frozen=True)
+class Cell:
+    index: int
+
+
+@dataclass(frozen=True)
+class Source:
+    expression: int
+    region: tuple[int, ...]
+    repeated: bool = False
+
+
+class IndexMode(Enum):
+    RAW = auto()
+    LUA = auto()
+
+
+class Condition(Enum):
+    TRUTHY = auto()
+    NON_NIL = auto()
+
+
+class IteratorKind(Enum):
+    ALL = auto()
+    PAIRS = auto()
+    IPAIRS = auto()
+
+
+class MemoryWidth(Enum):
+    BYTE = 1
+    HALF = 2
+    WORD = 4
+
+
+class Operator(Enum):
+    ADD = "+"
+    SUBTRACT = "-"
+    MULTIPLY = "*"
+    DIVIDE = "/"
+    REMAINDER = "%"
+    FLOOR_DIVIDE = "\\"
+    POWER = "^"
+    EQUAL = "=="
+    NOT_EQUAL = "!="
+    LUA_NOT_EQUAL = "~="
+    LESS = "<"
+    LESS_EQUAL = "<="
+    GREATER = ">"
+    GREATER_EQUAL = ">="
+    BIT_AND = "&"
+    BIT_OR = "|"
+    BIT_XOR = "^^"
+    BIT_NOT = "~"
+    SHIFT_LEFT = "<<"
+    SHIFT_RIGHT = ">>"
+    LOGICAL_RIGHT = ">>>"
+    ROTATE_LEFT = "<<>"
+    ROTATE_RIGHT = ">><"
+    CONCATENATE = ".."
+    LENGTH = "#"
+    NOT = "not"
+
+
+@dataclass(frozen=True)
+class Arguments:
+    prefix: tuple[Value, ...]
+    tail: Optional[Value] = None
+
+    def values(self) -> tuple[Value, ...]:
+        return self.prefix + ((self.tail,) if self.tail is not None else ())
+
+
+@dataclass(frozen=True)
+class Constant:
+    result: Value
+    value: bytes | int | bool | None
+
+
+@dataclass(frozen=True)
+class Load:
+    result: Value
+    binding: Binding | Cell
+
+
+@dataclass(frozen=True)
+class Store:
+    binding: Binding | Cell
+    value: Value
+
+
+@dataclass(frozen=True)
+class Variadic:
+    result: Value
+
+
+@dataclass(frozen=True)
+class Allocate:
+    result: Value
+    source: Source
+    fields: int
+
+
+@dataclass(frozen=True)
+class LoadIndex:
+    result: Value
+    owner: Value
+    key: Value
+    mode: IndexMode
+
+
+@dataclass(frozen=True)
+class StoreIndex:
+    owner: Value
+    key: Value
+    value: Value
+    mode: IndexMode
+
+
+@dataclass(frozen=True)
+class Compute:
+    result: Value
+    operator: Operator
+    inputs: tuple[Value, ...]
+    invokes_lua: bool = False
+
+
+@dataclass(frozen=True)
+class ReadMemory:
+    result: Value
+    address: Value
+    width: MemoryWidth
+
+
+@dataclass(frozen=True)
+class Phi:
+    result: Value
+    incoming: tuple[tuple[int, Value], ...]
+
+
+@dataclass(frozen=True)
+class Alias:
+    result: Value
+    value: Value
+
+
+@dataclass(frozen=True)
+class Append:
+    owner: Value
+    value: Value
+    position: Optional[Value] = None
+    arguments: Optional[Arguments] = None
+
+
+@dataclass(frozen=True)
+class AppendResults:
+    owner: Value
+    start: int
+    bundle: Value
+
+
+@dataclass(frozen=True)
+class Random:
+    result: Value
+    owner: Value
+
+
+@dataclass(frozen=True)
+class SetMetatable:
+    result: Value
+    owner: Value
+    metatable: Value
+
+
+@dataclass(frozen=True)
+class Pick:
+    result: Value
+    bundle: Value
+    index: int
+
+
+@dataclass(frozen=True)
+class CaptureValue:
+    value: Value
+
+
+@dataclass(frozen=True)
+class CaptureCell:
+    binding: Binding
+
+
+@dataclass(frozen=True)
+class Closure:
+    result: Value
+    captures: tuple[CaptureValue | CaptureCell, ...]
+
+
+@dataclass(frozen=True)
+class Retain:
+    values: tuple[Value, ...]
+
+
+@dataclass(frozen=True)
+class Direct:
+    function: int
+
+
+@dataclass(frozen=True)
+class Indirect:
+    value: Value
+
+
+@dataclass(frozen=True)
+class NonRetaining:
+    name: str
+
+
+@dataclass(frozen=True)
+class Call:
+    result: Value
+    target: Direct | Indirect | NonRetaining
+    arguments: Arguments
+    source: Source
+
+
+@dataclass(frozen=True)
+class IteratorNext:
+    result: Value
+    kind: IteratorKind
+    state: Value
+    control: Value
+    invokes_equality: bool
+
+
+@dataclass(frozen=True)
+class IteratorState:
+    result: Value
+    kind: IteratorKind
+    table: Value
+
+
+@dataclass(frozen=True)
+class NumericState:
+    result: Value
+    start: Value
+    stop: Value
+    step: Value
+
+
+@dataclass(frozen=True)
+class NumericNext:
+    state: Value
+    value: Value
+    valid: Value
+
+
+Operation = Constant | Load | Store | Variadic | Allocate | LoadIndex | StoreIndex | Compute | ReadMemory | Phi | Alias | Append | AppendResults | Random | SetMetatable | Pick | Closure | Retain | Call | IteratorNext | IteratorState | NumericState | NumericNext
+
+
+@dataclass(frozen=True)
+class Jump:
+    target: int
+
+
+@dataclass(frozen=True)
+class Branch:
+    value: Value
+    yes: int
+    no: int
+    condition: Condition = Condition.TRUTHY
+
+
+@dataclass(frozen=True)
+class Return:
+    values: Arguments
+    source: Optional[int] = None
+
+
+@dataclass(frozen=True)
+class Block:
+    index: int
+    operations: tuple[Operation, ...]
+    end: Jump | Branch | Return
+
+
+@dataclass(frozen=True)
+class Function:
+    index: int
+    params: tuple[LocalRef, ...]
+    variadic: bool
+    blocks: tuple[Block, ...]
+    regions: dict[Binding | Cell, tuple[int, ...]]
+    has_goto: bool
+
+
+class BuiltinAction(Enum):
+    NON_RETAINING = auto()
+    RAW_GET = auto()
+    RAW_SET = auto()
+    ADD = auto()
+    RANDOM = auto()
+    SET_METATABLE = auto()
+
+
+BUILTIN_ACTIONS = {name: BuiltinAction.NON_RETAINING for name in (
+    "print", "printh", "tostr", "tonum", "type", "rawequal", "rawlen",
+    "flr", "ceil", "abs", "sgn", "min", "max", "mid", "sqrt", "sin", "cos", "atan2",
+    "band", "bor", "bxor", "bnot", "shl", "shr", "lshr", "rotl", "rotr",
+)} | {"rawget": BuiltinAction.RAW_GET, "rawset": BuiltinAction.RAW_SET,
+     "add": BuiltinAction.ADD, "rnd": BuiltinAction.RANDOM,
+     "setmetatable": BuiltinAction.SET_METATABLE}
+ITERATORS = {"all": IteratorKind.ALL, "pairs": IteratorKind.PAIRS, "ipairs": IteratorKind.IPAIRS}
+
+
+class _Block:
+    def __init__(self, index: int):
+        self.index = index
+        self.operations: list[Operation] = []
+        self.end: Optional[Jump | Branch | Return] = None
+
+
+class Lowerer:
+    def __init__(self, res: Resolution, info, known_globals, is_builtin, may_equal: bool):
+        self.res, self.info = res, info
+        self.known_globals, self.is_builtin = known_globals, is_builtin
+        self.may_equal = may_equal
+        self.blocks = [_Block(0)]
+        self.current = self.blocks[0]
+        self.values = 0
+        self.cells = 0
+        self.region: tuple[int, ...] = ()
+        self.repeated = False
+        self.regions: dict[Binding | Cell, tuple[int, ...]] = {LocalRef(var): () for var in info.params}
+        self.breaks: list[int] = []
+        self.labels: dict[int, int] = {}
+        self.has_goto = False
+
+    def value(self) -> Value:
+        self.values += 1
+        return Value(self.values)
+
+    def emit(self, operation: Operation):
+        self.current.operations.append(operation)
+
+    def constant(self, value=None) -> Value:
+        result = self.value()
+        self.emit(Constant(result, value))
+        return result
+
+    def block(self) -> _Block:
+        result = _Block(len(self.blocks))
+        self.blocks.append(result)
+        return result
+
+    def jump(self, target: _Block):
+        if self.current.end is None:
+            self.current.end = Jump(target.index)
+
+    def load(self, binding) -> Value:
+        if isinstance(binding, EnvRef):
+            owner = self.load(binding.env)
+            key = self.constant(binding.name.encode())
+            result = self.value()
+            self.emit(LoadIndex(result, owner, key, IndexMode.LUA))
+            return result
+        result = self.value()
+        self.emit(Load(result, binding))
+        return result
+
+    def source(self, e) -> Source:
+        return Source(id(e), self.region, self.repeated)
+
+    def arguments(self, exprs) -> Arguments:
+        if exprs and isinstance(exprs[-1], (ast.Call, ast.MethodCall, ast.Vararg)):
+            prefix = tuple(self.expr(e) for e in exprs[:-1])
+            return Arguments(prefix, self.expression(exprs[-1]))
+        return Arguments(tuple(self.expr(e) for e in exprs))
+
+    def pick(self, args: Arguments, index: int) -> Value:
+        if index < len(args.prefix):
+            return args.prefix[index]
+        if args.tail is None:
+            return self.constant()
+        result = self.value()
+        self.emit(Pick(result, args.tail, index - len(args.prefix)))
+        return result
+
+    def expr(self, e) -> Value:
+        value = self.expression(e)
+        if isinstance(e, (ast.Call, ast.MethodCall, ast.Vararg)):
+            return self.pick(Arguments((), value), 0)
+        return value
+
+    def expression(self, e) -> Value:
+        match e:
+            case ast.Nil():
+                return self.constant()
+            case ast.Number(_, value) | ast.String(_, value) | ast.Bool(_, value):
+                return self.constant(value)
+            case ast.Name():
+                return self.load(self.res.binding(e))
+            case ast.Paren(_, inner):
+                return self.expr(inner)
+            case ast.Vararg():
+                result = self.value()
+                self.emit(Variadic(result))
+                return result
+            case ast.Index(_, owner, key):
+                obj, index = self.expr(owner), self.expr(key)
+                result = self.value()
+                self.emit(LoadIndex(result, obj, index, IndexMode.LUA))
+                return result
+            case ast.Table(_, fields):
+                result = self.value()
+                keys = [f.key.value for f in fields if isinstance(f.key, ast.String)]
+                count = len(keys) if keys and len(keys) == len(fields) and len(set(keys)) == len(keys) and len(keys) <= 192 else 0
+                self.emit(Allocate(result, self.source(e), count))
+                position = 1
+                for i, item in enumerate(fields):
+                    key = self.expr(item.key) if item.key is not None else self.constant(position << 16)
+                    expanded = item.key is None and i == len(fields) - 1 and isinstance(item.value, (ast.Call, ast.MethodCall, ast.Vararg))
+                    value = self.expression(item.value) if expanded else self.expr(item.value)
+                    if item.key is None:
+                        position += 1
+                        if expanded:
+                            self.emit(AppendResults(result, position - 1, value))
+                            continue
+                    self.emit(StoreIndex(result, key, value, IndexMode.RAW))
+                return result
+            case ast.Function():
+                captures = []
+                for var in self.res.function(e).upvalues:
+                    binding = LocalRef(var) if var.func is self.info else UpvalueRef(var, self.info.upvalues.index(var))
+                    captures.append(CaptureCell(binding) if var.boxed else CaptureValue(self.load(binding)))
+                result = self.value()
+                self.emit(Closure(result, tuple(captures)))
+                return result
+            case ast.Call():
+                return self.call(e)
+            case ast.MethodCall(_, owner, method, args):
+                obj = self.expr(owner)
+                fn = self.value()
+                self.emit(LoadIndex(fn, obj, self.constant(method.encode()), IndexMode.LUA))
+                arguments = self.arguments(args)
+                result = self.value()
+                self.emit(Call(result, Indirect(fn), Arguments((obj,) + arguments.prefix, arguments.tail), self.source(e)))
+                return result
+            case ast.BinOp(_, op, left, right) if op in ("and", "or"):
+                lhs = self.expr(left)
+                before = self.current.index
+                rhs, merge = self.block(), self.block()
+                self.current.end = Branch(lhs, rhs.index if op == "and" else merge.index,
+                                          merge.index if op == "and" else rhs.index)
+                self.current = rhs
+                value = self.expr(right)
+                after = self.current.index
+                self.jump(merge)
+                self.current = merge
+                result = self.value()
+                self.emit(Phi(result, ((before, lhs), (after, value))))
+                return result
+            case ast.BinOp(_, op, left, right):
+                inputs = (self.expr(left), self.expr(right))
+                result = self.value()
+                self.emit(Compute(result, Operator(op), inputs, True))
+                return result
+            case ast.UnOp(_, op, operand):
+                value = self.expr(operand)
+                result = self.value()
+                if op in ("@", "%", "$"):
+                    self.emit(ReadMemory(result, value, {"@": MemoryWidth.BYTE, "%": MemoryWidth.HALF, "$": MemoryWidth.WORD}[op]))
+                else:
+                    self.emit(Compute(result, Operator(op), (value,), op != "not"))
+                return result
+        raise AssertionError(f"unhandled lowered expression {e!r}")
+
+    def call(self, e: ast.Call) -> Value:
+        callee = direct_callee(self.res, e, self.known_globals)
+        function = self.expr(e.func)
+        args = self.arguments(e.args)
+        result = self.value()
+        action = None
+        if isinstance(e.func, ast.Name) and isinstance(self.res.binding(e.func), GlobalRef) and self.is_builtin(e.func.name):
+            action = BUILTIN_ACTIONS.get(e.func.name)
+        if action == BuiltinAction.RAW_GET:
+            owner = self.pick(args, 0)
+            key = self.pick(args, 1)
+            self.emit(LoadIndex(result, owner, key, IndexMode.RAW))
+        elif action == BuiltinAction.RANDOM:
+            self.emit(Random(result, self.pick(args, 0)))
+        elif action == BuiltinAction.RAW_SET:
+            owner = self.pick(args, 0)
+            key = self.pick(args, 1)
+            value = self.pick(args, 2)
+            self.emit(StoreIndex(owner, key, value, IndexMode.RAW))
+            self.emit(Alias(result, owner))
+        elif action == BuiltinAction.ADD:
+            owner, value = self.pick(args, 0), self.pick(args, 1)
+            position = self.pick(args, 2) if len(args.prefix) >= 3 or args.tail is not None else None
+            self.emit(Append(owner, value, position, args))
+            self.emit(Alias(result, value))
+        elif action == BuiltinAction.SET_METATABLE:
+            self.emit(SetMetatable(result, self.pick(args, 0), self.pick(args, 1)))
+        else:
+            target = Direct(id(callee)) if callee is not None else NonRetaining(e.func.name) if action == BuiltinAction.NON_RETAINING else Indirect(function)
+            self.emit(Call(result, target, args, self.source(e)))
+        return result
+
+    def prepare(self, target):
+        if isinstance(target, ast.Name):
+            binding = self.res.binding(target)
+            if isinstance(binding, EnvRef):
+                return self.load(binding.env), self.constant(binding.name.encode())
+            return binding
+        return self.expr(target.obj), self.expr(target.key)
+
+    def store(self, target, value):
+        if isinstance(target, tuple):
+            self.emit(StoreIndex(*target, value, IndexMode.LUA))
+        else:
+            self.emit(Store(target, value))
+
+    def statements(self, body):
+        for stmt in body.stmts:
+            if self.current.end is not None:
+                self.current = self.block()
+            match stmt:
+                case ast.Local(_, _, values):
+                    args = self.arguments(values)
+                    for i, var in enumerate(self.res.declarations[id(stmt)]):
+                        binding = LocalRef(var)
+                        self.regions[binding] = self.region
+                        self.emit(Store(binding, self.pick(args, i)))
+                case ast.LocalFunction(_, _, function):
+                    binding = LocalRef(self.res.declarations[id(stmt)][0])
+                    self.regions[binding] = self.region
+                    self.emit(Store(binding, self.constant()))
+                    self.emit(Store(binding, self.expr(function)))
+                case ast.Assign(_, targets, values):
+                    prepared = [self.prepare(t) for t in targets]
+                    args = self.arguments(values)
+                    for i, target in enumerate(prepared):
+                        self.store(target, self.pick(args, i))
+                case ast.CompoundAssign(_, target, op, value):
+                    prepared = self.prepare(target)
+                    current = self.value()
+                    if isinstance(prepared, tuple):
+                        self.emit(LoadIndex(current, *prepared, IndexMode.LUA))
+                    else:
+                        self.emit(Load(current, prepared))
+                    rhs = self.expr(value)
+                    result = self.value()
+                    self.emit(Compute(result, Operator(op), (current, rhs), True))
+                    self.store(prepared, result)
+                case ast.CallStmt(_, call):
+                    self.expr(call)
+                case ast.Return(_, values):
+                    args = self.arguments(values)
+                    source = values[0] if len(values) == 1 else None
+                    while isinstance(source, ast.Paren):
+                        source = source.expr
+                    self.current.end = Return(args, id(source) if source is not None else None)
+                case ast.Do(_, nested):
+                    self.statements(nested)
+                case ast.If(_, clauses, other):
+                    merge = self.block()
+                    for cond, nested in clauses:
+                        value = self.expr(cond)
+                        yes, no = self.block(), self.block()
+                        self.current.end = Branch(value, yes.index, no.index)
+                        self.current = yes
+                        self.statements(nested)
+                        self.jump(merge)
+                        self.current = no
+                    if other is not None:
+                        self.statements(other)
+                    self.jump(merge)
+                    self.current = merge
+                case ast.While(_, cond, nested):
+                    header, body_block, end = self.block(), self.block(), self.block()
+                    self.jump(header)
+                    self.current = header
+                    self.repeated = True
+                    value = self.expr(cond)
+                    self.repeated = False
+                    self.current.end = Branch(value, body_block.index, end.index)
+                    self.loop_body(stmt, nested, body_block, header, end)
+                case ast.Repeat(_, nested, cond):
+                    body_block, end = self.block(), self.block()
+                    self.jump(body_block)
+                    self.current = body_block
+                    region = self.region
+                    self.region += (id(stmt),)
+                    self.breaks.append(end.index)
+                    self.statements(nested)
+                    value = self.expr(cond)
+                    self.current.end = Branch(value, end.index, body_block.index)
+                    self.breaks.pop()
+                    self.region = region
+                    self.current = end
+                case ast.NumericFor(_, _, start, stop, step, nested):
+                    values = self.expr(start), self.expr(stop), self.expr(step) if step else self.constant(65536)
+                    state = self.value()
+                    self.emit(NumericState(state, *values))
+                    header, body_block, end = self.block(), self.block(), self.block()
+                    self.jump(header)
+                    self.current = header
+                    value, valid = self.value(), self.value()
+                    self.emit(NumericNext(state, value, valid))
+                    self.current.end = Branch(valid, body_block.index, end.index)
+                    self.current = body_block
+                    binding = LocalRef(self.res.declarations[id(stmt)][0])
+                    self.regions[binding] = self.region + (id(stmt),)
+                    self.emit(Store(binding, value))
+                    self.loop_body(stmt, nested, body_block, header, end)
+                case ast.GenericFor(_, _, exprs, nested):
+                    self.iterator(stmt, exprs, nested)
+                case ast.Break():
+                    self.current.end = Jump(self.breaks[-1])
+                case ast.Goto():
+                    self.has_goto = True
+                    target = self.res.goto_targets[id(stmt)]
+                    if id(target) not in self.labels:
+                        self.labels[id(target)] = self.block().index
+                    self.current.end = Jump(self.labels[id(target)])
+                case ast.Label():
+                    if id(stmt) not in self.labels:
+                        self.labels[id(stmt)] = self.block().index
+                    target = self.blocks[self.labels[id(stmt)]]
+                    self.jump(target)
+                    self.current = target
+
+    def loop_body(self, stmt, nested, body, header, end):
+        self.current = body
+        region = self.region
+        self.region += (id(stmt),)
+        self.breaks.append(end.index)
+        self.statements(nested)
+        self.jump(header)
+        self.breaks.pop()
+        self.region = region
+        self.current = end
+
+    def iterator(self, stmt, exprs, nested):
+        kind = None
+        if len(exprs) == 1 and isinstance(exprs[0], ast.Call):
+            function = exprs[0].func
+            if isinstance(function, ast.Name) and isinstance(self.res.binding(function), GlobalRef) and self.is_builtin(function.name):
+                kind = ITERATORS.get(function.name)
+        if kind is not None:
+            args = self.arguments(exprs[0].args)
+            table = self.pick(args, 0)
+            state = self.value()
+            self.emit(IteratorState(state, kind, table))
+            function = None
+            control = self.constant()
+        else:
+            args = self.arguments(exprs)
+            function, state, control = (self.pick(args, i) for i in range(3))
+        self.cells += 1
+        cell = Cell(self.cells)
+        self.regions[cell] = self.region
+        self.emit(Store(cell, control))
+        header, body, end = self.block(), self.block(), self.block()
+        self.jump(header)
+        self.current = header
+        control = self.load(cell)
+        result = self.value()
+        if kind is not None:
+            self.emit(IteratorNext(result, kind, state, control, kind == IteratorKind.ALL and self.may_equal))
+        else:
+            self.emit(Call(result, Indirect(function), Arguments((state, control)), self.source(stmt)))
+        first = self.pick(Arguments((), result), 0)
+        self.emit(Store(cell, first))
+        self.current.end = Branch(first, body.index, end.index, Condition.NON_NIL)
+        self.current = body
+        for i, var in enumerate(self.res.declarations[id(stmt)]):
+            binding = LocalRef(var)
+            self.regions[binding] = self.region + (id(stmt),)
+            self.emit(Store(binding, self.pick(Arguments((), result), i)))
+        self.loop_body(stmt, nested, body, header, end)
+
+    def lower(self, body) -> Function:
+        self.statements(body)
+        reachable, pending = set(), [0]
+        while pending:
+            index = pending.pop()
+            if index in reachable:
+                continue
+            reachable.add(index)
+            end = self.blocks[index].end
+            if isinstance(end, Jump):
+                pending.append(end.target)
+            elif isinstance(end, Branch):
+                pending.extend((end.yes, end.no))
+        blocks = tuple(Block(b.index, tuple(b.operations), b.end or Return(Arguments(())))
+                       for b in self.blocks if b.index in reachable)
+        return Function(id(self.info), tuple(LocalRef(v) for v in self.info.params),
+                        self.info.node is not None and self.info.node.is_vararg, blocks, self.regions, self.has_goto)
+
+
+def lower(res, functions, known_globals, is_builtin, may_equal=True) -> dict[int, Function]:
+    return {id(info): Lowerer(res, info, known_globals, is_builtin, may_equal).lower(body) for info, body in functions}

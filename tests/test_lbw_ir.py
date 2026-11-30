@@ -1,0 +1,133 @@
+import pytest
+
+from lbw import ir
+from lbw.parser import parse
+from lbw.parser import BINARY_PRECEDENCE, UNARY_OPS
+from lbw.resolve import resolve
+from test_lbw_cases import run_cart
+
+
+@pytest.mark.parametrize('source', [
+    '''
+    function make(box) box.item={x=1} return {y=2} end
+    function f() local box={} saved=make(box) end
+    function main() f() printh(saved.y) return 0 end
+    ''',
+    '''
+    counts=setmetatable({},{__index=function(t,k) return 0 end})
+    function f() local p={x=2} counts[p]+=1 end
+    function main() f() for k in pairs(counts) do printh(k.x) end return 0 end
+    ''',
+    '''
+    store={}
+    function f() local p={x=2} rawset(store,p,true) end
+    function main() f() for k in pairs(store) do printh(k.x) end return 0 end
+    ''',
+    '''
+    seen=setmetatable({},{__index=function(t,k) saved=k return 0 end})
+    function f() local p={x=2} local value=seen[p] end
+    function main() f() printh(saved.x) return 0 end
+    ''',
+    '''
+    function f()
+        local seen=setmetatable({},{__index=function(t,k) saved=k return 0 end})
+        local p={x=2}
+        local value=seen[p]
+    end
+    function main() f() printh(saved.x) return 0 end
+    ''',
+    '''
+    function iter(state,control) saved=state return nil end
+    function f() local p={x=2} for v in iter,p do end end
+    function main() f() printh(saved.x) return 0 end
+    ''',
+])
+def test_lowered_retention_preserves_escaping_tables(source, tmp_path):
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['2']
+
+
+def test_indexed_compound_assignment_reuses_evaluated_owner_and_key():
+    tree = parse('counts[key()] += value()')
+    resolution = resolve(tree)
+    program = ir.lower(resolution, [(resolution.main, tree)], {}, lambda name: False)
+    operations = [op for block in program[id(resolution.main)].blocks for op in block.operations]
+    read = next(op for op in operations if isinstance(op, ir.LoadIndex))
+    write = next(op for op in operations if isinstance(op, ir.StoreIndex))
+    assert (read.owner, read.key) == (write.owner, write.key)
+    assert len([op for op in operations if isinstance(op, ir.Call)]) == 2
+
+
+def test_rawset_and_assignment_lower_to_key_and_value_stores():
+    tree = parse('rawset(t,k,v) t[k]=v')
+    resolution = resolve(tree)
+    program = ir.lower(resolution, [(resolution.main, tree)], {}, lambda name: name == 'rawset')
+    stores = [op for block in program[id(resolution.main)].blocks for op in block.operations if isinstance(op, ir.StoreIndex)]
+    assert [op.mode for op in stores] == [ir.IndexMode.RAW, ir.IndexMode.LUA]
+
+
+def test_coroutine_frames_preserve_arrays_boxes_and_literal_identifiers(tmp_path):
+    run = run_cart('''
+    function worker()
+        local n=1
+        local held={n}
+        local function bump() n+=1 return n end
+        for i=1,2 do
+            yield("r n0 p0 L1_a",i,bump(),held[1])
+        end
+    end
+    function main()
+        local co=cocreate(worker)
+        for i=1,2 do
+            local ok,text,index,value,held=coresume(co)
+            printh(text)
+            printh(index)
+            printh(value)
+            printh(held)
+        end
+        return 0
+    end
+    ''', tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['r n0 p0 L1_a', '1', '2', '1', 'r n0 p0 L1_a', '2', '3', '1']
+
+
+def test_coroutine_goto_uses_labels_separate_from_frame_locals(tmp_path):
+    run = run_cart('''
+    function worker()
+        local n=0
+        ::again::
+        n+=1
+        yield(n)
+        if n<2 then goto again end
+    end
+    function main()
+        local co=cocreate(worker)
+        local ok,value=coresume(co)
+        printh(value)
+        ok,value=coresume(co)
+        printh(value)
+        return 0
+    end
+    ''', tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['1', '2']
+
+
+@pytest.mark.parametrize('operator', sorted(set.union(*(ops for ops, _ in BINARY_PRECEDENCE)) | {'^'}))
+def test_ir_covers_every_binary_operator(operator):
+    tree = parse('local value=1 ' + operator + ' 2')
+    resolution = resolve(tree)
+    functions = ir.lower(resolution, [(resolution.main, tree)], {}, lambda name: False)
+    assert functions[id(resolution.main)].blocks
+
+
+@pytest.mark.parametrize('operator', sorted(UNARY_OPS))
+def test_ir_covers_every_unary_operator(operator):
+    tree = parse('local value=' + operator + ' 1')
+    resolution = resolve(tree)
+    functions = ir.lower(resolution, [(resolution.main, tree)], {}, lambda name: False)
+    operations = [op for block in functions[id(resolution.main)].blocks for op in block.operations]
+    if operator in ('@', '%', '$'):
+        assert len([op for op in operations if isinstance(op, ir.ReadMemory)]) == 1

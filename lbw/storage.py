@@ -1,9 +1,9 @@
 from dataclasses import dataclass, field
-from typing import Callable, Optional
+from functools import cache
+from typing import Optional
 
-from . import ast
-from .resolve import GlobalRef, LocalRef, Resolution
-from .summaries import direct_callee
+from . import ir
+from .resolve import LocalRef
 
 
 @dataclass(frozen=True)
@@ -43,7 +43,8 @@ FOREIGN: Origins = frozenset({EXTERNAL})
 
 @dataclass(frozen=True)
 class Object:
-    expression: int
+    # None: an allocation a callee stores elsewhere, which no storage at the call can hold
+    expression: Optional[int]
     region: tuple[int, ...]
     fields: int
 
@@ -70,44 +71,26 @@ class FunctionStorage:
         return frozenset(seen)
 
 
-SAFE_BUILTINS = frozenset({
-    "print", "printh", "tostr", "tonum", "type", "rawequal", "rawlen",
-    "flr", "ceil", "abs", "sgn", "min", "max", "mid", "sqrt", "sin", "cos", "atan2",
-    "band", "bor", "bxor", "bnot", "shl", "shr", "lshr", "rotl", "rotr",
-})
-
-
-def key_of(e: ast.Expr) -> Optional[bytes | int]:
-    if isinstance(e, ast.String):
-        return e.value
-    if isinstance(e, ast.Number):
-        return e.bits
-    return None
-
-
 class StorageAnalysis:
-    def __init__(self, res: Resolution, functions, known_globals, is_builtin: Callable[[str], bool], resumable):
-        self.res = res
-        self.bodies = {id(info): (info, body) for info, body in functions}
-        self.known_globals = known_globals
-        self.is_builtin = is_builtin
+    def __init__(self, functions: dict[int, ir.Function], resumable: set[int]):
+        self.functions = functions
         self.resumable = resumable
         self.summaries: dict[int, FunctionStorage] = {}
         self.active: list[int] = []
         self.recursive: set[int] = set()
 
-    def function(self, info) -> FunctionStorage:
-        ident = id(info)
+    def function_id(self, ident: int) -> FunctionStorage:
+        function = self.functions[ident]
         if ident in self.active:
             self.recursive.update(self.active[self.active.index(ident):])
-            retained = frozenset(Parameter(i) for i in range(len(info.params)))
-            if info.node is not None and info.node.is_vararg:
+            retained = frozenset(Parameter(i) for i in range(len(function.params)))
+            if function.variadic:
                 retained |= frozenset({VARIADIC})
             return FunctionStorage(results=FOREIGN, retained=retained)
         if ident in self.summaries:
             return self.summaries[ident]
         self.active.append(ident)
-        result = _Function(self, info).analyze(self.bodies[ident][1])
+        result = _Function(self, function).analyze()
         self.active.pop()
         if ident in self.recursive:
             result.disabled = True
@@ -118,38 +101,53 @@ class StorageAnalysis:
 
 
 class _Function:
-    def __init__(self, analysis: StorageAnalysis, info):
+    def __init__(self, analysis: StorageAnalysis, function: ir.Function):
         self.analysis = analysis
-        self.res = analysis.res
-        self.info = info
-        self.result = FunctionStorage(disabled=id(info) in analysis.resumable)
-        self.env = {id(var): frozenset({Parameter(i)}) for i, var in enumerate(info.params)}
-        self.regions = {id(var): () for var in info.params}
-        self.region: tuple[int, ...] = ()
-        self.repeated_condition = False
-        self.tail_sites: set[int] = set()
+        self.function = function
+        self.result = FunctionStorage(disabled=function.index in analysis.resumable or function.has_goto)
+        self.env = {binding: frozenset({Parameter(i)}) for i, binding in enumerate(function.params)}
+        self.values: dict[ir.Value, Origins] = {}
+        self.constants = {op.result: op.value for block in function.blocks for op in block.operations if isinstance(op, ir.Constant)}
+        self.regions = function.regions
 
-    def analyze(self, body: ast.Block) -> FunctionStorage:
+    def get(self, value: ir.Value) -> Origins:
+        return self.values.get(value, EMPTY)
+
+    def put(self, value: ir.Value, origins: Origins):
+        self.values[value] = self.get(value) | origins
+
+    def analyze(self) -> FunctionStorage:
         previous = None
-        while previous != (self.env, self.result.contents, self.result.results, self.result.retained):
-            previous = (dict(self.env), {k: dict(v) for k, v in self.result.contents.items()},
+        while previous != (self.env, self.values, self.result.contents, self.result.results, self.result.retained):
+            previous = (dict(self.env), dict(self.values), {k: dict(v) for k, v in self.result.contents.items()},
                         self.result.results, self.result.retained)
-            self.block(body)
+            for block in self.function.blocks:
+                for operation in block.operations:
+                    self.operation(operation)
+                if isinstance(block.end, ir.Return):
+                    for value in block.end.values.values():
+                        self.result.results |= self.get(value)
+            self.retain(self.result.reach(self.result.retained))
         cyclic = set()
         for origin in self.result.objects:
             children = frozenset(v for values in self.result.contents.get(origin, {}).values() for v in values)
             if origin in self.result.reach(children):
                 cyclic.add(origin)
-        self.result.retained |= self.result.reach(frozenset(cyclic))
+        self.retain(self.result.reach(frozenset(cyclic)))
         retained = self.result.reach(self.result.retained)
         self.result.retained = retained
-        outward = self.result.reach(self.result.results | frozenset(Parameter(i) for i in range(len(self.info.params))) | frozenset({VARIADIC}))
+        outward = self.result.reach(self.result.results | frozenset(Parameter(i) for i in range(len(self.function.params))) | frozenset({VARIADIC}))
+        placements = {}
         for origin, obj in self.result.objects.items():
-            if origin not in retained and origin not in outward and obj.fields and not self.result.disabled:
-                self.result.local[obj.expression] = max(self.result.local.get(obj.expression, 0), obj.fields)
+            if obj.expression is not None:
+                placements.setdefault(obj.expression, []).append(origin)
+        for expression, origins in placements.items():
+            if not self.result.disabled and all(o not in retained and o not in outward and self.result.objects[o].fields for o in origins):
+                self.result.local[expression] = max(self.result.objects[o].fields for o in origins)
         fresh = [o for o in self.result.results if isinstance(o, Allocation)]
         sites = {self.result.objects[o].expression for o in fresh}
-        one_result_storage = len(sites) == 1 or sites <= self.tail_sites
+        tail_sites = {block.end.source for block in self.function.blocks if isinstance(block.end, ir.Return)}
+        one_result_storage = None not in sites and (len(sites) == 1 or sites <= tail_sites)
         if fresh and one_result_storage and not self.result.disabled and all(
                 o not in retained and not self.result.objects[o].region and self.result.objects[o].fields
                 for o in fresh):
@@ -172,7 +170,7 @@ class _Function:
                     parent = parent.owner
                 if depth >= 3:
                     # Widening a recursive field path must not hide aliases into the source object.
-                    self.result.retained |= frozenset({parent})
+                    self.retain(frozenset({parent}))
                 projected = FOREIGN if owner == EXTERNAL or depth >= 3 else frozenset({Projection(owner, key)})
                 values |= projected
                 if owner != EXTERNAL:
@@ -180,233 +178,159 @@ class _Function:
                     contents[key] = contents.get(key, EMPTY) | projected
         return values
 
+    def retain(self, origins: Origins):
+        # Substitution can retain aliases while reading projections; evaluate it before merging retention.
+        self.result.retained = self.result.retained | origins
+
+    def index_key(self, owners: Origins, keys: Origins):
+        # Escaped allocations can acquire metatables through aliases.
+        if any(not isinstance(owner, Allocation) or owner in self.result.retained for owner in owners):
+            self.retain(keys)
+
     def write(self, owners: Origins, key, values: Origins):
         for owner in owners:
             fields = self.result.contents.setdefault(owner, {})
             fields[key] = fields.get(key, EMPTY) | values
             if owner == EXTERNAL:
-                self.result.retained |= values
+                self.retain(values)
             parent_region = self.result.objects[owner].region if isinstance(owner, Allocation) else ()
             for value in values:
                 if isinstance(value, Allocation):
                     region = self.result.objects[value].region
                     if region and parent_region[:len(region)] != region:
-                        self.result.retained |= frozenset({value})
+                        self.retain(frozenset({value}))
 
-    def bind(self, var, values: Origins):
-        ident = id(var)
-        self.env[ident] = self.env.get(ident, EMPTY) | values
+    def bind(self, binding, values: Origins):
+        self.env[binding] = self.env.get(binding, EMPTY) | values
         for value in values:
             if isinstance(value, Allocation):
                 region = self.result.objects[value].region
-                if region and self.regions.get(ident, ())[:len(region)] != region:
-                    self.result.retained |= frozenset({value})
-        if var.captured:
-            self.result.retained |= values
+                if region and self.regions.get(binding, ())[:len(region)] != region:
+                    self.retain(frozenset({value}))
+        if isinstance(binding, LocalRef) and binding.var.captured:
+            self.retain(values)
 
-    def expr(self, e: ast.Expr) -> Origins:
-        match e:
-            case ast.Name():
-                binding = self.res.binding(e)
-                return self.env.get(id(binding.var), FOREIGN) if isinstance(binding, LocalRef) else FOREIGN
-            case ast.Paren(_, inner):
-                return self.expr(inner)
-            case ast.Table(_, fields):
-                origin = Allocation(id(e))
-                keys = [f.key.value for f in fields if isinstance(f.key, ast.String)]
-                count = len(keys) if keys and len(keys) == len(fields) and len(set(keys)) == len(keys) and len(keys) <= 192 else 0
-                self.result.objects[origin] = Object(id(e), self.region, count)
-                if self.repeated_condition:
-                    self.result.retained |= frozenset({origin})
-                for i, item in enumerate(fields):
-                    key = key_of(item.key) if item.key is not None else (i + 1) << 16
-                    if item.key is None and i == len(fields) - 1 and isinstance(item.value, (ast.Call, ast.MethodCall, ast.Vararg)):
-                        key = None
-                    if item.key is not None:
-                        self.write(frozenset({origin}), None, self.expr(item.key))
-                    self.write(frozenset({origin}), key, self.expr(item.value))
-                return frozenset({origin})
-            case ast.Index(_, obj, key):
-                owners = self.expr(obj)
-                self.expr(key)
-                return self.read(owners, key_of(key))
-            case ast.Function():
-                for var in self.res.function(e).upvalues:
-                    self.result.retained |= self.env.get(id(var), FOREIGN)
-                return FOREIGN
-            case ast.Call():
-                return self.call(e)
-            case ast.MethodCall(_, obj, _, args):
-                self.result.retained |= self.expr(obj)
-                for arg in args:
-                    self.result.retained |= self.expr(arg)
-                return FOREIGN
-            case ast.BinOp(_, op, left, right):
-                values = self.expr(left) | self.expr(right)
-                if op in ("and", "or"):
-                    return values
-                self.result.retained |= values
-                return EMPTY
-            case ast.UnOp(_, _, operand):
-                self.expr(operand)
-                return EMPTY
-            case ast.Vararg():
-                return frozenset({VARIADIC})
-        return EMPTY
-
-    def call(self, e: ast.Call) -> Origins:
-        args = [self.expr(arg) for arg in e.args]
-
-        def argument(index):
-            if index < len(args):
-                return args[index]
-            return args[-1] | FOREIGN if args and isinstance(e.args[-1], (ast.Call, ast.MethodCall, ast.Vararg)) else EMPTY
-
-        callee = direct_callee(self.res, e, self.analysis.known_globals)
-        if callee is not None:
-            summary = self.analysis.function(callee)
-            visible = summary.reach(summary.results | frozenset(Parameter(i) for i in range(len(callee.params))))
-            imported = {}
-            for origin in visible:
-                if isinstance(origin, Allocation):
-                    new = Allocation(origin.site, (id(e),) + origin.path)
-                    imported[origin] = new
-                    obj = summary.objects[origin]
-                    self.result.objects[new] = Object(id(e), self.region, obj.fields)
-
-            def substitute(origin):
-                if isinstance(origin, Parameter):
-                    return argument(origin.index)
-                if isinstance(origin, Variadic):
-                    tail = frozenset(v for values in args[len(callee.params):] for v in values)
-                    if args and isinstance(e.args[-1], (ast.Call, ast.MethodCall, ast.Vararg)):
-                        tail |= args[-1]
-                    return tail
-                if isinstance(origin, Allocation):
-                    return frozenset({imported[origin]}) if origin in imported else FOREIGN
-                if isinstance(origin, Projection):
-                    return self.read(substitute(origin.owner), origin.key)
-                return FOREIGN
-
-            for owner in visible:
-                for key, values in summary.contents.get(owner, {}).items():
-                    self.write(substitute(owner), key, frozenset(v for value in values for v in substitute(value)))
-            for origin in summary.retained:
-                self.result.retained |= substitute(origin)
-            result = frozenset(v for origin in summary.results for v in substitute(origin))
-            if self.repeated_condition:
-                self.result.retained |= result
-            return result
-        if isinstance(e.func, ast.Name) and isinstance(self.res.binding(e.func), GlobalRef):
-            name = e.func.name
-            if self.analysis.is_builtin(name) or name.startswith("__internal_debug_assert"):
-                if name in SAFE_BUILTINS:
-                    return EMPTY
-                if name == "rawget":
-                    return self.read(args[0], key_of(e.args[1])) if len(args) > 1 else EMPTY
-                if name in ("add", "rawset"):
-                    if len(args) > 1:
-                        value = argument(1 if name == "add" else 2)
-                        key = None if name == "add" else key_of(e.args[1])
-                        self.write(args[0], key, value)
-                        return value if name == "add" else args[0]
-                    return EMPTY
-                if name == "rnd":
-                    return self.read(args[0], None) if args else EMPTY
-                if name == "setmetatable":
-                    for arg in args:
-                        self.result.retained |= arg
-                    return args[0] if args else EMPTY
-        self.expr(e.func)
-        for arg in args:
-            self.result.retained |= arg
-        return FOREIGN
-
-    def target(self, target, values):
-        if isinstance(target, ast.Name):
-            binding = self.res.binding(target)
-            if isinstance(binding, LocalRef):
-                self.bind(binding.var, values)
-            else:
-                self.result.retained |= values
-        else:
-            owners = self.expr(target.obj)
-            keys = self.expr(target.key)
-            self.write(owners, key_of(target.key), values)
-            self.write(owners, None, keys)
-
-    def block(self, body: ast.Block):
-        for stmt in body.stmts:
-            match stmt:
-                case ast.Local(_, _, values):
-                    origins = [self.expr(value) for value in values]
-                    for i, var in enumerate(self.res.declarations[id(stmt)]):
-                        self.regions[id(var)] = self.region
-                        self.bind(var, origins[i] if i < len(origins) else origins[-1] | FOREIGN if values and isinstance(values[-1], (ast.Call, ast.MethodCall, ast.Vararg)) else EMPTY)
-                case ast.LocalFunction(_, _, func):
-                    self.expr(func)
-                case ast.Assign(_, targets, values):
-                    origins = [self.expr(value) for value in values]
-                    for i, target in enumerate(targets):
-                        self.target(target, origins[i] if i < len(origins) else origins[-1] | FOREIGN if values and isinstance(values[-1], (ast.Call, ast.MethodCall, ast.Vararg)) else EMPTY)
-                case ast.CompoundAssign(_, target, _, value):
-                    self.expr(target)
-                    self.result.retained |= self.expr(value)
-                case ast.Return(_, values):
-                    for value in values:
-                        tail = value
-                        while isinstance(tail, ast.Paren):
-                            tail = tail.expr
-                        if len(values) == 1:
-                            self.tail_sites.add(id(tail))
-                        self.result.results |= self.expr(value)
-                case ast.CallStmt(_, call):
-                    self.expr(call)
-                case ast.Do(_, nested):
-                    self.block(nested)
-                case ast.If(_, clauses, other):
-                    for cond, nested in clauses:
-                        self.expr(cond)
-                        self.block(nested)
-                    if other is not None:
-                        self.block(other)
-                case ast.While(_, cond, nested):
-                    self.repeated_condition = True
-                    self.expr(cond)
-                    self.repeated_condition = False
-                    region = self.region
-                    self.region += (id(stmt),)
-                    self.block(nested)
-                    self.region = region
-                case ast.Repeat(_, nested, cond):
-                    region = self.region
-                    self.region += (id(stmt),)
-                    self.block(nested)
-                    self.expr(cond)
-                    self.region = region
-                case ast.NumericFor(_, _, start, stop, step, nested):
-                    self.expr(start)
-                    self.expr(stop)
-                    if step is not None:
-                        self.expr(step)
-                    region = self.region
-                    self.region += (id(stmt),)
-                    self.block(nested)
-                    self.region = region
-                case ast.GenericFor(_, _, exprs, nested):
-                    values = FOREIGN
-                    if len(exprs) == 1 and isinstance(exprs[0], ast.Call) and isinstance(exprs[0].func, ast.Name) and isinstance(self.res.binding(exprs[0].func), GlobalRef) and exprs[0].func.name in ("all", "pairs", "ipairs") and self.analysis.is_builtin(exprs[0].func.name):
-                        args = [self.expr(arg) for arg in exprs[0].args]
-                        values = self.read(args[0], None) if args else EMPTY
+    def operation(self, op: ir.Operation):
+        match op:
+            case ir.Constant(result, _):
+                self.put(result, EMPTY)
+            case ir.Load(result, binding):
+                self.put(result, self.env.get(binding, EMPTY) if isinstance(binding, (LocalRef, ir.Cell)) else FOREIGN)
+            case ir.Store(binding, value):
+                if isinstance(binding, (LocalRef, ir.Cell)):
+                    self.bind(binding, self.get(value))
+                else:
+                    self.retain(self.get(value))
+            case ir.Variadic(result):
+                self.put(result, frozenset({VARIADIC}))
+            case ir.Allocate(result, source, fields):
+                origin = Allocation(source.expression)
+                self.result.objects[origin] = Object(source.expression, source.region, fields)
+                self.put(result, frozenset({origin}))
+                if source.repeated:
+                    self.retain(frozenset({origin}))
+            case ir.LoadIndex(result, owner, key, mode):
+                owners = self.get(owner)
+                if mode == ir.IndexMode.LUA:
+                    self.index_key(owners, self.get(key))
+                self.put(result, self.read(owners, self.constants.get(key)))
+            case ir.StoreIndex(owner, key, value, _):
+                owners = self.get(owner)
+                self.write(owners, self.constants.get(key), self.get(value))
+                self.write(owners, None, self.get(key))
+            case ir.Append(owner, value, _, _):
+                self.write(self.get(owner), None, self.get(value))
+            case ir.AppendResults(owner, _, bundle):
+                self.write(self.get(owner), None, self.get(bundle))
+            case ir.Random(result, owner):
+                self.put(result, self.read(self.get(owner), None))
+            case ir.SetMetatable(result, owner, metatable):
+                self.retain(self.get(owner))
+                self.retain(self.get(metatable))
+                self.put(result, self.get(owner))
+            case ir.Compute(result, _, inputs, invokes_lua):
+                if invokes_lua:
+                    for value in inputs:
+                        self.retain(self.get(value))
+                self.put(result, FOREIGN if invokes_lua else EMPTY)
+            case ir.ReadMemory(result, _, _):
+                self.put(result, EMPTY)
+            case ir.Alias(result, value) | ir.Pick(result, value, _):
+                self.put(result, self.get(value))
+            case ir.Phi(result, incoming):
+                self.put(result, frozenset(o for _, value in incoming for o in self.get(value)))
+            case ir.Closure(result, captures):
+                for capture in captures:
+                    if isinstance(capture, ir.CaptureValue):
+                        self.retain(self.get(capture.value))
                     else:
-                        for expr in exprs:
-                            self.expr(expr)
-                    region = self.region
-                    self.region += (id(stmt),)
-                    for var in self.res.declarations[id(stmt)]:
-                        self.regions[id(var)] = self.region
-                        self.bind(var, values)
-                    self.block(nested)
-                    self.region = region
-                case ast.Goto():
-                    self.result.disabled = True
+                        self.retain(self.env.get(capture.binding, EMPTY) if isinstance(capture.binding, LocalRef) else FOREIGN)
+                self.put(result, FOREIGN)
+            case ir.Retain(values):
+                for value in values:
+                    self.retain(self.get(value))
+            case ir.IteratorState(result, _, table):
+                self.put(result, self.get(table))
+            case ir.IteratorNext(result, _, state, _, invokes_equality):
+                values = self.read(self.get(state), None)
+                if invokes_equality:
+                    self.retain(values)
+                self.put(result, values)
+            case ir.NumericState(result, _, _, _):
+                self.put(result, EMPTY)
+            case ir.NumericNext(_, value, valid):
+                self.put(value, EMPTY)
+                self.put(valid, EMPTY)
+            case ir.Call():
+                self.call(op)
+            case _:
+                raise AssertionError(f"unhandled storage operation {op!r}")
+
+    def call(self, op: ir.Call):
+        if isinstance(op.target, ir.NonRetaining):
+            self.put(op.result, EMPTY)
+            return
+        if isinstance(op.target, ir.Indirect):
+            self.retain(self.get(op.target.value))
+            for value in op.arguments.values():
+                self.retain(self.get(value))
+            self.put(op.result, FOREIGN)
+            return
+        callee = self.analysis.functions[op.target.function]
+        summary = self.analysis.function_id(op.target.function)
+        visible = summary.reach(summary.results | frozenset(Parameter(i) for i in range(len(callee.params))))
+        imported = {}
+        for origin in visible:
+            if isinstance(origin, Allocation):
+                new = Allocation(origin.site, (op.source.expression,) + origin.path)
+                imported[origin] = new
+                obj = summary.objects[origin]
+                expression = op.source.expression if origin in summary.results else None
+                self.result.objects[new] = Object(expression, op.source.region, obj.fields)
+
+        @cache
+        def substitute(origin):
+            if isinstance(origin, Parameter):
+                if origin.index < len(op.arguments.prefix):
+                    return self.get(op.arguments.prefix[origin.index])
+                return self.get(op.arguments.tail) | FOREIGN if op.arguments.tail is not None else EMPTY
+            if isinstance(origin, Variadic):
+                tail = frozenset(v for value in op.arguments.prefix[len(callee.params):] for v in self.get(value))
+                if op.arguments.tail is not None:
+                    tail |= self.get(op.arguments.tail)
+                return tail
+            if isinstance(origin, Allocation):
+                return frozenset({imported[origin]}) if origin in imported else FOREIGN
+            if isinstance(origin, Projection):
+                return self.read(substitute(origin.owner), origin.key)
+            return FOREIGN
+
+        for owner in visible:
+            for key, values in summary.contents.get(owner, {}).items():
+                self.write(substitute(owner), key, frozenset(v for value in values for v in substitute(value)))
+        for origin in summary.retained:
+            self.retain(substitute(origin))
+        result = frozenset(v for origin in summary.results for v in substitute(origin))
+        if op.source.repeated:
+            self.retain(result)
+        self.put(op.result, result)
