@@ -21,7 +21,7 @@ def infer(src: str):
         pending.extend(info.children)
     escaping = escaping_functions(res, tree, known, ("_update",), False)
     count = lambda e: 1 if single_result_builtin(res, e, lambda name: True) else UNKNOWN
-    found = infer_summaries(res, functions, known, lambda name: True, escaping, count, tree)
+    found = infer_summaries(res, functions, known, lambda name: True, escaping, count, tree, False, known.get("_init"))
     return tree, res, found, known, escaping
 
 
@@ -177,3 +177,54 @@ def test_rnd_gives_a_number_unless_it_picks_from_a_table():
     end""")
     from lbw.types import NUM, ANY
     assert (t["a"], t["b"], t["c"], t["d"], t["e"]) == (NUM, NUM, NUM, ANY, ANY)
+
+
+def global_types(src: str) -> dict[str, int]:
+    return infer(src)[2].globals
+
+
+def test_globals_assigned_before_anything_reads_them_are_never_nil():
+    from lbw.types import NUM, NIL
+    g = global_types("""
+    top = 1
+    function setup()
+        speed = 2
+        if top > 0 then maybe = 3 end
+    end
+    function _init()
+        cartdata("x")
+        f = 0
+        setup()
+        for i = 1, 3 do looped = i end
+    end
+    function _update()
+        f += speed + top
+        printh(maybe, looped)
+    end""")
+    assert (g["top"], g["f"], g["speed"]) == (NUM, NUM, NUM)
+    # assigned only on some ways through
+    assert (g["maybe"], g["looped"]) == (NIL | NUM, NIL | NUM)
+
+
+def test_a_global_read_before_init_assigns_it_can_be_nil():
+    from lbw.types import NUM, NIL
+    g = global_types("""
+    function show() printh(early) end
+    show()
+    function _init()
+        early = 1
+        late = 2
+    end""")
+    assert (g["early"], g["late"]) == (NIL | NUM, NUM)
+
+
+def test_code_that_cant_be_followed_ends_the_proof():
+    from lbw.types import NUM, NIL
+    g = global_types("""
+    function _init()
+        a = 1
+        obj:start()
+        b = 2
+    end""")
+    # the method could read b while it's still nil
+    assert (g["a"], g["b"]) == (NUM, NIL | NUM)

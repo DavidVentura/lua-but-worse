@@ -1286,20 +1286,20 @@ class CartGen:
         self.site_keys: list[int] = []      # access sites with a constant string key: each one's key, by site
         self.layouts: list[str] = []        # file-scope definitions of constructor layouts
         self.functions_out: list[list[str]] = []
-        self.known_globals = self.find_known_globals()
+        defined = self.defined_once()
+        self.known_globals = self.find_known_globals(defined)
         # the global _ENV is a table only for carts that name it
         self.uses_env = any(isinstance(b, GlobalRef) and b.name == "_ENV" for b in res.bindings.values())
         self.resumable = resumable_functions(res, self.function_bodies(), self.known_globals, self.is_builtin)
         self.result_counts = result_counts(res, self.function_bodies(), self.known_globals, self.is_builtin)
         escaping = escaping_functions(res, chunk, self.known_globals, ENTRY_POINTS, self.uses_env)
         self.type_summaries = infer_summaries(res, self.function_bodies(), self.known_globals, self.is_builtin,
-                                              escaping, self.call_result_count, chunk, self.uses_env)
+                                              escaping, self.call_result_count, chunk, self.uses_env,
+                                              defined.get("_init"))
 
-    def find_known_globals(self) -> dict[str, FunctionInfo]:
-        """Globals whose only assignment is a top-level `function name()`: they always hold that function.
-
-        A call that runs before the definition would find nil in pico-8; calling the function directly instead
-        only differs for carts that error."""
+    def defined_once(self) -> dict[str, FunctionInfo]:
+        """Globals whose only assignment is a top-level `function name()`: they always hold that function, once
+        it's defined."""
         assignments: dict[str, int] = {}
 
         def count(node):
@@ -1316,6 +1316,21 @@ class CartGen:
                     count(getattr(node, f))
 
         count(self.chunk.stmts)
+        defined = {}
+        for stmt in self.chunk.stmts:
+            if not (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and len(stmt.values) == 1):
+                continue
+            target, value = stmt.targets[0], stmt.values[0]
+            if isinstance(target, ast.Name) and isinstance(value, ast.Function) \
+                    and assignments.get(target.name) == 1 and target.name not in self.builtins:
+                defined[target.name] = self.res.function(value)
+        return defined
+
+    def find_known_globals(self, defined: dict[str, FunctionInfo]) -> dict[str, FunctionInfo]:
+        """The functions defined once (defined_once) that the cart calls directly by name.
+
+        A call that runs before the definition would find nil in pico-8; calling the function directly instead
+        only differs for carts that error."""
         # only functions something calls directly gain from a direct entry; others would just carry a wrapper
         direct_calls: set[str] = set()
 
@@ -1332,16 +1347,7 @@ class CartGen:
                     calls(getattr(node, f))
 
         calls(self.chunk.stmts)
-        known = {}
-        for stmt in self.chunk.stmts:
-            if not (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and len(stmt.values) == 1):
-                continue
-            target, value = stmt.targets[0], stmt.values[0]
-            if isinstance(target, ast.Name) and isinstance(value, ast.Function) \
-                    and assignments.get(target.name) == 1 and target.name not in self.builtins \
-                    and target.name in direct_calls:
-                known[target.name] = self.res.function(value)
-        return known
+        return {name: info for name, info in defined.items() if name in direct_calls}
 
     def const_str(self, value: bytes) -> int:
         if value not in self.consts:

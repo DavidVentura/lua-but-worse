@@ -33,7 +33,17 @@ NUMERIC_BUILTINS = {
 }
 ARITHMETIC = {"+", "-", "*", "/", "%", "\\", "^"}
 ARITHMETIC_METAMETHODS = ("__add", "__sub", "__mul", "__div", "__mod", "__pow", "__idiv", "__unm")
-METAMETHODS = set(ARITHMETIC_METAMETHODS) | {"__len", "__concat"}
+# what each operator can call, for telling whether code can run the cart's own code
+OPERATOR_METAMETHODS = {
+    "+": ("__add",), "-": ("__sub",), "*": ("__mul",), "/": ("__div",), "%": ("__mod",), "^": ("__pow",),
+    "\\": ("__idiv",), "..": ("__concat",), "==": ("__eq",), "~=": ("__eq",), "!=": ("__eq",),
+    "<": ("__lt",), ">": ("__lt",), "<=": ("__le",), ">=": ("__le",),
+    "&": ("__band",), "|": ("__bor",), "^^": ("__bxor",), "<<": ("__shl",), ">>": ("__shr",),
+    ">>>": ("__lshr",), "<<>": ("__rotl",), ">><": ("__rotr",),
+}
+UNARY_METAMETHODS = {"-": ("__unm",), "#": ("__len",), "~": ("__bnot",)}
+METAMETHODS = {m for ms in OPERATOR_METAMETHODS.values() for m in ms} | {m for ms in UNARY_METAMETHODS.values() for m in ms} \
+    | {"__newindex", "__pairs"}
 BITWISE = {"&", "|", "^^", "<<", ">>", ">>>", "<<>", ">><"}
 COMPARISON = {"==", "~=", "!=", "<", "<=", ">", ">="}
 
@@ -316,8 +326,9 @@ def _own_global_assignments(res: Resolution, body: ast.Block) -> list[tuple[str,
     return found
 
 
-# builtins that can run the cart's own code, through the functions they're given
-_CALLING_BUILTINS = {"foreach", "coresume", "load", "run", "menuitem", "sort"}
+# builtins that run the cart's own code before they return, through the functions they're given. menuitem
+# only keeps its callback for the pause menu, which can't open before _init.
+_CALLING_BUILTINS = {"foreach", "coresume", "load", "run", "sort"}
 
 
 def _field_name(key: ast.Expr) -> Optional[str]:
@@ -409,62 +420,175 @@ def _own_field_writes(res: Resolution, body: ast.Block, is_builtin: Callable[[st
     return named, computed
 
 
-def initialized_at_start(res: Resolution, chunk: ast.Block, is_builtin: Callable[[str], bool]) -> set[str]:
-    """Globals the main chunk assigns before anything can read them: in the straight-line statements at its
-    top, up to the first one that could run the cart's own code. A global that isn't in here can be read while
-    it's still nil."""
-    done: set[str] = set()
+class _CantFollow(Exception):
+    """Code that could run something the walk can't see: a call through a value or a method, a builtin that calls
+    what it's given, or a metamethod."""
 
-    def runs_cart_code(node) -> bool:
-        # a function's body doesn't run where it's defined
-        if isinstance(node, ast.Function):
-            return False
-        if isinstance(node, (list, tuple)):
-            return any(runs_cart_code(x) for x in node)
-        if isinstance(node, ast.MethodCall):
-            return True
-        if isinstance(node, ast.Call):
-            f = node.func
-            builtin = isinstance(f, ast.Name) and isinstance(res.binding(f), GlobalRef) and is_builtin(f.name)
-            if not builtin or f.name in _CALLING_BUILTINS:
-                return True
-        # reading a table, arithmetic, comparing, concatenating or taking a length can reach a metamethod
-        if isinstance(node, ast.Index):
-            return True
-        if isinstance(node, ast.BinOp) and node.op not in ("and", "or"):
-            return True
-        if isinstance(node, ast.UnOp) and node.op != "not":
-            return True
-        if hasattr(node, "__dataclass_fields__"):
-            return any(runs_cart_code(getattr(node, f)) for f in node.__dataclass_fields__)
+
+# builtins that loop over a table without calling anything of the cart's own (but for __pairs)
+_ITERATOR_BUILTINS = {"all", "pairs", "ipairs", "next", "inext"}
+
+
+class _StartOrder:
+    """Follows what runs before the first frame, in order: the cart's top-level code, then _init. Which globals
+    are assigned before anything could read them: those never read as nil."""
+
+    def __init__(self, res: Resolution, is_builtin: Callable[[str], bool], summaries: TypeSummaries,
+                 known_globals: dict[str, FunctionInfo], bodies: dict[int, ast.Block]):
+        self.res = res
+        self.is_builtin = is_builtin
+        self.summaries = summaries
+        self.known_globals = known_globals
+        self.bodies = bodies
+        # assigned on every way here
+        self.done: set[str] = set()
+        # possibly read before being assigned
+        self.read: set[str] = set()
+        # functions being followed, which a recursive call can't be followed into again
+        self.active: set[int] = set()
+        self.local_effects: dict[int, tuple[set[str], list[FunctionInfo]]] = {}
+
+    def initialized(self, chunk: ast.Block, init: Optional[FunctionInfo]) -> set[str]:
+        try:
+            self.block(chunk.stmts, definite=True)
+            if init is not None:
+                self.call(init)
+        except _CantFollow:
+            # anything could run from here on, and read whatever isn't assigned yet
+            pass
+        return self.done - self.read
+
+    def builtin(self, f: ast.Expr) -> bool:
+        return isinstance(f, ast.Name) and isinstance(self.res.binding(f), GlobalRef) and self.is_builtin(f.name)
+
+    def effects(self, node) -> tuple[set[str], list[FunctionInfo]]:
+        """The globals that running node reads itself, and the cart functions it calls directly."""
+        reads: set[str] = set()
+        callees: list[FunctionInfo] = []
+        may = self.summaries.may_define
+
+        def walk(node):
+            # a function's body doesn't run where it's defined
+            if isinstance(node, ast.Function):
+                return
+            if isinstance(node, (list, tuple)):
+                for x in node:
+                    walk(x)
+                return
+            if isinstance(node, ast.Name) and isinstance(self.res.bindings.get(id(node)), GlobalRef):
+                # through the global _ENV any global could be read or written
+                if node.name == "_ENV":
+                    raise _CantFollow
+                reads.add(node.name)
+                return
+            if isinstance(node, ast.MethodCall):
+                raise _CantFollow
+            if isinstance(node, ast.Call):
+                callee = direct_callee(self.res, node, self.known_globals)
+                if callee is not None:
+                    callees.append(callee)
+                elif not self.builtin(node.func) or node.func.name in _CALLING_BUILTINS:
+                    raise _CantFollow
+            if isinstance(node, ast.GenericFor):
+                first = node.exprs[0]
+                iterator = first.func if isinstance(first, ast.Call) else first
+                if not (self.builtin(iterator) and iterator.name in _ITERATOR_BUILTINS) or may("__pairs"):
+                    raise _CantFollow
+            # only an __index function runs code on a read, and those leave every field unknown
+            if isinstance(node, ast.Index) and self.summaries.fields is None:
+                raise _CantFollow
+            if isinstance(node, (ast.Assign, ast.CompoundAssign)):
+                targets = node.targets if isinstance(node, ast.Assign) else (node.target,)
+                if any(isinstance(t, ast.Index) for t in targets) and may("__newindex"):
+                    raise _CantFollow
+            if isinstance(node, (ast.BinOp, ast.CompoundAssign)) and may(*OPERATOR_METAMETHODS.get(node.op, ())):
+                raise _CantFollow
+            if isinstance(node, ast.UnOp) and may(*UNARY_METAMETHODS.get(node.op, ())):
+                raise _CantFollow
+            if isinstance(node, ast.Assign):
+                # assigning a global doesn't read it
+                walk([t for t in node.targets if not self.global_target(t)])
+                walk(node.values)
+                return
+            if hasattr(node, "__dataclass_fields__"):
+                for f in node.__dataclass_fields__:
+                    walk(getattr(node, f))
+
+        walk(node)
+        return reads, callees
+
+    def global_target(self, t: ast.Expr) -> bool:
+        return isinstance(t, ast.Name) and isinstance(self.res.binding(t), GlobalRef)
+
+    def reads_of(self, callee: FunctionInfo) -> set[str]:
+        """Every global a call to callee could read, through whatever it calls in turn."""
+        reads: set[str] = set()
+        pending = [callee]
+        seen = {id(callee)}
+        while pending:
+            info = pending.pop()
+            if id(info) not in self.local_effects:
+                self.local_effects[id(info)] = self.effects(self.bodies[id(info)].stmts)
+            own, callees = self.local_effects[id(info)]
+            reads |= own
+            for c in callees:
+                if id(c) not in seen:
+                    seen.add(id(c))
+                    pending.append(c)
+        return reads
+
+    def maybe(self, node):
+        """node runs, or might: whatever it reads before it's assigned can be nil there."""
+        reads, callees = self.effects(node)
+        for c in callees:
+            reads |= self.reads_of(c)
+        self.read |= reads - self.done
+
+    def call(self, callee: FunctionInfo):
+        """A call that runs for sure: its body's straight-line statements assign for sure too."""
+        if id(callee) in self.active:
+            self.maybe(self.bodies[id(callee)].stmts)
+            return
+        self.active.add(id(callee))
+        self.block(self.bodies[id(callee)].stmts, definite=True)
+        self.active.discard(id(callee))
+
+    def block(self, stmts, definite: bool):
+        for stmt in stmts:
+            if isinstance(stmt, (ast.Return, ast.Break, ast.Goto)):
+                self.maybe(stmt)
+                return
+            if not definite:
+                self.maybe(stmt)
+                continue
+            match stmt:
+                case ast.Assign(_, targets, values):
+                    self.maybe([[t for t in targets if not self.global_target(t)], values])
+                    self.done |= {t.name for t in targets if self.global_target(t)}
+                case ast.CallStmt(_, ast.Call(_, _, args) as call) if direct_callee(self.res, call, self.known_globals):
+                    self.maybe(args)
+                    self.call(direct_callee(self.res, call, self.known_globals))
+                case ast.Do(_, body):
+                    self.block(body.stmts, definite=True)
+                case _:
+                    # branches and loops may not run, or not all the way
+                    self.maybe(stmt)
+            # past a return or jump that may be taken, what follows may not run
+            if _jumps(stmt):
+                definite = False
+
+
+def _jumps(node) -> bool:
+    """Whether node holds a return, break or goto of its own function's."""
+    if isinstance(node, ast.Function):
         return False
-
-    # read before it's assigned, even in these statements, a global is still nil there
-    read: set[str] = set()
-
-    def note_reads(node):
-        if isinstance(node, ast.Function):
-            return
-        if isinstance(node, (list, tuple)):
-            for x in node:
-                note_reads(x)
-            return
-        if isinstance(node, ast.Name) and isinstance(res.bindings.get(id(node)), GlobalRef):
-            read.add(node.name)
-        if hasattr(node, "__dataclass_fields__"):
-            for f in node.__dataclass_fields__:
-                note_reads(getattr(node, f))
-
-    for stmt in chunk.stmts:
-        if not isinstance(stmt, (ast.Assign, ast.Local, ast.LocalFunction)) or runs_cart_code(stmt):
-            break
-        note_reads(stmt.values if isinstance(stmt, (ast.Assign, ast.Local)) else [])
-        if isinstance(stmt, ast.Assign):
-            for i, t in enumerate(stmt.targets):
-                if isinstance(t, ast.Name) and isinstance(res.binding(t), GlobalRef) and i < len(stmt.values) \
-                        and t.name not in read:
-                    done.add(t.name)
-    return done
+    if isinstance(node, (ast.Return, ast.Break, ast.Goto)):
+        return True
+    if isinstance(node, (list, tuple)):
+        return any(_jumps(x) for x in node)
+    if hasattr(node, "__dataclass_fields__"):
+        return any(_jumps(getattr(node, f)) for f in node.__dataclass_fields__)
+    return False
 
 
 def escaping_functions(res: Resolution, chunk: ast.Block, known_globals: dict[str, FunctionInfo],
@@ -522,7 +646,8 @@ def argument_types(analysis: "TypeAnalysis", call: ast.Call, nparams: int,
 def infer_summaries(res: Resolution, functions: list[tuple[FunctionInfo, ast.Block]],
                     known_globals: dict[str, FunctionInfo], is_builtin: Callable[[str], bool],
                     escaping: set[str], result_count: Callable[[ast.Expr], int],
-                    chunk: Optional[ast.Block] = None, uses_env: bool = False) -> TypeSummaries:
+                    chunk: Optional[ast.Block] = None, uses_env: bool = False,
+                    init: Optional[FunctionInfo] = None) -> TypeSummaries:
     """Each directly called function's result type and, for those only ever called directly, its parameters'
     types: what its calls pass. A fixed point over the whole cart, since what a function gets decides what it
     passes on and returns; everything starts as nothing seen and only grows."""
@@ -532,12 +657,14 @@ def infer_summaries(res: Resolution, functions: list[tuple[FunctionInfo, ast.Blo
     # name can be written with anything, so then none is tracked.
     assigned = [_own_global_assignments(res, body) for _, body in functions]
     tracked = set() if uses_env else {name for found in assigned for name, _ in found} - set(known_globals)
-    # until it's first assigned, a global reads as nil
-    start = initialized_at_start(res, chunk, is_builtin) if chunk is not None else set()
+    bodies = {id(info): body for info, body in functions}
+    # through the global _ENV the cart could replace _init itself
+    if uses_env:
+        init = None
     current = TypeSummaries(
         params={fid: [NONE] * len(infos[fid].params) for fid in direct_only},
         results={fid: NONE for fid in infos},
-        globals={name: NONE if name in start else NIL for name in tracked})
+        globals={name: NONE for name in tracked})
     for_vars = lambda stmt: res.declarations[id(stmt)]
     parts = [(info, body, *_own_calls_and_returns(body), found, *_own_field_writes(res, body, is_builtin))
              for (info, body), found in zip(functions, assigned)]
@@ -548,6 +675,13 @@ def infer_summaries(res: Resolution, functions: list[tuple[FunctionInfo, ast.Blo
         params = {fid: list(types) for fid, types in current.params.items()}
         results = dict(current.results)
         globals_ = dict(current.globals)
+        # until it's first assigned, a global reads as nil. What can run cart code depends on what the summaries
+        # know so far, so this only shrinks as they grow.
+        start = _StartOrder(res, is_builtin, current, known_globals, bodies).initialized(chunk, init) \
+            if chunk is not None else set()
+        for name in globals_:
+            if name not in start:
+                globals_[name] |= NIL
         fields = None if current.fields is None else dict(current.fields)
         any_field = current.any_field
         for info, body, calls, returns, found, named, computed in parts:
