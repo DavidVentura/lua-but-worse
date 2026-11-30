@@ -3,7 +3,9 @@ from enum import Enum, auto
 from typing import Optional
 
 from . import ast
-from .resolve import Binding, EnvRef, GlobalRef, LocalRef, Resolution, UpvalueRef
+from .fix32 import ARITHMETIC, COMPARISON, Fix32, negate
+from .lexer import GLYPH_GLOBALS
+from .resolve import Binding, EnvRef, GlobalRef, LocalRef, Resolution, UpvalueRef, is_constant_glyph
 from .summaries import direct_callee
 
 
@@ -56,7 +58,6 @@ class Operator(Enum):
     POWER = "^"
     EQUAL = "=="
     NOT_EQUAL = "!="
-    LUA_NOT_EQUAL = "~="
     LESS = "<"
     LESS_EQUAL = "<="
     GREATER = ">"
@@ -100,6 +101,13 @@ class Load:
 class Store:
     binding: Binding | Cell
     value: Value
+    # a declaration starts a new instance of the variable: a closure made earlier keeps the old one
+    fresh: bool = False
+
+
+@dataclass(frozen=True)
+class Line:
+    number: int
 
 
 @dataclass(frozen=True)
@@ -139,6 +147,11 @@ class Allocate:
     source: Source
     fields: int
     storage: StorageTarget = HEAP_STORAGE
+    # a constructor of only constant string keys: its keys in slot order, whose values are its first raw stores
+    keys: tuple[bytes, ...] = ()
+    # the array and hash entries a constructor of any other keys starts with
+    array: int = 0
+    hash: int = 0
 
 
 @dataclass(frozen=True)
@@ -233,6 +246,7 @@ class CaptureCell:
 class Closure:
     result: Value
     captures: tuple[CaptureValue | CaptureCell, ...]
+    function: int
 
 
 @dataclass(frozen=True)
@@ -251,6 +265,12 @@ class Indirect:
 
 
 @dataclass(frozen=True)
+class Method:
+    # looked up on the call's first argument, which the method then receives as its self
+    name: bytes
+
+
+@dataclass(frozen=True)
 class Builtin:
     name: str
 
@@ -258,7 +278,7 @@ class Builtin:
 @dataclass(frozen=True)
 class Call:
     result: Value
-    target: Direct | Indirect | Builtin
+    target: Direct | Indirect | Method | Builtin
     arguments: Arguments
     source: Source
     result_storage: StorageTarget = HEAP_STORAGE
@@ -296,12 +316,12 @@ class NumericNext:
     valid: Value
 
 
-Operation = Constant | Load | Store | Variadic | Allocate | LoadIndex | StoreIndex | Compute | ReadMemory | Phi | Alias | Append | AppendResults | Random | SetMetatable | Pick | Closure | Retain | Call | IteratorNext | IteratorState | NumericState | NumericNext
+Operation = Line | Constant | Load | Store | Variadic | Allocate | LoadIndex | StoreIndex | Compute | ReadMemory | Phi | Alias | Append | AppendResults | Random | SetMetatable | Pick | Closure | Retain | Call | IteratorNext | IteratorState | NumericState | NumericNext
 
 
 def results(op: Operation) -> tuple[Value, ...]:
     match op:
-        case Store() | StoreIndex() | Append() | AppendResults() | Retain():
+        case Line() | Store() | StoreIndex() | Append() | AppendResults() | Retain():
             return ()
         case NumericNext(_, value, valid):
             return value, valid
@@ -337,7 +357,7 @@ class Block:
 @dataclass(frozen=True)
 class Invocation:
     result: Value
-    target: Direct | Indirect | Builtin
+    target: Direct | Indirect | Method | Builtin
     arguments: Arguments
 
 
@@ -370,6 +390,17 @@ BUILTIN_ACTIONS = {"rawget": BuiltinAction.RAW_GET, "rawset": BuiltinAction.RAW_
 ITERATORS = {"all": IteratorKind.ALL, "pairs": IteratorKind.PAIRS, "ipairs": IteratorKind.IPAIRS}
 
 
+def literal_string(e) -> Optional[bytes]:
+    if isinstance(e, ast.Paren):
+        return literal_string(e.expr)
+    if isinstance(e, ast.String):
+        return e.value
+    if isinstance(e, ast.BinOp) and e.op == "..":
+        left, right = literal_string(e.left), literal_string(e.right)
+        return left + right if left is not None and right is not None else None
+    return None
+
+
 class _Block:
     def __init__(self, index: int):
         self.index = index
@@ -394,6 +425,8 @@ class Lowerer:
         self.has_goto = False
         self.expressions: dict[int, Value] = {}
         self.calls: dict[int, Invocation] = {}
+        self.constants: dict[Value, bytes | int | bool | None] = {}
+        self.whole_results = False
 
     def value(self) -> Value:
         self.values += 1
@@ -405,7 +438,25 @@ class Lowerer:
     def constant(self, value=None) -> Value:
         result = self.value()
         self.emit(Constant(result, value))
+        self.constants[result] = value
         return result
+
+    def number(self, value: Value) -> Optional[int]:
+        constant = self.constants.get(value)
+        return constant if type(constant) is int else None
+
+    def folded(self, op: str, inputs: tuple[Value, ...]) -> Optional[Value]:
+        if op == "-" and len(inputs) == 1 and self.number(inputs[0]) is not None:
+            return self.constant(negate(Fix32(self.number(inputs[0]))).bits)
+        if len(inputs) != 2:
+            return None
+        a, b = self.number(inputs[0]), self.number(inputs[1])
+        if a is not None and b is not None:
+            if op in ARITHMETIC and not (op in ("/", "%", "\\") and b == 0):
+                return self.constant(ARITHMETIC[op](Fix32(a), Fix32(b)).bits)
+            if op in COMPARISON:
+                return self.constant(COMPARISON[op](Fix32(a), Fix32(b)))
+        return None
 
     def block(self) -> _Block:
         result = _Block(len(self.blocks))
@@ -430,11 +481,16 @@ class Lowerer:
     def source(self, e) -> Source:
         return Source(id(e), self.region, self.repeated)
 
-    def arguments(self, exprs) -> Arguments:
+    def arguments(self, exprs, every: bool = True) -> Arguments:
         if exprs and isinstance(exprs[-1], (ast.Call, ast.MethodCall, ast.Vararg)):
             prefix = tuple(self.expr(e) for e in exprs[:-1])
-            return Arguments(prefix, self.expression(exprs[-1]))
+            return Arguments(prefix, self.every_result(exprs[-1]) if every else self.expression(exprs[-1]))
         return Arguments(tuple(self.expr(e) for e in exprs))
+
+    def every_result(self, e) -> Value:
+        # a call whose every result is taken: a builtin that can give none must stay a call
+        self.whole_results = True
+        return self.expression(e)
 
     def pick(self, args: Arguments, index: int) -> Value:
         if index < len(args.prefix):
@@ -463,7 +519,10 @@ class Lowerer:
             case ast.Number(_, value) | ast.String(_, value) | ast.Bool(_, value):
                 return self.constant(value)
             case ast.Name():
-                return self.load(self.res.binding(e))
+                binding = self.res.binding(e)
+                if isinstance(binding, GlobalRef) and is_constant_glyph(self.res, binding.name):
+                    return self.constant(GLYPH_GLOBALS[binding.name] << 16)
+                return self.load(binding)
             case ast.Paren(_, inner):
                 return self.expr(inner)
             case ast.Vararg():
@@ -478,13 +537,15 @@ class Lowerer:
             case ast.Table(_, fields):
                 result = self.value()
                 keys = [f.key.value for f in fields if isinstance(f.key, ast.String)]
-                count = len(keys) if keys and len(keys) == len(fields) and len(set(keys)) == len(keys) and len(keys) <= 192 else 0
-                self.emit(Allocate(result, self.source(e), count))
+                layout = keys and len(keys) == len(fields) and len(set(keys)) == len(keys) and len(keys) <= 192
+                positional = sum(1 for f in fields if f.key is None)
+                self.emit(Allocate(result, self.source(e), len(keys) if layout else 0, keys=tuple(keys) if layout else (),
+                                   array=0 if layout else positional, hash=0 if layout else len(fields) - positional))
                 position = 1
                 for i, item in enumerate(fields):
                     key = self.expr(item.key) if item.key is not None else self.constant(position << 16)
                     expanded = item.key is None and i == len(fields) - 1 and isinstance(item.value, (ast.Call, ast.MethodCall, ast.Vararg))
-                    value = self.expression(item.value) if expanded else self.expr(item.value)
+                    value = self.every_result(item.value) if expanded else self.expr(item.value)
                     if item.key is None:
                         position += 1
                         if expanded:
@@ -498,19 +559,17 @@ class Lowerer:
                     binding = LocalRef(var) if var.func is self.info else UpvalueRef(var, self.info.upvalues.index(var))
                     captures.append(CaptureCell(binding) if var.boxed else CaptureValue(self.load(binding)))
                 result = self.value()
-                self.emit(Closure(result, tuple(captures)))
+                self.emit(Closure(result, tuple(captures), id(self.res.function(e))))
                 return result
             case ast.Call():
                 return self.call(e)
             case ast.MethodCall(_, owner, method, args):
                 obj = self.expr(owner)
-                fn = self.value()
-                self.emit(LoadIndex(fn, obj, self.constant(method.encode()), IndexMode.LUA))
                 arguments = self.arguments(args)
                 result = self.value()
                 arguments = Arguments((obj,) + arguments.prefix, arguments.tail)
-                self.calls[id(e)] = Invocation(result, Indirect(fn), arguments)
-                self.emit(Call(result, Indirect(fn), arguments, self.source(e)))
+                self.calls[id(e)] = Invocation(result, Method(method.encode()), arguments)
+                self.emit(Call(result, Method(method.encode()), arguments, self.source(e)))
                 return result
             case ast.BinOp(_, op, left, right) if op in ("and", "or"):
                 lhs = self.expr(left)
@@ -526,8 +585,20 @@ class Lowerer:
                 result = self.value()
                 self.emit(Phi(result, ((before, lhs), (after, value))))
                 return result
+            case ast.BinOp(_, "..", _, _):
+                parts = []
+                self.concatenated(e, parts)
+                if len(parts) == 1:
+                    return parts[0]
+                result = self.value()
+                self.emit(Compute(result, Operator.CONCATENATE, tuple(parts), True))
+                return result
             case ast.BinOp(_, op, left, right):
                 inputs = (self.expr(left), self.expr(right))
+                op = "!=" if op == "~=" else op
+                folded = self.folded(op, inputs)
+                if folded is not None:
+                    return folded
                 result = self.value()
                 self.emit(Compute(result, Operator(op), inputs, True))
                 return result
@@ -536,12 +607,27 @@ class Lowerer:
                 result = self.value()
                 if op in ("@", "%", "$"):
                     self.emit(ReadMemory(result, value, {"@": MemoryWidth.BYTE, "%": MemoryWidth.HALF, "$": MemoryWidth.WORD}[op]))
+                elif (folded := self.folded(op, (value,))) is not None:
+                    return folded
                 else:
                     self.emit(Compute(result, Operator(op), (value,), op != "not"))
                 return result
         raise AssertionError(f"unhandled lowered expression {e!r}")
 
+    def concatenated(self, e, parts: list[Value]):
+        # only a chain of nothing but string literals joins here: with any other operand, __concat must see
+        # each piece in the order Lua evaluates them
+        literal = literal_string(e)
+        if literal is not None:
+            parts.append(self.constant(literal))
+        elif isinstance(e, ast.BinOp) and e.op == "..":
+            self.concatenated(e.left, parts)
+            self.concatenated(e.right, parts)
+        else:
+            parts.append(self.expr(e))
+
     def call(self, e: ast.Call) -> Value:
+        whole_results, self.whole_results = self.whole_results, False
         callee = direct_callee(self.res, e, self.known_globals)
         function = self.expr(e.func)
         args = self.arguments(e.args)
@@ -551,6 +637,8 @@ class Lowerer:
         if isinstance(e.func, ast.Name) and isinstance(self.res.binding(e.func), GlobalRef) and self.is_builtin(e.func.name):
             builtin = e.func.name
             action = BUILTIN_ACTIONS.get(builtin)
+            if action == BuiltinAction.RANDOM and whole_results:
+                action = None
         target = Direct(id(callee)) if callee is not None else Builtin(builtin) if builtin is not None else Indirect(function)
         self.calls[id(e)] = Invocation(result, target, args)
         if action == BuiltinAction.RAW_GET:
@@ -594,21 +682,22 @@ class Lowerer:
         for stmt in body.stmts:
             if self.current.end is not None:
                 self.current = self.block()
+            self.emit(Line(stmt.line))
             match stmt:
                 case ast.Local(_, _, values):
-                    args = self.arguments(values)
+                    args = self.arguments(values, every=False)
                     for i, var in enumerate(self.res.declarations[id(stmt)]):
                         binding = LocalRef(var)
                         self.regions[binding] = self.region
-                        self.emit(Store(binding, self.pick(args, i)))
+                        self.emit(Store(binding, self.pick(args, i), fresh=True))
                 case ast.LocalFunction(_, _, function):
                     binding = LocalRef(self.res.declarations[id(stmt)][0])
                     self.regions[binding] = self.region
-                    self.emit(Store(binding, self.constant()))
+                    self.emit(Store(binding, self.constant(), fresh=True))
                     self.emit(Store(binding, self.expr(function)))
                 case ast.Assign(_, targets, values):
                     prepared = [self.prepare(t) for t in targets]
-                    args = self.arguments(values)
+                    args = self.arguments(values, every=False)
                     for i, target in enumerate(prepared):
                         self.store(target, self.pick(args, i))
                 case ast.CompoundAssign(_, target, op, value):
@@ -682,7 +771,7 @@ class Lowerer:
                     self.current = body_block
                     binding = LocalRef(self.res.declarations[id(stmt)][0])
                     self.regions[binding] = self.region + (id(stmt),)
-                    self.emit(Store(binding, value))
+                    self.emit(Store(binding, value, fresh=True))
                     self.loop_body(stmt, nested, body_block, header, end)
                 case ast.GenericFor(_, _, exprs, nested):
                     self.iterator(stmt, exprs, nested)
@@ -726,12 +815,12 @@ class Lowerer:
             function = None
             control = self.constant()
         else:
-            args = self.arguments(exprs)
+            args = self.arguments(exprs, every=False)
             function, state, control = (self.pick(args, i) for i in range(3))
         self.cells += 1
         cell = Cell(self.cells)
         self.regions[cell] = self.region
-        self.emit(Store(cell, control))
+        self.emit(Store(cell, control, fresh=True))
         header, body, end = self.block(), self.block(), self.block()
         self.jump(header)
         self.current = header
@@ -751,7 +840,7 @@ class Lowerer:
         for i, var in enumerate(self.res.declarations[id(stmt)]):
             binding = LocalRef(var)
             self.regions[binding] = self.region + (id(stmt),)
-            self.emit(Store(binding, self.pick(Arguments((), result), i)))
+            self.emit(Store(binding, self.pick(Arguments((), result), i), fresh=True))
         self.loop_body(stmt, nested, body, header, end)
 
     def lower(self, body) -> Function:

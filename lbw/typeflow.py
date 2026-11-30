@@ -172,7 +172,7 @@ class TypeFlow:
         operator = op.operator.value
         operands = union(self.get(v) for v in op.inputs)
         if operator in ARITHMETIC:
-            names = ARITHMETIC_METAMETHODS if len(op.inputs) == 2 else ('__unm',)
+            names = ('__unm',) if len(op.inputs) == 1 else ARITHMETIC_METAMETHODS
             return NUM if not self.summaries.may_define(*names) or operands & ~(SCALAR | STR) == 0 else ANY
         if operator == '#':
             return ANY if self.summaries.may_define('__len') else NUM
@@ -186,18 +186,20 @@ class TypeFlow:
 
     def invokes(self, op):
         operator = op.operator.value
-        names = (OPERATOR_METAMETHODS if len(op.inputs) == 2 else UNARY_METAMETHODS).get(operator, ())
+        names = (UNARY_METAMETHODS if len(op.inputs) == 1 else OPERATOR_METAMETHODS).get(operator, ())
         return bool(names) and operator not in BITWISE and operator != '~' \
             and bool(union(self.get(v) for v in op.inputs) & ~(SCALAR | STR)) and self.summaries.may_define(*names)
 
     def call_type(self, op):
         if isinstance(op.target, ir.Direct):
             return self.summaries.results.get(op.target.function, ANY)
-        if isinstance(op.target, ir.Indirect):
+        if isinstance(op.target, (ir.Indirect, ir.Method)):
             return ANY
         name = op.target.name
         if name in NUMERIC_BUILTINS:
             return NUM
+        if name == 'rnd':
+            return ANY if self.arguments(op.arguments, 1)[0] & TAB else NUM
         if name in ZERO_RESULT_BUILTINS:
             return NIL
         if name == 'all':
@@ -253,7 +255,7 @@ class TypeFlow:
                 return self.call_type(op)
             case ir.Variadic() | ir.IteratorNext() | ir.IteratorState() | ir.NumericState():
                 return ANY
-            case ir.Store() | ir.StoreIndex() | ir.Append() | ir.AppendResults() | ir.Retain() | ir.NumericNext():
+            case ir.Line() | ir.Store() | ir.StoreIndex() | ir.Append() | ir.AppendResults() | ir.Retain() | ir.NumericNext():
                 return None
         raise AssertionError(op)
 

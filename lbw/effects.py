@@ -1,9 +1,8 @@
 from dataclasses import dataclass, field, replace
 from typing import Callable, Optional
 
-from . import ast, ir
+from . import ir
 from .resolve import FunctionInfo, GlobalRef, LocalRef, Resolution, UpvalueRef
-from .summaries import direct_callee
 from .effect_facts import CapturedTable, Effects, FreshTable, GlobalTable, Origins, Parameter, TableOrigin, UNKNOWN_TABLE, builtin_effects
 from .storage import Allocation, FunctionStorage
 from .types import TypeAnalysis, TypeSummaries
@@ -16,15 +15,6 @@ ITERATOR_BUILTINS = {kind: name for name, kind in ir.ITERATORS.items()}
 class EffectSummaries:
     functions: dict[int, Effects]
     scans: dict[int, "_FunctionEffects"] = field(default_factory=dict)
-
-    def call(self, e: ast.Call, res: Resolution, known_globals: dict[str, FunctionInfo],
-             is_builtin: Callable[[str], bool], summaries: TypeSummaries) -> Effects:
-        callee = direct_callee(res, e, known_globals)
-        if callee is not None:
-            return self.functions[id(callee)]
-        if isinstance(e.func, ast.Name) and isinstance(res.binding(e.func), GlobalRef) and is_builtin(e.func.name):
-            return builtin_effects(e.func.name, summaries)
-        return Effects(unknown=True, may_error=True)
 
 
 class _FunctionEffects:
@@ -136,7 +126,7 @@ class _FunctionEffects:
                 return Effects(may_error=True)
             case ir.Call(_, ir.Builtin(name), arguments, _):
                 return self.instantiate(builtin_effects(name, self.summaries), arguments).join(Effects(may_error=True))
-            case ir.Call(_, ir.Indirect(), _, _):
+            case ir.Call(_, ir.Indirect() | ir.Method(), _, _):
                 return Effects(unknown=True, may_error=True)
             case ir.IteratorState(_, kind, table):
                 return self.builtin(ITERATOR_BUILTINS[kind], table)

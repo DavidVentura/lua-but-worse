@@ -10,6 +10,8 @@ function deleted_tables()
 		deli(tab, 1)
 	end
 	__internal_debug_assert_eq(__internal_debug_tables_used(), 1)
+	-- read again so the table is still held at the count above
+	__internal_debug_assert_eq(#tab, 0)
 end
 
 function main()
