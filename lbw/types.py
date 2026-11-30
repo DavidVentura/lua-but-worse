@@ -48,6 +48,8 @@ class TypeSummaries:
     params: dict[int, list[int]] = field(default_factory=dict)
     # id(FunctionInfo) -> the type of its first result
     results: dict[int, int] = field(default_factory=dict)
+    # global name -> what it can hold, for the cart's own globals (not its functions); others are ANY
+    globals: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -128,6 +130,8 @@ class TypeAnalysis:
                     return self.var_types.get(id(binding.var), ANY)
                 if isinstance(binding, GlobalRef) and is_constant_glyph(self.res, binding.name):
                     return NUM
+                if isinstance(binding, GlobalRef):
+                    return self.summaries.globals.get(binding.name, ANY)
                 return ANY
             case ast.UnOp(_, op, operand):
                 if op == "-":
@@ -249,6 +253,97 @@ def _own_calls_and_returns(body: ast.Block) -> tuple[list[ast.Call], list[ast.Re
     return calls, returns
 
 
+def _own_global_assignments(res: Resolution, body: ast.Block) -> list[tuple[str, Optional[ast.Expr]]]:
+    """(global name, what's assigned) for each assignment to a global in this function's own body; None is a
+    value that can't be told from here: a call or `...` spread over several targets."""
+    found: list[tuple[str, Optional[ast.Expr]]] = []
+
+    def walk(node):
+        if isinstance(node, ast.Function):
+            return
+        if isinstance(node, (list, tuple)):
+            for x in node:
+                walk(x)
+            return
+        if isinstance(node, ast.Assign):
+            for i, t in enumerate(node.targets):
+                if isinstance(t, ast.Name) and isinstance(res.binding(t), GlobalRef):
+                    spread = i >= len(node.values) - 1 and len(node.values) > 0 and \
+                        isinstance(node.values[-1], (ast.Call, ast.MethodCall, ast.Vararg)) and len(node.targets) > len(node.values)
+                    found.append((t.name, None if spread else node.values[i] if i < len(node.values) else ast.Nil(t.line)))
+        if isinstance(node, ast.CompoundAssign) and isinstance(node.target, ast.Name) \
+                and isinstance(res.binding(node.target), GlobalRef):
+            found.append((node.target.name, ast.BinOp(node.line, node.op, node.target, node.value)))
+        if hasattr(node, "__dataclass_fields__"):
+            for f in node.__dataclass_fields__:
+                walk(getattr(node, f))
+
+    walk(body.stmts)
+    return found
+
+
+# builtins that can run the cart's own code, through the functions they're given
+_CALLING_BUILTINS = {"foreach", "coresume", "load", "run", "menuitem", "sort"}
+
+
+def initialized_at_start(res: Resolution, chunk: ast.Block, is_builtin: Callable[[str], bool]) -> set[str]:
+    """Globals the main chunk assigns before anything can read them: in the straight-line statements at its
+    top, up to the first one that could run the cart's own code. A global that isn't in here can be read while
+    it's still nil."""
+    done: set[str] = set()
+
+    def runs_cart_code(node) -> bool:
+        # a function's body doesn't run where it's defined
+        if isinstance(node, ast.Function):
+            return False
+        if isinstance(node, (list, tuple)):
+            return any(runs_cart_code(x) for x in node)
+        if isinstance(node, ast.MethodCall):
+            return True
+        if isinstance(node, ast.Call):
+            f = node.func
+            builtin = isinstance(f, ast.Name) and isinstance(res.binding(f), GlobalRef) and is_builtin(f.name)
+            if not builtin or f.name in _CALLING_BUILTINS:
+                return True
+        # reading a table, arithmetic, comparing, concatenating or taking a length can reach a metamethod
+        if isinstance(node, ast.Index):
+            return True
+        if isinstance(node, ast.BinOp) and node.op not in ("and", "or"):
+            return True
+        if isinstance(node, ast.UnOp) and node.op != "not":
+            return True
+        if hasattr(node, "__dataclass_fields__"):
+            return any(runs_cart_code(getattr(node, f)) for f in node.__dataclass_fields__)
+        return False
+
+    # read before it's assigned, even in these statements, a global is still nil there
+    read: set[str] = set()
+
+    def note_reads(node):
+        if isinstance(node, ast.Function):
+            return
+        if isinstance(node, (list, tuple)):
+            for x in node:
+                note_reads(x)
+            return
+        if isinstance(node, ast.Name) and isinstance(res.bindings.get(id(node)), GlobalRef):
+            read.add(node.name)
+        if hasattr(node, "__dataclass_fields__"):
+            for f in node.__dataclass_fields__:
+                note_reads(getattr(node, f))
+
+    for stmt in chunk.stmts:
+        if not isinstance(stmt, (ast.Assign, ast.Local, ast.LocalFunction)) or runs_cart_code(stmt):
+            break
+        note_reads(stmt.values if isinstance(stmt, (ast.Assign, ast.Local)) else [])
+        if isinstance(stmt, ast.Assign):
+            for i, t in enumerate(stmt.targets):
+                if isinstance(t, ast.Name) and isinstance(res.binding(t), GlobalRef) and i < len(stmt.values) \
+                        and t.name not in read:
+                    done.add(t.name)
+    return done
+
+
 def escaping_functions(res: Resolution, chunk: ast.Block, known_globals: dict[str, FunctionInfo],
                        entry_points: tuple[str, ...], uses_env: bool) -> set[str]:
     """Known global functions that can be called other than directly: named anywhere but as a call's function,
@@ -303,23 +398,36 @@ def argument_types(analysis: "TypeAnalysis", call: ast.Call, nparams: int,
 
 def infer_summaries(res: Resolution, functions: list[tuple[FunctionInfo, ast.Block]],
                     known_globals: dict[str, FunctionInfo], is_builtin: Callable[[str], bool],
-                    escaping: set[str], result_count: Callable[[ast.Expr], int]) -> TypeSummaries:
+                    escaping: set[str], result_count: Callable[[ast.Expr], int],
+                    chunk: Optional[ast.Block] = None, uses_env: bool = False) -> TypeSummaries:
     """Each directly called function's result type and, for those only ever called directly, its parameters'
     types: what its calls pass. A fixed point over the whole cart, since what a function gets decides what it
     passes on and returns; everything starts as nothing seen and only grows."""
     direct_only = {id(info) for name, info in known_globals.items() if name not in escaping}
     infos = {id(info): info for info in known_globals.values()}
+    # the cart's own globals: everything assigned that isn't one of its functions. Through the global _ENV any
+    # name can be written with anything, so then none is tracked.
+    assigned = [_own_global_assignments(res, body) for _, body in functions]
+    tracked = set() if uses_env else {name for found in assigned for name, _ in found} - set(known_globals)
+    # until it's first assigned, a global reads as nil
+    start = initialized_at_start(res, chunk, is_builtin) if chunk is not None else set()
     current = TypeSummaries(
         params={fid: [NONE] * len(infos[fid].params) for fid in direct_only},
-        results={fid: NONE for fid in infos})
+        results={fid: NONE for fid in infos},
+        globals={name: NONE if name in start else NIL for name in tracked})
     for_vars = lambda stmt: res.declarations[id(stmt)]
-    parts = [(info, body, *_own_calls_and_returns(body)) for info, body in functions]
+    parts = [(info, body, *_own_calls_and_returns(body), found)
+             for (info, body), found in zip(functions, assigned)]
     while True:
         params = {fid: list(types) for fid, types in current.params.items()}
         results = dict(current.results)
-        for info, body, calls, returns in parts:
+        globals_ = dict(current.globals)
+        for info, body, calls, returns, found in parts:
             analysis = TypeAnalysis(res, is_builtin, current, known_globals).analyze(
                 body, for_vars, info.params, current.params.get(id(info)))
+            for name, value in found:
+                if name in globals_:
+                    globals_[name] |= ANY if value is None else analysis.type_of(value)
             for call in calls:
                 callee = direct_callee(res, call, known_globals)
                 if callee is None or id(callee) not in params:
@@ -332,10 +440,11 @@ def infer_summaries(res: Resolution, functions: list[tuple[FunctionInfo, ast.Blo
                 body_falls = not body.stmts or not isinstance(body.stmts[-1], ast.Return)
                 if body_falls:
                     results[id(info)] |= NIL
-        if params == current.params and results == current.results:
+        if params == current.params and results == current.results and globals_ == current.globals:
             break
-        current = TypeSummaries(params, results)
+        current = TypeSummaries(params, results, globals_)
     # nothing seen means never called or never returning: nothing to rely on
     return TypeSummaries(
         params={fid: [t or ANY for t in types] for fid, types in current.params.items()},
-        results={fid: t or ANY for fid, t in current.results.items()})
+        results={fid: t or ANY for fid, t in current.results.items()},
+        globals={name: t or ANY for name, t in current.globals.items()})

@@ -17,7 +17,7 @@ from . import ast
 from .fix32 import ARITHMETIC, COMPARISON, Fix32, negate
 from .lexer import GLYPH_GLOBALS
 from .summaries import UNKNOWN, direct_callee, result_counts, single_result_builtin
-from .types import TypeAnalysis, escaping_functions, infer_summaries
+from .types import SCALAR, TypeAnalysis, escaping_functions, infer_summaries, only
 from .layout import layout
 from .resumable import resumable_functions
 from .resolve import EnvRef, FunctionInfo, GlobalRef, LocalRef, Resolution, UpvalueRef, Var, is_constant_glyph
@@ -96,6 +96,8 @@ class Operand:
     borrowed: bool = False
     # a cart string constant: its index, which is also its string handle (rt_register_cart_strs)
     const_str: Optional[int] = None
+    # never a reference (nil, a boolean or a number), so it can be copied without counting
+    scalar: bool = False
 
     def value(self) -> str:
         return f"RT_BOOL_V({self.expr})" if self.is_cbool else self.expr
@@ -580,6 +582,11 @@ class FunctionGen:
             return op
         if later is not None and all(self.is_pure(e) for e in later):
             return op
+        if op.scalar:
+            # no reference to keep: a plain copy holds it
+            v = self.new_label("h")
+            self.emit(f"rt_value {v} = {op.expr};")
+            return Operand(v)
         slot = self.temp()
         self.emit(f"rt_store(&r[{slot}], {op.expr});")
         return Operand(f"r[{slot}]", temp=slot)
@@ -642,6 +649,9 @@ class FunctionGen:
                 self.setindex(self.env_operand(env), self.env_key(name), op)
             case GlobalRef("_ENV"):
                 raise CodegenError("assigning the global _ENV isn't supported; declare a local _ENV instead", target.line)
+            case GlobalRef(name) if only(self.cart.type_summaries.globals.get(name, 0), SCALAR):
+                # it never holds a reference, so neither the old value nor the new one is counted
+                self.emit(f"G[{self.cart.global_index(name)}] = {op.value()};")
             case GlobalRef(name):
                 gi = self.cart.global_index(name)
                 if op.temp is not None:
@@ -852,6 +862,9 @@ class FunctionGen:
                 return Operand(v, borrowed=True)
             case GlobalRef("_ENV"):
                 return Operand("ENV")
+            case GlobalRef(name) if name in self.cart.type_summaries.globals:
+                return Operand(f"G[{self.cart.global_index(name)}]",
+                               scalar=only(self.cart.type_summaries.globals[name], SCALAR))
             case GlobalRef(name):
                 if is_constant_glyph(self.cart.res, name):
                     return Operand(self.number(GLYPH_GLOBALS[name] << 16))
@@ -1131,6 +1144,11 @@ class FunctionGen:
                 return f"rt_narith('{code}', {a}, {b})"
         # bitwise operators and numeric builtins go through the runtime, whose result is known to be a number
         op = self.expr(e)
+        if op.expr.startswith("G["):
+            # read where Lua reads it: a call later in the expression could change the global
+            v = self.new_label("g")
+            self.emit(f"int32_t {v} = {op.value()}.num.bits;")
+            return v
         return f"{op.value()}.num.bits"
 
     def binop_expr(self, e: ast.BinOp) -> Operand:
@@ -1269,7 +1287,7 @@ class CartGen:
         self.result_counts = result_counts(res, self.function_bodies(), self.known_globals, self.is_builtin)
         escaping = escaping_functions(res, chunk, self.known_globals, ENTRY_POINTS, self.uses_env)
         self.type_summaries = infer_summaries(res, self.function_bodies(), self.known_globals, self.is_builtin,
-                                              escaping, self.call_result_count)
+                                              escaping, self.call_result_count, chunk, self.uses_env)
 
     def find_known_globals(self) -> dict[str, FunctionInfo]:
         """Globals whose only assignment is a top-level `function name()`: they always hold that function.
