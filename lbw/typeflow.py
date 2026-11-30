@@ -8,7 +8,7 @@ from .summaries import UNKNOWN, ZERO_RESULT_BUILTINS
 from .lattice import (ANY, ARITHMETIC, ARITHMETIC_METAMETHODS, BITWISE, BOOL, COMPARISON, FALSE,
                     FALSY, FUN, NIL, NONE, NUM, NUMERIC_BUILTINS, OPERATOR_METAMETHODS,
                     PURE_MATH_BUILTINS, SCALAR, STR, TAB, THREAD, TRUE, UNARY_METAMETHODS,
-                    TypeSummaries, constant_type)
+                    ANY_SHAPE, NO_SHAPES, Shapes, TypeSummaries, constant_type, only)
 
 
 def union(types: Iterable[int]) -> int:
@@ -83,6 +83,11 @@ class TypeFlow:
                         for i, b in enumerate(function.params)}
         for b, t in self.initial.items():
             self.var_types[id(b.var)] |= t
+        self.shapes: dict[ir.Value, Shapes] = {}
+        self.var_shapes = {id(b.var): ANY_SHAPE if b.var.boxed else NO_SHAPES for b in self.bindings if isinstance(b, LocalRef)}
+        param_shapes = summaries.param_shapes.get(function.index)
+        for i, b in enumerate(function.params):
+            self.var_shapes[id(b.var)] |= param_shapes[i] if param_shapes is not None and not b.var.boxed else ANY_SHAPE
         self.values = {}
         self.load_versions = {}
         self.edges = {}
@@ -105,6 +110,41 @@ class TypeFlow:
 
     def get(self, value):
         return self.values.get(value, NONE)
+
+    def shape(self, value) -> Shapes:
+        return self.shapes.get(value, NO_SHAPES)
+
+    def operation_shapes(self, op) -> Shapes:
+        match op:
+            case ir.Allocate(_, source, fields):
+                return Shapes(frozenset({source.expression})) if fields else ANY_SHAPE
+            case ir.Load(_, LocalRef(var)) if not var.boxed:
+                return self.var_shapes[id(var)]
+            case ir.Constant() | ir.NumericNext():
+                return NO_SHAPES
+            case ir.Call(_, ir.Direct(function), _, _):
+                return self.summaries.result_shapes.get(function, ANY_SHAPE)
+            case ir.Pick(_, bundle, index):
+                count = self.count(bundle)
+                if count != UNKNOWN and index >= count:
+                    return NO_SHAPES
+                return self.shape(bundle) if index == 0 else ANY_SHAPE
+            case ir.Phi(_, incoming):
+                result = NO_SHAPES
+                for _, value in incoming:
+                    result |= self.shape(value)
+                return result
+            case ir.Alias(_, value) | ir.SetMetatable(_, value, _):
+                return self.shape(value)
+        return ANY_SHAPE
+
+    def shaped_field(self, owner, key) -> Optional[tuple[int, int]]:
+        name = self.constants.get(key)
+        site = self.shape(owner).single()
+        if not isinstance(name, bytes) or site is None or not only(self.get(owner), TAB):
+            return None
+        keys = self.summaries.shape_keys.get(site, ())
+        return (site, keys.index(name)) if name in keys else None
 
     def count(self, value):
         call = self.calls.get(value)
@@ -188,9 +228,14 @@ class TypeFlow:
                 return TAB
             case ir.Closure():
                 return FUN
-            case ir.LoadIndex(_, _, key, _):
+            case ir.LoadIndex(_, owner, key, _):
                 name = self.constants.get(key)
-                return self.summaries.field_type(name.decode('latin1')) if isinstance(name, bytes) else ANY
+                if not isinstance(name, bytes):
+                    return ANY
+                field = self.shaped_field(owner, key)
+                if field is not None:
+                    return self.summaries.shape_field_type(field[0], name)
+                return self.summaries.field_type(name.decode('latin1'))
             case ir.Compute():
                 return self.compute(op)
             case ir.ReadMemory():
@@ -336,9 +381,11 @@ class TypeFlow:
         self.value_blocks = {value: block.index for block in self.blocks.values() for op in block.operations for value in ir.results(op)}
         changed = True
         while changed:
-            previous = dict(self.values), dict(self.var_types)
+            previous = dict(self.values), dict(self.var_types), dict(self.shapes), dict(self.var_shapes)
             for block in self.ordered_blocks:
                 for op in block.operations:
+                    for value in ir.results(op):
+                        self.shapes[value] = self.shape(value) | self.operation_shapes(op)
                     result = self.operation_type(op, block=block.index)
                     if result is not None:
                         self.values[op.result] = self.get(op.result) | result
@@ -346,7 +393,8 @@ class TypeFlow:
                         self.values[op.value], self.values[op.valid] = NUM, BOOL
                     if isinstance(op, ir.Store) and isinstance(op.binding, LocalRef) and not op.binding.var.boxed:
                         self.var_types[id(op.binding.var)] |= self.get(op.value)
-            changed = previous != (self.values, self.var_types)
+                        self.var_shapes[id(op.binding.var)] |= self.shape(op.value)
+            changed = previous != (self.values, self.var_types, self.shapes, self.var_shapes)
         self.baseline_values = dict(self.values)
         self.values = {}
         changed = True

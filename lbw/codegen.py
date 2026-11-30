@@ -13,14 +13,15 @@ from enum import Enum
 from pathlib import Path
 from typing import Optional
 
-from . import ast
+from . import ast, ir
+from .allocation import plan_allocations
 from .api import Identifier, Invocation, Number, ParseError, identifier, natural, read_macro
 from .c import Declaration as CDeclaration, Locals as CLocals, Type as CType
 from .fix32 import ARITHMETIC, COMPARISON, Fix32, negate
 from .lexer import GLYPH_GLOBALS
 from .summaries import UNKNOWN, argument_count, direct_callee, result_counts, fixed_builtin_results
 from .types import ANY, BITWISE, NUM, SCALAR, TAB, TypeAnalysis, _own_calls_and_returns, argument_types, escaping_functions, infer_summaries, only
-from .effects import infer_effects
+from .effects import borrowed_loops, infer_effects
 from .storage import StorageAnalysis
 from .ir import lower as lower_functions
 from .layout import layout
@@ -231,14 +232,16 @@ class _TempMark:
 
 
 class FunctionGen:
-    def __init__(self, cart: "CartGen", info: FunctionInfo, c_name: str, result_storage: Optional[str] = None):
+    def __init__(self, cart: "CartGen", info: FunctionInfo, c_name: str, function: ir.Function):
         self.cart = cart
         self.info = info
         self.c_name = c_name
-        self.result_storage = result_storage
-        self.storage = cart.storage.function_id(id(info))
-        self.local_tables: dict[int, tuple[str, int]] = {}
-        self.local_table_bytes = 0
+        self.function = function
+        self.result_storage = "table_storage" if function.result_storage is not None else None
+        self.allocation_targets = {op.source.expression: op.storage if isinstance(op, ir.Allocate) else op.result_storage
+                                   for block in function.blocks + function.unreachable for op in block.operations
+                                   if isinstance(op, (ir.Allocate, ir.Call))}
+        self.local_tables: dict[ir.FrameStorage, str] = {}
         self.lines: list[str] = []
         self.indent = 1
         self.nslots = 0
@@ -260,7 +263,7 @@ class FunctionGen:
         # a function that may yield keeps its state in a heap frame and can re-enter at its suspension points
         self.resumable = id(info) in cart.resumable
         self.c_locals = CLocals("F" if self.resumable else None)
-        self.native_entry = (cart.storage_entries if result_storage else cart.native_functions).get(id(info))
+        self.native_entry = (cart.storage_entries if function.result_storage is not None else cart.native_functions).get(id(info))
         self.positional_entry = self.native_entry is not None and self.native_entry.layout == ArgumentLayout.POSITIONAL
         self.numeric_entry = self.native_entry is not None and self.native_entry.result == ReturnKind.NUMBER
         self.resume_points = 0
@@ -303,20 +306,19 @@ class FunctionGen:
             self.emit(line)
 
     def table_storage(self, e: ast.Expr) -> Optional[str]:
-        if self.result_storage is not None and id(e) in self.storage.returned:
-            return self.result_storage
-        count = self.storage.local.get(id(e), 0)
-        if not count or self.resumable or self.storage.disabled:
-            return None
-        if id(e) in self.local_tables:
-            return "&" + self.local_tables[id(e)][0]
-        size = count * 8 + 32
-        if self.local_table_bytes + size > 512:
-            return None
-        name = self.new_label("table")
-        self.local_tables[id(e)] = name, count
-        self.local_table_bytes += size
-        return "&" + name
+        target = self.allocation_targets[id(e)]
+        match target:
+            case ir.HeapStorage():
+                return None
+            case ir.CallerStorage():
+                assert target == self.function.result_storage
+                return self.result_storage
+            case ir.FrameStorage():
+                assert target in self.function.frame_storage
+                if target not in self.local_tables:
+                    self.local_tables[target] = self.new_label("table")
+                return "&" + self.local_tables[target]
+        raise AssertionError(target)
 
     # ---- slots ----
 
@@ -482,7 +484,8 @@ class FunctionGen:
         self.emit(f"for (uint16_t i = 0; i < {max(self.nslots, 1)}; i++) rt_release(&{self.owned}[i]);")
         for box in self.boxes:
             self.emit(f"if ({box}) rt_box_decref({box});")
-        for name, _ in self.local_tables.values():
+        assert set(self.local_tables) == set(self.function.frame_storage)
+        for name in self.local_tables.values():
             self.emit(f'if ({name}.table.tag != RT_NIL) rt_error("local table outlived its storage");')
         self.scopes.pop()
 
@@ -500,7 +503,8 @@ class FunctionGen:
         if self.nscalar_slots:
             prologue.append(f"    rt_value {self.scalar_slots}[{self.nscalar_slots}] = {{0}};")
         prologue += [f"    rt_box* {box} = NULL;" for box in self.boxes]
-        for name, count in self.local_tables.values():
+        for target, name in self.local_tables.items():
+            count = target.fields
             prologue += [f"    rt_value {name}_fields[{count}];",
                          f"    rt_table_storage {name} = {{.fields = {name}_fields, .capacity = {count}}};"]
         if self.native_entry:
@@ -946,6 +950,10 @@ class FunctionGen:
         self.close()
 
     def all_for(self, s: ast.GenericFor, call: ast.Call):
+        vars_ = self.cart.res.declarations[id(s)]
+        if id(s) in self.cart.borrowed_loops and len(vars_) == 1 and not vars_[0].reassigned and not vars_[0].boxed:
+            self.borrowed_all_for(s, call, vars_[0])
+            return
         array, count, fixed = self.args(call.args)
         table, last = self.temp(), self.temp()
         self.emit(f"rt_store(&{self.owned}[{table}], rt_arg({array}, {count}, 0));")
@@ -968,6 +976,25 @@ class FunctionGen:
                 self.declare(var, Operand(f"{self.owned}[{slot}]"))
             else:
                 self.var_slot[id(var)] = slot
+        self.block(s.body)
+        self.pop_scope()
+        self.close()
+
+    def borrowed_all_for(self, s: ast.GenericFor, call: ast.Call, var: Var):
+        # the table keeps every element for the whole loop, so the loop variable lends it like a parameter
+        array, count, fixed = self.args(call.args)
+        table = self.temp()
+        self.emit(f"rt_store(&{self.owned}[{table}], rt_arg({array}, {count}, 0));")
+        self.emit(f"rt_all_check({self.owned}[{table}]);")
+        self.release_expanded(array, fixed, count)
+        cursor = self.new_label("cursor")
+        self.declare_c(CType.NUMBER, cursor, '1')
+        self.open("for (;;)")
+        self.push_scope(is_loop=True)
+        element = self.new_label("e")
+        self.declare_c(CType.VALUE, element, f"rt_all_next_borrowed({self.owned}[{table}], &{cursor})")
+        self.emit(f"if ({element}.tag == RT_NIL) break;")
+        self.var_borrowed[id(var)] = element
         self.block(s.body)
         self.pop_scope()
         self.close()
@@ -1094,7 +1121,12 @@ class FunctionGen:
                 o = self.hold(self.expr(obj), [key])
                 k = self.expr(key)
                 v = self.new_label("v")
-                self.declare_c(CType.VALUE, v, self.get(o, k))
+                shaped = self.types.shaped_field(e)
+                if shaped is not None:
+                    keys, slot = shaped
+                    self.declare_c(CType.VALUE, v, f"rt_get_field({o.value()}, &LAYOUT{self.cart.layout_number(list(keys), e.line)}, {slot})")
+                else:
+                    self.declare_c(CType.VALUE, v, self.get(o, k))
                 return Operand(v, borrowed=True, scalar=self.types.is_scalar(e))
             case ast.Call() | ast.MethodCall():
                 numeric = self.numeric_call(e)
@@ -1123,8 +1155,7 @@ class FunctionGen:
         callee = direct_callee(self.cart.res, e, self.cart.known_globals)
         storage = None
         if callee is not None:
-            if id(callee) in self.cart.storage_entries:
-                storage = self.table_storage(e)
+            storage = self.table_storage(e)
             entry = (self.cart.storage_entries if storage else self.cart.native_functions).get(id(callee))
             if entry is None:
                 return None
@@ -1180,8 +1211,10 @@ class FunctionGen:
                     continue
                 if i >= len(input_types):
                     if i < len(entry.params) - len(entry.defaults):
+                        assert storage is None, "planned storage call has a missing numeric argument"
                         return None
                 elif input_types[i] != NUM:
+                    assert storage is None, "planned storage call has an unproven numeric argument"
                     return None
         effect = self.cart.effects.call(
             e, self.cart.res, self.cart.known_globals, self.cart.is_builtin, self.cart.type_summaries)
@@ -1553,23 +1586,7 @@ class FunctionGen:
     def table_from_layout(self, e: ast.Table, keys: list[bytes]) -> Operand:
         """A constructor of only constant string keys: the shared shape maps keys to dense value slots,
         so each instance needs only its values, with no hashing or probing during construction."""
-        kidx = [self.cart.const_str(k) for k in keys]
-        shape = tuple(kidx)
-        if shape not in self.cart.shapes:
-            n = len(self.cart.shapes)
-            if n >= 0x7fff:
-                raise CodegenError("too many table shapes", e.line)
-            self.cart.shapes[shape] = n
-            cap, slots = layout(kidx)
-            index = [0] * cap
-            for i, slot in enumerate(slots):
-                index[slot] = i + 1
-            self.cart.layouts += [
-                f"static const uint16_t LK{n}[] = {{{', '.join(map(str, kidx))}}};",
-                f"static const uint8_t LI{n}[] = {{{', '.join(map(str, index))}}};",
-                f"static const rt_layout LAYOUT{n} = {{{cap}, {0x8001 + n}, {len(keys)}, LK{n}, LI{n}}};",
-            ]
-        n = self.cart.shapes[shape]
+        n = self.cart.layout_number(keys, e.line)
         # each value must stay valid while the later ones are evaluated
         values = [f.value for f in e.fields]
         ops = [self.hold(self.expr(v), values[i + 1:]) for i, v in enumerate(values)]
@@ -1860,6 +1877,9 @@ class CartGen:
                 continue
             self.native_functions[id(info)] = NativeEntry(result, params, bool(info.upvalues), info.node.is_vararg, argument_layout)
         self.storage = StorageAnalysis(self.lowered_functions, self.resumable, self.type_summaries.may_define("__eq"))
+        self.borrowed_loops = frozenset().union(*(
+            borrowed_loops(self.effects, function, self.storage.function_id(fid), self.type_summaries)
+            for fid, function in self.lowered_functions.items()))
         self.storage_entries: dict[int, NativeEntry] = {}
         self.used_storage_entries: set[int] = set()
         for info, _ in self.function_bodies():
@@ -1870,6 +1890,8 @@ class CartGen:
             words = sum(1 if t == NUM else 2 for t in params) + bool(info.upvalues) + 2 * info.node.is_vararg + 1
             layout = ArgumentLayout.PACKED if words > MAX_NATIVE_ARG_WORDS else ArgumentLayout.POSITIONAL
             self.storage_entries[id(info)] = NativeEntry(ReturnKind.VALUE, params, bool(info.upvalues), info.node.is_vararg, layout)
+        summaries = {fid: self.storage.function_id(fid) for fid in self.lowered_functions}
+        self.allocations = plan_allocations(self.lowered_functions, summaries, frozenset(self.storage_entries))
 
     def refine_builtin_counts(self) -> dict[int, int]:
         counts = {}
@@ -1953,6 +1975,25 @@ class CartGen:
         calls(self.chunk.stmts)
         return {name: info for name, info in defined.items() if name in direct_calls}
 
+    def layout_number(self, keys: list[bytes], line: int) -> int:
+        kidx = [self.const_str(k) for k in keys]
+        shape = tuple(kidx)
+        if shape not in self.shapes:
+            n = len(self.shapes)
+            if n >= 0x7fff:
+                raise CodegenError("too many table shapes", line)
+            self.shapes[shape] = n
+            cap, slots = layout(kidx)
+            index = [0] * cap
+            for i, slot in enumerate(slots):
+                index[slot] = i + 1
+            self.layouts += [
+                f"static const uint16_t LK{n}[] = {{{', '.join(map(str, kidx))}}};",
+                f"static const uint8_t LI{n}[] = {{{', '.join(map(str, index))}}};",
+                f"static const rt_layout LAYOUT{n} = {{{cap}, {0x8001 + n}, {len(keys)}, LK{n}, LI{n}}};",
+            ]
+        return self.shapes[shape]
+
     def const_str(self, value: bytes) -> int:
         if value not in self.consts:
             self.consts[value] = len(self.consts)
@@ -2010,7 +2051,7 @@ class CartGen:
         self.function_names[id(self.res.main)] = main_name
         while pending:
             info = pending.pop()
-            gen = FunctionGen(self, info, self.function_name(info))
+            gen = FunctionGen(self, info, self.function_name(info), self.allocations[id(info)].normal)
             bodies.append(gen.generate())
             pending.extend(info.children)
         completed = set()
@@ -2019,7 +2060,9 @@ class CartGen:
             for info, _ in self.function_bodies():
                 if id(info) not in self.used_storage_entries or id(info) in completed:
                     continue
-                gen = FunctionGen(self, info, self.function_name(info) + "_local", "table_storage")
+                function = self.allocations[id(info)].caller
+                assert function is not None
+                gen = FunctionGen(self, info, self.function_name(info) + "_local", function)
                 bodies.append(gen.generate())
                 completed.add(id(info))
         # before the constants are counted: the _ENV table names every global by a cart string

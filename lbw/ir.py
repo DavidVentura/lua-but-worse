@@ -108,10 +108,37 @@ class Variadic:
 
 
 @dataclass(frozen=True)
+class HeapStorage:
+    pass
+
+
+@dataclass(frozen=True)
+class FrameStorage:
+    index: int
+    fields: int
+
+    def __post_init__(self):
+        assert self.index >= 0 and 1 <= self.fields <= 192
+
+
+@dataclass(frozen=True)
+class CallerStorage:
+    fields: int
+
+    def __post_init__(self):
+        assert 1 <= self.fields <= 192
+
+
+StorageTarget = HeapStorage | FrameStorage | CallerStorage
+HEAP_STORAGE = HeapStorage()
+
+
+@dataclass(frozen=True)
 class Allocate:
     result: Value
     source: Source
     fields: int
+    storage: StorageTarget = HEAP_STORAGE
 
 
 @dataclass(frozen=True)
@@ -234,6 +261,7 @@ class Call:
     target: Direct | Indirect | Builtin
     arguments: Arguments
     source: Source
+    result_storage: StorageTarget = HEAP_STORAGE
 
 
 @dataclass(frozen=True)
@@ -243,6 +271,7 @@ class IteratorNext:
     state: Value
     control: Value
     invokes_equality: bool
+    loop: int
 
 
 @dataclass(frozen=True)
@@ -323,6 +352,8 @@ class Function:
     expressions: dict[int, Value] = field(default_factory=dict)
     calls: dict[int, Invocation] = field(default_factory=dict)
     unreachable: tuple[Block, ...] = ()
+    frame_storage: tuple[FrameStorage, ...] = ()
+    result_storage: Optional[CallerStorage] = None
 
 
 class BuiltinAction(Enum):
@@ -707,7 +738,7 @@ class Lowerer:
         control = self.load(cell)
         result = self.value()
         if kind is not None:
-            self.emit(IteratorNext(result, kind, state, control, kind == IteratorKind.ALL and self.may_equal))
+            self.emit(IteratorNext(result, kind, state, control, kind == IteratorKind.ALL and self.may_equal, id(stmt)))
         else:
             first = exprs[0] if exprs else None
             target = Builtin(first.name) if isinstance(first, ast.Name) and isinstance(self.res.binding(first), GlobalRef) \

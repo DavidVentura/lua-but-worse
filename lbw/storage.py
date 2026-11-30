@@ -59,6 +59,8 @@ class FunctionStorage:
     returned: frozenset[int] = frozenset()
     result_fields: int = 0
     disabled: bool = False
+    # IR value -> what it can be, once the analysis has settled
+    values: dict[ir.Value, Origins] = field(default_factory=dict)
 
     def reach(self, roots: Origins) -> Origins:
         seen = set(roots)
@@ -162,6 +164,7 @@ class _Function:
                 for o in fresh):
             self.result.result_fields = max(self.result.objects[o].fields for o in fresh)
             self.result.returned = frozenset(self.result.objects[o].expression for o in fresh)
+        self.result.values = dict(self.values)
         return self.result
 
     def read(self, owners: Origins, key) -> Origins:
@@ -284,7 +287,7 @@ class _Function:
                     self.retain(self.get(value))
             case ir.IteratorState(result, _, table):
                 self.put(result, self.get(table))
-            case ir.IteratorNext(result, _, state, _, invokes_equality):
+            case ir.IteratorNext(result, _, state, _, invokes_equality, _):
                 values = self.read(self.get(state), None)
                 if invokes_equality and self.analysis.may_equal:
                     self.retain(values)

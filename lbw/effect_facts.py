@@ -42,6 +42,8 @@ class Effects:
     captured_writes: frozenset[Var] = frozenset()
     table_reads: Origins = frozenset()
     table_writes: Origins = frozenset()
+    # the writes among those that can reach integer keys, the part all() walks; a field write by name can't
+    array_writes: Origins = frozenset()
     callbacks: bool = False
     suspends: bool = False
     unknown: bool = False
@@ -64,6 +66,7 @@ class Effects:
             captured_reads=self.captured_reads | other.captured_reads,
             captured_writes=self.captured_writes | other.captured_writes,
             table_reads=self.table_reads | other.table_reads, table_writes=self.table_writes | other.table_writes,
+            array_writes=self.array_writes | other.array_writes,
             callbacks=self.callbacks or other.callbacks, suspends=self.suspends or other.suspends,
             unknown=self.unknown or other.unknown, external=self.external or other.external,
             allocates=self.allocates or other.allocates, may_error=self.may_error or other.may_error)
@@ -102,6 +105,7 @@ def builtin_effects(name: str, summaries: TypeSummaries) -> Effects:
                        table_reads=frozenset({Parameter(0)}) if name == "rnd" else frozenset())
     if name in ("add", "del", "deli", "rawset", "setmetatable"):
         return Effects(table_reads=frozenset({Parameter(0)}), table_writes=frozenset({Parameter(0)}),
+                       array_writes=frozenset() if name == "setmetatable" else frozenset({Parameter(0)}),
                        callbacks=name == "del" and summaries.may_define("__eq"), may_error=True)
     if name == "yield":
         return Effects(suspends=True, may_error=True)

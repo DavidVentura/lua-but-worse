@@ -44,6 +44,22 @@ def only(t: int, tags: int) -> bool:
     return t != NONE and t & ~tags == 0
 
 
+@dataclass(frozen=True)
+class Shapes:
+    sites: frozenset[int] = frozenset()
+    unknown: bool = False
+
+    def __or__(self, other: "Shapes") -> "Shapes":
+        return Shapes(self.sites | other.sites, self.unknown or other.unknown)
+
+    def single(self) -> Optional[int]:
+        return next(iter(self.sites)) if not self.unknown and len(self.sites) == 1 else None
+
+
+NO_SHAPES = Shapes()
+ANY_SHAPE = Shapes(unknown=True)
+
+
 @dataclass
 class TypeSummaries:
     """What calls to the cart's directly called functions pass and get back (infer_summaries)."""
@@ -62,9 +78,32 @@ class TypeSummaries:
     metamethods: frozenset = frozenset()
     effects: Optional["EffectSummaries"] = None
     call_counts: dict[int, int] = field(default_factory=dict)
+    # constructor site -> its keys in slot order, for constructors of only constant string keys
+    shape_keys: dict[int, tuple[bytes, ...]] = field(default_factory=dict)
+    # constructor site -> field name -> what the constructor, and writes to the very table it built, store
+    shape_fields: dict[int, dict[bytes, int]] = field(default_factory=dict)
+    # field name -> what every other write with that name stores, whichever table it lands in
+    loose_fields: dict[bytes, int] = field(default_factory=dict)
+    # the tables loops copy fields into by computed key, which moves a field's value between tables of any shape
+    copied_shapes: Shapes = NO_SHAPES
+    # id(FunctionInfo) -> the constructors each parameter's tables come from, for directly called functions
+    param_shapes: dict[int, list[Shapes]] = field(default_factory=dict)
+    # id(FunctionInfo) -> the constructors its first result's tables come from
+    result_shapes: dict[int, Shapes] = field(default_factory=dict)
 
     def field_type(self, name: str) -> int:
         return ANY if self.fields is None else self.fields.get(name, NIL) | self.any_field
+
+    def shape_field_type(self, site: int, name: bytes) -> int:
+        if self.fields is None:
+            return ANY
+        t = self.shape_fields.get(site, {}).get(name, NONE) | self.loose_fields.get(name, NONE) | self.any_field
+        if site in self.copied_shapes.sites or self.copied_shapes.unknown:
+            t |= self.fields.get(name.decode('latin1'), NIL)
+        # a nil field asks __index, which can give whatever the same field of any table holds
+        if t & NIL:
+            t |= self.field_type(name.decode('latin1'))
+        return t
 
     def may_call_index(self) -> bool:
         # fields are dropped when an __index function may answer a read, or when the cart uses _ENV, whose fields

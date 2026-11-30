@@ -665,6 +665,19 @@ static rt_value rawget_borrowed(rt_table* t, rt_value key) {
 
 // pico-8's all()/foreach() step: if the element returned last is no longer at the current position, it was
 // deleted during iteration and the next element moved into its place, so don't advance past it
+rt_value rt_all_next_borrowed(rt_value t, int32_t* cursor) {
+    if (t.tag == RT_NIL) return RT_NIL_V;
+    rt_table* table = tab(t);
+    int16_t i = (int16_t)*cursor;
+    rt_value next = rawget_borrowed(table, RT_INT(i));
+    while (next.tag == RT_NIL && i <= table->arr_len) {
+        i++;
+        next = rawget_borrowed(table, RT_INT(i));
+    }
+    *cursor = i + 1;
+    return next;
+}
+
 rt_value rt_all_next(rt_value t, int32_t* cursor, rt_value* last) {
     if (t.tag == RT_NIL) return RT_NIL_V;
     int16_t i = (int16_t)*cursor;
@@ -1455,6 +1468,14 @@ static rt_icache* site_caches;
 
 void rt_register_sites(rt_icache* sites) {
     site_caches = sites;
+}
+
+rt_value rt_get_field(rt_value obj, const rt_layout* layout, uint8_t slot) {
+    // the compiler's proof is checked: a wrong one would read another table's memory
+    if (obj.tag != RT_TAB || tab(obj)->shape != layout) rt_error("field read from a table of another shape");
+    rt_value value = tab(obj)->fields[slot];
+    // a nil field asks __index like any other read
+    return value.tag != RT_NIL ? value : rt_get(obj, RT_STR_V(layout->keys[slot]));
 }
 
 rt_value rt_get_site(rt_value obj, uint16_t site) {
