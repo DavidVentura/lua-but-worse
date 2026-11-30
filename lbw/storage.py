@@ -306,9 +306,12 @@ class _Function:
         if isinstance(op.target, ir.Builtin) and op.target.name in NON_RETAINING_BUILTINS:
             self.put(op.result, EMPTY)
             return
-        if isinstance(op.target, (ir.Indirect, ir.Builtin)):
+        if isinstance(op.target, (ir.Indirect, ir.Method, ir.Builtin)):
             if isinstance(op.target, ir.Indirect):
                 self.retain(self.get(op.target.value))
+            if isinstance(op.target, ir.Method):
+                # a callable table in the method field receives itself when called
+                self.retain(self.read(self.get(op.arguments.prefix[0]), op.target.name))
             for value in op.arguments.values():
                 self.retain(self.get(value))
             self.put(op.result, FOREIGN)

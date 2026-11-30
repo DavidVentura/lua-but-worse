@@ -193,7 +193,7 @@ class TypeFlow:
     def call_type(self, op):
         if isinstance(op.target, ir.Direct):
             return self.summaries.results.get(op.target.function, ANY)
-        if isinstance(op.target, ir.Indirect):
+        if isinstance(op.target, (ir.Indirect, ir.Method)):
             return ANY
         name = op.target.name
         if name in NUMERIC_BUILTINS:

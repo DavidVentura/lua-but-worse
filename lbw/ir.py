@@ -233,6 +233,7 @@ class CaptureCell:
 class Closure:
     result: Value
     captures: tuple[CaptureValue | CaptureCell, ...]
+    function: int
 
 
 @dataclass(frozen=True)
@@ -251,6 +252,12 @@ class Indirect:
 
 
 @dataclass(frozen=True)
+class Method:
+    # looked up on the call's first argument, which the method then receives as its self
+    name: bytes
+
+
+@dataclass(frozen=True)
 class Builtin:
     name: str
 
@@ -258,7 +265,7 @@ class Builtin:
 @dataclass(frozen=True)
 class Call:
     result: Value
-    target: Direct | Indirect | Builtin
+    target: Direct | Indirect | Method | Builtin
     arguments: Arguments
     source: Source
     result_storage: StorageTarget = HEAP_STORAGE
@@ -337,7 +344,7 @@ class Block:
 @dataclass(frozen=True)
 class Invocation:
     result: Value
-    target: Direct | Indirect | Builtin
+    target: Direct | Indirect | Method | Builtin
     arguments: Arguments
 
 
@@ -498,19 +505,17 @@ class Lowerer:
                     binding = LocalRef(var) if var.func is self.info else UpvalueRef(var, self.info.upvalues.index(var))
                     captures.append(CaptureCell(binding) if var.boxed else CaptureValue(self.load(binding)))
                 result = self.value()
-                self.emit(Closure(result, tuple(captures)))
+                self.emit(Closure(result, tuple(captures), id(self.res.function(e))))
                 return result
             case ast.Call():
                 return self.call(e)
             case ast.MethodCall(_, owner, method, args):
                 obj = self.expr(owner)
-                fn = self.value()
-                self.emit(LoadIndex(fn, obj, self.constant(method.encode()), IndexMode.LUA))
                 arguments = self.arguments(args)
                 result = self.value()
                 arguments = Arguments((obj,) + arguments.prefix, arguments.tail)
-                self.calls[id(e)] = Invocation(result, Indirect(fn), arguments)
-                self.emit(Call(result, Indirect(fn), arguments, self.source(e)))
+                self.calls[id(e)] = Invocation(result, Method(method.encode()), arguments)
+                self.emit(Call(result, Method(method.encode()), arguments, self.source(e)))
                 return result
             case ast.BinOp(_, op, left, right) if op in ("and", "or"):
                 lhs = self.expr(left)

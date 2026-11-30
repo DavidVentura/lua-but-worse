@@ -136,7 +136,7 @@ class _FunctionEffects:
                 return Effects(may_error=True)
             case ir.Call(_, ir.Builtin(name), arguments, _):
                 return self.instantiate(builtin_effects(name, self.summaries), arguments).join(Effects(may_error=True))
-            case ir.Call(_, ir.Indirect(), _, _):
+            case ir.Call(_, ir.Indirect() | ir.Method(), _, _):
                 return Effects(unknown=True, may_error=True)
             case ir.IteratorState(_, kind, table):
                 return self.builtin(ITERATOR_BUILTINS[kind], table)

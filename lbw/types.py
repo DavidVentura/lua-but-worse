@@ -153,7 +153,7 @@ class _StartOrder:
     def unknown(self, op):
         may = self.summaries.may_define
         if isinstance(op, ir.Call):
-            if isinstance(op.target, ir.Indirect):
+            if isinstance(op.target, (ir.Indirect, ir.Method)):
                 return True
             if isinstance(op.target, ir.Builtin):
                 return op.target.name in _CALLING_BUILTINS or op.target.name in ('count', 'del') and may('__eq')

@@ -131,3 +131,25 @@ def test_ir_covers_every_unary_operator(operator):
     operations = [op for block in functions[id(resolution.main)].blocks for op in block.operations]
     if operator in ('@', '%', '$'):
         assert len([op for op in operations if isinstance(op, ir.ReadMemory)]) == 1
+
+
+def lowered_main(source: str, builtins=()) -> tuple[list, object, object]:
+    tree = parse(source)
+    resolution = resolve(tree)
+    program = ir.lower(resolution, [(resolution.main, tree)], {}, lambda name: name in builtins)
+    return [op for block in program[id(resolution.main)].blocks for op in block.operations], resolution, tree
+
+
+def test_closure_names_the_function_it_creates():
+    operations, resolution, tree = lowered_main('f = function(x) return x end')
+    closure = next(op for op in operations if isinstance(op, ir.Closure))
+    assert closure.function == id(resolution.function(tree.stmts[0].values[0]))
+
+
+def test_method_call_names_its_method_and_passes_the_receiver_first():
+    operations, _, _ = lowered_main('obj:move(1, 2)')
+    call = next(op for op in operations if isinstance(op, ir.Call))
+    receiver = next(op for op in operations if isinstance(op, ir.Load))
+    assert call.target == ir.Method(b'move')
+    assert call.arguments.prefix[0] == receiver.result and len(call.arguments.prefix) == 3
+    assert not any(isinstance(op, ir.LoadIndex) for op in operations)
