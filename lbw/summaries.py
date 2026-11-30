@@ -6,7 +6,7 @@ as 0. Calls between functions make it a fixed point over the call graph: a funct
 and takes what its returns give, so recursion works out. Anything that can't be counted, such as calls through
 values or builtins, makes it unknown.
 """
-from typing import Callable, Optional
+from typing import Callable, Optional, Sequence
 
 from . import ast
 from .resolve import FunctionInfo, GlobalRef, Resolution
@@ -22,6 +22,17 @@ SINGLE_RESULT_BUILTINS = {
     "setmetatable", "getmetatable", "rawget", "rawset", "rawequal", "rawlen", "cocreate", "costatus",
     "btn", "btnp", "mget", "pget", "sget", "fget", "stat", "time", "t", "dget", "cartdata",
 }
+
+
+ZERO_RESULT_BUILTINS = frozenset({"sfx", "spr", "pal"})
+
+
+def argument_count(args: Sequence[ast.Expr], result_count: Callable[[ast.Expr], int]) -> int:
+    if not args:
+        return 0
+    last = args[-1]
+    tail = result_count(last) if isinstance(last, (ast.Call, ast.MethodCall, ast.Vararg)) else 1
+    return UNKNOWN if tail == UNKNOWN else len(args) - 1 + tail
 
 
 def _join(a: Optional[int], b: Optional[int]) -> Optional[int]:
@@ -73,8 +84,18 @@ def single_result_builtin(res: Resolution, call: ast.Expr, is_builtin: Callable[
         and call.func.name in SINGLE_RESULT_BUILTINS and is_builtin(call.func.name)
 
 
+
+def fixed_builtin_results(res: Resolution, call: ast.Expr, is_builtin: Callable[[str], bool]) -> int:
+    if isinstance(call, ast.Call) and isinstance(call.func, ast.Name) \
+            and isinstance(res.binding(call.func), GlobalRef) and is_builtin(call.func.name) \
+            and call.func.name in ZERO_RESULT_BUILTINS:
+        return 0
+    return 1 if single_result_builtin(res, call, is_builtin) else UNKNOWN
+
+
 def result_counts(res: Resolution, functions: list[tuple[FunctionInfo, ast.Block]],
-                  known_globals: dict[str, FunctionInfo], is_builtin: Callable[[str], bool]) -> dict[int, int]:
+                  known_globals: dict[str, FunctionInfo], is_builtin: Callable[[str], bool],
+                  builtin_counts: Optional[dict[int, int]] = None) -> dict[int, int]:
     """id of each FunctionInfo -> the number of results it always returns, or UNKNOWN."""
     returns = {id(info): _returns(body) for info, body in functions}
     falls = {id(info): _falls_through(body) for info, body in functions}
@@ -84,10 +105,13 @@ def result_counts(res: Resolution, functions: list[tuple[FunctionInfo, ast.Block
         if not r.values:
             return 0
         last = r.values[-1]
+        if builtin_counts is not None and id(last) in builtin_counts:
+            return len(r.values) - 1 + builtin_counts[id(last)]
         if isinstance(last, (ast.Vararg, ast.MethodCall)):
             return UNKNOWN
-        if single_result_builtin(res, last, is_builtin):
-            return len(r.values)
+        builtin_count = fixed_builtin_results(res, last, is_builtin)
+        if builtin_count != UNKNOWN:
+            return len(r.values) - 1 + builtin_count
         if isinstance(last, ast.Call):
             callee = direct_callee(res, last, known_globals)
             if callee is None:

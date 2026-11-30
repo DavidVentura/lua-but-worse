@@ -1,0 +1,429 @@
+import os
+import re
+import subprocess
+
+import pytest
+
+from lbw.compile import compile_source
+from lbw.codegen import NATIVE_BUILTINS, NUMERIC_BUILTINS, builtin_names, RT_DIR
+from test_lbw_cases import ROOT, RUNTIME, run_cart
+
+
+def test_numeric_builtin_symbols_are_exported():
+    exports = set(builtin_names(RT_DIR / "rt.h", "RT_EXPORTS"))
+    assert {symbol for symbol, _ in NUMERIC_BUILTINS.values()} <= exports
+
+
+def test_numeric_calls_use_primitive_signatures():
+    generated = compile_source("""
+    function scale(x, y) return sqrt(x * x + y * y) end
+    function main() local x = scale(3, 4) return x + sin(0.25) end
+    """)
+    assert re.search(r"static int32_t f\d+_scale_num\(int32_t a0, int32_t a1\)", generated)
+    assert "fix32_sqrt(" in generated
+    assert "fix32_sin(" in generated
+    assert re.search(r"static void f\d+_scale\(rt_closure\*", generated)
+
+
+def test_optional_arguments_and_escaping_functions_keep_generic_entries():
+    generated = compile_source("""
+    function optional(x) return abs(x) end
+    function callback(x) return abs(x) end
+    kept = callback
+    function main()
+        local a = optional()
+        local b = callback(3)
+        return a + b + sin("0.25")
+    end
+    """)
+    assert re.search(r"static int32_t f\d+_callback_num\(rt_value a0\)", generated)
+    assert re.search(r"static void f\d+_callback\(rt_closure\*", generated)
+    assert re.search(r"static int32_t f\d+_optional_num\(rt_value a0\)", generated)
+    assert "rt_std_sin(" in generated
+
+
+def test_expanding_and_extra_arguments_use_tagged_numeric_entries():
+    generated = compile_source("""
+    function pair() return 1, 2 end
+    function main()
+        local x = sin(pair())
+        local y = cos(1, pair())
+        return x + y
+    end
+    """)
+    assert "fix32_sin(" not in generated
+    assert "fix32_cos(" not in generated
+    assert "rt_std_sin(" in generated
+    assert "rt_std_cos(" in generated
+
+
+def test_numeric_builtin_edges_match_generic_calls(tmp_path):
+    source = []
+    builtins = {name: arity for name, (_, arity) in NUMERIC_BUILTINS.items()}
+    builtins.update({"min": 2, "max": 2, "mid": 3})
+    source += [f"via_{name} = {name}" for name in builtins]
+    source.append("function main()")
+    for name, arity in builtins.items():
+        for value in ("-32768", "-2.5", "-1", "0", "0.25", "1", "32767.99998"):
+            args = ", ".join([value] + ["1"] * (arity - 1))
+            source.append(f"__internal_debug_assert_eq({name}({args}), via_{name}({args}))")
+    source += ['printh("ok")', "return 0", "end"]
+    run = run_cart("\n".join(source), tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ["ok"]
+
+
+def test_normal_stdlib_symbols_are_exported():
+    exports = set(builtin_names(RT_DIR / "rt.h", "RT_EXPORTS"))
+    assert {"rt_std_" + name for name in NATIVE_BUILTINS} <= exports
+
+
+def test_normal_calls_cover_values_void_captures_and_varargs():
+    generated = compile_source("""
+    local captured = {}
+    function object(x) return x or captured end
+    function consume(x, ...) local a = ... captured.value = a end
+    function first(x, ...) local a = ... return a end
+    function main()
+        consume(0, 2)
+        local a = object()
+        local b = first(0, a)
+        return b
+    end
+    """)
+    assert re.search(r"static rt_value f\d+_object_value\(rt_closure\* self, rt_value a0\)", generated)
+    assert re.search(r"static void f\d+_consume_direct\(rt_closure\* self, int32_t a0, const rt_value\* varargs, uint16_t nvarargs\)", generated)
+    assert re.search(r"static rt_value f\d+_first_value\(int32_t a0, const rt_value\* varargs, uint16_t nvarargs\)", generated)
+    assert re.search(r"rt_move\(&r\[\d+\], f\d+_object_value\(", generated)
+
+
+def test_normal_and_generic_calls_preserve_lua_semantics(tmp_path):
+    run = run_cart("""
+    local captured = {value=3}
+    local log = 0
+    function bump() log += 1 return log end
+    function pair() return 4, 5 end
+    function nothing() log += 1 end
+    function fixed(a, b) return {a=a, b=b} end
+    function first(a, ...) local b, c = ... return {a=a,b=b,c=c,tail=pack(...)} end
+    function closed(a) return captured end
+    via_fixed = fixed
+    via_first = first
+    via_closed = closed
+    via_nothing = nothing
+    function unknown(...) return ... end
+    function main()
+        local a = fixed()
+        __internal_debug_assert_eq(a.a, nil)
+        __internal_debug_assert_eq(a.b, nil)
+        a = fixed(bump(), bump(), bump())
+        __internal_debug_assert_eq(a.a, 1)
+        __internal_debug_assert_eq(a.b, 2)
+        __internal_debug_assert_eq(log, 3)
+        a = fixed(pair())
+        __internal_debug_assert_eq(a.a, 4)
+        __internal_debug_assert_eq(a.b, 5)
+        a = fixed(unknown(6,7))
+        __internal_debug_assert_eq(a.b, 7)
+        local b = via_fixed(8)
+        __internal_debug_assert_eq(b.a, 8)
+        __internal_debug_assert_eq(b.b, nil)
+        a = first(1, pair())
+        __internal_debug_assert_eq(a.a, 1)
+        __internal_debug_assert_eq(a.b, 4)
+        __internal_debug_assert_eq(a.c, 5)
+        __internal_debug_assert_eq(a.tail.n, 2)
+        a = via_first(1, nil, {})
+        __internal_debug_assert_eq(a.b, nil)
+        __internal_debug_assert_eq(a.tail.n, 2)
+        __internal_debug_assert_eq(closed(), via_closed())
+        __internal_debug_assert_eq(nothing(), nil)
+        __internal_debug_assert_eq(via_nothing(), nil)
+        __internal_debug_assert_eq(log, 5)
+        local receiver = {method=first}
+        a = receiver:method(9)
+        __internal_debug_assert_eq(a.a, receiver)
+        __internal_debug_assert_eq(a.b, 9)
+        printh("ok")
+        return 0
+    end
+    """, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ["ok"]
+
+
+def test_normal_stdlib_matches_generic_entries(tmp_path):
+    run = run_cart("""
+    via_pack = pack
+    via_rawset = rawset
+    via_rawget = rawget
+    via_rawlen = rawlen
+    via_rawequal = rawequal
+    via_setmetatable = setmetatable
+    via_getmetatable = getmetatable
+    function main()
+        local a = pack(1, nil, {}, "a")
+        local b = via_pack(1, nil, {}, "a")
+        __internal_debug_assert_eq(a.n, b.n)
+        __internal_debug_assert_eq(rawlen(a), via_rawlen(b))
+        __internal_debug_assert_eq(rawlen("abc"), via_rawlen("abc"))
+        local v = {}
+        __internal_debug_assert_eq(rawset(a, "v", v), a)
+        __internal_debug_assert_eq(via_rawset(b, "v", v), b)
+        __internal_debug_assert_eq(rawget(a, "v"), via_rawget(b, "v"))
+        __internal_debug_assert_eq(rawequal(a, b), via_rawequal(a, b))
+        __internal_debug_assert_eq(rawequal(v, v), via_rawequal(v, v))
+        local meta = {}
+        __internal_debug_assert_eq(setmetatable(a, meta), a)
+        __internal_debug_assert_eq(via_setmetatable(b, meta), b)
+        __internal_debug_assert_eq(getmetatable(a), via_getmetatable(b))
+        __internal_debug_assert_eq(getmetatable(3), via_getmetatable(3))
+        __internal_debug_assert_eq(rawequal(), via_rawequal())
+        __internal_debug_assert_eq(pack().n, via_pack().n)
+        printh("ok")
+        return 0
+    end
+    """, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ["ok"]
+
+
+def test_argument_lifetimes_and_return_ownership(tmp_path):
+    run = run_cart("""
+    g = {value=7}
+    local box = {value=11}
+    function drop(a) g = nil return a end
+    function overwrite(a, b) return a end
+    function replace() g = {} return 1 end
+    function take() local v = box box = nil return v end
+    function main()
+        local x = drop(g)
+        __internal_debug_assert_eq(x.value, 7)
+        g = {value=9}
+        x = overwrite(g, replace())
+        __internal_debug_assert_eq(x.value, 9)
+        x = take()
+        __internal_debug_assert_eq(x.value, 11)
+        printh("ok")
+        return 0
+    end
+    """, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ["ok"]
+
+
+def test_varargs_forward_directly_to_normal_entries():
+    generated = compile_source("""
+    function collect(x, ...) local t = pack(...) return t end
+    function forward(x, ...) return collect(x, ...) end
+    function main() return forward(1, 2, 3) end
+    """)
+    assert "rt_std_pack(varargs, nvarargs)" in generated
+    assert re.search(r"f\d+_collect_value\(\w+, varargs, nvarargs\)", generated)
+    assert "rt_expand_values(" not in generated
+
+
+def test_typed_normal_entries_run_with_inferred_parameters(tmp_path):
+    source = """
+    local captured = 7
+    function calc(a, b) return a * b + captured end
+    function wide(a,b,c,d,e,f,g) return a+b+c+d+e+f+g end
+    function main()
+        __internal_debug_assert_eq(calc(3, 4), 19)
+        __internal_debug_assert_eq(wide(1,2,3,4,5,6,7), 28)
+        return 0
+    end
+    main()
+    """
+    generated = compile_source(source)
+    assert re.search(r"calc_num\(rt_closure\* self, int32_t a0, int32_t a1\)", generated)
+    assert re.search(r"wide_num\(const rt_value\* args, uint16_t nargs\)", generated)
+    harness = """
+    uint8_t rt_peek(uint16_t addr) { (void)addr; return 0; }
+    int main(void) { cart_exports()->run_main(); return 0; }
+    """
+    cart = tmp_path / "cart.c"
+    cart.write_text(generated + harness)
+    exe = tmp_path / "cart"
+    subprocess.run(["gcc", "-std=gnu11", "-O0", "-fsanitize=address,undefined",
+                    "-fno-sanitize-recover=undefined", f"-I{ROOT / 'rt'}", str(cart),
+                    *map(str, RUNTIME), "-lm", "-o", str(exe)], check=True, capture_output=True, text=True)
+    run = subprocess.run([str(exe)], capture_output=True, text=True,
+                         env=dict(os.environ, ASAN_OPTIONS="verify_asan_link_order=0:detect_leaks=0"))
+    assert run.returncode == 0, run.stdout + run.stderr
+
+
+@pytest.mark.parametrize("name,args", [
+    ("rawget", ""), ("rawset", "1, {}, {}"), ("rawlen", "nil"), ("setmetatable", "1, nil"),
+])
+def test_normal_stdlib_errors_match_generic_calls(tmp_path, name, args):
+    outputs = []
+    for mode in ("direct", "generic"):
+        directory = tmp_path / mode
+        directory.mkdir()
+        call = name if mode == "direct" else "via"
+        run = run_cart(f"via = {name} function main() {call}({args}) end", directory)
+        assert run.returncode != 0
+        outputs.append(run.stdout)
+    assert outputs[0] == outputs[1]
+
+
+def test_tagged_numeric_calls_have_no_result_slots():
+    generated = compile_source("""
+    function probe(x) return sin(x) + cos(x) + abs(x) + min(x, nil) end
+    kept = probe
+    function main() return probe("0.25") end
+    """)
+    assert "rt_std_sin(" in generated
+    assert "rt_std_cos(" in generated
+    assert "rt_std_abs(" in generated
+    assert "rt_std_min(" in generated
+    assert "rt_value q[" not in generated
+    assert "rt_bi_sin(" not in generated
+
+
+def test_tagged_numeric_coercions_match_generic_calls(tmp_path):
+    builtins = {name: arity for name, (_, arity) in NUMERIC_BUILTINS.items()}
+    builtins.update({"min": 2, "max": 2, "mid": 3, "atan2": 2})
+    source = [f"via_{name} = {name}" for name in builtins]
+    source.append("function main()")
+    bitwise = {"band", "bor", "bxor", "bnot", "shl", "shr", "lshr", "rotl", "rotr"}
+    for name, arity in builtins.items():
+        values = ['"0"', '"0.25"', '"-1"', '"0x1"']
+        if name not in bitwise:
+            values += ["nil", '"not a number"']
+            source.append(f"__internal_debug_assert_eq({name}(), via_{name}())")
+        for value in values:
+            args = ", ".join([value] + ['"1"'] * (arity - 1))
+            source.append(f"__internal_debug_assert_eq({name}({args}), via_{name}({args}))")
+    source += ['printh("ok")', "return 0", "end"]
+    run = run_cart("\n".join(source), tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ["ok"]
+
+
+@pytest.mark.parametrize("name,args", [
+    ("sin", "{}"), ("cos", "true"), ("abs", "false"), ("flr", "{}"),
+    ("min", '"0", {}'), ("mid", '0, 1, {}'), ("atan2", '0, {}'),
+    ("band", "nil, 1"), ("bnot", '"bad"'),
+])
+def test_tagged_numeric_errors_match_generic_calls(tmp_path, name, args):
+    outputs = []
+    for mode in ("direct", "generic"):
+        directory = tmp_path / mode
+        directory.mkdir()
+        call = name if mode == "direct" else "via"
+        run = run_cart(f"via = {name} function main() {call}({args}) end", directory)
+        assert run.returncode != 0
+        outputs.append(run.stdout)
+    assert outputs[0] == outputs[1]
+
+
+def test_numeric_conversion_follows_argument_evaluation(tmp_path):
+    run = run_cart("""
+    function later() printh("later") return 0 end
+    function main() return sin({}, later()) end
+    """, tmp_path)
+    assert run.returncode != 0
+    assert run.stdout.startswith("later\nruntime error:")
+    assert "to 'sin'" in run.stdout
+
+
+def test_packed_calls_expansions_and_result_ownership(tmp_path):
+    run = run_cart("""
+    local captured = {}
+    function many(a,b,c,d,e,f,g,...) local x,y = ... return {a=a,g=g,x=x,y=y,n=pack(...).n,cap=captured} end
+    function same(a,b,c,d) return a == b end
+    function drop(a,b,c,d) captured = nil end
+    function identity(x) return x end
+    function unknown(...) return ... end
+    via_many = many
+    via_same = same
+    via_drop = drop
+    function main()
+        local a = many(1,2,3,4,5,6,7,8,nil)
+        __internal_debug_assert_eq(a.a, 1)
+        __internal_debug_assert_eq(a.g, 7)
+        __internal_debug_assert_eq(a.x, 8)
+        __internal_debug_assert_eq(a.y, nil)
+        __internal_debug_assert_eq(a.n, 2)
+        local b = via_many(1,2,3,4,5,6,7,8,nil)
+        __internal_debug_assert_eq(a.cap, b.cap)
+        a = many(unknown(1,2,3,4,5,6,7,{},9))
+        __internal_debug_assert_eq(a.y, 9)
+        __internal_debug_assert_eq(same(a,a,nil,nil), via_same(a,a))
+        local saved = identity(unknown({value=11}))
+        __internal_debug_assert_eq(saved.value, 11)
+        __internal_debug_assert_eq(sin(unknown("0.25", 99)),  -1)
+        __internal_debug_assert_eq(cos(unknown()), 1)
+        drop(a,b,nil,nil)
+        via_drop()
+        __internal_debug_assert_eq(captured, nil)
+        printh("ok")
+        return 0
+    end
+    """, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ["ok"]
+
+
+def test_dynamic_expansion_uses_direct_scalar_return():
+    generated = compile_source("""
+    function unknown(...) return ... end
+    function main() return sin(unknown("0.25")) end
+    """)
+    assert "rt_expand_results(" in generated
+    assert "rt_std_sin(" in generated
+    assert "rt_bi_sin(" not in generated
+    assert "rt_value q[" not in generated
+
+
+def test_console_clock_has_scalar_and_generic_entries():
+    header = ROOT.parent / "src" / "console_api.h"
+    generated = compile_source("""
+    function main() return time() + t(1) end
+    """, [(header, "CONSOLE_API", "p8_", "CONSOLE_DIRECT_API")])
+    assert generated.count("= p8_time_value();") == 2
+    assert "rt_value q[" not in generated
+
+
+def test_packed_scalar_results_keep_ownership_separate():
+    generated = compile_source("""
+    function number(a,b,c,d) return abs(a) end
+    function scalar(a,b,c,d) return a == b end
+    function none(a,b,c,d) end
+    function reference(a,b,c,d) return a end
+    keep_number = number
+    keep_scalar = scalar
+    keep_none = none
+    keep_reference = reference
+    function main()
+        number(1,2,3,4)
+        scalar(1,2,3,4)
+        none(1,2,3,4)
+        return reference(1,2,3,4)
+    end
+    """)
+    assert re.search(r"static int32_t f\d+_number_num\(const rt_value\* args, uint16_t nargs\)", generated)
+    assert re.search(r"static rt_value f\d+_scalar_scalar\(const rt_value\* args, uint16_t nargs\)", generated)
+    assert re.search(r"static void f\d+_none_direct\(const rt_value\* args, uint16_t nargs\)", generated)
+    assert not re.search(r"f\d+_reference_value\(", generated)
+
+
+def test_tagged_numeric_defaults_keep_existing_values(tmp_path):
+    run = run_cart("""
+    function main()
+        __internal_debug_assert_eq(sin("0.25"), -1)
+        __internal_debug_assert_eq(sin("not a number"), 0)
+        __internal_debug_assert_eq(cos(nil), 1)
+        __internal_debug_assert_eq(abs(), 0)
+        __internal_debug_assert_eq(flr(nil), 0)
+        __internal_debug_assert_eq(min(nil, "1"), 0)
+        __internal_debug_assert_eq(max("-2", nil), 0)
+        __internal_debug_assert_eq(band("3", "1"), 1)
+        printh("ok")
+        return 0
+    end
+    """, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ["ok"]

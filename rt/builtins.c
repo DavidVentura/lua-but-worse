@@ -177,22 +177,19 @@ void rt_bi_assert(rt_value* out, uint8_t nout, const rt_value* args, uint16_t na
 
 // ---- tables ----
 
-void rt_bi_add(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
-    rt_value t = rt_arg(args, nargs, 0);
-    rt_value v = rt_arg(args, nargs, 1);
+rt_value rt_std_add(rt_value t, rt_value v) {
     // pico-8 quietly ignores add() on nil
-    if (t.tag == RT_NIL) {
-        ret1(out, nout, v);
-        return;
-    }
-    t = arg_table(args, nargs, 0, "add");
+    if (t.tag == RT_NIL) return v;
+    t = arg_table(&t, 1, 0, "add");
+    rt_rawset(t, RT_INT(rt_rawlen(t) + 1), v);
+    return v;
+}
+
+rt_value rt_std_insert(rt_value t, rt_value v, rt_value position) {
+    if (t.tag == RT_NIL) return v;
+    t = arg_table(&t, 1, 0, "add");
     uint16_t len = rt_rawlen(t);
-    if (nargs < 3) {
-        rt_rawset(t, RT_INT(len + 1), v);
-        ret1(out, nout, v);
-        return;
-    }
-    int16_t at = rt_arg_int(args, nargs, 2, "add");
+    int16_t at = rt_num_value(position, 2, "add").i;
     if (at < 1) at = 1;
     if (at > len + 1) at = len + 1;
     for (int16_t i = len; i >= at; i--) {
@@ -201,7 +198,16 @@ void rt_bi_add(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs
         rt_decref(moved);
     }
     rt_rawset(t, RT_INT(at), v);
-    ret1(out, nout, v);
+    return v;
+}
+
+rt_value rt_std_add_args(const rt_value* args, uint16_t nargs) {
+    rt_value t = rt_arg(args, nargs, 0), v = rt_arg(args, nargs, 1);
+    return nargs < 3 ? rt_std_add(t, v) : rt_std_insert(t, v, args[2]);
+}
+
+void rt_bi_add(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
+    ret1(out, nout, rt_std_add_args(args, nargs));
 }
 
 static void remove_at(rt_value t, int16_t at, uint16_t len) {
@@ -265,25 +271,15 @@ void rt_bi_count(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nar
     ret1(out, nout, RT_INT(n));
 }
 
-// pico-8's all()/foreach() step: if the element returned last is no longer at the current position, it was
-// deleted during iteration and the next element moved into its place, so don't advance past it
 static rt_value all_step(rt_value t, int16_t* i, rt_value* last) {
-    rt_value cur = get(t, *i);
-    if (rt_eq(cur, *last)) {
-        (*i)++;
-    }
-    rt_decref(cur);
-    uint16_t len = rt_rawlen(t);
-    rt_value next = get(t, *i);
-    while (next.tag == RT_NIL && *i <= len) {
-        (*i)++;
-        rt_decref(next);
-        next = get(t, *i);
-    }
-    rt_move(last, next);
-    rt_value result = RT_NIL_V;
-    rt_store(&result, next);
-    return result;   // owned
+    int32_t cursor = *i;
+    rt_value value = rt_all_next(t, &cursor, last);
+    *i = (int16_t)cursor;
+    return value;
+}
+
+void rt_all_check(rt_value t) {
+    if (t.tag != RT_NIL) arg_table(&t, 1, 0, "all");
 }
 
 void rt_bi_foreach(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
@@ -323,23 +319,25 @@ static void empty_iter(rt_closure* self, rt_value* out, uint8_t nout, const rt_v
     rt_return(out, nout, NULL, 0);
 }
 
-void rt_bi_all(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
-    rt_value t = rt_arg(args, nargs, 0);
+rt_value rt_std_all(rt_value t) {
+    rt_all_check(t);
     if (t.tag == RT_NIL) {
         static uint32_t empty_cache;
         rt_value f = RT_NIL_V;
         rt_closure_static(&f, empty_iter, &empty_cache);
-        ret1_owned(out, nout, f);
-        return;
+        return f;
     }
-    t = arg_table(args, nargs, 0, "all");
     rt_value f = rt_closure_new(all_iter, 3, 0);
     rt_closure* c = rt_closure_get(f);
     rt_incref(t);
     c->up[0].v = t;
     c->up[1].v = RT_INT(1);
     c->up[2].v = RT_NIL_V;
-    ret1_owned(out, nout, f);
+    return f;
+}
+
+void rt_bi_all(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
+    ret1_owned(out, nout, rt_std_all(rt_arg(args, nargs, 0)));
 }
 
 void rt_bi_next(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
@@ -414,7 +412,7 @@ void rt_bi_unpack(rt_value* out, uint8_t nout, const rt_value* args, uint16_t na
     rt_scratch_free(values, inline_buf);
 }
 
-void rt_bi_pack(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
+rt_value rt_std_pack(const rt_value* args, uint16_t nargs) {
     rt_value t = rt_table_new(nargs, 1);
     rt_table_setlist(t, 1, args, nargs);
     static const rt_const_str n_name = {"n", 1};
@@ -424,7 +422,11 @@ void rt_bi_pack(rt_value* out, uint8_t nout, const rt_value* args, uint16_t narg
         n_id = id + 1;
     }
     rt_rawset(t, RT_STR_V(n_id - 1), RT_INT(nargs));
-    ret1_owned(out, nout, t);
+    return t;
+}
+
+void rt_bi_pack(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
+    ret1_owned(out, nout, rt_std_pack(args, nargs));
 }
 
 void rt_bi_select(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
@@ -443,36 +445,60 @@ void rt_bi_select(rt_value* out, uint8_t nout, const rt_value* args, uint16_t na
     rt_return(out, nout, args + i, nargs - i);
 }
 
+rt_value rt_std_setmetatable(rt_value t, rt_value meta) {
+    rt_setmetatable(t, meta);
+    rt_incref(t);
+    return t;
+}
+
 void rt_bi_setmetatable(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
-    rt_value t = rt_arg(args, nargs, 0);
-    rt_setmetatable(t, rt_arg(args, nargs, 1));
-    ret1(out, nout, t);
+    ret1_owned(out, nout, rt_std_setmetatable(rt_arg(args, nargs, 0), rt_arg(args, nargs, 1)));
+}
+
+rt_value rt_std_getmetatable(rt_value t) {
+    rt_value meta = rt_getmetatable(t);
+    rt_incref(meta);
+    return meta;
 }
 
 void rt_bi_getmetatable(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
-    ret1(out, nout, rt_getmetatable(rt_arg(args, nargs, 0)));
+    ret1_owned(out, nout, rt_std_getmetatable(rt_arg(args, nargs, 0)));
+}
+
+rt_value rt_std_rawget(rt_value t, rt_value key) {
+    rt_value v = RT_NIL_V;
+    rt_rawget(&v, arg_table(&t, 1, 0, "rawget"), key);
+    return v;
 }
 
 void rt_bi_rawget(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
-    rt_value v = RT_NIL_V;
-    rt_rawget(&v, arg_table(args, nargs, 0, "rawget"), rt_arg(args, nargs, 1));
-    ret1_owned(out, nout, v);
+    ret1_owned(out, nout, rt_std_rawget(rt_arg(args, nargs, 0), rt_arg(args, nargs, 1)));
+}
+
+rt_value rt_std_rawset(rt_value t, rt_value key, rt_value value) {
+    rt_rawset(arg_table(&t, 1, 0, "rawset"), key, value);
+    rt_incref(t);
+    return t;
 }
 
 void rt_bi_rawset(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
-    rt_value t = arg_table(args, nargs, 0, "rawset");
-    rt_rawset(t, rt_arg(args, nargs, 1), rt_arg(args, nargs, 2));
-    ret1(out, nout, t);
+    ret1_owned(out, nout, rt_std_rawset(rt_arg(args, nargs, 0), rt_arg(args, nargs, 1), rt_arg(args, nargs, 2)));
+}
+
+rt_value rt_std_rawequal(rt_value a, rt_value b) {
+    return RT_BOOL_V(a.tag == b.tag && a.idx == b.idx);
 }
 
 void rt_bi_rawequal(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
-    rt_value a = rt_arg(args, nargs, 0), b = rt_arg(args, nargs, 1);
-    ret1(out, nout, RT_BOOL_V(a.tag == b.tag && a.idx == b.idx));
+    ret1(out, nout, rt_std_rawequal(rt_arg(args, nargs, 0), rt_arg(args, nargs, 1)));
+}
+
+int32_t rt_std_rawlen(rt_value v) {
+    return RT_INT(v.tag == RT_STR ? rt_str_len(v) : rt_rawlen(arg_table(&v, 1, 0, "rawlen"))).num.bits;
 }
 
 void rt_bi_rawlen(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
-    rt_value v = rt_arg(args, nargs, 0);
-    ret1(out, nout, RT_INT(v.tag == RT_STR ? rt_str_len(v) : rt_rawlen(arg_table(args, nargs, 0, "rawlen"))));
+    ret1(out, nout, RT_NUM_BITS(rt_std_rawlen(rt_arg(args, nargs, 0))));
 }
 
 // ---- strings ----
@@ -579,63 +605,105 @@ void rt_bi_split(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nar
 
 // ---- math ----
 
-static fix32_t num0(const rt_value* args, uint16_t nargs, const char* fname) {
-    return rt_arg_num(args, nargs, 0, fname);
+int32_t rt_std_flr(rt_value a) {
+    return fix32_flr(rt_opt_num_value(a, 0, __ZERO)).bits;
 }
 
 void rt_bi_flr(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
-    ret1(out, nout, RT_NUM_V(fix32_flr(rt_arg_opt_num(args, nargs, 0, __ZERO))));
+    ret1(out, nout, RT_NUM_BITS(rt_std_flr(rt_arg(args, nargs, 0))));
+}
+
+int32_t rt_std_ceil(rt_value a) {
+    return fix32_ceil(rt_opt_num_value(a, 0, __ZERO)).bits;
 }
 
 void rt_bi_ceil(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
-    ret1(out, nout, RT_NUM_V(fix32_ceil(rt_arg_opt_num(args, nargs, 0, __ZERO))));
+    ret1(out, nout, RT_NUM_BITS(rt_std_ceil(rt_arg(args, nargs, 0))));
+}
+
+int32_t rt_std_abs(rt_value a) {
+    return fix32_abs(rt_num_value(a, 0, "abs")).bits;
 }
 
 void rt_bi_abs(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
-    ret1(out, nout, RT_NUM_V(fix32_abs(num0(args, nargs, "abs"))));
+    ret1(out, nout, RT_NUM_BITS(rt_std_abs(rt_arg(args, nargs, 0))));
+}
+
+int32_t rt_std_sgn(rt_value a) {
+    return fix32_sign(rt_opt_num_value(a, 0, __ZERO)).bits;
 }
 
 void rt_bi_sgn(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
-    ret1(out, nout, RT_NUM_V(fix32_sign(rt_arg_opt_num(args, nargs, 0, __ZERO))));
+    ret1(out, nout, RT_NUM_BITS(rt_std_sgn(rt_arg(args, nargs, 0))));
 }
 
-void rt_bi_min(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
-    fix32_t a = rt_arg_opt_num(args, nargs, 0, __ZERO), b = rt_arg_opt_num(args, nargs, 1, __ZERO);
-    ret1(out, nout, RT_NUM_V(a.bits < b.bits ? a : b));
-}
-
-void rt_bi_max(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
-    fix32_t a = rt_arg_opt_num(args, nargs, 0, __ZERO), b = rt_arg_opt_num(args, nargs, 1, __ZERO);
-    ret1(out, nout, RT_NUM_V(a.bits > b.bits ? a : b));
-}
-
-void rt_bi_mid(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
-    fix32_t x = rt_arg_opt_num(args, nargs, 0, __ZERO), y = rt_arg_opt_num(args, nargs, 1, __ZERO),
-            z = rt_arg_opt_num(args, nargs, 2, __ZERO);
-    int32_t a = x.bits, b = y.bits, c = z.bits;
-    int32_t m = (a > b) ? ((b > c) ? b : (a > c ? c : a)) : ((a > c) ? a : (b > c ? c : b));
-    ret1(out, nout, RT_NUM_BITS(m));
+int32_t rt_std_sqrt(rt_value a) {
+    return fix32_sqrt(rt_num_value(a, 0, "sqrt")).bits;
 }
 
 void rt_bi_sqrt(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
-    ret1(out, nout, RT_NUM_V(fix32_sqrt(num0(args, nargs, "sqrt"))));
+    ret1(out, nout, RT_NUM_BITS(rt_std_sqrt(rt_arg(args, nargs, 0))));
+}
+
+int32_t rt_std_sin(rt_value a) {
+    return fix32_sin(rt_num_value(a, 0, "sin")).bits;
 }
 
 void rt_bi_sin(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
-    ret1(out, nout, RT_NUM_V(fix32_sin(num0(args, nargs, "sin"))));
+    ret1(out, nout, RT_NUM_BITS(rt_std_sin(rt_arg(args, nargs, 0))));
+}
+
+int32_t rt_std_cos(rt_value a) {
+    return fix32_cos(rt_num_value(a, 0, "cos")).bits;
 }
 
 void rt_bi_cos(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
-    ret1(out, nout, RT_NUM_V(fix32_cos(num0(args, nargs, "cos"))));
+    ret1(out, nout, RT_NUM_BITS(rt_std_cos(rt_arg(args, nargs, 0))));
 }
 
-void rt_bi_atan2(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
-    float dx = fix32_to_float(rt_arg_num(args, nargs, 0, "atan2"));
-    float dy = fix32_to_float(rt_arg_num(args, nargs, 1, "atan2"));
+int32_t rt_std_min(rt_value a, rt_value b) {
+    int32_t a_bits = rt_opt_num_value(a, 0, __ZERO).bits;
+    int32_t b_bits = rt_opt_num_value(b, 1, __ZERO).bits;
+    return a_bits < b_bits ? a_bits : b_bits;
+}
+
+void rt_bi_min(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
+    ret1(out, nout, RT_NUM_BITS(rt_std_min(rt_arg(args, nargs, 0), rt_arg(args, nargs, 1))));
+}
+
+int32_t rt_std_max(rt_value a, rt_value b) {
+    int32_t a_bits = rt_opt_num_value(a, 0, __ZERO).bits;
+    int32_t b_bits = rt_opt_num_value(b, 1, __ZERO).bits;
+    return a_bits > b_bits ? a_bits : b_bits;
+}
+
+void rt_bi_max(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
+    ret1(out, nout, RT_NUM_BITS(rt_std_max(rt_arg(args, nargs, 0), rt_arg(args, nargs, 1))));
+}
+
+int32_t rt_std_mid(rt_value a, rt_value b, rt_value c) {
+    int32_t a_bits = rt_opt_num_value(a, 0, __ZERO).bits;
+    int32_t b_bits = rt_opt_num_value(b, 1, __ZERO).bits;
+    int32_t c_bits = rt_opt_num_value(c, 2, __ZERO).bits;
+    int32_t x = a_bits, y = b_bits, z = c_bits;
+    return (x > y) ? ((y > z) ? y : (x > z ? z : x)) : ((x > z) ? x : (y > z ? z : y));
+}
+
+void rt_bi_mid(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
+    ret1(out, nout, RT_NUM_BITS(rt_std_mid(rt_arg(args, nargs, 0), rt_arg(args, nargs, 1), rt_arg(args, nargs, 2))));
+}
+
+int32_t rt_std_atan2(rt_value x, rt_value y) {
+    float dx = fix32_to_float(rt_num_value(x, 0, "atan2"));
+    float dy = fix32_to_float(rt_num_value(y, 1, "atan2"));
     // pico-8 angles are turns, counter-clockwise with y pointing down
     float a = 0.75f + atan2f(dx, dy) / 6.283185307179586f;
     if (a >= 1.0f) a -= 1.0f;
-    ret1(out, nout, RT_NUM_V(fix32_from_float(a)));
+    return fix32_from_float(a).bits;
+}
+
+void rt_bi_atan2(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
+    ret1(out, nout, RT_NUM_BITS(rt_std_atan2(rt_arg(args, nargs, 0), rt_arg(args, nargs, 1))));
 }
 
 static uint32_t rng_state = 1;
@@ -654,44 +722,100 @@ void rt_bi_srand(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nar
     rt_return(out, nout, NULL, 0);
 }
 
+int32_t rt_rnd_limit(int32_t limit) {
+    if (limit <= 0) return 0;
+    return rng_next() % (uint32_t)limit;
+}
+
+int32_t rt_std_rnd_number(rt_value a) {
+    return rt_rnd_limit(rt_opt_num_value(a, 0, __ONE).bits);
+}
+
+rt_value rt_std_rnd(rt_value a) {
+    if (a.tag != RT_TAB) return RT_NUM_BITS(rt_std_rnd_number(a));
+    uint16_t len = rt_rawlen(a);
+    return len == 0 ? RT_NIL_V : get(a, 1 + rng_next() % len);
+}
+
 void rt_bi_rnd(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
     rt_value a = rt_arg(args, nargs, 0);
-    if (a.tag == RT_TAB) {
-        uint16_t len = rt_rawlen(a);
-        if (len == 0) {
-            rt_return(out, nout, NULL, 0);
-            return;
-        }
-        ret1_owned(out, nout, get(a, 1 + rng_next() % len));
+    if (a.tag == RT_TAB && rt_rawlen(a) == 0) {
+        rt_return(out, nout, NULL, 0);
         return;
     }
-    fix32_t limit = rt_arg_opt_num(args, nargs, 0, __ONE);
-    if (limit.bits <= 0) {
-        ret1(out, nout, RT_INT(0));
-        return;
-    }
-    ret1(out, nout, RT_NUM_BITS(rng_next() % (uint32_t)limit.bits));
+    ret1_owned(out, nout, rt_std_rnd(a));
 }
 
-static void bitop_builtin(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs, char op) {
-    rt_value r = RT_NIL_V;
-    rt_bitop(&r, op, rt_arg(args, nargs, 0), rt_arg(args, nargs, 1));
-    ret1(out, nout, r);
+int32_t rt_std_band(rt_value a, rt_value b) {
+    return rt_bitop_value('&', a, b);
 }
 
-void rt_bi_band(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) { bitop_builtin(out, nout, args, nargs, '&'); }
-void rt_bi_bor(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) { bitop_builtin(out, nout, args, nargs, '|'); }
-void rt_bi_bxor(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) { bitop_builtin(out, nout, args, nargs, '^'); }
-void rt_bi_shl(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) { bitop_builtin(out, nout, args, nargs, '<'); }
-void rt_bi_shr(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) { bitop_builtin(out, nout, args, nargs, '>'); }
-void rt_bi_lshr(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) { bitop_builtin(out, nout, args, nargs, 'l'); }
-void rt_bi_rotl(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) { bitop_builtin(out, nout, args, nargs, 'L'); }
-void rt_bi_rotr(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) { bitop_builtin(out, nout, args, nargs, 'R'); }
+void rt_bi_band(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
+    ret1(out, nout, RT_NUM_BITS(rt_std_band(rt_arg(args, nargs, 0), rt_arg(args, nargs, 1))));
+}
+
+int32_t rt_std_bor(rt_value a, rt_value b) {
+    return rt_bitop_value('|', a, b);
+}
+
+void rt_bi_bor(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
+    ret1(out, nout, RT_NUM_BITS(rt_std_bor(rt_arg(args, nargs, 0), rt_arg(args, nargs, 1))));
+}
+
+int32_t rt_std_bxor(rt_value a, rt_value b) {
+    return rt_bitop_value('^', a, b);
+}
+
+void rt_bi_bxor(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
+    ret1(out, nout, RT_NUM_BITS(rt_std_bxor(rt_arg(args, nargs, 0), rt_arg(args, nargs, 1))));
+}
+
+int32_t rt_std_shl(rt_value a, rt_value b) {
+    return rt_bitop_value('<', a, b);
+}
+
+void rt_bi_shl(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
+    ret1(out, nout, RT_NUM_BITS(rt_std_shl(rt_arg(args, nargs, 0), rt_arg(args, nargs, 1))));
+}
+
+int32_t rt_std_shr(rt_value a, rt_value b) {
+    return rt_bitop_value('>', a, b);
+}
+
+void rt_bi_shr(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
+    ret1(out, nout, RT_NUM_BITS(rt_std_shr(rt_arg(args, nargs, 0), rt_arg(args, nargs, 1))));
+}
+
+int32_t rt_std_lshr(rt_value a, rt_value b) {
+    return rt_bitop_value('l', a, b);
+}
+
+void rt_bi_lshr(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
+    ret1(out, nout, RT_NUM_BITS(rt_std_lshr(rt_arg(args, nargs, 0), rt_arg(args, nargs, 1))));
+}
+
+int32_t rt_std_rotl(rt_value a, rt_value b) {
+    return rt_bitop_value('L', a, b);
+}
+
+void rt_bi_rotl(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
+    ret1(out, nout, RT_NUM_BITS(rt_std_rotl(rt_arg(args, nargs, 0), rt_arg(args, nargs, 1))));
+}
+
+int32_t rt_std_rotr(rt_value a, rt_value b) {
+    return rt_bitop_value('R', a, b);
+}
+
+void rt_bi_rotr(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
+    ret1(out, nout, RT_NUM_BITS(rt_std_rotr(rt_arg(args, nargs, 0), rt_arg(args, nargs, 1))));
+}
+
+int32_t rt_std_bnot(rt_value a) {
+    return fix32_bnot(rt_tonumber_arith(a, "bitwise")).bits;
+}
 
 void rt_bi_bnot(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
-    rt_value r = RT_NIL_V;
-    rt_bnot(&r, rt_arg(args, nargs, 0));
-    ret1(out, nout, r);
+    ret1(out, nout, RT_NUM_BITS(rt_std_bnot(rt_arg(args, nargs, 0))));
 }
 
 // ---- test hooks ----

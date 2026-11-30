@@ -10,14 +10,16 @@ loops count with raw fixed-point integers.
 """
 import re
 from dataclasses import dataclass, field
+from enum import Enum
 from pathlib import Path
 from typing import Optional
 
 from . import ast
 from .fix32 import ARITHMETIC, COMPARISON, Fix32, negate
 from .lexer import GLYPH_GLOBALS
-from .summaries import UNKNOWN, direct_callee, result_counts, single_result_builtin
-from .types import NUM, SCALAR, TypeAnalysis, escaping_functions, infer_summaries, only
+from .summaries import UNKNOWN, argument_count, direct_callee, result_counts, fixed_builtin_results
+from .types import ANY, BITWISE, NUM, SCALAR, TAB, TypeAnalysis, _own_calls_and_returns, argument_types, escaping_functions, infer_summaries, only
+from .effects import infer_effects
 from .layout import layout
 from .resumable import resumable_functions
 from .resolve import EnvRef, FunctionInfo, GlobalRef, LocalRef, Resolution, UpvalueRef, Var, is_constant_glyph
@@ -83,6 +85,141 @@ def builtin_names(header: Path, macro: str) -> list[str]:
 
 ENTRY_POINTS = ("_init", "_update", "_update60", "_draw")
 MAX_INLINE_ARGS = 32
+MAX_NATIVE_ARG_WORDS = 6
+NUMERIC_BUILTINS = {
+    "flr": ("fix32_flr", 1), "ceil": ("fix32_ceil", 1), "abs": ("fix32_abs", 1),
+    "sgn": ("fix32_sign", 1), "sqrt": ("fix32_sqrt", 1), "sin": ("fix32_sin", 1), "cos": ("fix32_cos", 1),
+    "band": ("fix32_band", 2), "bor": ("fix32_bor", 2), "bxor": ("fix32_bxor", 2), "bnot": ("fix32_bnot", 1),
+    "shl": ("fix32_shl", 2), "shr": ("fix32_shr", 2), "lshr": ("fix32_lshr", 2),
+    "rotl": ("fix32_rotl", 2), "rotr": ("fix32_rotr", 2),
+}
+
+
+class ReturnKind(Enum):
+    NONE = ("void", "direct")
+    NUMBER = ("int32_t", "num")
+    BOOLEAN = ("bool", "boolean")
+    SCALAR = ("rt_value", "scalar")
+    VALUE = ("rt_value", "value")
+    BORROWED = ("rt_value", "borrowed")
+
+
+class ResultShape(Enum):
+    EXACT = "exact"
+    FIRST_VALUE = "first_value"
+
+
+class ResultDemand(Enum):
+    ONE = "one"
+    DISCARD = "discard"
+    ALL = "all"
+
+
+class ArgumentLayout(Enum):
+    POSITIONAL = "positional"
+    PACKED = "packed"
+
+
+@dataclass(frozen=True)
+class NativeEntry:
+    result: ReturnKind
+    params: tuple[int, ...]
+    captures: bool = False
+    vararg: bool = False
+    layout: ArgumentLayout = ArgumentLayout.POSITIONAL
+    shape: ResultShape = ResultShape.EXACT
+    defaults: tuple[int, ...] = ()
+
+    def signature(self, name: str) -> str:
+        args = ["rt_closure* self"] if self.captures else []
+        if self.layout == ArgumentLayout.PACKED:
+            args += ["const rt_value* args", "uint16_t nargs"]
+        else:
+            args += [f"{'int32_t' if t == NUM else 'rt_value'} a{i}" for i, t in enumerate(self.params)]
+            if self.vararg:
+                args += ["const rt_value* varargs", "uint16_t nvarargs"]
+        return f"static {self.result.value[0]} {name}_{self.result.value[1]}({', '.join(args) or 'void'})"
+
+
+NATIVE_BUILTINS = {
+    "all": NativeEntry(ReturnKind.VALUE, (ANY,)),
+    "rnd": NativeEntry(ReturnKind.VALUE, (ANY,), shape=ResultShape.FIRST_VALUE),
+    "add": NativeEntry(ReturnKind.BORROWED, (ANY, ANY)),
+    "pack": NativeEntry(ReturnKind.VALUE, (), vararg=True),
+    "setmetatable": NativeEntry(ReturnKind.VALUE, (ANY, ANY)),
+    "getmetatable": NativeEntry(ReturnKind.VALUE, (ANY,)),
+    "rawget": NativeEntry(ReturnKind.VALUE, (ANY, ANY)),
+    "rawset": NativeEntry(ReturnKind.VALUE, (ANY, ANY, ANY)),
+    "rawequal": NativeEntry(ReturnKind.SCALAR, (ANY, ANY)),
+    "rawlen": NativeEntry(ReturnKind.NUMBER, (ANY,)),
+}
+
+NATIVE_BUILTINS.update({
+    name: NativeEntry(ReturnKind.NUMBER, (ANY,) * arity)
+    for name, arity in {
+        **{name: arity for name, (_, arity) in NUMERIC_BUILTINS.items()},
+        "min": 2, "max": 2, "mid": 3, "atan2": 2,
+    }.items()
+})
+
+
+@dataclass(frozen=True)
+class DirectCall:
+    """An engine function that calls to a builtin can reach in place of its generic entry: an entry in an API's
+    direct list (see CONSOLE_DIRECT_API in picopico's console_api.h for the format)."""
+    symbol: str
+    fewest: int
+    most: Optional[int]     # None: any number of arguments
+    entry: NativeEntry
+
+    def fits(self, arity: int, types: list[int]) -> bool:
+        """Whether a call passing `arity` arguments (or UNKNOWN), of these types, can call it."""
+        if arity == UNKNOWN:
+            return self.fewest == 0 and self.most is None and NUM not in self.entry.params
+        if arity < self.fewest or self.most is not None and arity > self.most:
+            return False
+        return all(types[i] == NUM for i, t in enumerate(self.entry.params[:arity]) if t == NUM)
+
+
+@dataclass(frozen=True)
+class Builtins:
+    symbols: dict[str, str]                         # pico-8 name -> C symbol of its generic entry
+    direct: dict[str, tuple[DirectCall, ...]]       # pico-8 name -> its direct entries, in order of preference
+
+
+DIRECT_RESULTS = {"NONE": ReturnKind.NONE, "NUMBER": ReturnKind.NUMBER, "BOOLEAN": ReturnKind.BOOLEAN,
+                  "SCALAR": ReturnKind.SCALAR}
+
+
+def direct_calls(header: Path, macro: str) -> dict[str, tuple[DirectCall, ...]]:
+    """The entries of an `#define MACRO(X) X(name, function, result, fewest, most, parameters...) ...` list."""
+    text = header.read_text()
+    m = re.search(rf"#define\s+{macro}\(X\)((?:[^\n]*\\\n)*[^\n]*)", text)
+    if m is None:
+        raise ValueError(f"{header} has no {macro}(X) list")
+    calls: dict[str, list[DirectCall]] = {}
+    for item in re.findall(r"X\(((?:[^()]|\([^()]*\))*)\)", m.group(1)):
+        name, symbol, result, fewest, most, *params = [part.strip() for part in item.split(",")]
+        if result not in DIRECT_RESULTS:
+            raise ValueError(f"{header}: {symbol} has an unknown result {result}")
+        if params == ["ARGS"]:
+            entry = NativeEntry(DIRECT_RESULTS[result], (), layout=ArgumentLayout.PACKED)
+        else:
+            types, defaults = [], []
+            for param in params:
+                number = re.fullmatch(r"NUM\((-?[0-9.]+)\)", param)
+                if number:
+                    types.append(NUM)
+                    defaults.append(round(float(number.group(1)) * 65536))
+                elif param == "VALUE" and not defaults:
+                    types.append(ANY)
+                else:
+                    # defaults are kept for the trailing parameters, so a VALUE can't follow a NUM
+                    raise ValueError(f"{header}: {symbol} has an unsupported parameter {param}")
+            entry = NativeEntry(DIRECT_RESULTS[result], tuple(types), defaults=tuple(defaults))
+        call = DirectCall(symbol, int(fewest), None if most == "MANY" else int(most), entry)
+        calls.setdefault(name, []).append(call)
+    return {name: tuple(entries) for name, entries in calls.items()}
 
 
 @dataclass
@@ -116,6 +253,12 @@ class _Scope:
     labels: dict[str, str] = field(default_factory=dict)
 
 
+@dataclass(frozen=True)
+class _TempMark:
+    owned: int
+    scalar: int
+
+
 class FunctionGen:
     def __init__(self, cart: "CartGen", info: FunctionInfo, c_name: str):
         self.cart = cart
@@ -126,6 +269,9 @@ class FunctionGen:
         self.nslots = 0
         self.free_temps: list[int] = []
         self.live_temps: list[int] = []
+        self.nscalar_slots = 0
+        self.free_scalar_temps: list[int] = []
+        self.live_scalar_temps: list[int] = []
         self.var_slot: dict[int, int] = {}          # id(Var) -> slot
         self.var_box: dict[int, str] = {}           # id(Var) -> C box variable
         self.var_borrowed: dict[int, str] = {}      # id(Var) -> C expression of a borrowed value
@@ -138,6 +284,9 @@ class FunctionGen:
         self.var_scalar: dict[int, str] = {}        # id(Var) -> C rt_value variable of such a local
         # a function that may yield keeps its state in a heap frame and can re-enter at its suspension points
         self.resumable = id(info) in cart.resumable
+        self.native_entry = cart.native_functions.get(id(info))
+        self.positional_entry = self.native_entry is not None and self.native_entry.layout == ArgumentLayout.POSITIONAL
+        self.numeric_entry = self.native_entry is not None and self.native_entry.result == ReturnKind.NUMBER
         self.resume_points = 0
 
     # ---- output ----
@@ -168,19 +317,33 @@ class FunctionGen:
         self.live_temps.append(slot)
         return slot
 
-    def temps_mark(self) -> int:
-        return len(self.live_temps)
+    def result_temp(self, result_type: int) -> Operand:
+        if only(result_type, SCALAR):
+            if self.free_scalar_temps:
+                slot = self.free_scalar_temps.pop()
+            else:
+                slot = self.nscalar_slots
+                self.nscalar_slots += 1
+            self.live_scalar_temps.append(slot)
+            return Operand(f"q[{slot}]", scalar=True)
+        slot = self.temp()
+        return Operand(f"r[{slot}]", temp=slot)
 
-    def release_temps(self, mark: int):
+    def temps_mark(self) -> _TempMark:
+        return _TempMark(len(self.live_temps), len(self.live_scalar_temps))
+
+    def release_temps(self, mark: _TempMark):
         """Frees the temporaries allocated since `mark` for reuse.
 
         Their values are released when the enclosing scope ends rather than now: every write into a slot
         releases what it held, so reusing a temporary can't leak, and one release per temporary per scope is
         far less code than one per statement."""
-        while len(self.live_temps) > mark:
+        while len(self.live_temps) > mark.owned:
             slot = self.live_temps.pop()
             self.scopes[-1].dirty_temps.add(slot)
             self.free_temps.append(slot)
+        while len(self.live_scalar_temps) > mark.scalar:
+            self.free_scalar_temps.append(self.live_scalar_temps.pop())
 
     # ---- scopes ----
 
@@ -278,9 +441,12 @@ class FunctionGen:
         self.push_scope()
         for i, var in enumerate(params):
             arg = f"(nargs > {i} ? args[{i}] : RT_NIL_V)"
+            if self.positional_entry:
+                parameter_type = self.native_entry.params[i]
+                arg = f"RT_NUM_BITS(a{i})" if parameter_type == NUM else f"a{i}"
             if id(var) in self.numeric:
                 # every caller passes a number here, so it's there and needs no check
-                self.declare_num(var, f"args[{i}].num.bits")
+                self.declare_num(var, f"a{i}" if self.positional_entry else f"args[{i}].num.bits")
             elif not var.boxed and id(var) in self.scalar:
                 self.declare(var, Operand(arg))
             elif not var.reassigned and not var.boxed:
@@ -290,8 +456,13 @@ class FunctionGen:
                 self.declare(var, Operand(arg))
         self.block_stmts(body)
         # falling off the end returns no values, which the caller's result slots must reflect
-        self.emit("rt_return(out, nout, NULL, 0);")
-        self.emit("goto exit;")
+        if self.native_entry and self.native_entry.result != ReturnKind.NONE:
+            self.emit("__builtin_unreachable();")
+        elif self.native_entry:
+            self.emit("goto exit;")
+        else:
+            self.emit("rt_return(out, nout, NULL, 0);")
+            self.emit("goto exit;")
         self.indent -= 1
         self.emit("exit:")
         self.indent += 1
@@ -302,6 +473,8 @@ class FunctionGen:
         self.scopes.pop()
 
         header = [f"static void {self.c_name}(rt_closure* self, rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {{"]
+        if self.native_entry:
+            header[0] = self.native_entry.signature(self.c_name) + " {"
         if node is not None and node.name:
             header[0] = f"// {node.name} (line {node.line})\n" + header[0]
         if self.resumable:
@@ -309,7 +482,40 @@ class FunctionGen:
                 raise CodegenError("a function with ... can't yield: its varargs wouldn't survive a resume", node.line)
             return self.resumable_function(header)
         prologue = [f"    rt_value r[{max(self.nslots, 1)}] = {{0}};"]
+        if self.nscalar_slots:
+            prologue.append(f"    rt_value q[{self.nscalar_slots}] = {{0}};")
         prologue += [f"    rt_box* {box} = NULL;" for box in self.boxes]
+        if self.native_entry:
+            entry = self.native_entry
+            if entry.result == ReturnKind.NUMBER:
+                prologue.append("    int32_t result;")
+            elif entry.result in (ReturnKind.VALUE, ReturnKind.SCALAR):
+                prologue.append("    rt_value result = RT_NIL_V;")
+            wrapped = ["self"] if entry.captures else []
+            if entry.layout == ArgumentLayout.PACKED:
+                wrapped += ["args", "nargs"]
+            else:
+                wrapped += [f"args[{i}].num.bits" if t == NUM else f"(nargs > {i} ? args[{i}] : RT_NIL_V)"
+                            for i, t in enumerate(entry.params)]
+                if entry.vararg:
+                    base = len(entry.params)
+                    wrapped += [f"(nargs > {base} ? args + {base} : NULL)",
+                                f"(nargs > {base} ? nargs - {base} : 0)"]
+            call = f"{self.c_name}_{entry.result.value[1]}({', '.join(wrapped)})"
+            wrapper = [
+                f"static void {self.c_name}(rt_closure* self, rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {{",
+                "    (void)self; (void)args; (void)nargs;",
+            ]
+            if entry.result == ReturnKind.NONE:
+                wrapper += [f"    {call};", "    rt_return(out, nout, NULL, 0);"]
+            else:
+                wrapper += [f"    rt_value result = {'RT_NUM_BITS(' + call + ')' if entry.result == ReturnKind.NUMBER else call};",
+                            "    rt_return(out, nout, &result, 1);"]
+                if entry.result == ReturnKind.VALUE:
+                    wrapper.append("    rt_decref(result);")
+            wrapper.append("}")
+            ending = "    return;" if entry.result == ReturnKind.NONE else "    return result;"
+            return header + prologue + self.lines + [ending, "}", ""] + wrapper
         prologue += ["    (void)self; (void)out; (void)nout; (void)args; (void)nargs;"]
         return header + prologue + self.lines + ["    return;", "}"]
 
@@ -319,6 +525,9 @@ class FunctionGen:
         frame = f"{self.c_name}_frame"
         fields = [f"rt_value r[{max(self.nslots, 1)}];"] + [f"rt_box* {box};" for box in self.boxes]
         names = {"r", *self.boxes}
+        if self.nscalar_slots:
+            fields.append(f"rt_value q[{self.nscalar_slots}];")
+            names.add("q")
         exit_at = self.lines.index("exit:") if "exit:" in self.lines else len(self.lines)
         body = []
         for i, line in enumerate(self.lines):
@@ -580,7 +789,7 @@ class FunctionGen:
         mutable = op.borrowed or op.expr.startswith("G[") or "->v" in op.expr and "self->up" not in op.expr or ".box->v" in op.expr
         if op.temp is not None or op.is_cbool or not mutable:
             return op
-        if later is not None and all(self.is_pure(e) for e in later):
+        if later is not None and all(self.preserves_values(e) for e in later):
             return op
         if op.scalar:
             # no reference to keep: a plain copy holds it
@@ -591,15 +800,9 @@ class FunctionGen:
         self.emit(f"rt_store(&r[{slot}], {op.expr});")
         return Operand(f"r[{slot}]", temp=slot)
 
-    @staticmethod
-    def is_pure(e: ast.Expr) -> bool:
-        """Evaluating e can't run user code (calls, metamethods), so it can't reassign any variable."""
-        match e:
-            case ast.Nil() | ast.Bool() | ast.Number() | ast.String() | ast.Vararg() | ast.Name() | ast.Function():
-                return True
-            case ast.Paren(_, inner):
-                return FunctionGen.is_pure(inner)
-        return False
+    def preserves_values(self, e: ast.Expr) -> bool:
+        """Evaluating e preserves existing Lua values; external effects and errors can still occur."""
+        return self.types.preserves_values(e)
 
     def site(self, key: Operand) -> Optional[int]:
         """A numbered access site for a constant string key, which is how fields are read and set: the runtime
@@ -671,7 +874,7 @@ class FunctionGen:
             result = self.binop(op, Operand(f"r[{current}]", temp=current), self.expr(value), value.line)
             self.setindex(obj, key, result)
             return
-        current = self.expr(target)
+        current = self.hold(self.expr(target), [value])
         result = self.binop(op, current, self.expr(value), value.line)
         self.store_target(target, result)
 
@@ -708,6 +911,12 @@ class FunctionGen:
         self.close()
 
     def generic_for(self, s: ast.GenericFor):
+        if len(s.exprs) == 1 and isinstance(s.exprs[0], ast.Call):
+            call = s.exprs[0]
+            if isinstance(call.func, ast.Name) and isinstance(self.cart.res.binding(call.func), GlobalRef) \
+                    and call.func.name == "all" and self.cart.is_builtin("all"):
+                self.all_for(s, call)
+                return
         vars_ = self.cart.res.declarations[id(s)]
         f, state, control = (self.hold_owned(op) for op in self.expr_list(s.exprs, 3))
         self.open("for (;;)")
@@ -731,6 +940,33 @@ class FunctionGen:
         self.pop_scope()
         self.close()
 
+    def all_for(self, s: ast.GenericFor, call: ast.Call):
+        array, count, fixed = self.args(call.args)
+        table, last = self.temp(), self.temp()
+        self.emit(f"rt_store(&r[{table}], rt_arg({array}, {count}, 0));")
+        self.emit(f"rt_all_check(r[{table}]);")
+        self.emit(f"rt_release(&r[{last}]);")
+        self.release_expanded(array, fixed, count)
+        cursor = self.new_label("cursor")
+        self.emit(f"int32_t {cursor} = 1;")
+        self.open("for (;;)")
+        self.push_scope(is_loop=True)
+        vars_ = self.cart.res.declarations[id(s)]
+        results = [self.new_slot() for _ in vars_]
+        self.scopes[-1].slots.extend(results)
+        self.emit(f"rt_move(&r[{results[0]}], rt_all_next(r[{table}], &{cursor}, &r[{last}]));")
+        self.emit(f"if (r[{results[0]}].tag == RT_NIL) break;")
+        for slot in results[1:]:
+            self.emit(f"rt_move(&r[{slot}], RT_NIL_V);")
+        for var, slot in zip(vars_, results):
+            if var.boxed:
+                self.declare(var, Operand(f"r[{slot}]"))
+            else:
+                self.var_slot[id(var)] = slot
+        self.block(s.body)
+        self.pop_scope()
+        self.close()
+
     def hold_owned(self, op: Operand) -> int:
         """A slot owning op's value, kept until the enclosing statement's temporaries are released."""
         if op.temp is not None:
@@ -740,6 +976,29 @@ class FunctionGen:
         return slot
 
     def return_stmt(self, values):
+        if self.native_entry:
+            ops = [self.hold(self.expr(v), values[i + 1:]) for i, v in enumerate(values[:-1])]
+            if values:
+                last = values[-1]
+                count = self.fixed_results(last)
+                if isinstance(last, (ast.Call, ast.MethodCall)) and count != UNKNOWN:
+                    ops += self.call_into_temps(last, count)
+                else:
+                    ops.append(self.expr(last))
+            if self.native_entry.result != ReturnKind.NONE:
+                assert len(ops) == 1
+                value = ops[0]
+                if self.numeric_entry:
+                    self.emit(f"result = {value.value()}.num.bits;")
+                elif self.native_entry.result == ReturnKind.SCALAR:
+                    self.emit(f"result = {value.value()};")
+                elif value.temp is not None:
+                    self.emit(f"result = {value.value()};")
+                    self.emit(f"r[{value.temp}] = RT_NIL_V;")
+                else:
+                    self.emit(f"rt_store(&result, {value.value()});")
+            self.emit("goto exit;")
+            return
         if len(values) == 1 and isinstance(values[0], (ast.Call, ast.MethodCall)):
             # a tail call writes straight into our caller's result slots
             self.call(values[0], "out", "nout")
@@ -779,7 +1038,8 @@ class FunctionGen:
         elif missing > 1 and isinstance(last, ast.Vararg):
             base = len(self.info.params)
             for k in range(missing):
-                ops.append(Operand(f"(nargs > {base + k} ? args[{base + k}] : RT_NIL_V)"))
+                ops.append(Operand(f"(nvarargs > {k} ? varargs[{k}] : RT_NIL_V)" if self.positional_entry
+                                   else f"(nargs > {base + k} ? args[{base + k}] : RT_NIL_V)"))
         else:
             ops.append(self.expr(last))
         ops = ops[:want] if want else ops
@@ -792,6 +1052,8 @@ class FunctionGen:
         if n == 0:
             self.call(call, "NULL", "0")
             return []
+        if n == 1:
+            return [self.expr(call)]
         slots = [self.temp() for _ in range(n)]
         for a, b in zip(slots, slots[1:]):
             if b != a + 1:
@@ -819,7 +1081,8 @@ class FunctionGen:
                 return Operand(f"RT_STR_V({index})", const_str=index)
             case ast.Vararg():
                 base = len(self.info.params)
-                return Operand(f"(nargs > {base} ? args[{base}] : RT_NIL_V)")
+                return Operand("(nvarargs > 0 ? varargs[0] : RT_NIL_V)" if self.positional_entry
+                               else f"(nargs > {base} ? args[{base}] : RT_NIL_V)")
             case ast.Name(_, name):
                 return self.name(e)
             case ast.Index(_, obj, key):
@@ -829,9 +1092,15 @@ class FunctionGen:
                 self.emit(f"rt_value {v} = {self.get(o, k)};")
                 return Operand(v, borrowed=True, scalar=self.types.is_scalar(e))
             case ast.Call() | ast.MethodCall():
-                slot = self.temp()
-                self.call(e, f"&r[{slot}]", "1")
-                return Operand(f"r[{slot}]", temp=slot)
+                numeric = self.numeric_call(e)
+                if numeric is not None:
+                    return numeric
+                native = self.native_call(e)
+                if native is not None:
+                    return native[0]
+                result = self.result_temp(self.types.type_of(e))
+                self.call(e, f"&{result.expr}", "1")
+                return result
             case ast.Function():
                 return self.function_expr(e)
             case ast.Table():
@@ -843,6 +1112,189 @@ class FunctionGen:
             case ast.Paren(_, inner):
                 return self.expr(inner)
         raise AssertionError(f"unhandled expression {e!r}")
+
+    def native_call(self, e: ast.Expr, demand: ResultDemand = ResultDemand.ONE) -> Optional[tuple[Operand, int]]:
+        """The call made through a native entry, if it has one: its result and how many results it gives."""
+        callee = direct_callee(self.cart.res, e, self.cart.known_globals)
+        if callee is not None:
+            entry = self.cart.native_functions.get(id(callee))
+            if entry is None:
+                return None
+            symbol = self.cart.function_name(callee) + "_" + entry.result.value[1]
+        elif isinstance(e, ast.Call) and isinstance(e.func, ast.Name) \
+                and isinstance(self.cart.res.binding(e.func), GlobalRef) \
+                and self.cart.is_builtin(e.func.name):
+            if e.func.name == "rnd":
+                first = argument_types(self.types, e, 1, self.fixed_results)[0]
+                if first & TAB:
+                    entry, symbol = NATIVE_BUILTINS["rnd"], "rt_std_rnd"
+                else:
+                    entry, symbol = NativeEntry(ReturnKind.NUMBER, (ANY,)), "rt_std_rnd_number"
+            elif e.func.name == "add":
+                count = argument_count(e.args, self.fixed_results)
+                if count == UNKNOWN:
+                    entry = NativeEntry(ReturnKind.BORROWED, (), layout=ArgumentLayout.PACKED)
+                    symbol = "rt_std_add_args"
+                elif count >= 3:
+                    entry = NativeEntry(ReturnKind.BORROWED, (ANY, ANY, ANY))
+                    symbol = "rt_std_insert"
+                else:
+                    entry, symbol = NATIVE_BUILTINS["add"], "rt_std_add"
+            elif e.func.name in self.cart.direct:
+                direct = self.cart.direct_call(e, self.types)
+                if direct is None:
+                    return None
+                symbol, entry = direct.symbol, direct.entry
+            elif e.func.name in NATIVE_BUILTINS:
+                entry = NATIVE_BUILTINS[e.func.name]
+                symbol = "rt_std_" + e.func.name
+            else:
+                return None
+        else:
+            return None
+        if entry.shape == ResultShape.FIRST_VALUE and demand == ResultDemand.ALL:
+            return None
+        forward_varargs = (entry.vararg and e.args and isinstance(e.args[-1], ast.Vararg)
+                           and len(e.args) - 1 == len(entry.params))
+        expands = bool(e.args) and isinstance(e.args[-1], (ast.Call, ast.MethodCall, ast.Vararg))
+        count = self.fixed_results(e.args[-1]) if expands else 1
+        input_types = [self.types.type_of(arg) for arg in e.args[:-1]]
+        if e.args and count != 0:
+            input_types += ([ANY] * max(0, len(entry.params) - len(input_types)) if count == UNKNOWN
+                               else [self.types.type_of(e.args[-1])] + [ANY] * (count - 1))
+        if entry.layout == ArgumentLayout.POSITIONAL:
+            for i, t in enumerate(entry.params):
+                if t != NUM:
+                    continue
+                if i >= len(input_types):
+                    if i < len(entry.params) - len(entry.defaults):
+                        return None
+                elif input_types[i] != NUM:
+                    return None
+        effect = self.cart.effects.call(
+            e, self.cart.res, self.cart.known_globals, self.cart.is_builtin, self.cart.type_summaries)
+        args = []
+        if entry.captures:
+            binding = self.cart.res.binding(e.func)
+            args.append(f"rt_closure_get(G[{self.cart.global_index(binding.name)}])")
+        expanded = None
+        if entry.layout == ArgumentLayout.PACKED or (count == UNKNOWN and not forward_varargs):
+            arr, size, fixed = self.args(e.args, owned=not effect.preserves_values)
+            expanded = arr, fixed, size
+            if entry.layout == ArgumentLayout.PACKED:
+                args += [arr, size]
+            else:
+                # a missing argument reads as nil here, not as a NUM parameter's default; only the arguments before
+                # the expanding one are proven numbers, and those are always there
+                assert all(i < len(e.args) - 1 for i, t in enumerate(entry.params) if t == NUM)
+                for i, t in enumerate(entry.params):
+                    arg = self.new_label("a")
+                    value = f"rt_arg({arr}, {size}, {i})"
+                    self.emit(f"{'int32_t' if t == NUM else 'rt_value'} {arg} = {value}{'.num.bits' if t == NUM else ''};")
+                    args.append(arg)
+                if entry.vararg:
+                    base = len(entry.params)
+                    args += [f"({size} > {base} ? {arr} + {base} : NULL)",
+                             f"({size} > {base} ? {size} - {base} : 0)"]
+        else:
+            ops = [self.hold(self.expr(a), e.args[i + 1:] if effect.preserves_values else None)
+                   for i, a in enumerate(e.args[:-1])]
+            if e.args and not forward_varargs:
+                last = e.args[-1]
+                if isinstance(last, (ast.Call, ast.MethodCall)):
+                    ops += self.call_into_temps(last, count)
+                else:
+                    ops.append(self.hold(self.expr(last), [] if effect.preserves_values else None))
+            for i, t in enumerate(entry.params):
+                if i < len(ops):
+                    value = ops[i].value()
+                elif t == NUM and i >= len(entry.params) - len(entry.defaults):
+                    value = self.number(entry.defaults[i - len(entry.params) + len(entry.defaults)])
+                else:
+                    value = "RT_NIL_V"
+                arg = self.new_label("a")
+                self.emit(f"{'int32_t' if t == NUM else 'rt_value'} {arg} = {value}{'.num.bits' if t == NUM else ''};")
+                args.append(arg)
+            if forward_varargs:
+                base = len(self.info.params)
+                args += (["varargs", "nvarargs"] if self.positional_entry else
+                         [f"(nargs > {base} ? args + {base} : NULL)", f"(nargs > {base} ? nargs - {base} : 0)"])
+            elif entry.vararg:
+                tail = ops[len(entry.params):]
+                if tail:
+                    array = self.new_label("va")
+                    self.emit(f"rt_value {array}[{len(tail)}] = {{{', '.join(o.value() for o in tail)}}};")
+                    args += [array, str(len(tail))]
+                else:
+                    args += ["NULL", "0"]
+        result = self.native_result(entry.result, f"{symbol}({', '.join(args)})")
+        result.scalar = result.scalar or self.types.is_scalar(e)
+        if expanded is not None:
+            self.release_expanded(*expanded)
+        return result, int(entry.result != ReturnKind.NONE)
+
+    def native_result(self, kind: ReturnKind, call: str) -> Operand:
+        if kind == ReturnKind.NONE:
+            self.emit(call + ";")
+            return Operand("RT_NIL_V", scalar=True)
+        if kind == ReturnKind.NUMBER:
+            result = self.new_label("n")
+            self.emit(f"int32_t {result} = {call};")
+            return Operand(f"RT_NUM_BITS({result})", scalar=True)
+        if kind == ReturnKind.BOOLEAN:
+            result = self.new_label("c")
+            self.emit(f"bool {result} = {call};")
+            return Operand(result, is_cbool=True, scalar=True)
+        if kind == ReturnKind.SCALAR:
+            result = self.new_label("v")
+            self.emit(f"rt_value {result} = {call};")
+            return Operand(result, scalar=True)
+        if kind == ReturnKind.BORROWED:
+            result = self.new_label("v")
+            self.emit(f"rt_value {result} = {call};")
+            return Operand(result, borrowed=True)
+        slot = self.temp()
+        self.emit(f"rt_move(&r[{slot}], {call});")
+        return Operand(f"r[{slot}]", temp=slot)
+
+    def numeric_call(self, e: ast.Expr) -> Optional[Operand]:
+        if not isinstance(e, ast.Call) or not isinstance(e.func, ast.Name):
+            return None
+        binding = self.cart.res.binding(e.func)
+        if not isinstance(binding, GlobalRef):
+            return None
+        name = binding.name
+        if name == "rnd" and self.cart.is_builtin(name):
+            symbol, arity, fixed = "rt_rnd_limit", 1, False
+        elif name in NUMERIC_BUILTINS and self.cart.is_builtin(name):
+            symbol, arity = NUMERIC_BUILTINS[name]
+            fixed = True
+        elif name in ("min", "max", "mid") and self.cart.is_builtin(name):
+            symbol, arity = name, 3 if name == "mid" else 2
+            fixed = False
+        else:
+            return None
+        if len(e.args) != arity or any(not self.types.is_num(a) for a in e.args):
+            return None
+        if e.args and isinstance(e.args[-1], (ast.Call, ast.MethodCall, ast.Vararg)) \
+                and self.fixed_results(e.args[-1]) != 1:
+            return None
+        args = []
+        for arg in e.args:
+            value = self.new_label("n")
+            self.emit(f"int32_t {value} = {self.num(arg)};")
+            args.append(f"((fix32_t){{.bits = {value}}})" if fixed else value)
+        result = self.new_label("n")
+        if symbol in ("min", "max"):
+            a, b = args
+            call = f"({a} {'<' if symbol == 'min' else '>'} {b} ? {a} : {b})"
+        elif symbol == "mid":
+            a, b, c = args
+            call = f"({a} > {b} ? ({b} > {c} ? {b} : ({a} > {c} ? {c} : {a})) : ({a} > {c} ? {a} : ({b} > {c} ? {c} : {b})))"
+        else:
+            call = f"{symbol}({', '.join(args)})" + (".bits" if fixed else "")
+        self.emit(f"int32_t {result} = {call};")
+        return Operand(f"RT_NUM_BITS({result})", scalar=True)
 
     def number(self, bits: int) -> str:
         if bits & 0xFFFF == 0 and -32768 <= bits >> 16 < 32768:
@@ -864,7 +1316,7 @@ class FunctionGen:
                 return Operand("ENV")
             case GlobalRef(name) if name in self.cart.type_summaries.globals:
                 return Operand(f"G[{self.cart.global_index(name)}]",
-                               scalar=only(self.cart.type_summaries.globals[name], SCALAR))
+                               scalar=self.types.is_scalar(e))
             case GlobalRef(name):
                 if is_constant_glyph(self.cart.res, name):
                     return Operand(self.number(GLYPH_GLOBALS[name] << 16))
@@ -888,6 +1340,16 @@ class FunctionGen:
         return Operand(f"RT_STR_V({index})", const_str=index)
 
     def call(self, e, out: str, nout: str):
+        numeric = self.numeric_call(e)
+        demand = ResultDemand.ONE if nout == "1" else ResultDemand.DISCARD if nout == "0" else ResultDemand.ALL
+        native = (numeric, 1) if numeric is not None else self.native_call(e, demand)
+        if native is not None:
+            value, count = native
+            if nout != "0":
+                result = self.new_label("ret")
+                self.emit(f"rt_value {result} = {value.value()};")
+                self.emit(f"rt_return({out}, {nout}, &{result}, {count});")
+            return
         if isinstance(e, ast.MethodCall):
             # the method is user code: it could drop the last other reference to its receiver or arguments
             obj = self.hold(self.expr(e.obj))
@@ -913,7 +1375,8 @@ class FunctionGen:
                 callee = self.cart.builtin_symbol(binding.name)
             elif isinstance(binding, GlobalRef) and binding.name in self.cart.known_globals:
                 info = self.cart.known_globals[binding.name]
-                arr, count, fixed = self.args(e.args, owned=True)
+                effect = self.cart.effects.functions[id(info)]
+                arr, count, fixed = self.args(e.args, owned=not effect.preserves_values)
                 # a direct call within the cart: no global lookup, and no trip through rt_call in the firmware
                 self_arg = f"rt_closure_get(G[{self.cart.global_index(binding.name)}])" if info.upvalues else "NULL"
                 if id(info) in self.cart.resumable:
@@ -924,9 +1387,11 @@ class FunctionGen:
                 self.release_expanded(arr, fixed, count)
                 return
         # a Lua function could reassign the variable holding itself or its arguments, so those are owned;
-        # builtins and console functions run no user code that could, and take their arguments borrowed
+        # callbacks and metamethods can drop those references inside some builtins too
         f = None if callee else self.hold(self.expr(e.func))
-        arr, count, fixed = self.args(e.args, owned=callee is None)
+        effect = self.cart.effects.call(
+            e, self.cart.res, self.cart.known_globals, self.cart.is_builtin, self.cart.type_summaries)
+        arr, count, fixed = self.args(e.args, owned=callee is None or effect.invalidates_all_bindings)
         if callee:
             self.emit(f"{callee}({out}, {nout}, {arr}, {count});")
         elif self.resumable:
@@ -988,8 +1453,9 @@ class FunctionGen:
         self.emit(f"uint16_t {count};")
         if isinstance(last, ast.Vararg):
             base = len(self.info.params)
-            self.emit(f"rt_value* {arr} = rt_expand_values({arr}_in, {fixed}, nargs > {base} ? args + {base} : NULL, "
-                      f"nargs > {base} ? nargs - {base} : 0, &{count});")
+            source = "varargs" if self.positional_entry else f"(nargs > {base} ? args + {base} : NULL)"
+            size = "nvarargs" if self.positional_entry else f"(nargs > {base} ? nargs - {base} : 0)"
+            self.emit(f"rt_value* {arr} = rt_expand_values({arr}_in, {fixed}, {source}, {size}, &{count});")
         else:
             self.call(last, "NULL", "RT_MULTRET")
             # take the results out of the shared buffer before anything else can overwrite it
@@ -1071,23 +1537,56 @@ class FunctionGen:
         return Operand(t, temp=slot)
 
     def table_from_layout(self, e: ast.Table, keys: list[bytes]) -> Operand:
-        """A constructor of only constant string keys: the compiler already knows each key's slot, so the table
-        is built by placing keys and values there, with no hashing or probing."""
+        """A constructor of only constant string keys: the shared shape maps keys to dense value slots,
+        so each instance needs only its values, with no hashing or probing during construction."""
         kidx = [self.cart.const_str(k) for k in keys]
-        cap, slots = layout(kidx)
-        n = len(self.cart.layouts)
-        self.cart.layouts += [
-            f"static const uint8_t LS{n}[] = {{{', '.join(map(str, slots))}}};",
-            f"static const uint16_t LK{n}[] = {{{', '.join(map(str, kidx))}}};",
-            f"static const rt_layout LAYOUT{n} = {{{cap}, {len(keys)}, LS{n}, LK{n}}};",
-        ]
+        shape = tuple(kidx)
+        if shape not in self.cart.shapes:
+            n = len(self.cart.shapes)
+            if n >= 0x7fff:
+                raise CodegenError("too many table shapes", e.line)
+            self.cart.shapes[shape] = n
+            cap, slots = layout(kidx)
+            index = [0] * cap
+            for i, slot in enumerate(slots):
+                index[slot] = i + 1
+            self.cart.layouts += [
+                f"static const uint16_t LK{n}[] = {{{', '.join(map(str, kidx))}}};",
+                f"static const uint8_t LI{n}[] = {{{', '.join(map(str, index))}}};",
+                f"static const rt_layout LAYOUT{n} = {{{cap}, {0x8001 + n}, {len(keys)}, LK{n}, LI{n}}};",
+            ]
+        n = self.cart.shapes[shape]
         # each value must stay valid while the later ones are evaluated
         values = [f.value for f in e.fields]
         ops = [self.hold(self.expr(v), values[i + 1:]) for i, v in enumerate(values)]
+        checked = []
+        for i, (value, op) in enumerate(zip(values, ops)):
+            if self.types.is_scalar(value) or op.const_str is not None:
+                continue
+            while isinstance(value, ast.Paren):
+                value = value.expr
+            info = None
+            if isinstance(value, ast.Function):
+                info = self.cart.res.function(value)
+            elif isinstance(value, ast.Name) and isinstance(self.cart.res.binding(value), GlobalRef):
+                if self.cart.is_builtin(value.name) and not self.cart.uses_env:
+                    continue
+                info = self.cart.constant_functions.get(value.name)
+            if info is not None and not info.upvalues:
+                continue
+            checked.append(i)
+        plan = tuple(checked)
+        refs = "NULL"
+        if plan:
+            if plan not in self.cart.constructor_refs:
+                p = len(self.cart.constructor_refs)
+                self.cart.constructor_refs[plan] = p
+                self.cart.layouts.append(f"static const uint8_t LR{p}[] = {{{', '.join(map(str, plan))}}};")
+            refs = f"LR{self.cart.constructor_refs[plan]}"
         arr = self.new_label("a")
         self.emit(f"rt_value {arr}[{len(ops)}] = {{{', '.join(o.value() for o in ops)}}};")
         slot = self.temp()
-        self.emit(f"rt_move(&r[{slot}], rt_table_from_layout(&LAYOUT{n}, K, {arr}));")
+        self.emit(f"rt_move(&r[{slot}], rt_table_from_shape_refs(&LAYOUT{n}, {arr}, {refs}, {len(checked)}));")
         return Operand(f"r[{slot}]", temp=slot)
 
     def fold(self, e: ast.Expr) -> Optional[ast.Expr]:
@@ -1133,21 +1632,29 @@ class FunctionGen:
                 if isinstance(binding, LocalRef) and id(binding.var) in self.var_num:
                     return self.var_num[id(binding.var)]
             case ast.UnOp(_, "-", operand):
-                return f"rt_nneg({self.num(operand, '-')})"
+                code = f"rt_nneg({self.num(operand, '-')})"
+                value = self.new_label("n")
+                self.emit(f"int32_t {value} = {code};")
+                return value
             case ast.BinOp(_, bop, left, right) if bop in ("+", "-", "*"):
                 a = self.num(left, bop)
                 b = self.num(right, bop)
-                return f"rt_n{ {'+': 'add', '-': 'sub', '*': 'mul'}[bop] }({a}, {b})"
+                value = self.new_label("n")
+                self.emit(f"int32_t {value} = rt_n{ {'+': 'add', '-': 'sub', '*': 'mul'}[bop] }({a}, {b});")
+                return value
             case ast.BinOp(_, bop, left, right) if bop in ("/", "%", "\\", "^"):
                 op = bop
                 a = self.num(left, bop)
                 b = self.num(right, bop)
                 code = "\\\\" if op == "\\" else op
-                return f"rt_narith('{code}', {a}, {b})"
+                value = self.new_label("n")
+                self.emit(f"int32_t {value} = rt_narith('{code}', {a}, {b});")
+                return value
         # bitwise operators and numeric builtins go through the runtime, whose result is known to be a number
         value = self.expr(e)
         if not only(self.types.type_of(e), NUM):
             # nil, a boolean or a string: arithmetic converts it or raises Lua's error, after checking once
+            value = self.hold(value)
             op_name = op.replace("\\", "\\\\")
             return f"rt_tonumber_arith({value.value()}, \"{op_name}\").bits"
         if value.expr.startswith("G["):
@@ -1203,22 +1710,22 @@ class FunctionGen:
             return Operand(f"rt_{'lt' if op == '<' else 'le'}_fast({a}, {b})", is_cbool=True)
         if op in (">", ">="):
             return Operand(f"rt_{'lt' if op == '>' else 'le'}_fast({b}, {a})", is_cbool=True)
-        slot = self.temp()
-        out = f"&r[{slot}]"
+        if op in BITWISE:
+            code = {"&": "&", "|": "|", "^^": "^", "<<": "<", ">>": ">", ">>>": "l", "<<>": "L", ">><": "R"}[op]
+            return self.native_result(ReturnKind.NUMBER, f"rt_bitop_value('{code}', {a}, {b})")
+        result = self.result_temp(ANY)
+        out = f"&{result.expr}"
         if op == "+":
             self.emit(f"rt_add({out}, {a}, {b});")
         elif op == "-":
             self.emit(f"rt_sub({out}, {a}, {b});")
         elif op in ("*", "/", "%", "^", "\\"):
             self.emit(f"rt_arith({out}, '{op if op != chr(92) else chr(92) * 2}', {a}, {b});")
-        elif op in ("&", "|", "^^", "<<", ">>", ">>>", "<<>", ">><"):
-            code = {"&": "&", "|": "|", "^^": "^", "<<": "<", ">>": ">", ">>>": "l", "<<>": "L", ">><": "R"}[op]
-            self.emit(f"rt_bitop({out}, '{code}', {a}, {b});")
         elif op == "..":
             self.emit(f"rt_concat({out}, (rt_value[2]){{{a}, {b}}}, 2);")
         else:
             raise CodegenError(f"unsupported operator '{op}'", line)
-        return Operand(f"r[{slot}]", temp=slot)
+        return result
 
     def logical(self, e: ast.BinOp) -> Operand:
         if self.types.is_scalar(e):
@@ -1254,48 +1761,114 @@ class FunctionGen:
         x = self.expr(e.operand)
         if e.op == "not":
             return Operand(f"!({x.condition()})", is_cbool=True)
-        slot = self.temp()
-        out = f"&r[{slot}]"
+        if e.op == "~":
+            return self.native_result(ReturnKind.NUMBER, f"rt_std_bnot({x.value()})")
+        result = self.result_temp(self.types.type_of(e))
+        out = f"&{result.expr}"
         if e.op == "-":
             self.emit(f"rt_unm({out}, {x.value()});")
         elif e.op == "#":
             self.emit(f"rt_len({out}, {x.value()});")
-        elif e.op == "~":
-            self.emit(f"rt_bnot({out}, {x.value()});")
         elif e.op in ("@", "%", "$"):
             size = {"@": 1, "%": 2, "$": 4}[e.op]
             self.emit(f"rt_peek_op({out}, {size}, {x.value()});")
         else:
             raise CodegenError(f"unsupported unary operator '{e.op}'", e.line)
-        return Operand(f"r[{slot}]", temp=slot)
+        return result
 
 
 class CartGen:
-    def __init__(self, chunk: ast.Block, res: Resolution, builtins: dict[str, str], extra_headers: list[str],
+    def __init__(self, chunk: ast.Block, res: Resolution, builtins: Builtins, extra_headers: list[str],
                  source_name: str, test_hooks: bool):
         self.chunk = chunk
         self.test_hooks = test_hooks
         self.source_name = source_name
         self.extra_headers = extra_headers
         self.res = res
-        self.builtins = builtins            # pico-8 name -> C symbol
+        self.builtins = builtins.symbols    # pico-8 name -> C symbol
+        self.direct = builtins.direct
         self.consts: dict[bytes, int] = {}
         self.globals: dict[str, int] = {}
         self.function_names: dict[int, str] = {}
         self.used_wrappers: set[str] = set()
         self.site_keys: list[int] = []      # access sites with a constant string key: each one's key, by site
         self.layouts: list[str] = []        # file-scope definitions of constructor layouts
+        self.shapes: dict[tuple[int, ...], int] = {}
+        self.constructor_refs: dict[tuple[int, ...], int] = {}
         self.functions_out: list[list[str]] = []
         defined = self.defined_once()
         self.known_globals = self.find_known_globals(defined)
         # the global _ENV is a table only for carts that name it
         self.uses_env = any(isinstance(b, GlobalRef) and b.name == "_ENV" for b in res.bindings.values())
+        self.constant_functions = {} if self.uses_env else defined
         self.resumable = resumable_functions(res, self.function_bodies(), self.known_globals, self.is_builtin)
+        self.builtin_counts: dict[int, int] = {}
         self.result_counts = result_counts(res, self.function_bodies(), self.known_globals, self.is_builtin)
-        escaping = escaping_functions(res, chunk, self.known_globals, ENTRY_POINTS, self.uses_env)
-        self.type_summaries = infer_summaries(res, self.function_bodies(), self.known_globals, self.is_builtin,
-                                              escaping, self.call_result_count, chunk, self.uses_env,
-                                              defined.get("_init"))
+        # tests call main() by name, so with test hooks it's one more way in from outside
+        entry_points = ENTRY_POINTS + ("main",) if test_hooks else ENTRY_POINTS
+        escaping = escaping_functions(res, chunk, self.known_globals, entry_points, self.uses_env)
+        self.escaping = escaping
+        while True:
+            self.type_summaries = infer_summaries(res, self.function_bodies(), self.known_globals, self.is_builtin,
+                                                  escaping, self.call_result_count, chunk, self.uses_env,
+                                                  defined.get("_init"))
+            counts = self.refine_builtin_counts()
+            if counts == self.builtin_counts:
+                break
+            # knowing more counts only narrows types, which only adds counts: a growing set of calls ends
+            assert self.builtin_counts.items() <= counts.items()
+            self.builtin_counts = counts
+            self.result_counts = result_counts(res, self.function_bodies(), self.known_globals, self.is_builtin, counts)
+        self.effects = infer_effects(res, self.function_bodies(), self.known_globals,
+                                     self.is_builtin, self.type_summaries)
+        self.type_summaries.effects = self.effects
+        self.native_functions: dict[int, NativeEntry] = {}
+        for info, _ in self.function_bodies():
+            count = self.result_counts[id(info)]
+            if info.node is None or id(info) in self.resumable or count not in (0, 1):
+                continue
+            params = tuple(self.type_summaries.params.get(id(info), [ANY] * len(info.params)))
+            words = sum(1 if t == NUM else 2 for t in params) + bool(info.upvalues) + 2 * info.node.is_vararg
+            argument_layout = ArgumentLayout.PACKED if words > MAX_NATIVE_ARG_WORDS else ArgumentLayout.POSITIONAL
+            result = ReturnKind.NONE if count == 0 else ReturnKind.VALUE
+            if count == 1 and self.type_summaries.results.get(id(info)) == NUM:
+                result = ReturnKind.NUMBER
+            elif count == 1 and only(self.type_summaries.results.get(id(info), ANY), SCALAR):
+                result = ReturnKind.SCALAR
+            if argument_layout == ArgumentLayout.PACKED and result == ReturnKind.VALUE:
+                continue
+            self.native_functions[id(info)] = NativeEntry(result, params, bool(info.upvalues), info.node.is_vararg, argument_layout)
+
+    def refine_builtin_counts(self) -> dict[int, int]:
+        counts = {}
+        for info, body in self.function_bodies():
+            calls, _ = _own_calls_and_returns(body)
+            relevant = [call for call in calls if isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+                        and isinstance(self.res.binding(call.func), GlobalRef)
+                        and (call.func.name == "rnd" or call.func.name in self.direct)
+                        and self.is_builtin(call.func.name)]
+            if not relevant:
+                continue
+            analysis = TypeAnalysis(self.res, self.is_builtin, self.type_summaries, self.known_globals).analyze(
+                body, lambda stmt: self.res.declarations[id(stmt)], info.params,
+                self.type_summaries.params.get(id(info)))
+            for call in relevant:
+                if call.func.name == "rnd":
+                    first = argument_types(analysis, call, 1, self.call_result_count)[0]
+                    if not first & TAB:
+                        counts[id(call)] = 1
+                else:
+                    direct = self.direct_call(call, analysis)
+                    if direct is not None:
+                        counts[id(call)] = int(direct.entry.result != ReturnKind.NONE)
+        return counts
+
+    def direct_call(self, call: ast.Call, types: TypeAnalysis) -> Optional[DirectCall]:
+        """The first of a builtin's direct entries that a call to it fits, if any does."""
+        calls = self.direct[call.func.name]
+        arity = argument_count(call.args, self.call_result_count)
+        inputs = argument_types(types, call, max(len(c.entry.params) for c in calls), self.call_result_count)
+        return next((c for c in calls if c.fits(arity, inputs)), None)
 
     def defined_once(self) -> dict[str, FunctionInfo]:
         """Globals whose only assignment is a top-level `function name()`: they always hold that function, once
@@ -1361,10 +1934,12 @@ class CartGen:
 
     def call_result_count(self, e: ast.Expr) -> int:
         """How many values a call always gives, or UNKNOWN (summaries.UNKNOWN)."""
+        if id(e) in self.builtin_counts:
+            return self.builtin_counts[id(e)]
         callee = direct_callee(self.res, e, self.known_globals)
         if callee is not None:
             return self.result_counts[id(callee)]
-        return 1 if single_result_builtin(self.res, e, self.is_builtin) else UNKNOWN
+        return fixed_builtin_results(self.res, e, self.is_builtin)
 
     def is_builtin(self, name: str) -> bool:
         # a cart may define its own function under a builtin's name
@@ -1429,6 +2004,8 @@ class CartGen:
         out.append("};")
         for info_id, name in self.function_names.items():
             out.append(f"static void {name}(rt_closure* self, rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs);")
+            if info_id in self.native_functions:
+                out.append(self.native_functions[info_id].signature(name) + ";")
             out.append(f"static uint32_t {name}_cache;")
         for name in sorted(self.used_wrappers):
             w = f"bw_{self.global_safe(name)}"
@@ -1580,7 +2157,8 @@ class CartGen:
             # tests call main() by name; carts on the console only need the entry points
             lines.append("static void call_global(const char* name) {")
             for name, gi in sorted(self.globals.items(), key=lambda kv: kv[1]):
-                if name.isidentifier():
+                # a function only called directly may take typed arguments that a call by name can't give
+                if name.isidentifier() and (name not in self.known_globals or name in self.escaping):
                     lines.append(f"    if (strcmp(name, \"{name}\") == 0) {{ rt_value f = RT_NIL_V; rt_store(&f, G[{gi}]); rt_call(NULL, 0, f, NULL, 0); rt_release(&f); return; }}")
             lines += ["    rt_error(\"no global function '%s'\", name);", "}", ""]
         lines += [
@@ -1608,6 +2186,6 @@ class CartGen:
         return out + '"'
 
 
-def generate(chunk: ast.Block, res: Resolution, builtins: dict[str, str], extra_headers: list[str],
+def generate(chunk: ast.Block, res: Resolution, builtins: Builtins, extra_headers: list[str],
              entry_c_name: str = "cart_exports", source_name: str = "cart.lua", test_hooks: bool = False) -> str:
     return CartGen(chunk, res, builtins, extra_headers, source_name, test_hooks).generate(entry_c_name)

@@ -157,15 +157,16 @@ uint16_t rt_str_len(rt_value s);
 // ---- tables ----
 rt_value rt_table_new(uint16_t narr, uint16_t nhash);
 
-// A constructor whose keys are all constant strings, laid out by the compiler (lbw/layout.py): the hash part
-// has `cap` entries and key i, the cart's K[keys[i]], sits at slots[i].
+// A constructor whose keys are all constant strings, laid out by the compiler (lbw/layout.py): the shared
+// index has `cap` entries, each holding a value-slot index plus one, or zero for an empty slot.
 typedef struct {
     uint16_t cap;
+    uint16_t id;
     uint8_t n;
-    const uint8_t* slots;
     const uint16_t* keys;
+    const uint8_t* index;
 } rt_layout;
-rt_value rt_table_from_layout(const rt_layout* layout, const uint16_t* K, const rt_value* values);   // owned; values borrowed       // owned
+rt_value rt_table_from_shape_refs(const rt_layout* layout, const rt_value* values, const uint8_t* checked_slots, uint8_t nchecked);   // owned; values borrowed       // owned
 void rt_rawget(rt_value* out, rt_value t, rt_value key);
 void rt_rawset(rt_value t, rt_value key, rt_value value);
 uint16_t rt_rawlen(rt_value t);
@@ -204,9 +205,9 @@ void rt_return(rt_value* out, uint8_t nout, const rt_value* values, uint16_t n);
 // ---- operators ----
 void rt_index(rt_value* out, rt_value obj, rt_value key);
 
-// Where a constant key was last found by one access site in compiled code. Tables built the same way keep a
-// key in the same hash slot, so a site that sees many such tables mostly finds it there again; checking the
-// slot's key makes a stale entry harmless. cap is 0 until the site has found the key once.
+// Where a constant key was last found by one access site in compiled code. Shared fields are guarded by
+// their shape ID; dictionary entries by capacity and key. cap is 0 until a key has been found, a dictionary
+// capacity up to 0x8000, or a shape ID above 0x8000.
 typedef struct {
     // the string handle of the field the site reads or sets, which the compiler fills in
     uint16_t key;
@@ -291,6 +292,11 @@ static inline rt_value rt_arg(const rt_value* args, uint16_t nargs, uint16_t i) 
 // a number argument is read inline; the slow paths handle nil, defaults, coercion and errors
 int16_t rt_arg_int_slow(const rt_value* args, uint16_t nargs, uint16_t i, const char* fname);
 int16_t rt_arg_opt_int_slow(const rt_value* args, uint16_t nargs, uint16_t i, int16_t dflt);
+int16_t rt_int_value(rt_value v, uint16_t i, const char* fname);
+int16_t rt_opt_int_value(rt_value v, uint16_t i, int16_t dflt);
+fix32_t rt_num_value(rt_value v, uint16_t i, const char* fname);
+fix32_t rt_opt_num_value(rt_value v, uint16_t i, fix32_t dflt);
+int32_t rt_bitop_value(char op, rt_value a, rt_value b);
 fix32_t rt_arg_num_slow(const rt_value* args, uint16_t nargs, uint16_t i, const char* fname);
 fix32_t rt_arg_opt_num_slow(const rt_value* args, uint16_t nargs, uint16_t i, fix32_t dflt);
 static inline int16_t rt_arg_int(const rt_value* args, uint16_t nargs, uint16_t i, const char* fname) {
@@ -319,18 +325,62 @@ uint16_t rt_debug_closures_used(void);
 uint16_t rt_debug_max_refcount(void);
 void rt_print_value(rt_value v);   // printh's format, with a trailing newline
 
+void rt_all_check(rt_value t);
+rt_value rt_all_next(rt_value t, int32_t* cursor, rt_value* last);
+rt_value rt_std_all(rt_value t);
+rt_value rt_std_add(rt_value t, rt_value v);
+rt_value rt_std_insert(rt_value t, rt_value v, rt_value position);
+rt_value rt_std_add_args(const rt_value* args, uint16_t nargs);
+int32_t rt_rnd_limit(int32_t limit);
+int32_t rt_std_rnd_number(rt_value a);
+rt_value rt_std_rnd(rt_value a);
+rt_value rt_std_pack(const rt_value* args, uint16_t nargs);
+rt_value rt_std_setmetatable(rt_value t, rt_value meta);
+rt_value rt_std_getmetatable(rt_value t);
+rt_value rt_std_rawget(rt_value t, rt_value key);
+rt_value rt_std_rawset(rt_value t, rt_value key, rt_value value);
+rt_value rt_std_rawequal(rt_value a, rt_value b);
+int32_t rt_std_rawlen(rt_value v);
+
+int32_t rt_std_flr(rt_value a0);
+int32_t rt_std_ceil(rt_value a0);
+int32_t rt_std_abs(rt_value a0);
+int32_t rt_std_sgn(rt_value a0);
+int32_t rt_std_sqrt(rt_value a0);
+int32_t rt_std_sin(rt_value a0);
+int32_t rt_std_cos(rt_value a0);
+int32_t rt_std_min(rt_value a0, rt_value a1);
+int32_t rt_std_max(rt_value a0, rt_value a1);
+int32_t rt_std_mid(rt_value a0, rt_value a1, rt_value a2);
+int32_t rt_std_atan2(rt_value a0, rt_value a1);
+int32_t rt_std_band(rt_value a0, rt_value a1);
+int32_t rt_std_bor(rt_value a0, rt_value a1);
+int32_t rt_std_bxor(rt_value a0, rt_value a1);
+int32_t rt_std_shl(rt_value a0, rt_value a1);
+int32_t rt_std_shr(rt_value a0, rt_value a1);
+int32_t rt_std_lshr(rt_value a0, rt_value a1);
+int32_t rt_std_rotl(rt_value a0, rt_value a1);
+int32_t rt_std_rotr(rt_value a0, rt_value a1);
+int32_t rt_std_bnot(rt_value a0);
+
 // Every out-of-line symbol compiled carts may reference: the ELF loader resolves carts against this list,
 // so a function added above but missing here fails to load instead of linking against garbage.
 // The static inline helpers compile into each cart; fix32_add/fix32_sub are what their fast paths call.
 #define RT_EXPORTS(X) \
     X(rt_incref_obj) X(rt_decref_obj) X(rt_box_new) X(rt_box_incref) X(rt_box_decref) X(rt_error) X(rt_typename) \
     X(rt_register_const_strs) X(rt_register_cart_strs) X(rt_str_new) X(rt_str_data) X(rt_str_len) \
-    X(rt_table_new) X(rt_table_from_layout) X(rt_rawget) X(rt_rawset) X(rt_rawlen) X(rt_next) X(rt_setmetatable) X(rt_getmetatable) \
+    X(rt_table_new) X(rt_table_from_shape_refs) X(rt_rawget) X(rt_rawset) X(rt_rawlen) X(rt_next) X(rt_setmetatable) X(rt_getmetatable) \
     X(rt_table_setlist) X(rt_closure_new) X(rt_closure_get) X(rt_closure_static) X(rt_call) X(rt_method_call) \
     X(rt_return) X(rt_index) X(rt_get) X(rt_setindex) X(rt_register_sites) X(rt_get_site) X(rt_setindex_site) X(rt_arith) X(rt_unm_slow) X(rt_len) X(rt_concat) X(rt_eq) X(rt_lt) \
     X(rt_le) X(rt_tonumber_arith) X(rt_bitop) X(rt_bnot) X(rt_tostring) X(rt_peek_op) \
     X(rt_arg_int_slow) X(rt_arg_opt_int_slow) X(rt_arg_num_slow) X(rt_arg_opt_num_slow) X(rt_arg_opt_bool) \
     X(rt_narith) X(rt_expand_results) X(rt_expand_values) X(rt_expand_end) X(rt_frame_enter) X(rt_frame_leave) \
-    X(rt_rcall) X(rt_rmethod_call) X(rt_rcall_static) X(rt_yield_point) X(fix32_add) X(fix32_sub)
+    X(rt_rcall) X(rt_rmethod_call) X(rt_rcall_static) X(rt_yield_point) X(fix32_add) X(fix32_sub) \
+    X(rt_all_check) X(rt_all_next) X(rt_std_all) \
+    X(rt_std_add) X(rt_std_insert) X(rt_std_add_args) X(rt_rnd_limit) X(rt_std_rnd_number) X(rt_std_rnd) \
+    X(rt_std_pack) X(rt_std_setmetatable) X(rt_std_getmetatable) X(rt_std_rawget) X(rt_std_rawset) X(rt_std_rawequal) X(rt_std_rawlen) \
+    X(rt_bitop_value) X(rt_std_flr) X(rt_std_ceil) X(rt_std_abs) X(rt_std_sgn) X(rt_std_sqrt) X(rt_std_sin) X(rt_std_cos) X(rt_std_min) X(rt_std_max) X(rt_std_mid) X(rt_std_atan2) X(rt_std_band) X(rt_std_bor) X(rt_std_bxor) X(rt_std_shl) X(rt_std_shr) X(rt_std_lshr) X(rt_std_rotl) X(rt_std_rotr) X(rt_std_bnot) \
+    X(fix32_flr) X(fix32_ceil) X(fix32_abs) X(fix32_sign) X(fix32_sqrt) X(fix32_sin) X(fix32_cos) \
+    X(fix32_band) X(fix32_bor) X(fix32_bxor) X(fix32_bnot) X(fix32_shl) X(fix32_shr) X(fix32_lshr) X(fix32_rotl) X(fix32_rotr)
 
 #endif

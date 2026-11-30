@@ -381,6 +381,9 @@ typedef struct {
 typedef struct {
     rt_value* arr;
     rt_entry* hash;
+    const rt_layout* shape;
+    rt_value* fields;
+    uint32_t field_release_slots;
     uint16_t arr_len;
     uint16_t arr_cap;
     uint16_t hash_cap;       // 0 or a power of two
@@ -436,26 +439,25 @@ static inline void field_decref(rt_value v) {
 }
 
 #define RELEASE_SLOTS 32
-static inline void mark_release(rt_table* t, uint16_t slot, rt_value key, rt_value value) {
+static inline void mark_release(uint32_t* slots, uint16_t slot, rt_value key, rt_value value) {
     bool releasable = (key.tag >= RT_STR && !pinned(key)) || (value.tag >= RT_STR && !pinned(value));
-    if (releasable && slot < RELEASE_SLOTS) t->release_slots |= 1u << slot;
+    if (releasable && slot < RELEASE_SLOTS) *slots |= 1u << slot;
 }
 
-rt_value rt_table_from_layout(const rt_layout* layout, const uint16_t* K, const rt_value* values) {
+rt_value rt_table_from_shape_refs(const rt_layout* layout, const rt_value* values, const uint8_t* checked_slots, uint8_t nchecked) {
     rt_value tv = rt_table_new(0, 0);
     rt_table* t = tab(tv);
-    // only the keys of unused slots need clearing: every used slot is written in full below
-    t->hash = pool_take(layout->cap * sizeof(rt_entry));
-    for (uint16_t i = 0; i < layout->cap; i++) t->hash[i].key = RT_NIL_V;
-    t->hash_cap = layout->cap;
-    t->hash_filled = layout->n;
-    for (uint8_t i = 0; i < layout->n; i++) {
-        // constant keys are pinned, so they need no reference
-        rt_entry* e = &t->hash[layout->slots[i]];
-        e->key = RT_STR_V(K[layout->keys[i]]);
-        e->value = values[i];
-        field_incref(values[i]);
-        mark_release(t, layout->slots[i], e->key, values[i]);
+    // Shared keys need no per-instance clearing; every value slot is overwritten below.
+    t->shape = layout;
+    t->fields = pool_take(layout->n * sizeof(rt_value));
+    memcpy(t->fields, values, layout->n * sizeof(rt_value));
+    // constant keys are pinned, so they need no reference
+    for (uint8_t j = 0; j < nchecked; j++) {
+        uint8_t i = checked_slots[j];
+        rt_value value = values[i];
+        if (value.tag < RT_STR || pinned(value)) continue;
+        rt_incref_obj(value);
+        if (i < RELEASE_SLOTS) t->field_release_slots |= 1u << i;
     }
     return tv;
 }
@@ -483,6 +485,16 @@ static void table_free(uint16_t idx) {
     rt_table* t = tables.items[idx];
     // free first, so a cycle back to this table can't release it twice
     arena_free(&tables, idx);
+    if (t->shape) {
+        if (t->shape->n > RELEASE_SLOTS) {
+            for (uint16_t i = 0; i < t->shape->n; i++) field_decref(t->fields[i]);
+        } else {
+            for (uint32_t slots = t->field_release_slots; slots; slots &= slots - 1) {
+                field_decref(t->fields[__builtin_ctz(slots)]);
+            }
+        }
+        pool_release(t->fields, t->shape->n * sizeof(rt_value));
+    }
     for (uint16_t i = 0; i < t->arr_len; i++) field_decref(t->arr[i]);
     if (t->hash_cap > RELEASE_SLOTS) {
         for (uint16_t i = 0; i < t->hash_cap; i++) {
@@ -516,6 +528,16 @@ static bool key_eq(rt_value a, rt_value b) {
     return a.tag == b.tag && a.idx == b.idx;
 }
 
+static uint16_t shape_find(const rt_layout* shape, rt_value key) {
+    if (shape == NULL || key.tag != RT_STR) return UINT16_MAX;
+    uint16_t mask = shape->cap - 1;
+    for (uint16_t slot = hash_value(key) & mask;; slot = (slot + 1) & mask) {
+        uint8_t index = shape->index[slot];
+        if (index == 0) return UINT16_MAX;
+        if (shape->keys[index - 1] == key.idx) return index - 1;
+    }
+}
+
 // array index for integer keys 1..65535, or 0
 static uint16_t array_key(rt_value k) {
     if (k.tag != RT_NUM || k.num.f != 0 || k.num.i <= 0) return 0;
@@ -543,7 +565,7 @@ static void hash_insert_owned(rt_table* t, rt_value key, rt_value value) {
     if (t->hash[i].key.tag == RT_NIL) t->hash_filled++;
     t->hash[i].key = key;
     t->hash[i].value = value;
-    mark_release(t, i, key, value);
+    mark_release(&t->release_slots, i, key, value);
 }
 
 static void hash_grow(rt_table* t) {
@@ -605,6 +627,11 @@ void rt_rawget(rt_value* out, rt_value tv, rt_value key) {
         rt_store(out, t->arr[ak - 1]);
         return;
     }
+    uint16_t field = shape_find(t->shape, key);
+    if (field != UINT16_MAX) {
+        rt_store(out, t->fields[field]);
+        return;
+    }
     rt_entry* e = hash_find(t, key);
     rt_store(out, e ? e->value : RT_NIL_V);
 }
@@ -612,13 +639,50 @@ void rt_rawget(rt_value* out, rt_value tv, rt_value key) {
 static rt_value rawget_borrowed(rt_table* t, rt_value key) {
     uint16_t ak = array_key(key);
     if (ak && ak <= t->arr_len) return t->arr[ak - 1];
+    uint16_t field = shape_find(t->shape, key);
+    if (field != UINT16_MAX) return t->fields[field];
     rt_entry* e = hash_find(t, key);
     return e ? e->value : RT_NIL_V;
+}
+
+// pico-8's all()/foreach() step: if the element returned last is no longer at the current position, it was
+// deleted during iteration and the next element moved into its place, so don't advance past it
+rt_value rt_all_next(rt_value t, int32_t* cursor, rt_value* last) {
+    if (t.tag == RT_NIL) return RT_NIL_V;
+    int16_t i = (int16_t)*cursor;
+    rt_table* table = tab(t);
+    rt_value cur = rawget_borrowed(table, RT_INT(i));
+    if (key_eq(cur, *last)) {
+        i++;
+    } else {
+        rt_incref(cur);
+        bool equal = rt_eq(cur, *last);
+        rt_decref(cur);
+        if (equal) i++;
+    }
+    table = tab(t);
+    uint16_t len = table->arr_len;
+    rt_value next = rawget_borrowed(table, RT_INT(i));
+    while (next.tag == RT_NIL && i <= len) {
+        i++;
+        next = rawget_borrowed(table, RT_INT(i));
+    }
+    rt_incref(next);
+    rt_move(last, next);
+    rt_incref(next);
+    *cursor = i;
+    return next;
 }
 
 void rt_rawset(rt_value tv, rt_value key, rt_value value) {
     if (key.tag == RT_NIL) rt_error("table index is nil");
     rt_table* t = tab(tv);
+    uint16_t field = shape_find(t->shape, key);
+    if (field != UINT16_MAX) {
+        rt_store(&t->fields[field], value);
+        mark_release(&t->field_release_slots, field, RT_NIL_V, value);
+        return;
+    }
     uint16_t ak = array_key(key);
     if (ak && ak <= t->arr_len) {
         rt_store(&t->arr[ak - 1], value);
@@ -639,7 +703,7 @@ void rt_rawset(rt_value tv, rt_value key, rt_value value) {
         // a cleared entry keeps its key until the next rehash, so next() can continue past it during a
         // traversal that clears fields, which Lua allows
         rt_store(&e->value, value);
-        mark_release(t, e - t->hash, e->key, value);
+        mark_release(&t->release_slots, e - t->hash, e->key, value);
         return;
     }
     if (value.tag == RT_NIL) return;
@@ -654,14 +718,18 @@ uint16_t rt_rawlen(rt_value tv) {
 
 bool rt_next(rt_value tv, rt_value key, rt_value* out_key, rt_value* out_value) {
     rt_table* t = tab(tv);
-    uint32_t pos;   // 0..arr_len-1: array slots; arr_len..: hash slots
+    uint16_t nfields = t->shape ? t->shape->n : 0;
+    uint32_t pos;   // array slots, shared-shape fields, then hash slots
     if (key.tag == RT_NIL) {
         pos = 0;
     } else {
         uint16_t ak = array_key(key);
+        uint16_t field = shape_find(t->shape, key);
         rt_entry* e = (ak && ak <= t->arr_len) ? NULL : hash_find(t, key);
-        if (e != NULL) {
-            pos = t->arr_len + (uint32_t)(e - t->hash) + 1;
+        if (field != UINT16_MAX) {
+            pos = t->arr_len + field + 1u;
+        } else if (e != NULL) {
+            pos = t->arr_len + nfields + (uint32_t)(e - t->hash) + 1;
         } else if (ak) {
             // clearing the array's tail during a traversal shrinks it; continue with the hash part
             pos = ak <= t->arr_len ? ak : t->arr_len;
@@ -675,7 +743,14 @@ bool rt_next(rt_value tv, rt_value key, rt_value* out_key, rt_value* out_value) 
         rt_store(out_value, t->arr[pos]);
         return true;
     }
-    for (uint32_t i = pos - t->arr_len; i < t->hash_cap; i++) {
+    for (; pos < t->arr_len + nfields; pos++) {
+        uint16_t field = pos - t->arr_len;
+        if (t->fields[field].tag == RT_NIL) continue;
+        rt_store(out_key, RT_STR_V(t->shape->keys[field]));
+        rt_store(out_value, t->fields[field]);
+        return true;
+    }
+    for (uint32_t i = pos - t->arr_len - nfields; i < t->hash_cap; i++) {
         rt_entry* e = &t->hash[i];
         if (e->key.tag == RT_NIL || e->key.tag == RT_DEAD || e->value.tag == RT_NIL) continue;
         rt_store(out_key, e->key);
@@ -1300,29 +1375,38 @@ void rt_index(rt_value* out, rt_value obj, rt_value key) {
 }
 
 // the entry `key` lives in, if the site's cache still points at it
-static rt_entry* icache_hit(rt_table* t, rt_value key, const rt_icache* ic) {
+static rt_value* icache_hit(rt_table* t, rt_value key, const rt_icache* ic) {
+    if (ic->cap > 0x8000) {
+        if (t->shape == NULL || t->shape->id != ic->cap) return NULL;
+        return &t->fields[ic->slot];
+    }
     if (ic->cap == 0 || t->hash_cap != ic->cap) return NULL;
     rt_entry* e = &t->hash[ic->slot];
-    return key_eq(e->key, key) ? e : NULL;
+    return key_eq(e->key, key) ? &e->value : NULL;
 }
 
 // a miss costs the one lookup an uncached access would make, and teaches the site where the key was
-static rt_entry* icache_find(rt_table* t, rt_value key, rt_icache* ic) {
+static rt_value* icache_find(rt_table* t, rt_value key, rt_icache* ic) {
+    uint16_t field = shape_find(t->shape, key);
+    if (field != UINT16_MAX) {
+        ic->cap = t->shape->id;
+        ic->slot = field;
+        return &t->fields[field];
+    }
     rt_entry* e = t->hash_cap ? hash_find(t, key) : NULL;
     if (e == NULL || e->value.tag == RT_NIL) return NULL;
     ic->cap = t->hash_cap;
     ic->slot = e - t->hash;
-    return e;
+    return &e->value;
 }
 
 // inlined into rt_get_site: a call level costs every field access a windowed call and return
 static inline __attribute__((always_inline)) rt_value get_cached(rt_value obj, rt_value key, rt_icache* ic) {
     if (obj.tag == RT_TAB) {
         rt_table* t = tab(obj);
-        rt_entry* e = icache_hit(t, key, ic);
-        if (e != NULL && e->value.tag != RT_NIL) return e->value;
-        e = icache_find(t, key, ic);
-        if (e != NULL) return e->value;
+        rt_value* value = icache_hit(t, key, ic);
+        if (value == NULL) value = icache_find(t, key, ic);
+        if (value != NULL && value->tag != RT_NIL) return *value;
     }
     // absent keys, __index and everything that isn't a table
     return rt_get(obj, key);
@@ -1332,12 +1416,16 @@ static inline __attribute__((always_inline)) rt_value get_cached(rt_value obj, r
 static inline __attribute__((always_inline)) void set_cached(rt_value obj, rt_value key, rt_value value, rt_icache* ic) {
     if (obj.tag == RT_TAB) {
         rt_table* t = tab(obj);
-        rt_entry* e = icache_hit(t, key, ic);
-        if (e == NULL || e->value.tag == RT_NIL) e = icache_find(t, key, ic);
+        rt_value* slot = icache_hit(t, key, ic);
+        if (slot == NULL) slot = icache_find(t, key, ic);
         // a present key never involves __newindex
-        if (e != NULL) {
-            rt_store(&e->value, value);
-            mark_release(t, e - t->hash, e->key, value);
+        if (slot != NULL && slot->tag != RT_NIL) {
+            rt_store(slot, value);
+            if (ic->cap > 0x8000) {
+                mark_release(&t->field_release_slots, ic->slot, RT_NIL_V, value);
+            } else {
+                mark_release(&t->release_slots, ic->slot, key, value);
+            }
             return;
         }
     }
@@ -1484,7 +1572,7 @@ void rt_len(rt_value* out, rt_value a) {
     rt_error("attempt to get length of a %s value", rt_typename(a));
 }
 
-void rt_bitop(rt_value* out, char op, rt_value a, rt_value b) {
+int32_t rt_bitop_value(char op, rt_value a, rt_value b) {
     fix32_t x = rt_tonumber_arith(a, "bitwise"), y = rt_tonumber_arith(b, "bitwise");
     fix32_t r;
     switch (op) {
@@ -1498,7 +1586,11 @@ void rt_bitop(rt_value* out, char op, rt_value a, rt_value b) {
         case 'R': r = fix32_rotr(x, y); break;
         default: rt_error("unknown bitwise operator '%c'", op);
     }
-    rt_move(out, RT_NUM_V(r));
+    return r.bits;
+}
+
+void rt_bitop(rt_value* out, char op, rt_value a, rt_value b) {
+    rt_move(out, RT_NUM_BITS(rt_bitop_value(op, a, b)));
 }
 
 void rt_bnot(rt_value* out, rt_value a) {
@@ -1666,8 +1758,8 @@ static bool arg_number(rt_value v, fix32_t* n) {
     return true;
 }
 
-int16_t rt_arg_int_slow(const rt_value* args, uint16_t nargs, uint16_t i, const char* fname) {
-    rt_value v = rt_arg(args, nargs, i);
+int16_t rt_int_value(rt_value v, uint16_t i, const char* fname) {
+    if (v.tag == RT_NUM) return v.num.i;
     // pico-8 reads a missing or nil number argument as 0
     if (v.tag == RT_NIL) return 0;
     fix32_t n;
@@ -1675,8 +1767,8 @@ int16_t rt_arg_int_slow(const rt_value* args, uint16_t nargs, uint16_t i, const 
     return n.i;
 }
 
-int16_t rt_arg_opt_int_slow(const rt_value* args, uint16_t nargs, uint16_t i, int16_t dflt) {
-    rt_value v = rt_arg(args, nargs, i);
+int16_t rt_opt_int_value(rt_value v, uint16_t i, int16_t dflt) {
+    if (v.tag == RT_NUM) return v.num.i;
     // pico-8 treats a missing or nil argument as the default, and coerces booleans like true -> 1
     if (v.tag == RT_NIL) return dflt;
     if (v.tag == RT_BOOL) return v.b ? 1 : 0;
@@ -1685,20 +1777,36 @@ int16_t rt_arg_opt_int_slow(const rt_value* args, uint16_t nargs, uint16_t i, in
     return n.i;
 }
 
-fix32_t rt_arg_num_slow(const rt_value* args, uint16_t nargs, uint16_t i, const char* fname) {
-    rt_value v = rt_arg(args, nargs, i);
+int16_t rt_arg_int_slow(const rt_value* args, uint16_t nargs, uint16_t i, const char* fname) {
+    return rt_int_value(rt_arg(args, nargs, i), i, fname);
+}
+
+int16_t rt_arg_opt_int_slow(const rt_value* args, uint16_t nargs, uint16_t i, int16_t dflt) {
+    return rt_opt_int_value(rt_arg(args, nargs, i), i, dflt);
+}
+
+fix32_t rt_num_value(rt_value v, uint16_t i, const char* fname) {
+    if (v.tag == RT_NUM) return v.num;
     if (v.tag == RT_NIL) return __ZERO;
     fix32_t n;
     if (!arg_number(v, &n)) rt_error("bad argument #%u to '%s' (number expected, got %s)", i + 1, fname, rt_typename(v));
     return n;
 }
 
-fix32_t rt_arg_opt_num_slow(const rt_value* args, uint16_t nargs, uint16_t i, fix32_t dflt) {
-    rt_value v = rt_arg(args, nargs, i);
+fix32_t rt_opt_num_value(rt_value v, uint16_t i, fix32_t dflt) {
+    if (v.tag == RT_NUM) return v.num;
     if (v.tag == RT_NIL) return dflt;
     fix32_t n;
     if (!arg_number(v, &n)) rt_error("bad argument #%u (number expected, got %s)", i + 1, rt_typename(v));
     return n;
+}
+
+fix32_t rt_arg_num_slow(const rt_value* args, uint16_t nargs, uint16_t i, const char* fname) {
+    return rt_num_value(rt_arg(args, nargs, i), i, fname);
+}
+
+fix32_t rt_arg_opt_num_slow(const rt_value* args, uint16_t nargs, uint16_t i, fix32_t dflt) {
+    return rt_opt_num_value(rt_arg(args, nargs, i), i, dflt);
 }
 
 bool rt_arg_opt_bool(const rt_value* args, uint16_t nargs, uint16_t i, bool dflt) {
@@ -1831,6 +1939,7 @@ static void release_table(void* item) {
     // straight to the heap: the pools are emptied too
     free(t->arr);
     free(t->hash);
+    free(t->fields);
 }
 
 static void release_coroutine(void* item) {

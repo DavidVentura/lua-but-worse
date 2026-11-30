@@ -11,11 +11,14 @@ Expressions whose type isn't known here are ANY: parameters, upvalues, globals, 
 of calls into Lua code.
 """
 from dataclasses import dataclass, field
-from typing import Callable, Optional
+from typing import TYPE_CHECKING, Callable, Optional
 
 from . import ast
 from .resolve import EnvRef, FunctionInfo, GlobalRef, LocalRef, Resolution, Var, is_constant_glyph
-from .summaries import direct_callee
+from .summaries import UNKNOWN, ZERO_RESULT_BUILTINS, argument_count, direct_callee, fixed_builtin_results
+
+if TYPE_CHECKING:
+    from .effects import EffectSummaries
 
 NIL, FALSE, TRUE, NUM, STR, TAB, FUN, THREAD = (1 << i for i in range(8))
 BOOL = FALSE | TRUE
@@ -30,6 +33,10 @@ NUMERIC_BUILTINS = {
     "flr", "ceil", "abs", "sgn", "min", "max", "mid", "sqrt", "sin", "cos", "atan2",
     "band", "bor", "bxor", "bnot", "shl", "shr", "lshr", "rotl", "rotr",
     "peek", "peek2", "peek4", "mget", "pget", "sget", "time", "t", "dget", "count",
+}
+PURE_MATH_BUILTINS = {
+    "flr", "ceil", "abs", "sgn", "min", "max", "mid", "sqrt", "sin", "cos", "atan2",
+    "band", "bor", "bxor", "bnot", "shl", "shr", "lshr", "rotl", "rotr",
 }
 ARITHMETIC = {"+", "-", "*", "/", "%", "\\", "^"}
 ARITHMETIC_METAMETHODS = ("__add", "__sub", "__mul", "__div", "__mod", "__pow", "__idiv", "__unm")
@@ -69,6 +76,8 @@ class TypeSummaries:
     any_field: int = NONE
     # the metamethods the cart can define; without them operators can't run its code
     metamethods: frozenset = frozenset()
+    effects: Optional["EffectSummaries"] = None
+    call_counts: dict[int, int] = field(default_factory=dict)
 
     def field_type(self, name: str) -> int:
         return ANY if self.fields is None else self.fields.get(name, NIL) | self.any_field
@@ -91,12 +100,14 @@ class TypeAnalysis:
         self.summaries = summaries
         self.known_globals = known_globals
         self.var_types: dict[int, int] = {}
+        self.read_types: dict[int, int] = {}
 
     def analyze(self, body: ast.Block, for_vars: Callable[[ast.Stmt], list[Var]],
                 params: list[Var] = (), param_types: Optional[list[int]] = None) -> "TypeAnalysis":
         """Types for the function's parameters and the locals declared directly in its body (not nested
         functions). Without param_types, a parameter is whatever a caller could pass."""
         self.for_vars = for_vars
+        self.read_types = {}
         # var id -> the expressions assigned to it; None stands for nil or an unknown value
         self.sources: dict[int, list[Optional[ast.Expr]]] = {}
         self.vars: dict[int, Var] = {}
@@ -117,6 +128,9 @@ class TypeAnalysis:
                 if t != self.var_types[vid]:
                     self.var_types[vid] = t
                     changed = True
+        initial = {LocalRef(p): param_types[i] if param_types is not None else ANY
+                   for i, p in enumerate(params) if not p.boxed}
+        _ReadTypes(self).block(body, initial)
         return self
 
     def numeric_vars(self) -> set[int]:
@@ -132,6 +146,53 @@ class TypeAnalysis:
 
     def is_num(self, e: ast.Expr) -> bool:
         return only(self.type_of(e), NUM)
+
+    def operator_runs_code(self, e: ast.BinOp | ast.UnOp) -> bool:
+        if isinstance(e, ast.BinOp):
+            if e.op in ("and", "or") or e.op in BITWISE:
+                return False
+            operands = self.type_of(e.left) | self.type_of(e.right)
+            names = OPERATOR_METAMETHODS[e.op]
+        else:
+            if e.op == "not" or e.op in ("~", "@", "%", "$"):
+                return False
+            operands = self.type_of(e.operand)
+            names = UNARY_METAMETHODS[e.op]
+        return not only(operands, SCALAR | STR) and self.summaries.may_define(*names)
+
+    def preserves_values(self, e: ast.Expr) -> bool:
+        match e:
+            case ast.Nil() | ast.Bool() | ast.Number() | ast.String() | ast.Vararg() | ast.Function():
+                return True
+            case ast.Name():
+                return not isinstance(self.res.binding(e), EnvRef) or self.summaries.fields is not None
+            case ast.Paren(_, inner):
+                return self.preserves_values(inner)
+            case ast.Index(_, obj, key):
+                return self.summaries.fields is not None and self.preserves_values(obj) and self.preserves_values(key)
+            case ast.Call(_, func, args):
+                if self.summaries.effects is not None:
+                    effect = self.summaries.effects.call(e, self.res, self.known_globals, self.is_builtin, self.summaries)
+                    return effect.preserves_values and self.preserves_values(func) \
+                        and all(self.preserves_values(a) for a in args)
+                return isinstance(func, ast.Name) and isinstance(self.res.binding(func), GlobalRef) \
+                    and func.name in PURE_MATH_BUILTINS and self.is_builtin(func.name) \
+                    and all(self.preserves_values(a) for a in args)
+            case ast.BinOp(_, op, left, right):
+                if not self.preserves_values(left) or not self.preserves_values(right):
+                    return False
+                if op in ("and", "or"):
+                    return True
+                return not self.operator_runs_code(e)
+            case ast.UnOp(_, op, operand):
+                if not self.preserves_values(operand):
+                    return False
+                if op == "not":
+                    return True
+                if op not in UNARY_METAMETHODS:
+                    return False
+                return not self.operator_runs_code(e)
+        return False
 
     def type_of(self, e: ast.Expr) -> int:
         match e:
@@ -152,6 +213,8 @@ class TypeAnalysis:
             case ast.Index(_, _, ast.String(_, key)):
                 return self.summaries.field_type(key.decode("latin1"))
             case ast.Name():
+                if id(e) in self.read_types:
+                    return self.read_types[id(e)]
                 binding = self.res.binding(e)
                 if isinstance(binding, LocalRef):
                     return self.var_types.get(id(binding.var), ANY)
@@ -204,14 +267,33 @@ class TypeAnalysis:
                     binding = self.res.binding(func)
                     if isinstance(binding, GlobalRef) and binding.name in NUMERIC_BUILTINS and self.is_builtin(binding.name):
                         return NUM
-                    if isinstance(binding, GlobalRef) and binding.name == "rnd" and self.is_builtin("rnd"):
-                        # a random number below its argument, unless that's a table to pick an element from
-                        return ANY if args and self.type_of(args[0]) & TAB else NUM
+                    if isinstance(binding, GlobalRef) and self.is_builtin(binding.name):
+                        if binding.name in ZERO_RESULT_BUILTINS:
+                            return NIL
+                        if binding.name == "all":
+                            return FUN
+                        if binding.name in ("btn", "btnp"):
+                            count = argument_count(args, self.result_count)
+                            return NUM | BOOL if count == UNKNOWN else NUM if count == 0 else BOOL
+                        if binding.name == "rnd":
+                            # a random number below its argument, unless that's a table to pick an element from
+                            first = argument_types(self, e, 1, self.result_count)[0]
+                            return ANY if first & TAB else NUM
+                        if binding.name == "add":
+                            return argument_types(self, e, 2, self.result_count)[1]
+                        if binding.name == "print":
+                            count = argument_count(args, self.result_count)
+                            return NUM | NIL if count == UNKNOWN else NUM if count >= 3 else NIL
                 callee = direct_callee(self.res, e, self.known_globals)
                 if callee is not None and id(callee) in self.summaries.results:
                     return self.summaries.results[id(callee)]
                 return ANY
         return ANY
+
+    def result_count(self, e: ast.Expr) -> int:
+        if id(e) in self.summaries.call_counts:
+            return self.summaries.call_counts[id(e)]
+        return fixed_builtin_results(self.res, e, self.is_builtin)
 
     # ---- collecting assignments ----
 
@@ -273,9 +355,224 @@ class TypeAnalysis:
         return values[i]
 
 
-def _own_calls_and_returns(body: ast.Block) -> tuple[list[ast.Call], list[ast.Return]]:
+_Facts = dict[LocalRef | GlobalRef, int]
+
+
+class _ReadTypes:
+    def __init__(self, analysis: TypeAnalysis):
+        self.analysis = analysis
+        self.res = analysis.res
+
+    def baseline(self, binding: LocalRef | GlobalRef) -> int:
+        if isinstance(binding, LocalRef):
+            return self.analysis.var_types.get(id(binding.var), ANY)
+        if is_constant_glyph(self.res, binding.name):
+            return NUM
+        return self.analysis.summaries.globals.get(binding.name, ANY)
+
+    def target(self, e: ast.Expr | LocalRef) -> Optional[LocalRef | GlobalRef]:
+        if isinstance(e, LocalRef):
+            return e if not e.var.boxed else None
+        if not isinstance(e, ast.Name):
+            return None
+        binding = self.res.binding(e)
+        if isinstance(binding, GlobalRef) or isinstance(binding, LocalRef) and not binding.var.boxed:
+            return binding
+        return None
+
+    def merge(self, paths: list[_Facts]) -> _Facts:
+        assert paths
+        keys = set().union(*(p.keys() for p in paths))
+        return {key: self.union(p.get(key, self.baseline(key)) for p in paths) for key in keys}
+
+    @staticmethod
+    def union(types) -> int:
+        result = NONE
+        for t in types:
+            result |= t
+        return result
+
+    def invalidate_globals(self, facts: _Facts) -> _Facts:
+        return {key: t for key, t in facts.items() if isinstance(key, LocalRef)}
+
+    def expr(self, e: ast.Expr, facts: _Facts) -> _Facts:
+        match e:
+            case ast.Name():
+                binding = self.target(e)
+                if binding is not None:
+                    self.analysis.read_types[id(e)] = facts.get(binding, self.baseline(binding))
+                elif isinstance(self.res.binding(e), EnvRef) and self.analysis.summaries.fields is None:
+                    return self.invalidate_globals(facts)
+            case ast.Paren(_, inner):
+                return self.expr(inner, facts)
+            case ast.BinOp(_, op, left, right):
+                facts = self.expr(left, facts)
+                if op in ("and", "or"):
+                    other = self.expr(right, self.refine(left, facts, op == "and"))
+                    return self.merge([facts, other])
+                facts = self.expr(right, facts)
+                if self.analysis.operator_runs_code(e):
+                    return self.invalidate_globals(facts)
+            case ast.UnOp(_, _, operand):
+                facts = self.expr(operand, facts)
+                if self.analysis.operator_runs_code(e):
+                    return self.invalidate_globals(facts)
+            case ast.Index(_, obj, key):
+                facts = self.expr(key, self.expr(obj, facts))
+                if self.analysis.summaries.fields is None:
+                    return self.invalidate_globals(facts)
+            case ast.Call(_, func, args):
+                facts = self.expr(func, facts)
+                for arg in args:
+                    facts = self.expr(arg, facts)
+                if self.analysis.summaries.effects is not None:
+                    effect = self.analysis.summaries.effects.call(
+                        e, self.res, self.analysis.known_globals, self.analysis.is_builtin, self.analysis.summaries)
+                    if effect.invalidates_all_bindings:
+                        return self.invalidate_globals(facts)
+                    return {key: t for key, t in facts.items() if key not in effect.global_writes}
+                if not self.analysis.preserves_values(e):
+                    return self.invalidate_globals(facts)
+            case ast.MethodCall(_, obj, _, args):
+                facts = self.expr(obj, facts)
+                for arg in args:
+                    facts = self.expr(arg, facts)
+                return self.invalidate_globals(facts)
+            case ast.Table(_, fields):
+                for field in fields:
+                    if field.key is not None:
+                        facts = self.expr(field.key, facts)
+                    facts = self.expr(field.value, facts)
+            case ast.Nil() | ast.Bool() | ast.Number() | ast.String() | ast.Vararg() | ast.Function():
+                pass
+            case _:
+                raise AssertionError(f"unhandled expression {e!r}")
+        return facts
+
+    def refine(self, e: ast.Expr, facts: _Facts, truth: bool) -> _Facts:
+        if isinstance(e, ast.Paren):
+            return self.refine(e.expr, facts, truth)
+        if isinstance(e, ast.UnOp) and e.op == "not":
+            return self.refine(e.operand, facts, not truth)
+        binding = self.target(e)
+        if binding is not None:
+            mask = ~FALSY if truth else FALSY
+            return {**facts, binding: facts.get(binding, self.baseline(binding)) & mask}
+        if not isinstance(e, ast.BinOp):
+            return facts
+        if e.op in ("and", "or") and self.analysis.preserves_values(e):
+            if truth == (e.op == "and"):
+                return self.refine(e.right, self.refine(e.left, facts, truth), truth)
+            return facts
+        if e.op not in ("==", "~=", "!="):
+            return facts
+        equal = truth == (e.op == "==")
+        for value, literal in ((e.left, e.right), (e.right, e.left)):
+            if isinstance(value, ast.Call) and isinstance(value.func, ast.Name) and value.func.name == "type" \
+                    and isinstance(self.res.binding(value.func), GlobalRef) and self.analysis.is_builtin("type") \
+                    and len(value.args) == 1 and isinstance(literal, ast.String):
+                binding = self.target(value.args[0])
+                tags = {b"nil": NIL, b"boolean": BOOL, b"number": NUM, b"string": STR,
+                        b"table": TAB, b"function": FUN, b"thread": THREAD}
+                tag = tags.get(literal.value)
+            elif isinstance(literal, (ast.Nil, ast.Bool, ast.Number, ast.String)) \
+                    and self.analysis.preserves_values(e):
+                binding = self.target(value)
+                tag = self.analysis.type_of(literal) if equal or isinstance(literal, (ast.Nil, ast.Bool)) else None
+            else:
+                continue
+            if binding is not None and tag is not None:
+                mask = tag if equal else ~tag
+                return {**facts, binding: facts.get(binding, self.baseline(binding)) & mask}
+        return facts
+
+    def assign(self, targets, values, facts: _Facts) -> _Facts:
+        for target in targets:
+            if isinstance(target, ast.Index):
+                facts = self.expr(target, facts)
+        types = []
+        for value in values:
+            facts = self.expr(value, facts)
+            types.append(self.analysis.type_of(value))
+        spread = bool(values) and isinstance(values[-1], (ast.Call, ast.MethodCall, ast.Vararg))
+        for i, target in enumerate(targets):
+            binding = self.target(target)
+            if binding is not None:
+                t = types[i] if i < len(types) else ANY if spread else NIL
+                facts = {**facts, binding: t}
+            elif self.analysis.summaries.may_define("__newindex"):
+                facts = self.invalidate_globals(facts)
+        return facts
+
+    def block(self, body: ast.Block, facts: _Facts) -> Optional[_Facts]:
+        for stmt in body.stmts:
+            match stmt:
+                case ast.Local(_, _, values):
+                    variables = self.res.declarations[id(stmt)]
+                    facts = self.assign([LocalRef(v) for v in variables], values, facts)
+                case ast.LocalFunction():
+                    (var,) = self.res.declarations[id(stmt)]
+                    if not var.boxed:
+                        facts = {**facts, LocalRef(var): FUN}
+                case ast.Assign(_, targets, values):
+                    facts = self.assign(targets, values, facts)
+                case ast.CompoundAssign(_, target, op, value):
+                    facts = self.assign([target], [ast.BinOp(stmt.line, op, target, value)], facts)
+                case ast.CallStmt(_, call):
+                    facts = self.expr(call, facts)
+                case ast.If(_, clauses, orelse):
+                    paths = []
+                    for cond, branch in clauses:
+                        facts = self.expr(cond, facts)
+                        result = self.block(branch, self.refine(cond, facts, True))
+                        if result is not None:
+                            paths.append(result)
+                        facts = self.refine(cond, facts, False)
+                    result = self.block(orelse, facts) if orelse is not None else facts
+                    if result is not None:
+                        paths.append(result)
+                    if not paths:
+                        return None
+                    facts = self.merge(paths)
+                case ast.Do(_, nested):
+                    result = self.block(nested, facts)
+                    if result is None:
+                        return None
+                    facts = result
+                case ast.Return(_, values):
+                    for value in values:
+                        facts = self.expr(value, facts)
+                    return None
+                case ast.While(_, cond, nested):
+                    loop = self.expr(cond, {})
+                    self.block(nested, self.refine(cond, loop, True))
+                    facts = {}
+                case ast.Repeat(_, nested, cond):
+                    loop = self.block(nested, {})
+                    self.expr(cond, {} if loop is None else loop)
+                    facts = {}
+                case ast.NumericFor(_, _, start, stop, step, nested):
+                    for value in (start, stop, step):
+                        if value is not None:
+                            facts = self.expr(value, facts)
+                    (var,) = self.res.declarations[id(stmt)]
+                    self.block(nested, {LocalRef(var): NUM} if not var.boxed else {})
+                    facts = {}
+                case ast.GenericFor(_, _, values, nested):
+                    for value in values:
+                        facts = self.expr(value, facts)
+                    self.block(nested, {})
+                    facts = {}
+                case ast.Goto() | ast.Label() | ast.Break():
+                    facts = {}
+                case _:
+                    raise AssertionError(f"unhandled statement {stmt!r}")
+        return facts
+
+
+def _own_calls_and_returns(body: ast.Block) -> tuple[list[ast.Call | ast.MethodCall], list[ast.Return]]:
     """The calls and returns of this function's own body; nested functions have theirs."""
-    calls: list[ast.Call] = []
+    calls: list[ast.Call | ast.MethodCall] = []
     returns: list[ast.Return] = []
 
     def walk(node):
@@ -285,7 +582,7 @@ def _own_calls_and_returns(body: ast.Block) -> tuple[list[ast.Call], list[ast.Re
             for x in node:
                 walk(x)
             return
-        if isinstance(node, ast.Call):
+        if isinstance(node, (ast.Call, ast.MethodCall)):
             calls.append(node)
         if isinstance(node, ast.Return):
             returns.append(node)
@@ -489,6 +786,9 @@ class _StartOrder:
                     callees.append(callee)
                 elif not self.builtin(node.func) or node.func.name in _CALLING_BUILTINS:
                     raise _CantFollow
+                # they compare with ==, which can call __eq
+                elif node.func.name in ("count", "del") and may("__eq"):
+                    raise _CantFollow
             if isinstance(node, ast.GenericFor):
                 first = node.exprs[0]
                 iterator = first.func if isinstance(first, ast.Call) else first
@@ -668,10 +968,12 @@ def infer_summaries(res: Resolution, functions: list[tuple[FunctionInfo, ast.Blo
     for_vars = lambda stmt: res.declarations[id(stmt)]
     parts = [(info, body, *_own_calls_and_returns(body), found, *_own_field_writes(res, body, is_builtin))
              for (info, body), found in zip(functions, assigned)]
+    call_counts = {id(call): result_count(call) for _, _, calls, *_ in parts for call in calls}
     # through the global _ENV a missing field can come from any global, which aren't tracked as fields
     if uses_env:
         current.fields = None
     while True:
+        current.call_counts = call_counts
         params = {fid: list(types) for fid, types in current.params.items()}
         results = dict(current.results)
         globals_ = dict(current.globals)
@@ -724,4 +1026,4 @@ def infer_summaries(res: Resolution, functions: list[tuple[FunctionInfo, ast.Blo
         params={fid: [t or ANY for t in types] for fid, types in current.params.items()},
         results={fid: t or ANY for fid, t in current.results.items()},
         globals={name: t or ANY for name, t in current.globals.items()},
-        fields=current.fields, any_field=current.any_field, metamethods=current.metamethods)
+        fields=current.fields, any_field=current.any_field, metamethods=current.metamethods, call_counts=call_counts)

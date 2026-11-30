@@ -1,0 +1,190 @@
+import pytest
+
+from lbw.codegen import CartGen
+from lbw.compile import builtins_from, compile_source
+from lbw.parser import parse
+from lbw.resolve import resolve
+from lbw.summaries import UNKNOWN
+from lbw.types import NIL, NUM, TAB
+from test_lbw_cases import ROOT, run_cart
+
+
+CONSOLE = (ROOT.parent / 'src' / 'console_api.h', 'CONSOLE_API', 'p8_', 'CONSOLE_DIRECT_API')
+
+
+def test_result_facts_propagate_through_cart_helpers():
+    tree = parse('''
+    function randomize(n) return rnd(n) end
+    function append(t, n) return add(t, n) end
+    function label(text) return print(text, 4, 5) end
+    function cursor_label(text) return print(text) end
+    function main()
+        randomize(3)
+        append({}, 4)
+        label("hi")
+        cursor_label("hi")
+    end
+    ''')
+    res = resolve(tree)
+    cart = CartGen(tree, res, builtins_from([CONSOLE]), [], 'cart.lua', False)
+    for name in ('randomize', 'append', 'label'):
+        info = cart.known_globals[name]
+        assert cart.result_counts[id(info)] == 1
+        assert cart.type_summaries.results[id(info)] == NUM
+    cursor = cart.known_globals['cursor_label']
+    assert cart.result_counts[id(cursor)] == 0
+    assert cart.type_summaries.results[id(cursor)] == NIL
+
+
+def test_rnd_table_results_keep_unknown_count():
+    tree = parse('''
+    function pick(t) return rnd(t) end
+    function main() return pick({}) end
+    ''')
+    res = resolve(tree)
+    cart = CartGen(tree, res, builtins_from([]), [], 'cart.lua', False)
+    info = cart.known_globals['pick']
+    assert cart.type_summaries.params[id(info)] == [TAB]
+    assert cart.result_counts[id(info)] == UNKNOWN
+    generated = compile_source('''
+    function sample(t) local v = rnd(t) return v end
+    function tail(t) return rnd(t) end
+    keep_sample = sample
+    keep_tail = tail
+    ''')
+    assert 'rt_std_rnd(' in generated
+    assert 'rt_bi_rnd(out, nout,' in generated
+
+
+def test_rnd_numeric_and_add_calls_skip_output_protocol():
+    generated = compile_source('''
+    function main()
+        local a = rnd(3)
+        local b = rnd()
+        local c = add({}, 4)
+        local d = add({}, 5, nil)
+        return a,b,c,d
+    end
+    ''')
+    assert 'rt_rnd_limit(' in generated
+    assert 'rt_std_rnd_number(' in generated
+    assert 'rt_std_add(' in generated
+    assert 'rt_std_insert(' in generated
+    assert 'rt_bi_rnd(' not in generated
+    assert 'rt_bi_add(' not in generated
+    assert 'rt_value q[' not in generated
+
+
+def test_print_arity_selects_ordinary_entry():
+    generated = compile_source('''
+    function unknown(...) return ... end
+    function main()
+        print("cursor")
+        print("at", nil, nil)
+        print(unknown("dynamic", 1, 2))
+    end
+    ''', [CONSOLE])
+    assert 'p8_print_cursor(' in generated
+    assert 'p8_print_at(' in generated
+    assert 'p8_print(NULL, 0,' in generated
+
+
+def test_random_state_and_empty_result_semantics(tmp_path):
+    run = run_cart('''
+    via = rnd
+    function length(...) return select("#", ...) end
+    function tail(t) return rnd(t) end
+    function unknown(...) return ... end
+    function main()
+        srand(123)
+        local a,b,c = rnd(5), rnd(), rnd("3")
+        srand(123)
+        __internal_debug_assert_eq(a, via(5))
+        __internal_debug_assert_eq(b, via())
+        __internal_debug_assert_eq(c, via("3"))
+        srand(321)
+        local expected = rnd()
+        srand(321)
+        __internal_debug_assert_eq(rnd(0), 0)
+        __internal_debug_assert_eq(rnd(-1), 0)
+        __internal_debug_assert_eq(rnd({}), nil)
+        __internal_debug_assert_eq(rnd(), expected)
+        __internal_debug_assert_eq(length(rnd({})), 0)
+        __internal_debug_assert_eq(length(tail({})), 0)
+        __internal_debug_assert_eq(length(rnd()), 1)
+        local obj = {value=17}
+        __internal_debug_assert_eq(rnd({obj}), obj)
+        __internal_debug_assert_eq(tail({obj}), obj)
+        srand(222)
+        expected = via("5")
+        srand(222)
+        __internal_debug_assert_eq(rnd(unknown("5", "ignored")), expected)
+        printh("ok")
+        return 0
+    end
+    ''', tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['ok']
+
+
+def test_add_presence_mutation_and_borrowed_result(tmp_path):
+    run = run_cart('''
+    via = add
+    g = {value=9}
+    function unknown(...) return ... end
+    function length(...) return select("#", ...) end
+    function main()
+        local a = {10,20}
+        __internal_debug_assert_eq(add(a, 30), 30)
+        __internal_debug_assert_eq(a[3], 30)
+        __internal_debug_assert_eq(add(a, 5, nil), 5)
+        __internal_debug_assert_eq(a[1], 5)
+        __internal_debug_assert_eq(a[2], 10)
+        __internal_debug_assert_eq(add(nil, g, {}), g)
+        __internal_debug_assert_eq(length(add()), 1)
+        local x = add(a, g)
+        g = nil
+        __internal_debug_assert_eq(x.value, 9)
+        local b = {}
+        x = add(unknown(b, {value=12}, 1))
+        __internal_debug_assert_eq(x.value, 12)
+        __internal_debug_assert_eq(b[1], x)
+        __internal_debug_assert_eq(via(b, 4, 1), 4)
+        __internal_debug_assert_eq(b[1], 4)
+        printh("ok")
+        return 0
+    end
+    ''', tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['ok']
+
+
+@pytest.mark.parametrize('name,args', [('rnd','true'),('rnd','"not a number"'),('add','1, 2'),('add','{}, 1, {}')])
+def test_ordinary_error_parity(tmp_path, name, args):
+    outputs = []
+    for mode in ('direct','generic'):
+        directory = tmp_path / mode
+        directory.mkdir()
+        call = name if mode == 'direct' else 'via'
+        run = run_cart(f'via={name} function main() {call}({args}) end', directory)
+        if name == 'rnd' and args == '"not a number"':
+            assert run.returncode == 0, run.stdout + run.stderr
+        else:
+            assert run.returncode != 0
+        outputs.append(run.stdout)
+    assert outputs[0] == outputs[1]
+
+
+def test_shadowed_names_keep_cart_semantics(tmp_path):
+    run = run_cart('''
+    function rnd(x) return "cart" end
+    function add(t,v) return "helper" end
+    function main()
+        __internal_debug_assert_eq(rnd(3), "cart")
+        __internal_debug_assert_eq(add({},4), "helper")
+        printh("ok")
+        return 0
+    end
+    ''', tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['ok']
