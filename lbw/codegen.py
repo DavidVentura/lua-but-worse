@@ -1903,6 +1903,8 @@ class CartGen:
             self.storage_entries[id(info)] = NativeEntry(ReturnKind.VALUE, params, bool(info.upvalues), info.node.is_vararg, layout)
         summaries = {fid: self.storage.function_id(fid) for fid in self.lowered_functions}
         self.allocations = plan_allocations(self.lowered_functions, summaries, frozenset(self.storage_entries))
+        self.function_infos = {id(info): info for info, _ in self.function_bodies()}
+        self.function_globals = {id(info): name for name, info in self.known_globals.items()}
 
     def refine_builtin_counts(self) -> dict[int, int]:
         counts = {}
@@ -2060,9 +2062,12 @@ class CartGen:
         pending = [self.res.main]
         main_name = "cart_main"
         self.function_names[id(self.res.main)] = main_name
+        import os
+        from .backend import FunctionEmitter
+        generator = FunctionEmitter if os.environ.get("LBW_BACKEND") == "ir" else FunctionGen
         while pending:
             info = pending.pop()
-            gen = FunctionGen(self, info, self.function_name(info), self.allocations[id(info)].normal)
+            gen = generator(self, info, self.function_name(info), self.allocations[id(info)].normal)
             bodies.append(gen.generate())
             pending.extend(info.children)
         completed = set()
@@ -2073,7 +2078,7 @@ class CartGen:
                     continue
                 function = self.allocations[id(info)].caller
                 assert function is not None
-                gen = FunctionGen(self, info, self.function_name(info) + "_local", function)
+                gen = generator(self, info, self.function_name(info) + "_local", function)
                 bodies.append(gen.generate())
                 completed.add(id(info))
         # before the constants are counted: the _ENV table names every global by a cart string

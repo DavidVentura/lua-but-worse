@@ -1,0 +1,1878 @@
+"""C code generation from the lowered IR.
+
+Every IR block becomes a C label and every terminator a branch, so control flow is the IR's own. Each value
+lives in C as a raw fixed-point number, a C bool, a scalar rt_value or an rt_value that may hold a reference.
+A reference is borrowed from where it was read unless something between its definition and a use could free
+it, or a use is in another block; then it is held in an owned slot `r[]`. Owned slots and the slots of locals
+are released as soon as liveness says nothing reads them again, and the epilogue releases whatever is still
+held, so an error unwinding or any exit path is leak-free.
+"""
+import re
+from dataclasses import dataclass
+from enum import Enum, auto
+from typing import TYPE_CHECKING, Optional
+
+from . import ir
+from .c import Declaration as CDeclaration, Locals as CLocals, Type as CType, render_scratch
+from .effect_facts import Effects, builtin_effects
+from .lattice import ANY, NIL, NUM, SCALAR, TAB, only
+from .resolve import FunctionInfo, GlobalRef, LocalRef, UpvalueRef, Var
+from .summaries import SINGLE_RESULT_BUILTINS, UNKNOWN, ZERO_RESULT_BUILTINS
+from .types import TypeAnalysis
+
+if TYPE_CHECKING:
+    from .codegen import CartGen, NativeEntry
+
+
+class Repr(Enum):
+    NUMBER = auto()     # int32_t fixed-point bits
+    BOOLEAN = auto()    # a C bool truth value
+    SCALAR = auto()     # an rt_value that never holds a reference
+    VALUE = auto()      # an rt_value that may hold one
+
+
+class Validity(Enum):
+    ALWAYS = auto()     # held by the caller, the closure or the constant pool for the whole call
+    BINDING = auto()    # read from a local's slot: valid until the local is stored to
+    MUTABLE = auto()    # valid until any code that could free it runs
+
+
+@dataclass
+class Emitted:
+    repr: Repr
+    c: str
+    owned: Optional[int] = None          # the r[] slot holding its reference
+    validity: Validity = Validity.ALWAYS
+    source: Optional[object] = None      # the binding a BINDING value was read from
+    pinned: bool = False                 # a cart constant: no reference to count
+
+
+@dataclass
+class Bundle:
+    """What a call's or vararg's results feed: single values by position, or all of them to one consumer."""
+    picks: int = 0                      # how many leading results are picked
+    consumer: Optional[object] = None   # the operation taking every result as its trailing arguments
+    fixed: int = 0                      # how many values that consumer puts before them
+
+
+ARITH_C = {"+": "add", "-": "sub", "*": "mul"}
+BITWISE_C = {"&": "&", "|": "|", "^^": "^", "<<": "<", ">>": ">", ">>>": "l", "<<>": "L", ">><": "R"}
+COMPARE = {"<", "<=", ">", ">=", "==", "!="}
+# reading these has no effect, so a value can stay as the expression itself; anything else runs once, where defined
+SIMPLE_REFERENCE = re.compile(r"[A-Za-z_]\w*(->\w+)?(\[\d+\])?(\.\w+|->\w+)*|self->up\[\d+\](\.v|\.box->v)|RT_NIL_V|RT_TRUE_V|RT_FALSE_V")
+
+
+class FunctionEmitter:
+    def __init__(self, cart: "CartGen", info: FunctionInfo, c_name: str, function: ir.Function):
+        from .codegen import ArgumentLayout, ReturnKind
+        self.cart = cart
+        self.info = info
+        self.c_name = c_name
+        self.function = function
+        self.res = cart.res
+        self.resumable = id(info) in cart.resumable
+        self.c_locals = CLocals("F" if self.resumable else None)
+        self.result_storage = "table_storage" if function.result_storage is not None else None
+        self.native_entry = (cart.storage_entries if function.result_storage is not None else cart.native_functions).get(id(info))
+        self.positional_entry = self.native_entry is not None and self.native_entry.layout == ArgumentLayout.POSITIONAL
+        self.numeric_entry = self.native_entry is not None and self.native_entry.result == ReturnKind.NUMBER
+        self.lines: list[str] = []
+        self.hoisted: list[str] = []
+        self.local_names: dict[str, bool] = {}
+        self.label_ids = 0
+        self.nslots = 0
+        self.free_slots: list[int] = []
+        self.boxes: list[str] = []
+        self.local_tables: dict[ir.FrameStorage, str] = {}
+        self.resume_points = 0
+        self.values: dict[ir.Value, Emitted] = {}
+        self.bindings: dict[object, tuple[str, str]] = {}     # binding -> (kind, C name)
+        self.binding_slot: dict[object, int] = {}
+
+    # ---- output ----
+
+    def emit(self, line: str):
+        self.lines.append("    " + line)
+
+    def label(self, name: str):
+        self.lines.append(f"{name}:;")
+
+    def new_label(self, hint: str, value: Optional[ir.Value] = None, persistent: bool = False) -> str:
+        """A C local: declared where it is set when only its own statement uses it (sharing scratch storage in a
+        coroutine frame), else at the top, since blocks aren't laid out in dominance order."""
+        self.label_ids += 1
+        name = f"L{self.label_ids}_{hint}"
+        local = not persistent and (value is None or self.value_local(value))
+        reference = self.c_locals.temporary(name) if self.resumable and local else self.c_locals.reference(name)
+        self.local_names[reference] = local
+        return reference
+
+    def value_local(self, value: ir.Value) -> bool:
+        if value not in self.definitions:
+            return False
+        block, position, _ = self.definitions[value]
+        uses = self.uses.get(value, [])
+        if any(b != block for b, _ in uses):
+            return False
+        segment = self.segments[block]
+        return not self.resumable or all(segment[p] == segment[position] for _, p in uses)
+
+    @property
+    def owned(self) -> str:
+        return self.c_locals.reference("r")
+
+    def declare(self, type: CType, name: str, value: Optional[str] = None):
+        if self.resumable:
+            for line in self.c_locals.declare(type, name, value):
+                self.emit(line)
+            return
+        if self.local_names.get(name, False):
+            self.emit(f"{type.value} {name}" + (f" = {value};" if value is not None else ";"))
+            return
+        self.hoisted.append(f"{type.value} {name};")
+        if value is not None:
+            self.emit(f"{name} = {value};")
+
+    def array(self, name: str, extent: str, values: Optional[tuple[str, ...]] = None):
+        if self.resumable:
+            for line in self.c_locals.array(name, extent, values):
+                self.emit(line)
+            return
+        if self.local_names.get(name, False):
+            self.emit(f"rt_value {name}[{extent}]" + (" = {" + ", ".join(values) + "};" if values is not None else ";"))
+            return
+        self.hoisted.append(f"rt_value {name}[{extent}];")
+        for i, value in enumerate(values or ()):
+            self.emit(f"{name}[{i}] = {value};")
+
+    def slot(self) -> int:
+        if self.free_slots:
+            return self.free_slots.pop()
+        self.nslots += 1
+        return self.nslots - 1
+
+    def slot_ref(self, slot: int) -> str:
+        return f"{self.owned}[{slot}]"
+
+    def number_literal(self, bits: int) -> str:
+        return self.cart_number(bits)
+
+    @staticmethod
+    def cart_number(bits: int) -> str:
+        if bits & 0xFFFF == 0 and -32768 <= bits >> 16 < 32768:
+            return f"RT_INT({bits >> 16})"
+        return f"RT_NUM_BITS(0x{bits & 0xFFFFFFFF:08x})"
+
+    # ---- analysis ----
+
+    def analyze(self):
+        self.types = TypeAnalysis(self.res, self.cart.is_builtin, self.cart.type_summaries,
+                                  self.cart.known_globals).analyze(
+            self.cart.lowered_functions[id(self.info)], self.cart.type_summaries.params.get(id(self.info)))
+        self.flow = self.types.flow
+        self.blocks = {block.index: block for block in self.function.blocks}
+        self.order = [block.index for block in self.function.blocks]
+        self.definitions: dict[ir.Value, tuple[int, int, object]] = {}
+        for block in self.function.blocks:
+            for i, op in enumerate(block.operations):
+                for value in ir.results(op):
+                    self.definitions[value] = (block.index, i, op)
+        self.call_ast = {invocation.result: ast_id for ast_id, invocation in self.function.calls.items()}
+        # the statement each operation belongs to, counted from its block's start; its end shares the last one
+        self.segments = {}
+        for block in self.function.blocks:
+            segment, marks = 0, []
+            for op in block.operations:
+                if isinstance(op, ir.Line):
+                    segment += 1
+                marks.append(segment)
+            self.segments[block.index] = marks + [segment]
+        self.constructors = self.find_constructors()
+        self.uses = self.find_uses()
+        self.bundles = self.find_bundles()
+        self.borrows = self.find_borrows()
+        # generic for loops call their iterator at their own statement: those calls are loop steps too
+        self.loop_steps = {op.source.expression for block in self.function.blocks for op in block.operations
+                           if isinstance(op, ir.Call) and isinstance(op.target, (ir.Indirect, ir.Builtin))
+                           and self.is_loop_step(op)}
+        self.binding_kinds()
+        self.liveness()
+
+    def find_constructors(self) -> dict[int, tuple[ir.Value, int]]:
+        """For each raw store a layout constructor makes, its constructor and slot; the constructor is emitted
+        at its last store, once every value is ready."""
+        found = {}
+        for block in self.function.blocks:
+            pending: dict[ir.Value, tuple[ir.Allocate, int]] = {}
+            for op in block.operations:
+                if isinstance(op, ir.Allocate) and op.keys:
+                    pending[op.result] = (op, 0)
+                elif isinstance(op, ir.StoreIndex) and op.owner in pending and op.mode == ir.IndexMode.RAW:
+                    allocate, count = pending[op.owner]
+                    found[id(op)] = (op.owner, count)
+                    count += 1
+                    if count == len(allocate.keys):
+                        del pending[op.owner]
+                    else:
+                        pending[op.owner] = (allocate, count)
+            assert not pending, "a constructor's stores span blocks"
+        return found
+
+    def last_constructor_store(self, owner: ir.Value) -> int:
+        allocate = self.definitions[owner][2]
+        return max(i for i, (o, k) in self.constructors.items() if o == owner and k == len(allocate.keys) - 1)
+
+    def operation_inputs(self, op) -> list[ir.Value]:
+        match op:
+            case ir.Load() | ir.Constant() | ir.Variadic() | ir.Line() | ir.Allocate():
+                return []
+            case ir.Store(_, value):
+                return [value]
+            case ir.LoadIndex(_, owner, key, _):
+                return [owner, key]
+            case ir.StoreIndex(owner, key, value, _):
+                if id(op) in self.constructors:
+                    return [key, value]
+                return [owner, key, value]
+            case ir.Compute(_, _, inputs, _):
+                return list(inputs)
+            case ir.ReadMemory(_, address, _):
+                return [address]
+            case ir.Phi():
+                return []
+            case ir.Alias(_, value):
+                return [value]
+            case ir.Append(owner, value, position, arguments):
+                inputs = [owner, value] + ([position] if position is not None else [])
+                return inputs + [v for v in (arguments.values() if arguments is not None else ()) if v not in inputs]
+            case ir.AppendResults(owner, _, bundle):
+                return [owner, bundle]
+            case ir.Random(_, owner):
+                return [owner]
+            case ir.SetMetatable(_, owner, metatable):
+                return [owner, metatable]
+            case ir.Pick(_, bundle, _):
+                return [bundle]
+            case ir.Closure(_, captures, _):
+                return [c.value for c in captures if isinstance(c, ir.CaptureValue)]
+            case ir.Retain(values):
+                return list(values)
+            case ir.Call(_, target, arguments, _):
+                inputs = list(arguments.values())
+                if isinstance(target, ir.Indirect):
+                    inputs.insert(0, target.value)
+                return inputs
+            case ir.IteratorState(_, _, table):
+                return [table]
+            case ir.IteratorNext(_, kind, state, control, _, _):
+                return [state] if kind == ir.IteratorKind.ALL else [state, control]
+            case ir.NumericState(_, start, stop, step):
+                return [start, stop, step]
+            case ir.NumericNext(state, _, _):
+                return [state]
+        raise AssertionError(op)
+
+    def end_inputs(self, end) -> list[ir.Value]:
+        match end:
+            case ir.Branch(value, _, _, _):
+                return [value]
+            case ir.Return(values, _):
+                return list(values.values())
+        return []
+
+    def find_borrows(self) -> dict[ir.Value, tuple]:
+        borrows = {}
+        for block in self.function.blocks:
+            for op in block.operations:
+                match op:
+                    case ir.Load(result, binding) if self.is_local_binding(binding):
+                        borrows[result] = (binding,)
+                    case ir.LoadIndex(result, owner, _, ir.IndexMode.LUA):
+                        borrows[result] = (owner,)
+                    case ir.Alias(result, value):
+                        borrows[result] = (value,)
+                    case ir.Pick(result, bundle, _):
+                        borrows[result] = (bundle,)
+                    case ir.IteratorNext(result, ir.IteratorKind.ALL, state, _, _, _):
+                        borrows[result] = (state,)
+        return borrows
+
+    def binding_kinds(self):
+        """How each of this function's locals lives in C."""
+        self.kinds: dict[object, str] = {}
+        stored = {}
+        for block in self.function.blocks + self.function.unreachable:
+            for op in block.operations:
+                if isinstance(op, ir.Store) and self.is_local_binding(op.binding):
+                    stored.setdefault(op.binding, []).append(op)
+        params = {binding.var: i for i, binding in enumerate(self.function.params)}
+        for binding in set(stored) | set(self.function.params):
+            if isinstance(binding, ir.Cell):
+                self.kinds[binding] = "slot"
+                continue
+            var = binding.var
+            t = self.flow.var_types.get(id(var), ANY)
+            if var.boxed:
+                self.kinds[binding] = "box"
+            elif t == NUM:
+                self.kinds[binding] = "num"
+            elif only(t, SCALAR):
+                self.kinds[binding] = "scalar"
+            elif var in params and not var.reassigned:
+                self.kinds[binding] = "param"
+            elif self.borrowed_element(binding, stored.get(binding, ())):
+                self.kinds[binding] = "element"
+            else:
+                self.kinds[binding] = "slot"
+
+    def borrowed_element(self, binding, stores) -> bool:
+        # a loop variable lends what the iterator gave until its next step overwrites it
+        if binding.var.reassigned or len(stores) != 1:
+            return False
+        source = self.definitions_of(stores[0].value)
+        if not isinstance(source, ir.Pick):
+            return False
+        step = self.definitions_of(source.bundle)
+        if isinstance(step, ir.IteratorNext) or isinstance(step, ir.Call) and step.source.expression in self.loop_steps:
+            self.borrows[binding] = (stores[0].value,)
+            return True
+        return False
+
+    def is_loop_step(self, op: ir.Call) -> bool:
+        # the call a generic for makes reads its control variable from the loop's cell
+        control = op.arguments.prefix[1] if len(op.arguments.prefix) == 2 else None
+        source = self.definitions_of(control) if control is not None else None
+        return isinstance(source, ir.Load) and isinstance(source.binding, ir.Cell)
+
+    def definitions_of(self, value: ir.Value):
+        found = self.definitions.get(value)
+        return found[2] if found is not None else None
+
+    def find_bundles(self) -> dict[ir.Value, Bundle]:
+        bundles: dict[ir.Value, Bundle] = {}
+        self.pick_counts: dict[tuple[ir.Value, int], int] = {}
+        for block in self.function.blocks:
+            for op in block.operations:
+                if isinstance(op, (ir.Call, ir.Variadic, ir.IteratorNext)):
+                    bundles.setdefault(op.result, Bundle())
+        for block in self.function.blocks:
+            for op in list(block.operations) + [block.end]:
+                if isinstance(op, ir.Pick) and op.bundle in bundles and op.result in self.uses:
+                    bundles[op.bundle].picks = max(bundles[op.bundle].picks, op.index + 1)
+                    self.pick_counts[op.bundle, op.index] = self.pick_counts.get((op.bundle, op.index), 0) + 1
+                for arguments in self.trailing_arguments(op):
+                    if arguments.tail is not None and arguments.tail in bundles:
+                        bundle = bundles[arguments.tail]
+                        assert bundle.consumer is None, "results expanded twice"
+                        bundle.consumer, bundle.fixed = op, len(arguments.prefix)
+                if isinstance(op, ir.AppendResults):
+                    bundle = bundles[op.bundle]
+                    bundle.consumer, bundle.fixed = op, 0
+        return bundles
+
+    @staticmethod
+    def trailing_arguments(op) -> list[ir.Arguments]:
+        match op:
+            case ir.Call(_, _, arguments, _):
+                return [arguments]
+            case ir.Return(values, _):
+                return [values]
+            case ir.Append(_, _, _, arguments) if arguments is not None:
+                return [arguments]
+        return []
+
+    def find_uses(self) -> dict[ir.Value, list[tuple[int, int]]]:
+        """Where each value is used: (block, operation index), with the block's end at len(operations) and a
+        phi's input used at the end of the block it comes from."""
+        uses: dict[ir.Value, list[tuple[int, int]]] = {}
+        for block in self.function.blocks:
+            for i, op in enumerate(block.operations):
+                position = i
+                if id(op) in self.constructors:
+                    owner = self.constructors[id(op)][0]
+                    position = self.position_of(block, self.last_constructor_store(owner))
+                for value in self.operation_inputs(op):
+                    uses.setdefault(value, []).append((block.index, position))
+                if isinstance(op, ir.Phi):
+                    for predecessor, value in op.incoming:
+                        if predecessor in self.blocks:
+                            uses.setdefault(value, []).append((predecessor, len(self.blocks[predecessor].operations)))
+            for value in self.end_inputs(block.end):
+                uses.setdefault(value, []).append((block.index, len(block.operations)))
+        return uses
+
+    def position_of(self, block: ir.Block, op_id: int) -> int:
+        return next(i for i, op in enumerate(block.operations) if id(op) == op_id)
+
+    def successors(self, block: ir.Block) -> tuple[int, ...]:
+        match block.end:
+            case ir.Jump(target):
+                return (target,)
+            case ir.Branch(_, yes, no, _):
+                return (yes, no)
+        return ()
+
+    def liveness(self):
+        """Which owned values and locals each block needs on entry and leaves live on exit."""
+        use_sets, def_sets = {}, {}
+        for block in self.function.blocks:
+            used, defined = set(), set()
+            for i, op in enumerate(block.operations):
+                for value in self.with_sources(set(self.operation_inputs(op))):
+                    if value not in defined:
+                        used.add(value)
+                for binding in self.binding_uses(op):
+                    if binding not in defined:
+                        used.add(binding)
+                for value in ir.results(op):
+                    defined.add(value)
+                defined |= self.binding_definitions(op)
+            for value in self.with_sources(set(self.end_inputs(block.end))):
+                if value not in defined:
+                    used.add(value)
+            for successor in self.successors(block):
+                for op in self.blocks[successor].operations:
+                    if isinstance(op, ir.Phi):
+                        for predecessor, value in op.incoming:
+                            if predecessor == block.index and value not in defined:
+                                used.add(value)
+            use_sets[block.index], def_sets[block.index] = used, defined
+        self.live_in = {b: set() for b in self.blocks}
+        self.live_out = {b: set() for b in self.blocks}
+        changed = True
+        while changed:
+            changed = False
+            for index in reversed(self.order):
+                block = self.blocks[index]
+                out = set()
+                for successor in self.successors(block):
+                    out |= self.live_in[successor] - self.phi_results(successor)
+                incoming = use_sets[index] | (out - def_sets[index])
+                if out != self.live_out[index] or incoming != self.live_in[index]:
+                    self.live_out[index], self.live_in[index] = out, incoming
+                    changed = True
+
+    def binding_uses(self, op) -> set:
+        # a box is in use while anything reads it, writes through it or a closure captures it
+        match op:
+            case ir.Load(result, binding) if self.is_local_binding(binding) and result in self.uses:
+                return {binding}
+            case ir.Store(binding, _, False) if self.kinds.get(binding) == "box":
+                return {binding}
+            case ir.Closure(_, captures, _):
+                return {c.binding for c in captures if isinstance(c, ir.CaptureCell) and self.is_local_binding(c.binding)}
+        return set()
+
+    def binding_definitions(self, op) -> set:
+        if isinstance(op, ir.Store) and self.is_local_binding(op.binding) \
+                and (op.fresh or self.kinds.get(op.binding) != "box"):
+            return {op.binding}
+        return set()
+
+    def phi_results(self, index: int) -> set:
+        return {op.result for op in self.blocks[index].operations if isinstance(op, ir.Phi)}
+
+    def is_local_binding(self, binding) -> bool:
+        return isinstance(binding, ir.Cell) or isinstance(binding, LocalRef) and binding.var.func is self.info
+
+    # ---- what operations can do to borrowed values ----
+
+    def call_effect(self, op: ir.Call) -> Effects:
+        match op.target:
+            case ir.Direct(function):
+                return self.cart.effects.functions[function]
+            case ir.Builtin(name):
+                return builtin_effects(name, self.cart.type_summaries)
+        return Effects(unknown=True, may_error=True)
+
+    def runs_code(self, op) -> bool:
+        """Whether running op could run cart code, which can reassign globals and boxes or free any table."""
+        summaries = self.cart.type_summaries
+        match op:
+            case ir.Call():
+                return not self.call_effect(op).preserves_values
+            case ir.Compute():
+                return self.flow.invokes(op)
+            case ir.LoadIndex(_, _, _, mode):
+                return mode == ir.IndexMode.LUA and summaries.may_call_index()
+            case ir.StoreIndex(_, _, _, mode):
+                return mode == ir.IndexMode.LUA and summaries.may_define("__newindex")
+            case ir.IteratorNext(_, kind, _, _, invokes_equality, _):
+                return kind != ir.IteratorKind.ALL or invokes_equality and summaries.may_define("__eq")
+            case ir.IteratorState(_, kind, _):
+                return kind != ir.IteratorKind.ALL
+        return False
+
+    def frees(self, op) -> bool:
+        """Whether op could free a value borrowed from a table, a global or a box."""
+        if self.runs_code(op):
+            return True
+        match op:
+            case ir.StoreIndex() | ir.Append() | ir.AppendResults() | ir.SetMetatable():
+                return id(op) not in self.constructors
+            case ir.Store(binding, _):
+                # storing over a local's reference can free the table it held, and everything read from it
+                return self.kinds.get(binding, "slot") not in ("num", "scalar")
+        return False
+
+    def must_own(self, value: ir.Value, validity: Validity, source) -> bool:
+        """Whether a borrowed value has to be held in a slot to stay valid until its last use."""
+        if validity == Validity.ALWAYS:
+            return False
+        block_index, position, _ = self.definitions[value]
+        uses = self.uses.get(value, [])
+        if any(b != block_index for b, _ in uses):
+            return True
+        if not uses:
+            return False
+        block = self.blocks[block_index]
+        last = max(p for _, p in uses)
+        for i in range(position + 1, min(last, len(block.operations) - 1) + 1):
+            op = block.operations[i]
+            if validity == Validity.BINDING and isinstance(op, ir.Store) and op.binding == source and i < last:
+                return True
+            if validity == Validity.MUTABLE and self.frees(op) and (i < last or self.runs_code(op)):
+                return True
+            if validity == Validity.MUTABLE and source in self.bundles and op is self.bundles[source].consumer and i < last:
+                return True
+            if validity == Validity.BINDING and self.runs_code(op) and isinstance(source, LocalRef) and source.var.boxed:
+                return True
+        return False
+
+    # ---- reading values ----
+
+    def value_c(self, value: ir.Value) -> str:
+        """value as an rt_value C expression."""
+        e = self.values[value]
+        if e.repr == Repr.NUMBER:
+            return f"RT_NUM_BITS({e.c})"
+        if e.repr == Repr.BOOLEAN:
+            return f"RT_BOOL_V({e.c})"
+        return e.c
+
+    def number_c(self, value: ir.Value, op: str = "arith") -> str:
+        """value's fixed-point bits: it is proven a number, or arithmetic converts it or raises Lua's error."""
+        e = self.values[value]
+        if e.repr == Repr.NUMBER:
+            return e.c
+        if only(self.flow.get(value), NUM):
+            return f"{e.c}.num.bits"
+        name = op.replace("\\", "\\\\")
+        return f'rt_tonumber_arith({self.value_c(value)}, "{name}").bits'
+
+    def condition_c(self, value: ir.Value) -> str:
+        e = self.values[value]
+        if e.repr == Repr.BOOLEAN:
+            return e.c
+        return f"rt_truthy({self.value_c(value)})"
+
+    def is_num(self, value: ir.Value) -> bool:
+        return self.values[value].repr == Repr.NUMBER or only(self.flow.get(value), NUM)
+
+    # ---- defining values ----
+
+    def define(self, value: ir.Value, repr: Repr, c: str, validity: Validity = Validity.ALWAYS, source=None,
+               pinned: bool = False):
+        """A borrowed value, or one copied into a slot when it can't stay borrowed until its last use."""
+        if repr == Repr.VALUE and only(self.flow.get(value), SCALAR):
+            repr = Repr.SCALAR
+        if repr in (Repr.VALUE, Repr.SCALAR) and not pinned and validity != Validity.ALWAYS \
+                and self.must_own(value, validity, source):
+            if repr == Repr.SCALAR:
+                name = self.new_label("h", value)
+                self.declare(CType.VALUE, name, c)
+                self.values[value] = Emitted(repr, name)
+                return
+            slot = self.slot()
+            self.emit(f"rt_store(&{self.slot_ref(slot)}, {c});")
+            self.values[value] = Emitted(repr, self.slot_ref(slot), owned=slot)
+            return
+        if repr in (Repr.VALUE, Repr.SCALAR) and not pinned and not SIMPLE_REFERENCE.fullmatch(c):
+            name = self.new_label("v", value)
+            self.declare(CType.VALUE, name, c)
+            c = name
+        self.values[value] = Emitted(repr, c, validity=validity, source=source, pinned=pinned)
+
+    def define_owned(self, value: ir.Value, call: str):
+        """A value a runtime call returns with a reference the caller now holds."""
+        if only(self.flow.get(value), SCALAR):
+            name = self.new_label("v", value)
+            self.declare(CType.VALUE, name, call)
+            self.values[value] = Emitted(Repr.SCALAR, name)
+            return
+        slot = self.slot()
+        self.emit(f"rt_move(&{self.slot_ref(slot)}, {call});")
+        self.values[value] = Emitted(Repr.VALUE, self.slot_ref(slot), owned=slot)
+
+    def result_slot(self, value: ir.Value) -> str:
+        """Where a runtime call writing through an out pointer puts value: a slot, or a plain scalar."""
+        if only(self.flow.get(value), SCALAR):
+            name = self.new_label("v", value)
+            self.declare(CType.VALUE, name, "RT_NIL_V")
+            self.values[value] = Emitted(Repr.SCALAR, name)
+            return name
+        slot = self.slot()
+        self.values[value] = Emitted(Repr.VALUE, self.slot_ref(slot), owned=slot)
+        return self.slot_ref(slot)
+
+    def define_number(self, value: ir.Value, c: str):
+        name = self.new_label("n", value)
+        self.declare(CType.NUMBER, name, c)
+        self.values[value] = Emitted(Repr.NUMBER, name)
+
+    def define_boolean(self, value: ir.Value, c: str):
+        name = self.new_label("c", value)
+        self.declare(CType.BOOLEAN, name, c)
+        self.values[value] = Emitted(Repr.BOOLEAN, name)
+
+    # ---- releasing ----
+
+    def iterator_slots(self, value: ir.Value) -> list[int]:
+        state = self.iterators.get(value)
+        if state is None:
+            return []
+        if "triple" in state:
+            return [state["triple"], state["triple"] + 1, state["triple"] + 2]
+        return [state["table"]] + ([state["last"]] if "last" in state else [])
+
+    def release_value(self, value: ir.Value):
+        if value in self.bundle_items:
+            self.release_bundle(value)
+            return
+        for slot in self.iterator_slots(value):
+            self.emit(f"rt_release(&{self.slot_ref(slot)});")
+        e = self.values.get(value)
+        if e is None or e.owned is None:
+            return
+        self.emit(f"rt_release(&{self.slot_ref(e.owned)});")
+        # a slot another pass through a loop writes again stays this value's
+        if e.owned not in self.permanent:
+            self.free_slots.append(e.owned)
+            e.owned = None
+
+    def release_binding(self, binding):
+        kind, name = self.bindings.get(binding, (None, None))
+        if kind == "slot":
+            self.emit(f"rt_release(&{name});")
+        elif kind == "box":
+            self.emit(f"if ({name}) {{ rt_box_decref({name}); {name} = NULL; }}")
+
+    def block_liveness(self, block: ir.Block) -> list[set]:
+        """What is live after each operation of block, from a backward scan of its effective uses."""
+        count = len(block.operations)
+        uses_at: list[set] = [set() for _ in range(count + 1)]
+        for value, positions in self.uses.items():
+            for b, p in positions:
+                if b == block.index:
+                    uses_at[p].add(value)
+        live = set(self.live_out[block.index])
+        for successor in self.successors(block):
+            for op in self.blocks[successor].operations:
+                if isinstance(op, ir.Phi):
+                    live |= {v for pred, v in op.incoming if pred == block.index}
+        live |= self.with_sources(uses_at[count])
+        after = [set() for _ in range(count)]
+        for i in range(count - 1, -1, -1):
+            op = block.operations[i]
+            after[i] = set(live)
+            live -= set(ir.results(op))
+            live -= self.binding_definitions(op)
+            live |= self.with_sources(uses_at[i])
+            live |= self.binding_uses(op)
+        return after
+
+    def with_sources(self, items: set) -> set:
+        # a borrowed value is only as alive as what it was read from
+        result, pending = set(items), list(items)
+        while pending:
+            item = pending.pop()
+            for source in self.borrows.get(item, ()):
+                if source not in result:
+                    result.add(source)
+                    pending.append(source)
+        return result
+
+    def release_after(self, op, live_after: set, used: set):
+        """Releases what op used or defined that nothing reads again."""
+        items = self.with_sources(set(ir.results(op)) | used | self.binding_uses(op) | self.binding_definitions(op))
+        for item in sorted(items - live_after, key=self.sort_key):
+            if isinstance(item, ir.Value):
+                self.release_value(item)
+            else:
+                self.release_binding(item)
+
+    def edge(self, source: ir.Block, target: int) -> list[str]:
+        """The code run when control passes from source to target: phis take their values, and what target
+        doesn't need is released."""
+        saved, self.lines = self.lines, []
+        for op in self.blocks[target].operations:
+            if isinstance(op, ir.Phi):
+                incoming = dict(op.incoming)[source.index]
+                self.assign_phi(op.result, incoming)
+        for item in sorted(self.live_out[source.index] - self.live_in[target], key=self.sort_key):
+            if isinstance(item, ir.Value):
+                self.release_value_on_edge(item)
+            else:
+                self.release_binding(item)
+        lines, self.lines = self.lines, saved
+        return [line.strip() for line in lines]
+
+    def release_value_on_edge(self, value: ir.Value):
+        for slot in self.iterator_slots(value):
+            self.emit(f"rt_release(&{self.slot_ref(slot)});")
+        for item in self.bundle_items.get(value, []):
+            if item.owned is not None:
+                self.emit(f"rt_release(&{self.slot_ref(item.owned)});")
+        e = self.values.get(value)
+        if e is not None and e.owned is not None:
+            self.emit(f"rt_release(&{self.slot_ref(e.owned)});")
+
+    @staticmethod
+    def sort_key(item) -> tuple:
+        return (0, item.index) if isinstance(item, ir.Value) else (1, str(item))
+
+    # ---- the function ----
+
+    def generate(self) -> list[str]:
+        from .codegen import CodegenError, ReturnKind
+        node = self.info.node
+        if self.resumable and node is not None and node.is_vararg:
+            raise CodegenError("a function with ... can't yield: its varargs wouldn't survive a resume", node.line)
+        self.analyze()
+        self.permanent: set[int] = set()
+        self.expanded: dict[ir.Value, tuple[str, str, int]] = {}
+        self.iterators: dict[ir.Value, dict] = {}
+        self.numeric_loops: dict[ir.Value, tuple[str, str, str]] = {}
+        self.pending_constructors: dict[ir.Value, list] = {}
+        self.element_values: dict[object, ir.Value] = {}
+        self.const_strs: dict[ir.Value, int] = {}
+        self.dying_here: set = set()
+        self.live_here: set = set()
+        self.bundle_items: dict[ir.Value, list[Emitted]] = {}
+        self.tail_calls: set[ir.Value] = set()
+        self.parameters()
+        self.declare_phis()
+        for block in self.function.blocks:
+            self.label(f"B{block.index}")
+            live_after = self.block_liveness(block)
+            uses_at = self.block_uses(block)
+            self.c_locals.begin_statement()
+            for i, op in enumerate(block.operations):
+                if isinstance(op, ir.Line):
+                    self.c_locals.end_statement()
+                    self.c_locals.begin_statement()
+                self.dying_here = uses_at[i] - live_after[i]
+                self.live_here = live_after[i]
+                self.operation(op)
+                self.release_after(op, live_after[i], uses_at[i])
+            self.terminator(block, uses_at[len(block.operations)])
+            self.c_locals.end_statement()
+        return self.assemble(node, ReturnKind)
+
+    def block_uses(self, block: ir.Block) -> list[set]:
+        uses_at: list[set] = [set() for _ in range(len(block.operations) + 1)]
+        for value, positions in self.uses.items():
+            for b, p in positions:
+                if b == block.index:
+                    uses_at[p].add(value)
+        return uses_at
+
+    def parameters(self):
+        from .codegen import ArgumentLayout
+        for i, binding in enumerate(self.function.params):
+            var = binding.var
+            kind = self.kinds.get(binding, "param" if not var.reassigned else "slot")
+            arg = f"(nargs > {i} ? args[{i}] : RT_NIL_V)"
+            if self.positional_entry:
+                arg = f"RT_NUM_BITS(a{i})" if self.native_entry.params[i] == NUM else f"a{i}"
+            if kind == "num":
+                name = self.c_locals.reference(f"n_{var.name}_{i}" if var.name.isidentifier() else f"n{i}")
+                self.declare(CType.NUMBER, name, f"a{i}" if self.positional_entry and self.native_entry.params[i] == NUM
+                             else f"{arg}.num.bits" if self.positional_entry else f"args[{i}].num.bits")
+            elif kind == "param":
+                name = self.c_locals.reference(f"p{i}")
+                self.declare(CType.VALUE, name, arg)
+            elif kind == "scalar":
+                name = self.c_locals.reference(f"s{i}")
+                self.declare(CType.VALUE, name, arg)
+            elif kind == "box":
+                name = self.new_box()
+                self.emit(f"{name} = rt_box_new({arg});")
+            else:
+                slot = self.slot()
+                self.permanent.add(slot)
+                name = self.slot_ref(slot)
+                self.emit(f"rt_store(&{name}, {arg});")
+            self.bindings[binding] = (kind, name)
+
+    def new_box(self) -> str:
+        box = self.c_locals.reference(f"b{len(self.boxes)}")
+        self.boxes.append(box)
+        return box
+
+    def declare_phis(self):
+        for block in self.function.blocks:
+            for op in block.operations:
+                if not isinstance(op, ir.Phi):
+                    continue
+                t = self.flow.get(op.result)
+                if t == NUM:
+                    name = self.new_label("phi", persistent=True)
+                    self.declare(CType.NUMBER, name, "0")
+                    self.values[op.result] = Emitted(Repr.NUMBER, name)
+                elif only(t, SCALAR):
+                    name = self.new_label("phi", persistent=True)
+                    self.declare(CType.VALUE, name, "RT_NIL_V")
+                    self.values[op.result] = Emitted(Repr.SCALAR, name)
+                else:
+                    slot = self.slot()
+                    self.permanent.add(slot)
+                    self.values[op.result] = Emitted(Repr.VALUE, self.slot_ref(slot), owned=slot)
+
+    def assign_phi(self, phi: ir.Value, incoming: ir.Value):
+        e = self.values[phi]
+        if e.repr == Repr.NUMBER:
+            self.emit(f"{e.c} = {self.number_c(incoming)};")
+        elif e.repr == Repr.SCALAR:
+            self.emit(f"{e.c} = {self.value_c(incoming)};")
+        else:
+            self.emit(f"rt_store(&{e.c}, {self.value_c(incoming)});")
+
+    def binding_c(self, binding) -> tuple[str, str]:
+        if binding in self.bindings:
+            return self.bindings[binding]
+        kind = self.kinds.get(binding, "slot")
+        if kind == "num":
+            name = self.new_label("n", persistent=True)
+            self.declare(CType.NUMBER, name, "0")
+        elif kind == "scalar":
+            name = self.new_label("s", persistent=True)
+            self.declare(CType.VALUE, name, "RT_NIL_V")
+        elif kind == "box":
+            name = self.new_box()
+        elif kind == "element":
+            name = ""
+        else:
+            slot = self.slot()
+            self.permanent.add(slot)
+            name = self.slot_ref(slot)
+        self.bindings[binding] = (kind, name)
+        return kind, name
+
+    def terminator(self, block: ir.Block, used: set):
+        end = block.end
+        match end:
+            case ir.Jump(target):
+                self.release_set(self.with_sources(used) - self.live_out[block.index])
+                for line in self.edge(block, target):
+                    self.emit(line)
+                self.emit(f"goto B{target};")
+            case ir.Branch(value, yes, no, condition):
+                test = self.condition_c(value) if condition == ir.Condition.TRUTHY \
+                    else f"{self.value_c(value)}.tag != RT_NIL"
+                dying = {v for v in self.with_sources(used) - self.live_out[block.index]
+                         if not isinstance(v, ir.Value) or self.values.get(v) and self.values[v].owned is not None}
+                if dying:
+                    c = self.new_label("c")
+                    self.declare(CType.BOOLEAN, c, test)
+                    test = c
+                    self.release_set(dying)
+                yes_lines, no_lines = self.edge(block, yes), self.edge(block, no)
+                self.emit(f"if ({test}) {{ {' '.join(yes_lines + [f'goto B{yes};'])} }}")
+                self.emit(" ".join(no_lines + [f"goto B{no};"]))
+            case ir.Return(values, _):
+                self.return_values(values)
+                self.emit("goto exit;")
+
+    def release_set(self, items: set):
+        for item in sorted(items, key=self.sort_key):
+            if isinstance(item, ir.Value):
+                self.release_value(item)
+            else:
+                self.release_binding(item)
+
+    # ---- operations ----
+
+    def operation(self, op):
+        from .codegen import CodegenError
+        # reads and allocations nothing uses have no effect worth keeping
+        if isinstance(op, (ir.Load, ir.Pick, ir.Alias, ir.Closure, ir.Constant)) and op.result not in self.uses:
+            return
+        match op:
+            case ir.Line(number):
+                self.lines.append(f'#line {number} "{self.cart.source_name}"')
+            case ir.Constant(result, value):
+                self.constant(result, value)
+            case ir.Load(result, binding):
+                self.load(result, binding)
+            case ir.Store(binding, value, fresh):
+                self.store(binding, value, fresh)
+            case ir.Variadic():
+                pass
+            case ir.Allocate(result, _, _, storage, keys, array, hash):
+                if keys:
+                    self.pending_constructors[result] = [None] * len(keys)
+                else:
+                    self.define_owned(result, f"rt_table_new({array}, {hash})")
+            case ir.LoadIndex(result, owner, key, mode):
+                self.load_index(result, owner, key, mode)
+            case ir.StoreIndex(owner, key, value, mode):
+                if id(op) in self.constructors:
+                    target, k = self.constructors[id(op)]
+                    self.pending_constructors[target][k] = value
+                    if all(v is not None for v in self.pending_constructors[target]):
+                        self.construct(target)
+                elif mode == ir.IndexMode.RAW and isinstance(self.definitions_of(owner), ir.Allocate):
+                    self.emit(f"rt_rawset({self.value_c(owner)}, {self.value_c(key)}, {self.value_c(value)});")
+                elif mode == ir.IndexMode.RAW:
+                    # rawset itself: it checks its arguments like the builtin, and hands back the table
+                    self.emit(f"rt_decref(rt_std_rawset({self.value_c(owner)}, {self.value_c(key)}, {self.value_c(value)}));")
+                else:
+                    self.set_index(owner, key, value)
+            case ir.Compute():
+                self.compute(op)
+            case ir.ReadMemory(result, address, width):
+                out = self.result_slot(result)
+                self.emit(f"rt_peek_op(&{out}, {width.value}, {self.value_c(address)});")
+            case ir.Phi():
+                pass
+            case ir.Alias(result, value):
+                e = self.values[value]
+                self.values[result] = Emitted(e.repr, e.c, validity=Validity.MUTABLE if e.owned is not None else e.validity,
+                                              source=e.source, pinned=e.pinned)
+            case ir.Append():
+                self.append(op)
+            case ir.AppendResults(owner, start, bundle):
+                self.append_results(owner, start, bundle)
+            case ir.Random(result, owner):
+                self.random(result, owner)
+            case ir.SetMetatable(result, owner, metatable):
+                self.define_owned(result, f"rt_std_setmetatable({self.value_c(owner)}, {self.value_c(metatable)})")
+            case ir.Pick(result, bundle, index):
+                self.pick(result, bundle, index)
+            case ir.Closure(result, captures, function):
+                self.closure(result, captures, function)
+            case ir.Retain():
+                pass
+            case ir.Call():
+                self.call(op)
+            case ir.IteratorState():
+                self.iterator_state(op)
+            case ir.IteratorNext():
+                self.iterator_next(op)
+            case ir.NumericState(state, start, stop, step):
+                self.numeric_state(state, start, stop, step)
+            case ir.NumericNext(state, value, valid):
+                counter, limit, step = self.numeric_loops[state]
+                self.emit(f"{counter} += {step};")
+                self.define_boolean(valid, f"{step} > 0 ? {counter} <= {limit} : {counter} >= {limit}")
+                self.values[value] = Emitted(Repr.NUMBER, f"((int32_t){counter})")
+            case _:
+                raise AssertionError(f"unhandled operation {op!r}")
+
+    def constant(self, result: ir.Value, value):
+        if value is None:
+            self.values[result] = Emitted(Repr.SCALAR, "RT_NIL_V")
+        elif isinstance(value, bool):
+            self.values[result] = Emitted(Repr.SCALAR, "RT_TRUE_V" if value else "RT_FALSE_V")
+        elif isinstance(value, int):
+            self.values[result] = Emitted(Repr.NUMBER, f"((int32_t)0x{value & 0xFFFFFFFF:08x})")
+        else:
+            index = self.cart.const_str(value)
+            self.values[result] = Emitted(Repr.VALUE, f"RT_STR_V({index})", pinned=True)
+            self.const_strs[result] = index
+
+    def load(self, result: ir.Value, binding):
+        from .codegen import CodegenError
+        from .lexer import GLYPH_GLOBALS
+        if self.is_local_binding(binding):
+            kind, name = self.binding_c(binding)
+            if kind == "num":
+                self.values[result] = Emitted(Repr.NUMBER, name)
+            elif kind == "scalar":
+                self.values[result] = Emitted(Repr.SCALAR, name)
+            elif kind == "param":
+                self.define(result, Repr.VALUE, name)
+            elif kind == "element":
+                e = self.values[self.element_values[binding]]
+                self.values[result] = Emitted(e.repr, e.c, validity=e.validity, source=e.source, pinned=e.pinned)
+            elif kind == "box":
+                self.define(result, Repr.VALUE, f"{name}->v", Validity.MUTABLE)
+            else:
+                self.define(result, Repr.VALUE, name, Validity.BINDING, binding)
+            return
+        match binding:
+            case UpvalueRef(var, index):
+                if var.boxed:
+                    self.define(result, Repr.VALUE, f"self->up[{index}].box->v", Validity.MUTABLE)
+                else:
+                    self.define(result, Repr.VALUE, f"self->up[{index}].v")
+            case GlobalRef("_ENV"):
+                self.define(result, Repr.VALUE, "ENV")
+            case GlobalRef(name) if name in self.cart.type_summaries.globals:
+                self.define(result, Repr.VALUE, f"G[{self.cart.global_index(name)}]", Validity.MUTABLE)
+            case GlobalRef(name) if self.cart.is_builtin(name):
+                slot = self.slot()
+                wrapper = self.cart.builtin_wrapper(name)
+                self.emit(f"rt_closure_static(&{self.slot_ref(slot)}, {wrapper}, &{wrapper}_cache);")
+                self.values[result] = Emitted(Repr.VALUE, self.slot_ref(slot), owned=slot)
+            case GlobalRef(name):
+                self.define(result, Repr.VALUE, f"G[{self.cart.global_index(name)}]", Validity.MUTABLE)
+            case _:
+                raise AssertionError(f"unhandled binding {binding!r}")
+
+    def store(self, binding, value: ir.Value, fresh: bool):
+        from .codegen import CodegenError
+        if self.is_local_binding(binding) and self.kinds.get(binding) in ("slot", "num", "scalar") \
+                and binding not in self.live_here:
+            # nothing reads the local again
+            return
+        if self.is_local_binding(binding):
+            kind, name = self.binding_c(binding)
+            if kind == "num":
+                self.emit(f"{name} = {self.number_c(value)};")
+            elif kind == "scalar":
+                self.emit(f"{name} = {self.value_c(value)};")
+            elif kind == "element":
+                self.element_values[binding] = value
+            elif kind == "box":
+                if fresh:
+                    self.emit(f"if ({name}) rt_box_decref({name});")
+                    self.emit(f"{name} = rt_box_new({self.value_c(value)});")
+                else:
+                    self.emit(f"rt_store(&{name}->v, {self.value_c(value)});")
+            elif kind == "param":
+                raise AssertionError("a parameter that is never reassigned was stored to")
+            else:
+                self.store_slot(name, value)
+            return
+        match binding:
+            case UpvalueRef(var, index):
+                assert var.boxed, f"assignment to unboxed upvalue {var.name}"
+                self.emit(f"rt_store(&self->up[{index}].box->v, {self.value_c(value)});")
+            case GlobalRef("_ENV"):
+                raise CodegenError("assigning the global _ENV isn't supported; declare a local _ENV instead", 0)
+            case GlobalRef(name) if only(self.cart.type_summaries.globals.get(name, 0), SCALAR):
+                # it never holds a reference, so neither the old value nor the new one is counted
+                self.emit(f"G[{self.cart.global_index(name)}] = {self.value_c(value)};")
+            case GlobalRef(name):
+                self.store_slot(f"G[{self.cart.global_index(name)}]", value)
+            case _:
+                raise AssertionError(f"unhandled store {binding!r}")
+
+    def store_slot(self, target: str, value: ir.Value):
+        e = self.values[value]
+        if e.owned is not None and e.owned not in self.permanent and value in self.dying_here:
+            # the value dies here, so its reference moves instead of being copied
+            self.emit(f"rt_move(&{target}, {e.c}); {e.c} = RT_NIL_V;")
+            self.free_slots.append(e.owned)
+            e.owned = None
+            return
+        self.emit(f"rt_store(&{target}, {self.value_c(value)});")
+
+    def site(self, key: ir.Value) -> Optional[int]:
+        """A numbered access site for a constant string key (rt_register_sites)."""
+        index = self.const_strs.get(key)
+        if index is None:
+            return None
+        self.cart.site_keys.append(index)
+        return len(self.cart.site_keys) - 1
+
+    def load_index(self, result: ir.Value, owner: ir.Value, key: ir.Value, mode: ir.IndexMode):
+        o, k = self.value_c(owner), self.value_c(key)
+        if mode == ir.IndexMode.RAW:
+            self.define_owned(result, f"rt_std_rawget({o}, {k})")
+            return
+        shaped = self.flow.shaped_field(owner, key)
+        if shaped is not None:
+            keys = self.cart.type_summaries.shape_keys[shaped[0]]
+            n = self.cart.layout_number(list(keys), 0)
+            self.define(result, Repr.VALUE, f"rt_get_field({o}, &LAYOUT{n}, {shaped[1]})", Validity.MUTABLE)
+            return
+        site = self.site(key)
+        read = f"rt_get_site({o}, {site})" if site is not None else f"rt_get({o}, {k})"
+        self.define(result, Repr.VALUE, read, Validity.MUTABLE)
+
+    def set_index(self, owner: ir.Value, key: ir.Value, value: ir.Value):
+        site = self.site(key)
+        if site is not None:
+            self.emit(f"rt_setindex_site({self.value_c(owner)}, {site}, {self.value_c(value)});")
+        else:
+            self.emit(f"rt_setindex({self.value_c(owner)}, {self.value_c(key)}, {self.value_c(value)});")
+
+    def construct(self, result: ir.Value):
+        from .codegen import CodegenError
+        allocate = self.definitions_of(result)
+        values = self.pending_constructors.pop(result)
+        n = self.cart.layout_number(list(allocate.keys), 0)
+        checked = [i for i, value in enumerate(values) if self.counted(value)]
+        refs = "NULL"
+        if checked:
+            plan = tuple(checked)
+            if plan not in self.cart.constructor_refs:
+                p = len(self.cart.constructor_refs)
+                self.cart.constructor_refs[plan] = p
+                self.cart.layouts.append(f"static const uint8_t LR{p}[] = {{{', '.join(map(str, plan))}}};")
+            refs = f"LR{self.cart.constructor_refs[plan]}"
+        array = self.new_label("a")
+        self.array(array, str(len(values)), tuple(self.value_c(v) for v in values))
+        storage = self.storage_target(allocate.storage)
+        construct = (f"rt_table_from_shape_local(&LAYOUT{n}, {array}, {refs}, {len(checked)}, {storage})" if storage
+                     else f"rt_table_from_shape_refs(&LAYOUT{n}, {array}, {refs}, {len(checked)})")
+        slot = self.slot()
+        self.emit(f"rt_move(&{self.slot_ref(slot)}, {construct});")
+        self.values[result] = Emitted(Repr.VALUE, self.slot_ref(slot), owned=slot)
+
+    def counted(self, value: ir.Value) -> bool:
+        """Whether a constructor value may be a reference the table has to count."""
+        e = self.values[value]
+        if e.repr in (Repr.NUMBER, Repr.BOOLEAN, Repr.SCALAR) or e.pinned or only(self.flow.get(value), SCALAR):
+            return False
+        op = self.definitions_of(value)
+        if isinstance(op, ir.Closure) and not self.res_function(op.function).upvalues:
+            return False
+        if isinstance(op, ir.Load) and isinstance(op.binding, GlobalRef):
+            name = op.binding.name
+            if self.cart.is_builtin(name) and not self.cart.uses_env:
+                return False
+            info = self.cart.constant_functions.get(name)
+            if info is not None and not info.upvalues:
+                return False
+        return True
+
+    def res_function(self, function: int) -> FunctionInfo:
+        return self.cart.function_infos[function]
+
+    def storage_target(self, target) -> Optional[str]:
+        match target:
+            case ir.HeapStorage():
+                return None
+            case ir.CallerStorage():
+                assert target == self.function.result_storage
+                return self.result_storage
+            case ir.FrameStorage():
+                assert target in self.function.frame_storage
+                if target not in self.local_tables:
+                    self.local_tables[target] = self.new_label("table")
+                return "&" + self.local_tables[target]
+        raise AssertionError(target)
+
+    def compute(self, op: ir.Compute):
+        from .codegen import ReturnKind
+        operator, inputs, result = op.operator.value, op.inputs, op.result
+        t = self.flow.get(result)
+        if operator == "not":
+            self.define_boolean(result, f"!({self.condition_c(inputs[0])})")
+            return
+        if operator in COMPARE:
+            a, b = inputs
+            if self.is_num(a) and self.is_num(b):
+                self.define_boolean(result, f"({self.number_c(a)} {operator} {self.number_c(b)})")
+                return
+            x, y = self.value_c(a), self.value_c(b)
+            if operator in ("==", "!="):
+                test = f"rt_eq_fast({x}, {y})"
+                self.define_boolean(result, test if operator == "==" else "!" + test)
+            elif operator in ("<", "<="):
+                self.define_boolean(result, f"rt_{'lt' if operator == '<' else 'le'}_fast({x}, {y})")
+            else:
+                self.define_boolean(result, f"rt_{'lt' if operator == '>' else 'le'}_fast({y}, {x})")
+            return
+        if operator in BITWISE_C and len(inputs) == 2:
+            a, b = inputs
+            self.define_number(result, f"rt_bitop_value('{BITWISE_C[operator]}', {self.value_c(a)}, {self.value_c(b)})")
+            return
+        if operator == "~":
+            self.define_number(result, f"rt_std_bnot({self.value_c(inputs[0])})")
+            return
+        if operator == "-" and len(inputs) == 1:
+            if t == NUM:
+                self.define_number(result, f"rt_nneg({self.number_c(inputs[0], '-')})")
+            else:
+                out = self.result_slot(result)
+                self.emit(f"rt_unm(&{out}, {self.value_c(inputs[0])});")
+            return
+        if operator == "#":
+            out = self.result_slot(result)
+            self.emit(f"rt_len(&{out}, {self.value_c(inputs[0])});")
+            return
+        if operator == "..":
+            array = self.new_label("cat")
+            self.array(array, str(len(inputs)), tuple(self.value_c(v) for v in inputs))
+            out = self.result_slot(result)
+            self.emit(f"rt_concat(&{out}, {array}, {len(inputs)});")
+            return
+        a, b = inputs
+        if t == NUM:
+            x, y = self.number_c(a, operator), self.number_c(b, operator)
+            if operator in ARITH_C:
+                self.define_number(result, f"rt_n{ARITH_C[operator]}({x}, {y})")
+            else:
+                code = "\\\\" if operator == "\\" else operator
+                self.define_number(result, f"rt_narith('{code}', {x}, {y})")
+            return
+        out = self.result_slot(result)
+        x, y = self.value_c(a), self.value_c(b)
+        if operator == "+":
+            self.emit(f"rt_add(&{out}, {x}, {y});")
+        elif operator == "-":
+            self.emit(f"rt_sub(&{out}, {x}, {y});")
+        else:
+            code = "\\\\" if operator == "\\" else operator
+            self.emit(f"rt_arith(&{out}, '{code}', {x}, {y});")
+
+    def append(self, op: ir.Append):
+        if op.arguments is not None and op.arguments.tail is not None and op.arguments.tail in self.expanded:
+            array, count, _ = self.expanded[op.arguments.tail]
+            self.emit(f"(void)rt_std_add_args({self.arguments_array(op.arguments)}, {count});")
+            self.end_expansion(op.arguments.tail)
+        elif op.position is not None:
+            self.emit(f"(void)rt_std_insert({self.value_c(op.owner)}, {self.value_c(op.value)}, {self.value_c(op.position)});")
+        else:
+            self.emit(f"(void)rt_std_add({self.value_c(op.owner)}, {self.value_c(op.value)});")
+
+    def append_results(self, owner: ir.Value, start: int, bundle: ir.Value):
+        if bundle in self.expanded:
+            array, count, _ = self.expanded[bundle]
+            self.emit(f"rt_table_setlist({self.value_c(owner)}, {start}, {array}, {count});")
+            self.end_expansion(bundle)
+            return
+        for i, item in enumerate(self.items(bundle)):
+            self.emit(f"rt_rawset({self.value_c(owner)}, RT_INT({start + i}), {self.value_of(item)});")
+
+    def random(self, result: ir.Value, owner: ir.Value):
+        t = self.flow.get(owner)
+        if t & TAB:
+            self.define_owned(result, f"rt_std_rnd({self.value_c(owner)})")
+        elif self.is_num(owner):
+            self.define_number(result, f"rt_rnd_limit({self.number_c(owner)})")
+        else:
+            self.define_number(result, f"rt_std_rnd_number({self.value_c(owner)})")
+
+    def closure(self, result: ir.Value, captures, function: int):
+        from .codegen import CodegenError
+        info = self.res_function(function)
+        c_name = self.cart.function_name(info)
+        slot = self.slot()
+        target = self.slot_ref(slot)
+        self.values[result] = Emitted(Repr.VALUE, target, owned=slot)
+        if not info.upvalues:
+            self.emit(f"rt_closure_static(&{target}, {c_name}, &{c_name}_cache);")
+            return
+        if len(info.upvalues) > 32:
+            raise CodegenError("a closure captures more than 32 variables", info.node.line)
+        boxed_mask = sum(1 << i for i, v in enumerate(info.upvalues) if v.boxed)
+        self.emit(f"rt_move(&{target}, rt_closure_new({c_name}, {len(info.upvalues)}, 0x{boxed_mask:x}u));")
+        c = self.new_label("cl")
+        self.declare(CType.CLOSURE, c, f"rt_closure_get({target})")
+        for i, capture in enumerate(captures):
+            if isinstance(capture, ir.CaptureValue):
+                value = self.value_c(capture.value)
+                self.emit(f"{c}->up[{i}].v = {value}; rt_incref({value});")
+            elif isinstance(capture.binding, LocalRef):
+                box = self.binding_c(capture.binding)[1]
+                self.emit(f"rt_box_incref({box}); {c}->up[{i}].box = {box};")
+            else:
+                j = capture.binding.index
+                self.emit(f"rt_box_incref(self->up[{j}].box); {c}->up[{i}].box = self->up[{j}].box;")
+
+    def numeric_state(self, state: ir.Value, start: ir.Value, stop: ir.Value, step: ir.Value):
+        bounds = []
+        for value, name in ((start, "start"), (stop, "limit"), (step, "step")):
+            label = self.new_label(name, persistent=True)
+            self.declare(CType.NUMBER, label, self.number_c(value) if self.is_num(value)
+                         else f"""rt_tonumber_arith({self.value_c(value)}, "'for' {name}").bits""")
+            bounds.append(label)
+        counter = self.new_label("i", persistent=True)
+        # 64-bit counter: stepping past a limit near the edge of the 16.16 range must not wrap around
+        self.declare(CType.COUNTER, counter, f"(int64_t){bounds[0]} - {bounds[2]}")
+        self.numeric_loops[state] = (counter, bounds[1], bounds[2])
+
+    # ---- results of calls and varargs ----
+
+    def result_count(self, op) -> int:
+        match op:
+            case ir.Call(_, ir.Direct(function), _, _):
+                return self.cart.result_counts[function]
+            case ir.Call(result, ir.Builtin(name), _, _):
+                ast_id = self.call_ast.get(result)
+                if ast_id in self.cart.builtin_counts:
+                    return self.cart.builtin_counts[ast_id]
+                if name in ZERO_RESULT_BUILTINS:
+                    return 0
+                return 1 if name in SINGLE_RESULT_BUILTINS else UNKNOWN
+        return UNKNOWN
+
+    def wanted(self, op) -> int:
+        """How many results the call has to give: RT_MULTRET (UNKNOWN) when one consumer takes all of them."""
+        bundle = self.bundles[op.result]
+        if bundle.consumer is not None:
+            count = self.result_count(op)
+            return count if count != UNKNOWN else UNKNOWN
+        return bundle.picks
+
+    def items(self, bundle: ir.Value) -> list[Emitted]:
+        if bundle not in self.bundles:
+            # a builtin lowered to its own operation gives exactly its one value
+            return [self.values[bundle]]
+        return self.bundle_items.setdefault(bundle, [])
+
+    def pick(self, result: ir.Value, bundle: ir.Value, index: int):
+        source = self.definitions_of(bundle)
+        if bundle not in self.bundles:
+            e = self.values[bundle]
+            self.values[result] = Emitted(e.repr, e.c, validity=Validity.ALWAYS if e.owned is not None else e.validity,
+                                          source=e.source, pinned=e.pinned) if index == 0 else Emitted(Repr.SCALAR, "RT_NIL_V")
+            return
+        if bundle in self.expanded:
+            array, count, fixed = self.expanded[bundle]
+            # the expansion is freed once its consumer has run
+            self.define(result, Repr.VALUE, f"rt_arg({array}, {count}, {fixed + index})", Validity.MUTABLE, bundle)
+            return
+        if isinstance(source, ir.Variadic):
+            base = len(self.info.params)
+            self.values[result] = Emitted(Repr.VALUE, f"(nvarargs > {index} ? varargs[{index}] : RT_NIL_V)"
+                                          if self.positional_entry else f"(nargs > {base + index} ? args[{base + index}] : RT_NIL_V)")
+            return
+        items = self.items(bundle)
+        if index >= len(items):
+            self.values[result] = Emitted(Repr.SCALAR, "RT_NIL_V")
+            return
+        item = items[index]
+        # the only pick of a result, next to the call, takes its reference; any other reads it from the call
+        claims = self.pick_counts.get((bundle, index)) == 1 and self.bundles[bundle].consumer is None \
+            and self.definitions[bundle][0] == self.definitions[result][0]
+        picked = Emitted(item.repr, item.c, owned=item.owned if claims else None,
+                         validity=item.validity if item.owned is None else Validity.ALWAYS, source=item.source,
+                         pinned=item.pinned)
+        if claims:
+            item.owned = None
+        if picked.repr == Repr.VALUE and only(self.flow.get(result), SCALAR):
+            picked.repr = Repr.SCALAR
+        self.values[result] = picked
+
+    def release_bundle(self, bundle: ir.Value):
+        for item in self.bundle_items.get(bundle, []):
+            if item.owned is not None:
+                self.emit(f"rt_release(&{self.slot_ref(item.owned)});")
+                self.free_slots.append(item.owned)
+                item.owned = None
+
+    def arguments_array(self, arguments: ir.Arguments) -> str:
+        """A C array of the arguments; with a trailing expansion, the expansion's own array, prefix filled in."""
+        prefix = [self.value_c(v) for v in arguments.prefix]
+        tail = arguments.tail
+        if tail is not None and tail in self.expanded:
+            array, count, fixed = self.expanded[tail]
+            for i, value in enumerate(prefix):
+                self.emit(f"{array}[{i}] = {value};")
+            return array
+        values = prefix + ([self.value_of(item) for item in self.items(tail)] if tail is not None else [])
+        if not values:
+            return "NULL"
+        array = self.new_label("a")
+        self.array(array, str(len(values)), tuple(values))
+        return array
+
+    def arguments_count(self, arguments: ir.Arguments) -> str:
+        if arguments.tail is not None and arguments.tail in self.expanded:
+            return self.expanded[arguments.tail][1]
+        return str(len(arguments.prefix) + (len(self.items(arguments.tail)) if arguments.tail is not None else 0))
+
+    def value_of(self, item: Emitted) -> str:
+        if item.repr == Repr.NUMBER:
+            return f"RT_NUM_BITS({item.c})"
+        if item.repr == Repr.BOOLEAN:
+            return f"RT_BOOL_V({item.c})"
+        return item.c
+
+    def expand(self, bundle: ir.Value, call_emit):
+        """Every result of a call or the varargs, into an array that also has room for the consumer's prefix."""
+        fixed = self.bundles[bundle].fixed
+        array, count = self.new_label("x"), self.new_label("n")
+        inline = self.c_locals.derived(array, "_in")
+        self.array(inline, f"{fixed} + RT_EXPAND_INLINE")
+        self.declare(CType.COUNT, count)
+        source = self.definitions_of(bundle)
+        if isinstance(source, ir.Variadic):
+            base = len(self.info.params)
+            values = "varargs" if self.positional_entry else f"(nargs > {base} ? args + {base} : NULL)"
+            size = "nvarargs" if self.positional_entry else f"(nargs > {base} ? nargs - {base} : 0)"
+            self.declare(CType.VALUES, array, f"rt_expand_values({inline}, {fixed}, {values}, {size}, &{count})")
+        else:
+            call_emit("NULL", "RT_MULTRET")
+            # take the results out of the shared buffer before anything else can overwrite it
+            self.declare(CType.VALUES, array, f"rt_expand_results({inline}, {fixed}, &{count})")
+        self.expanded[bundle] = (array, count, fixed)
+
+    def end_expansion(self, bundle: ir.Value):
+        array, count, fixed = self.expanded[bundle]
+        self.emit(f"rt_expand_end({array}, {self.c_locals.derived(array, '_in')}, {fixed}, {count});")
+
+    def prepare_tail(self, arguments: ir.Arguments):
+        """A trailing vararg expands when its consumer runs, since nothing evaluated it earlier."""
+        tail = arguments.tail
+        if tail is not None and isinstance(self.definitions_of(tail), ir.Variadic) and tail not in self.expanded:
+            self.expand(tail, None)
+
+    def finish_tail(self, op, arguments: ir.Arguments):
+        tail = arguments.tail
+        if tail is not None and tail in self.expanded and self.bundles[tail].consumer is op:
+            self.end_expansion(tail)
+
+    # ---- calls ----
+
+    def call(self, op: ir.Call):
+        wanted = self.wanted(op)
+        bundle = self.bundles[op.result]
+        if wanted == UNKNOWN:
+            consumer = bundle.consumer
+            if isinstance(consumer, ir.Return) and not consumer.values.prefix and self.native_entry is None:
+                # a tail call writes straight into our caller's result slots
+                self.call_into(op, "out", "nout")
+                self.tail_calls.add(op.result)
+                return
+            self.expand(op.result, lambda out, nout: self.call_into(op, out, nout))
+            return
+        if wanted <= 1:
+            native = self.native_call(op)
+            if native is not None:
+                self.bundle_items[op.result] = [native] if wanted == 1 or native.owned is not None else []
+                return
+        if wanted == 0:
+            self.call_into(op, "NULL", "0")
+            return
+        if wanted == 1:
+            target = self.result_slot_item()
+            self.call_into(op, f"&{target.c}", "1")
+            self.bundle_items[op.result] = [target]
+            return
+        base = self.nslots
+        self.nslots += wanted
+        self.call_into(op, f"&{self.slot_ref(base)}", str(wanted))
+        self.bundle_items[op.result] = [Emitted(Repr.VALUE, self.slot_ref(base + i), owned=base + i) for i in range(wanted)]
+
+    def result_slot_item(self) -> Emitted:
+        slot = self.slot()
+        return Emitted(Repr.VALUE, self.slot_ref(slot), owned=slot)
+
+    def call_into(self, op: ir.Call, out: str, nout: str):
+        """A call through its generic entry, writing nout results to out."""
+        self.prepare_tail(op.arguments)
+        match op.target:
+            case ir.Method(name):
+                key = f"RT_STR_V({self.cart.const_str(name)})"
+                rest = ir.Arguments(op.arguments.prefix[1:], op.arguments.tail)
+                if op.arguments.tail is not None and op.arguments.tail in self.expanded:
+                    array, count, fixed = self.expanded[op.arguments.tail]
+                    # the receiver is passed on its own, so the array is offset past it
+                    for i, value in enumerate(op.arguments.prefix[1:]):
+                        self.emit(f"{array}[{i + 1}] = {self.value_c(value)};")
+                    args, n = f"{array} + 1", f"{count} - 1"
+                else:
+                    args, n = self.arguments_array(rest), self.arguments_count(rest)
+                receiver = self.value_c(op.arguments.prefix[0])
+                if self.resumable:
+                    self.suspension_point(f"rt_rmethod_call({out}, {nout}, {receiver}, {key}, {args}, {n})")
+                else:
+                    self.emit(f"rt_method_call({out}, {nout}, {receiver}, {key}, {args}, {n});")
+            case ir.Builtin("yield"):
+                assert self.resumable
+                args, n = self.arguments_array(op.arguments), self.arguments_count(op.arguments)
+                self.suspension_point(f"rt_yield_point({out}, {nout}, {args}, {n})")
+            case ir.Builtin(name):
+                args, n = self.arguments_array(op.arguments), self.arguments_count(op.arguments)
+                self.emit(f"{self.cart.builtin_symbol(name)}({out}, {nout}, {args}, {n});")
+            case ir.Direct(function):
+                info = self.res_function(function)
+                args, n = self.arguments_array(op.arguments), self.arguments_count(op.arguments)
+                name = self.cart.function_globals[function]
+                self_arg = f"rt_closure_get(G[{self.cart.global_index(name)}])" if info.upvalues else "NULL"
+                if function in self.cart.resumable:
+                    assert self.resumable
+                    self.suspension_point(f"rt_rcall_static({self.cart.function_name(info)}, {self_arg}, {out}, {nout}, {args}, {n})")
+                else:
+                    self.emit(f"{self.cart.function_name(info)}({self_arg}, {out}, {nout}, {args}, {n});")
+            case ir.Indirect(function):
+                args, n = self.arguments_array(op.arguments), self.arguments_count(op.arguments)
+                if self.resumable:
+                    self.suspension_point(f"rt_rcall({out}, {nout}, {self.value_c(function)}, {args}, {n})")
+                else:
+                    self.emit(f"rt_call({out}, {nout}, {self.value_c(function)}, {args}, {n});")
+        self.finish_tail(op, op.arguments)
+
+    def suspension_point(self, call: str):
+        """A call that may suspend this function: it then records where to resume and returns; resuming jumps
+        back here and makes the call again, which re-enters the suspended callee instead of starting it."""
+        self.resume_points += 1
+        k = self.resume_points
+        self.lines.append(f"resume_{k}:;")
+        self.emit(f"if ({call}) {{ F->base.resume_at = {k}; return; }}")
+
+    def native_call(self, op: ir.Call) -> Optional[Emitted]:
+        """The call made through a native entry or straight to numeric code, if it has one: its single result
+        (an empty item for calls that give none)."""
+        from .codegen import NATIVE_BUILTINS, NUMERIC_BUILTINS, ArgumentLayout, NativeEntry, ResultShape, ReturnKind
+        arguments = op.arguments
+        numeric = self.numeric_call(op)
+        if numeric is not None:
+            return numeric
+        storage = None
+        match op.target:
+            case ir.Direct(function):
+                storage = self.storage_target(op.result_storage)
+                entry = (self.cart.storage_entries if storage else self.cart.native_functions).get(function)
+                if entry is None:
+                    return None
+                name = self.cart.function_name(self.res_function(function))
+                if storage:
+                    self.cart.used_storage_entries.add(function)
+                    name += "_local"
+                symbol = name + "_" + entry.result.value[1]
+            case ir.Builtin(name) if name in self.cart.direct:
+                arity = self.argument_count(arguments)
+                inputs = self.flow.arguments(arguments, max(len(c.entry.params) for c in self.cart.direct[name]))
+                direct = next((c for c in self.cart.direct[name] if c.fits(arity, inputs)), None)
+                if direct is None:
+                    return None
+                symbol, entry = direct.symbol, direct.entry
+            case ir.Builtin(name) if name in NATIVE_BUILTINS and name not in ("rnd", "add", "rawget", "rawset", "setmetatable"):
+                entry, symbol = NATIVE_BUILTINS[name], "rt_std_" + name
+            case _:
+                return None
+        if entry.shape == ResultShape.FIRST_VALUE and self.bundles[op.result].consumer is not None:
+            return None
+        tail = arguments.tail
+        tail_source = self.definitions_of(tail) if tail is not None else None
+        forward_varargs = entry.vararg and isinstance(tail_source, ir.Variadic) and len(arguments.prefix) == len(entry.params)
+        count = 1 if tail is None else (self.result_count(tail_source) if isinstance(tail_source, ir.Call) else UNKNOWN)
+        input_types = self.flow.arguments(arguments, max(len(entry.params), len(arguments.prefix)))
+        known = len(arguments.prefix) + (count if tail is not None and count != UNKNOWN else 0)
+        if entry.layout == ArgumentLayout.POSITIONAL:
+            for i, t in enumerate(entry.params):
+                if t != NUM:
+                    continue
+                if i >= known and count != UNKNOWN or i >= len(arguments.prefix) and count == UNKNOWN:
+                    if i < len(entry.params) - len(entry.defaults):
+                        assert storage is None, "planned storage call has a missing numeric argument"
+                        return None
+                elif input_types[i] != NUM:
+                    assert storage is None, "planned storage call has an unproven numeric argument"
+                    return None
+        args = [storage] if storage else []
+        if entry.captures:
+            args.append(f"rt_closure_get(G[{self.cart.global_index(self.cart.function_globals[op.target.function])}])")
+        if entry.layout == ArgumentLayout.PACKED or (count == UNKNOWN and not forward_varargs):
+            if tail is not None and count == UNKNOWN and tail not in self.expanded:
+                if isinstance(tail_source, ir.Variadic):
+                    self.prepare_tail(arguments)
+            array, size = self.arguments_array(arguments), self.arguments_count(arguments)
+            if entry.layout == ArgumentLayout.PACKED:
+                args += [array, size]
+            else:
+                for i, t in enumerate(entry.params):
+                    value = f"rt_arg({array}, {size}, {i})"
+                    arg = self.new_label("a")
+                    self.declare(CType.NUMBER if t == NUM else CType.VALUE, arg, value + (".num.bits" if t == NUM else ""))
+                    args.append(arg)
+                if entry.vararg:
+                    base = len(entry.params)
+                    args += [f"({size} > {base} ? {array} + {base} : NULL)", f"({size} > {base} ? {size} - {base} : 0)"]
+        else:
+            values = [self.value_c(v) for v in arguments.prefix]
+            if tail is not None and not forward_varargs:
+                values += [self.value_of(item) for item in self.items(tail)]
+            for i, t in enumerate(entry.params):
+                if i < len(values):
+                    value = values[i]
+                elif t == NUM and i >= len(entry.params) - len(entry.defaults):
+                    value = self.cart_number(entry.defaults[i - len(entry.params) + len(entry.defaults)])
+                else:
+                    value = "RT_NIL_V"
+                arg = self.new_label("a")
+                if t == NUM and i < len(arguments.prefix) and self.values[arguments.prefix[i]].repr == Repr.NUMBER:
+                    self.declare(CType.NUMBER, arg, self.values[arguments.prefix[i]].c)
+                else:
+                    self.declare(CType.NUMBER if t == NUM else CType.VALUE, arg, value + (".num.bits" if t == NUM else ""))
+                args.append(arg)
+            if forward_varargs:
+                base = len(self.info.params)
+                args += (["varargs", "nvarargs"] if self.positional_entry else
+                         [f"(nargs > {base} ? args + {base} : NULL)", f"(nargs > {base} ? nargs - {base} : 0)"])
+            elif entry.vararg:
+                rest = values[len(entry.params):]
+                if rest:
+                    array = self.new_label("va")
+                    self.array(array, str(len(rest)), tuple(rest))
+                    args += [array, str(len(rest))]
+                else:
+                    args += ["NULL", "0"]
+        call = f"{symbol}({', '.join(args)})"
+        result = self.native_result(entry.result, call, op.result)
+        self.finish_tail(op, arguments)
+        return result
+
+    def argument_count(self, arguments: ir.Arguments) -> int:
+        if arguments.tail is None:
+            return len(arguments.prefix)
+        source = self.definitions_of(arguments.tail)
+        count = self.result_count(source) if isinstance(source, ir.Call) else UNKNOWN
+        return UNKNOWN if count == UNKNOWN else len(arguments.prefix) + count
+
+    def native_result(self, kind, call: str, value: ir.Value) -> Emitted:
+        from .codegen import ReturnKind
+        if kind == ReturnKind.NONE:
+            self.emit(call + ";")
+            return Emitted(Repr.SCALAR, "RT_NIL_V")
+        if kind == ReturnKind.NUMBER:
+            name = self.new_label("n", value)
+            self.declare(CType.NUMBER, name, call)
+            return Emitted(Repr.NUMBER, name)
+        if kind == ReturnKind.BOOLEAN:
+            name = self.new_label("c", value)
+            self.declare(CType.BOOLEAN, name, call)
+            return Emitted(Repr.BOOLEAN, name)
+        if kind == ReturnKind.SCALAR:
+            name = self.new_label("v", value)
+            self.declare(CType.VALUE, name, call)
+            return Emitted(Repr.SCALAR, name)
+        if kind == ReturnKind.BORROWED:
+            name = self.new_label("v", value)
+            self.declare(CType.VALUE, name, call)
+            return Emitted(Repr.VALUE, name, validity=Validity.MUTABLE)
+        slot = self.slot()
+        self.emit(f"rt_move(&{self.slot_ref(slot)}, {call});")
+        return Emitted(Repr.VALUE, self.slot_ref(slot), owned=slot)
+
+    def numeric_call(self, op: ir.Call) -> Optional[Emitted]:
+        from .codegen import NUMERIC_BUILTINS
+        if not isinstance(op.target, ir.Builtin) or op.arguments.tail is not None:
+            return None
+        name = op.target.name
+        if name in NUMERIC_BUILTINS:
+            symbol, arity = NUMERIC_BUILTINS[name]
+            fixed = True
+        elif name in ("min", "max", "mid"):
+            symbol, arity, fixed = name, 3 if name == "mid" else 2, False
+        else:
+            return None
+        values = op.arguments.prefix
+        if len(values) != arity or any(not self.is_num(v) for v in values):
+            return None
+        args = []
+        for value in values:
+            n = self.new_label("n")
+            self.declare(CType.NUMBER, n, self.number_c(value))
+            args.append(f"((fix32_t){{.bits = {n}}})" if fixed else n)
+        if symbol in ("min", "max"):
+            a, b = args
+            code = f"({a} {'<' if symbol == 'min' else '>'} {b} ? {a} : {b})"
+        elif symbol == "mid":
+            a, b, c = args
+            code = f"({a} > {b} ? ({b} > {c} ? {b} : ({a} > {c} ? {c} : {a})) : ({a} > {c} ? {a} : ({b} > {c} ? {c} : {b})))"
+        else:
+            code = f"{symbol}({', '.join(args)})" + (".bits" if fixed else "")
+        result = self.new_label("n", op.result)
+        self.declare(CType.NUMBER, result, code)
+        return Emitted(Repr.NUMBER, result)
+
+    # ---- loops over iterators ----
+
+    def borrowed_loop(self, state: ir.Value) -> bool:
+        step = next((op for block in self.function.blocks for op in block.operations
+                     if isinstance(op, ir.IteratorNext) and op.state == state), None)
+        if step is None or step.loop not in self.cart.borrowed_loops:
+            return False
+        # the loop variable has to be the one lending the element
+        for block in self.function.blocks:
+            for op in block.operations:
+                if isinstance(op, ir.Store) and self.kinds.get(op.binding) == "element":
+                    source = self.definitions_of(op.value)
+                    if isinstance(source, ir.Pick) and source.bundle == step.result:
+                        return True
+        return False
+
+    def iterator_state(self, op: ir.IteratorState):
+        state = {"kind": op.kind}
+        if op.kind == ir.IteratorKind.ALL:
+            table = self.slot()
+            self.permanent.add(table)
+            self.emit(f"rt_store(&{self.slot_ref(table)}, {self.value_c(op.table)});")
+            self.emit(f"rt_all_check({self.slot_ref(table)});")
+            cursor = self.new_label("cursor", persistent=True)
+            self.declare(CType.NUMBER, cursor, "1")
+            state.update(table=table, cursor=cursor, borrowed=self.borrowed_loop(op.result))
+            if not state["borrowed"]:
+                last = self.slot()
+                self.permanent.add(last)
+                self.emit(f"rt_release(&{self.slot_ref(last)});")
+                state["last"] = last
+        else:
+            base = self.nslots
+            self.nslots += 3
+            self.permanent.update({base, base + 1, base + 2})
+            builtin = "pairs" if op.kind == ir.IteratorKind.PAIRS else "ipairs"
+            array = self.new_label("a")
+            self.array(array, "1", (self.value_c(op.table),))
+            self.emit(f"{self.cart.builtin_symbol(builtin)}(&{self.slot_ref(base)}, 3, {array}, 1);")
+            state["triple"] = base
+        self.iterators[op.result] = state
+
+    def iterator_next(self, op: ir.IteratorNext):
+        state = self.iterators[op.state]
+        wanted = max(self.bundles[op.result].picks, 1)
+        if op.kind == ir.IteratorKind.ALL:
+            table = self.slot_ref(state["table"])
+            if state["borrowed"]:
+                element = self.new_label("e", op.result)
+                self.declare(CType.VALUE, element, f"rt_all_next_borrowed({table}, &{state['cursor']})")
+                self.bundle_items[op.result] = [Emitted(Repr.VALUE, element)]
+                return
+            slot = self.slot()
+            self.emit(f"rt_move(&{self.slot_ref(slot)}, rt_all_next({table}, &{state['cursor']}, &{self.slot_ref(state['last'])}));")
+            self.bundle_items[op.result] = [Emitted(Repr.VALUE, self.slot_ref(slot), owned=slot)]
+            return
+        base = state["triple"]
+        results = self.nslots
+        self.nslots += wanted
+        array = self.new_label("it")
+        self.array(array, "2", (self.slot_ref(base + 1), self.value_c(op.control)))
+        self.emit(f"rt_call(&{self.slot_ref(results)}, {wanted}, {self.slot_ref(base)}, {array}, 2);")
+        self.bundle_items[op.result] = [Emitted(Repr.VALUE, self.slot_ref(results + i), owned=results + i) for i in range(wanted)]
+
+    # ---- returning ----
+
+    def return_values(self, values: ir.Arguments):
+        from .codegen import ReturnKind
+        if self.native_entry is not None:
+            kind = self.native_entry.result
+            if kind == ReturnKind.NONE:
+                return
+            first = self.first_value(values)
+            if first is None:
+                self.emit("__builtin_unreachable();")
+                return
+            if kind == ReturnKind.NUMBER:
+                self.emit(f"result = {self.item_number(first)};")
+            elif kind == ReturnKind.SCALAR:
+                self.emit(f"result = {self.value_of(first)};")
+            elif first.owned is not None:
+                self.emit(f"result = {first.c}; {first.c} = RT_NIL_V;")
+            else:
+                self.emit(f"rt_store(&result, {self.value_of(first)});")
+            return
+        tail = values.tail
+        if tail is not None and tail in self.tail_calls:
+            return
+        if tail is not None and isinstance(self.definitions_of(tail), ir.Variadic) and tail not in self.expanded:
+            self.prepare_tail(values)
+        array, count = self.arguments_array(values), self.arguments_count(values)
+        if array == "NULL":
+            self.emit("rt_return(out, nout, NULL, 0);")
+        else:
+            self.emit(f"rt_return(out, nout, {array}, {count});")
+        if tail is not None and tail in self.expanded:
+            self.end_expansion(tail)
+
+    def first_value(self, values: ir.Arguments) -> Optional[Emitted]:
+        if values.prefix:
+            return self.values[values.prefix[0]]
+        if values.tail is None:
+            return None
+        if values.tail in self.expanded:
+            array, count, fixed = self.expanded[values.tail]
+            return Emitted(Repr.VALUE, f"rt_arg({array}, {count}, 0)")
+        items = self.items(values.tail)
+        return items[0] if items else Emitted(Repr.SCALAR, "RT_NIL_V")
+
+    def item_number(self, item: Emitted) -> str:
+        return item.c if item.repr == Repr.NUMBER else f"{self.value_of(item)}.num.bits"
+
+    # ---- assembling ----
+
+    def assemble(self, node, ReturnKind) -> list[str]:
+        from .codegen import ArgumentLayout
+        lines = self.lines
+        self.lines = []
+        self.emit("exit:;")
+        self.emit(f"for (uint16_t i = 0; i < {max(self.nslots, 1)}; i++) rt_release(&{self.owned}[i]);")
+        for box in self.boxes:
+            self.emit(f"if ({box}) rt_box_decref({box});")
+        assert set(self.local_tables) == set(self.function.frame_storage)
+        for name in self.local_tables.values():
+            self.emit(f'if ({name}.table.tag != RT_NIL) rt_error("local table outlived its storage");')
+        epilogue = self.lines
+        body = lines + epilogue
+        header = [f"static void {self.c_name}(rt_closure* self, rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {{"]
+        if self.native_entry:
+            extra = ("rt_table_storage* " + self.result_storage,) if self.result_storage else ()
+            header[0] = self.native_entry.signature(self.c_name, extra) + " {"
+        if node is not None and node.name:
+            header[0] = f"// {node.name} (line {node.line})\n" + header[0]
+        if self.resumable:
+            return self.resumable_function(header, body)
+        prologue = [f"    rt_value {self.owned}[{max(self.nslots, 1)}] = {{0}};"]
+        prologue += [f"    rt_box* {box} = NULL;" for box in self.boxes]
+        prologue += ["    " + line for line in self.hoisted]
+        for target, name in self.local_tables.items():
+            count = target.fields
+            prologue += [f"    rt_value {name}_fields[{count}];",
+                         f"    rt_table_storage {name} = {{.fields = {name}_fields, .capacity = {count}}};"]
+        if self.native_entry:
+            entry = self.native_entry
+            if entry.result == ReturnKind.NUMBER:
+                prologue.append("    int32_t result;")
+            elif entry.result in (ReturnKind.VALUE, ReturnKind.SCALAR):
+                prologue.append("    rt_value result = RT_NIL_V;")
+            prologue.append("    (void)self;" if entry.captures else "")
+            if self.result_storage:
+                return header + prologue + body + ["    return result;", "}", ""]
+            wrapped = ["self"] if entry.captures else []
+            if entry.layout == ArgumentLayout.PACKED:
+                wrapped += ["args", "nargs"]
+            else:
+                wrapped += [f"args[{i}].num.bits" if t == NUM else f"(nargs > {i} ? args[{i}] : RT_NIL_V)"
+                            for i, t in enumerate(entry.params)]
+                if entry.vararg:
+                    base = len(entry.params)
+                    wrapped += [f"(nargs > {base} ? args + {base} : NULL)", f"(nargs > {base} ? nargs - {base} : 0)"]
+            call = f"{self.c_name}_{entry.result.value[1]}({', '.join(wrapped)})"
+            wrapper = [
+                f"static void {self.c_name}(rt_closure* self, rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {{",
+                "    (void)self; (void)args; (void)nargs;",
+            ]
+            if entry.result == ReturnKind.NONE:
+                wrapper += [f"    {call};", "    rt_return(out, nout, NULL, 0);"]
+            else:
+                wrapper += [f"    rt_value result = {'RT_NUM_BITS(' + call + ')' if entry.result == ReturnKind.NUMBER else call};",
+                            "    rt_return(out, nout, &result, 1);"]
+                if entry.result == ReturnKind.VALUE:
+                    wrapper.append("    rt_decref(result);")
+            wrapper.append("}")
+            ending = "    return;" if entry.result == ReturnKind.NONE else "    return result;"
+            return header + prologue + body + [ending, "}", ""] + wrapper
+        prologue += ["    (void)self; (void)out; (void)nout; (void)args; (void)nargs;"]
+        return header + prologue + body + ["    return;", "}"]
+
+    def resumable_function(self, header: list[str], body: list[str]) -> list[str]:
+        """The function with every C local moved into a heap frame, so it can return at a suspension point and
+        later re-enter there with all its state; its slots and boxes are what the frame owns."""
+        frame = f"{self.c_name}_frame"
+        fields = [CDeclaration(CType.VALUE, "r", str(max(self.nslots, 1)))]
+        fields += [CDeclaration(CType.BOX, self.c_locals.raw(box)) for box in self.boxes]
+        fields += self.c_locals.fields
+        out = ["typedef struct {", "    rt_frame base;"] + [f"    {item.render()};" for item in fields] \
+            + ["    " + line for line in render_scratch(self.c_locals.scratch)] + [f"}} {frame};", ""]
+        out += [f"static void {self.c_name}_release(rt_frame* frame) {{",
+                f"    {frame}* F = ({frame}*)frame;",
+                f"    for (uint16_t i = 0; i < {max(self.nslots, 1)}; i++) rt_release(&F->r[i]);"]
+        out += [f"    if ({box}) rt_box_decref({box});" for box in self.boxes]
+        out += ["}", ""]
+        prologue = [f"    {frame}* F = rt_frame_enter(sizeof({frame}), {self.c_name}, self, {self.c_name}_release);",
+                    "    (void)self; (void)out; (void)nout; (void)args; (void)nargs;",
+                    "    if (F->base.resumed) {",
+                    "        F->base.resumed = false;",
+                    "        switch (F->base.resume_at) {"]
+        prologue += [f"            case {k}: goto resume_{k};" for k in range(1, self.resume_points + 1)]
+        prologue += ["        }", "    }"]
+        return out + header + prologue + body + ["    rt_frame_leave(F);", "    return;", "}"]

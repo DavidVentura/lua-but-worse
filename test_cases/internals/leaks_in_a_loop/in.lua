@@ -7,6 +7,8 @@ function _inner()
 	end
 	-- 3 strings exist: "#10" "#" and "$"
 	__internal_debug_assert_eq(__internal_debug_str_used(), 3) -- got 13
+	-- read again so "#10" is still held at the count above
+	__internal_debug_assert_eq(#s, 3)
 end
 function main()
 	-- 2 const strings exist -- "#" and "$"

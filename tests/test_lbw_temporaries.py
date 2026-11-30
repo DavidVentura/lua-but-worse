@@ -55,7 +55,8 @@ def test_scalar_call_and_operator_results_do_not_use_owned_slots():
     assert re.search(r"int32_t \w+ = rt_std_abs\(", generated)
     assert re.search(r"int32_t \w+ = f\d+_scalar_num\(", generated)
     assert "fix32_band(" in generated
-    assert re.search(r"rt_len\(&q\[\d+\],", generated)
+    # a scalar result is a plain C local, not an owned slot
+    assert re.search(r"rt_len\(&L\d+_v,", generated)
 
 
 def test_reference_and_multiple_results_still_use_owned_slots():
@@ -83,6 +84,7 @@ def test_scalar_result_storage_is_reused_between_statements():
     kept = sample
     function main() return sample({}) end
     """)
-    assert "rt_value q[1] = {0};" in generated
-    assert len(re.findall(r"rt_len\(&q\[0\],", generated)) == 3
-    assert "rt_release(&q[" not in generated
+    # each scalar result is a plain C local the C compiler can keep in a register, never an owned slot
+    assert len(re.findall(r"rt_len\(&L\d+_v,", generated)) == 3
+    assert not re.search(r"rt_len\(&r\[", generated)
+    assert "rt_release(&L" not in generated

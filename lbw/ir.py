@@ -426,6 +426,7 @@ class Lowerer:
         self.expressions: dict[int, Value] = {}
         self.calls: dict[int, Invocation] = {}
         self.constants: dict[Value, bytes | int | bool | None] = {}
+        self.whole_results = False
 
     def value(self) -> Value:
         self.values += 1
@@ -480,11 +481,18 @@ class Lowerer:
     def source(self, e) -> Source:
         return Source(id(e), self.region, self.repeated)
 
-    def arguments(self, exprs) -> Arguments:
+    def arguments(self, exprs, every: bool = True) -> Arguments:
+        """every: whether all of a trailing call's results are taken, as by a call or return, rather than only
+        the ones a declaration or assignment names."""
         if exprs and isinstance(exprs[-1], (ast.Call, ast.MethodCall, ast.Vararg)):
             prefix = tuple(self.expr(e) for e in exprs[:-1])
-            return Arguments(prefix, self.expression(exprs[-1]))
+            return Arguments(prefix, self.every_result(exprs[-1]) if every else self.expression(exprs[-1]))
         return Arguments(tuple(self.expr(e) for e in exprs))
+
+    def every_result(self, e) -> Value:
+        # a call whose every result is taken: a builtin that can give none must stay a call
+        self.whole_results = True
+        return self.expression(e)
 
     def pick(self, args: Arguments, index: int) -> Value:
         if index < len(args.prefix):
@@ -539,7 +547,7 @@ class Lowerer:
                 for i, item in enumerate(fields):
                     key = self.expr(item.key) if item.key is not None else self.constant(position << 16)
                     expanded = item.key is None and i == len(fields) - 1 and isinstance(item.value, (ast.Call, ast.MethodCall, ast.Vararg))
-                    value = self.expression(item.value) if expanded else self.expr(item.value)
+                    value = self.every_result(item.value) if expanded else self.expr(item.value)
                     if item.key is None:
                         position += 1
                         if expanded:
@@ -621,6 +629,7 @@ class Lowerer:
             parts.append(self.expr(e))
 
     def call(self, e: ast.Call) -> Value:
+        whole_results, self.whole_results = self.whole_results, False
         callee = direct_callee(self.res, e, self.known_globals)
         function = self.expr(e.func)
         args = self.arguments(e.args)
@@ -630,6 +639,8 @@ class Lowerer:
         if isinstance(e.func, ast.Name) and isinstance(self.res.binding(e.func), GlobalRef) and self.is_builtin(e.func.name):
             builtin = e.func.name
             action = BUILTIN_ACTIONS.get(builtin)
+            if action == BuiltinAction.RANDOM and whole_results:
+                action = None
         target = Direct(id(callee)) if callee is not None else Builtin(builtin) if builtin is not None else Indirect(function)
         self.calls[id(e)] = Invocation(result, target, args)
         if action == BuiltinAction.RAW_GET:
@@ -676,7 +687,7 @@ class Lowerer:
             self.emit(Line(stmt.line))
             match stmt:
                 case ast.Local(_, _, values):
-                    args = self.arguments(values)
+                    args = self.arguments(values, every=False)
                     for i, var in enumerate(self.res.declarations[id(stmt)]):
                         binding = LocalRef(var)
                         self.regions[binding] = self.region
@@ -688,7 +699,7 @@ class Lowerer:
                     self.emit(Store(binding, self.expr(function)))
                 case ast.Assign(_, targets, values):
                     prepared = [self.prepare(t) for t in targets]
-                    args = self.arguments(values)
+                    args = self.arguments(values, every=False)
                     for i, target in enumerate(prepared):
                         self.store(target, self.pick(args, i))
                 case ast.CompoundAssign(_, target, op, value):
@@ -806,7 +817,7 @@ class Lowerer:
             function = None
             control = self.constant()
         else:
-            args = self.arguments(exprs)
+            args = self.arguments(exprs, every=False)
             function, state, control = (self.pick(args, i) for i in range(3))
         self.cells += 1
         cell = Cell(self.cells)

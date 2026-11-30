@@ -5,6 +5,9 @@ function _inner_dyn()
 	__internal_debug_assert_eq(__internal_debug_str_used(), 4)
 	local c = a..b
 	__internal_debug_assert_eq(__internal_debug_str_used(), 5)
+	-- read again so both are still held at the counts above
+	__internal_debug_assert_eq(#b, 1)
+	__internal_debug_assert_eq(#c, 3)
 end
 function _inner()
 	__internal_debug_assert_eq(__internal_debug_str_used(), 3)

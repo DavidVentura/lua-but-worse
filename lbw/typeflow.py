@@ -198,6 +198,8 @@ class TypeFlow:
         name = op.target.name
         if name in NUMERIC_BUILTINS:
             return NUM
+        if name == 'rnd':
+            return ANY if self.arguments(op.arguments, 1)[0] & TAB else NUM
         if name in ZERO_RESULT_BUILTINS:
             return NIL
         if name == 'all':

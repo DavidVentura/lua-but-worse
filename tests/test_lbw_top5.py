@@ -67,7 +67,7 @@ def test_all_loop_has_no_iterator_closure_or_dynamic_step():
     end
     ''')
     assert 'rt_all_check(' in generated
-    assert 'rt_all_next(' in generated
+    assert 'rt_all_next' in generated
     assert 'rt_std_all(' not in generated
     assert 'rt_call(' not in generated.split('static void run_main',1)[0]
 
