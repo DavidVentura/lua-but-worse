@@ -17,7 +17,7 @@ from . import ast
 from .fix32 import ARITHMETIC, COMPARISON, Fix32, negate
 from .lexer import GLYPH_GLOBALS
 from .summaries import UNKNOWN, direct_callee, result_counts, single_result_builtin
-from .types import SCALAR, TypeAnalysis, escaping_functions, infer_summaries, only
+from .types import NUM, SCALAR, TypeAnalysis, escaping_functions, infer_summaries, only
 from .layout import layout
 from .resumable import resumable_functions
 from .resolve import EnvRef, FunctionInfo, GlobalRef, LocalRef, Resolution, UpvalueRef, Var, is_constant_glyph
@@ -827,7 +827,7 @@ class FunctionGen:
                 k = self.expr(key)
                 v = self.new_label("v")
                 self.emit(f"rt_value {v} = {self.get(o, k)};")
-                return Operand(v, borrowed=True)
+                return Operand(v, borrowed=True, scalar=self.types.is_scalar(e))
             case ast.Call() | ast.MethodCall():
                 slot = self.temp()
                 self.call(e, f"&r[{slot}]", "1")
@@ -1119,37 +1119,43 @@ class FunctionGen:
     def is_num(self, e: ast.Expr) -> bool:
         return self.types.is_num(e)
 
-    def num(self, e: ast.Expr) -> str:
-        """A C int32 expression with the fixed-point bits of e, which must be provably numeric."""
+    def num(self, e: ast.Expr, op: str = "arith") -> str:
+        """A C int32 expression with the fixed-point bits of e, which must be provably numeric or, as an operand
+        of `op`, something arithmetic turns into a number or an error (nil, a boolean, a string)."""
         folded = self.fold(e)
         if isinstance(folded, ast.Number):
             return f"((int32_t)0x{folded.bits & 0xFFFFFFFF:08x})"
         match e:
             case ast.Paren(_, inner):
-                return self.num(inner)
+                return self.num(inner, op)
             case ast.Name():
                 binding = self.cart.res.binding(e)
                 if isinstance(binding, LocalRef) and id(binding.var) in self.var_num:
                     return self.var_num[id(binding.var)]
             case ast.UnOp(_, "-", operand):
-                return f"rt_nneg({self.num(operand)})"
-            case ast.BinOp(_, op, left, right) if op in ("+", "-", "*"):
-                a = self.num(left)
-                b = self.num(right)
-                return f"rt_n{ {'+': 'add', '-': 'sub', '*': 'mul'}[op] }({a}, {b})"
-            case ast.BinOp(_, op, left, right) if op in ("/", "%", "\\", "^"):
-                a = self.num(left)
-                b = self.num(right)
+                return f"rt_nneg({self.num(operand, '-')})"
+            case ast.BinOp(_, bop, left, right) if bop in ("+", "-", "*"):
+                a = self.num(left, bop)
+                b = self.num(right, bop)
+                return f"rt_n{ {'+': 'add', '-': 'sub', '*': 'mul'}[bop] }({a}, {b})"
+            case ast.BinOp(_, bop, left, right) if bop in ("/", "%", "\\", "^"):
+                op = bop
+                a = self.num(left, bop)
+                b = self.num(right, bop)
                 code = "\\\\" if op == "\\" else op
                 return f"rt_narith('{code}', {a}, {b})"
         # bitwise operators and numeric builtins go through the runtime, whose result is known to be a number
-        op = self.expr(e)
-        if op.expr.startswith("G["):
+        value = self.expr(e)
+        if not only(self.types.type_of(e), NUM):
+            # nil, a boolean or a string: arithmetic converts it or raises Lua's error, after checking once
+            op_name = op.replace("\\", "\\\\")
+            return f"rt_tonumber_arith({value.value()}, \"{op_name}\").bits"
+        if value.expr.startswith("G["):
             # read where Lua reads it: a call later in the expression could change the global
             v = self.new_label("g")
-            self.emit(f"int32_t {v} = {op.value()}.num.bits;")
+            self.emit(f"int32_t {v} = {value.value()}.num.bits;")
             return v
-        return f"{op.value()}.num.bits"
+        return f"{value.value()}.num.bits"
 
     def binop_expr(self, e: ast.BinOp) -> Operand:
         folded = self.fold(e)

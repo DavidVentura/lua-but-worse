@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Optional
 
 from . import ast
-from .resolve import FunctionInfo, GlobalRef, LocalRef, Resolution, Var, is_constant_glyph
+from .resolve import EnvRef, FunctionInfo, GlobalRef, LocalRef, Resolution, Var, is_constant_glyph
 from .summaries import direct_callee
 
 NIL, FALSE, TRUE, NUM, STR, TAB, FUN, THREAD = (1 << i for i in range(8))
@@ -32,6 +32,8 @@ NUMERIC_BUILTINS = {
     "peek", "peek2", "peek4", "mget", "pget", "sget", "time", "t", "dget", "count",
 }
 ARITHMETIC = {"+", "-", "*", "/", "%", "\\", "^"}
+ARITHMETIC_METAMETHODS = ("__add", "__sub", "__mul", "__div", "__mod", "__pow", "__idiv", "__unm")
+METAMETHODS = set(ARITHMETIC_METAMETHODS) | {"__len", "__concat"}
 BITWISE = {"&", "|", "^^", "<<", ">>", ">>>", "<<>", ">><"}
 COMPARISON = {"==", "~=", "!=", "<", "<=", ">", ">="}
 
@@ -50,6 +52,19 @@ class TypeSummaries:
     results: dict[int, int] = field(default_factory=dict)
     # global name -> what it can hold, for the cart's own globals (not its functions); others are ANY
     globals: dict[str, int] = field(default_factory=dict)
+    # field name -> what reading it can give, whatever the table; None when something could write any field
+    # with anything, which makes every field ANY
+    fields: Optional[dict[str, int]] = field(default_factory=dict)
+    # what writes with a computed key that could be a string can put in any field
+    any_field: int = NONE
+    # the metamethods the cart can define; without them operators can't run its code
+    metamethods: frozenset = frozenset()
+
+    def field_type(self, name: str) -> int:
+        return ANY if self.fields is None else self.fields.get(name, NIL) | self.any_field
+
+    def may_define(self, *names: str) -> bool:
+        return self.fields is None or any(n in self.metamethods for n in names)
 
 
 @dataclass(frozen=True)
@@ -60,11 +75,11 @@ class _Known:
 
 class TypeAnalysis:
     def __init__(self, res: Resolution, is_builtin: Callable[[str], bool],
-                 summaries: Optional[TypeSummaries] = None, known_globals: Optional[dict[str, FunctionInfo]] = None):
+                 summaries: TypeSummaries, known_globals: dict[str, FunctionInfo]):
         self.res = res
         self.is_builtin = is_builtin
-        self.summaries = summaries or TypeSummaries()
-        self.known_globals = known_globals or {}
+        self.summaries = summaries
+        self.known_globals = known_globals
         self.var_types: dict[int, int] = {}
 
     def analyze(self, body: ast.Block, for_vars: Callable[[ast.Stmt], list[Var]],
@@ -124,10 +139,15 @@ class TypeAnalysis:
                 return FUN
             case ast.Paren(_, inner):
                 return self.type_of(inner)
+            case ast.Index(_, _, ast.String(_, key)):
+                return self.summaries.field_type(key.decode("latin1"))
             case ast.Name():
                 binding = self.res.binding(e)
                 if isinstance(binding, LocalRef):
                     return self.var_types.get(id(binding.var), ANY)
+                if isinstance(binding, EnvRef):
+                    # a free name under a local _ENV is that table's field
+                    return self.summaries.field_type(e.name)
                 if isinstance(binding, GlobalRef) and is_constant_glyph(self.res, binding.name):
                     return NUM
                 if isinstance(binding, GlobalRef):
@@ -135,8 +155,13 @@ class TypeAnalysis:
                 return ANY
             case ast.UnOp(_, op, operand):
                 if op == "-":
-                    # a number negates to a number; anything else could have __unm
-                    return NUM if self.type_of(operand) & ~NUM == 0 else ANY
+                    # as for arithmetic: only a table could have __unm
+                    if not self.summaries.may_define("__unm"):
+                        return NUM
+                    return NUM if self.type_of(operand) & ~(SCALAR | STR) == 0 else ANY
+                if op == "#":
+                    # a string's or table's length, unless a table could have __len
+                    return ANY if self.summaries.may_define("__len") else NUM
                 if op == "~":
                     return NUM
                 if op == "not":
@@ -144,9 +169,15 @@ class TypeAnalysis:
                 return ANY
             case ast.BinOp(_, op, left, right):
                 if op in ARITHMETIC:
-                    # with two numbers no metamethod can run, so the result is a number
+                    # without a table on either side no metamethod can run: the result is a number, or an
+                    # error for nil and booleans, and strings convert. A cart that never defines an arithmetic
+                    # metamethod has no table that could.
+                    if not self.summaries.may_define(*ARITHMETIC_METAMETHODS):
+                        return NUM
                     lt, rt = self.type_of(left), self.type_of(right)
-                    return NUM if lt & ~NUM == 0 and rt & ~NUM == 0 else ANY
+                    return NUM if (lt | rt) & ~(SCALAR | STR) == 0 else ANY
+                if op == "..":
+                    return ANY if self.summaries.may_define("__concat") else STR
                 # bitwise operators return a number or raise an error
                 if op in BITWISE:
                     return NUM
@@ -286,6 +317,95 @@ def _own_global_assignments(res: Resolution, body: ast.Block) -> list[tuple[str,
 _CALLING_BUILTINS = {"foreach", "coresume", "load", "run", "menuitem", "sort"}
 
 
+def _field_name(key: ast.Expr) -> Optional[str]:
+    return key.value.decode("latin1") if isinstance(key, ast.String) else None
+
+
+def _own_field_writes(res: Resolution, body: ast.Block, is_builtin: Callable[[str], bool]):
+    """What this function's own body writes to tables: (field name, value) for writes with a constant key,
+    and (key, value) for writes with a computed one, whose key's type decides whether it could hit a field.
+    A value of None is one that can't be told from here."""
+    named: list[tuple[str, Optional[ast.Expr]]] = []
+    computed: list[tuple[ast.Expr, Optional[ast.Expr]]] = []
+    # loops over pairs(), next or ipairs: id -> (key var, value var)
+    copying: list[tuple] = []
+
+    def preserves_names(key: ast.Expr, value: Optional[ast.Expr]) -> bool:
+        """`dst[k] = v` with k and v straight from an enclosing `for k, v in pairs(src)`: field k gets what
+        field k held, so no field gets anything new."""
+        if not (isinstance(key, ast.Name) and isinstance(value, ast.Name)):
+            return False
+        kb, vb = res.bindings.get(id(key)), res.bindings.get(id(value))
+        if not (isinstance(kb, LocalRef) and isinstance(vb, LocalRef)):
+            return False
+        return any(kb.var is k and vb.var is v and not k.reassigned and not v.reassigned for k, v in copying)
+
+    def value_of(node: ast.Assign, i: int) -> Optional[ast.Expr]:
+        spread = len(node.targets) > len(node.values) and i >= len(node.values) - 1 and node.values and \
+            isinstance(node.values[-1], (ast.Call, ast.MethodCall, ast.Vararg))
+        return None if spread else node.values[i] if i < len(node.values) else ast.Nil(node.line)
+
+    def target(t: ast.Expr, value: Optional[ast.Expr]):
+        if isinstance(t, ast.Index):
+            name = _field_name(t.key)
+            if name is not None:
+                named.append((name, value))
+            elif not preserves_names(t.key, value):
+                computed.append((t.key, value))
+        elif isinstance(t, ast.Name) and isinstance(res.binding(t), EnvRef):
+            named.append((t.name, value))
+
+    def walk(node):
+        if isinstance(node, ast.Function):
+            return
+        if isinstance(node, (list, tuple)):
+            for x in node:
+                walk(x)
+            return
+        if isinstance(node, ast.GenericFor) and len(node.names) >= 2 and node.exprs:
+            first = node.exprs[0]
+            if isinstance(first, ast.Call) and isinstance(first.func, ast.Name) \
+                    and isinstance(res.binding(first.func), GlobalRef) and first.func.name in ("pairs", "ipairs") \
+                    and is_builtin(first.func.name) \
+                    or isinstance(first, ast.Name) and first.name == "next" and is_builtin("next"):
+                k, v = res.declarations[id(node)][:2]
+                copying.append((k, v))
+                walk(node.body)
+                copying.pop()
+                return
+        if isinstance(node, ast.Assign):
+            for i, t in enumerate(node.targets):
+                target(t, value_of(node, i))
+        if isinstance(node, ast.CompoundAssign):
+            target(node.target, ast.BinOp(node.line, node.op, node.target, node.value))
+        if isinstance(node, ast.Table):
+            for f in node.fields:
+                if f.key is None:
+                    continue
+                name = _field_name(f.key)
+                if name is not None:
+                    named.append((name, f.value))
+                else:
+                    computed.append((f.key, f.value))
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) \
+                and isinstance(res.binding(node.func), GlobalRef) and is_builtin(node.func.name):
+            if node.func.name == "rawset" and len(node.args) >= 2:
+                name = _field_name(node.args[1])
+                value = node.args[2] if len(node.args) > 2 else ast.Nil(node.line)
+                if name is not None:
+                    named.append((name, value))
+                else:
+                    computed.append((node.args[1], value))
+            if node.func.name == "pack":
+                named.append(("n", ast.Number(node.line, 0)))
+        if hasattr(node, "__dataclass_fields__"):
+            for f in node.__dataclass_fields__:
+                walk(getattr(node, f))
+
+    walk(body.stmts)
+    return named, computed
+
+
 def initialized_at_start(res: Resolution, chunk: ast.Block, is_builtin: Callable[[str], bool]) -> set[str]:
     """Globals the main chunk assigns before anything can read them: in the straight-line statements at its
     top, up to the first one that could run the cart's own code. A global that isn't in here can be read while
@@ -416,18 +536,30 @@ def infer_summaries(res: Resolution, functions: list[tuple[FunctionInfo, ast.Blo
         results={fid: NONE for fid in infos},
         globals={name: NONE if name in start else NIL for name in tracked})
     for_vars = lambda stmt: res.declarations[id(stmt)]
-    parts = [(info, body, *_own_calls_and_returns(body), found)
+    parts = [(info, body, *_own_calls_and_returns(body), found, *_own_field_writes(res, body, is_builtin))
              for (info, body), found in zip(functions, assigned)]
+    # through the global _ENV a missing field can come from any global, which aren't tracked as fields
+    if uses_env:
+        current.fields = None
     while True:
         params = {fid: list(types) for fid, types in current.params.items()}
         results = dict(current.results)
         globals_ = dict(current.globals)
-        for info, body, calls, returns, found in parts:
+        fields = None if current.fields is None else dict(current.fields)
+        any_field = current.any_field
+        for info, body, calls, returns, found, named, computed in parts:
             analysis = TypeAnalysis(res, is_builtin, current, known_globals).analyze(
                 body, for_vars, info.params, current.params.get(id(info)))
             for name, value in found:
                 if name in globals_:
                     globals_[name] |= ANY if value is None else analysis.type_of(value)
+            if fields is not None:
+                for name, value in named:
+                    fields[name] = fields.get(name, NIL) | (ANY if value is None else analysis.type_of(value))
+                # a computed key that could be a string could put its value in any field
+                for key, value in computed:
+                    if analysis.type_of(key) & STR:
+                        any_field |= ANY if value is None else analysis.type_of(value)
             for call in calls:
                 callee = direct_callee(res, call, known_globals)
                 if callee is None or id(callee) not in params:
@@ -440,11 +572,19 @@ def infer_summaries(res: Resolution, functions: list[tuple[FunctionInfo, ast.Blo
                 body_falls = not body.stmts or not isinstance(body.stmts[-1], ast.Return)
                 if body_falls:
                     results[id(info)] |= NIL
-        if params == current.params and results == current.results and globals_ == current.globals:
+        # an __index function can answer for any missing field with anything
+        if fields is not None and (fields.get("__index", NIL) | any_field) & FUN:
+            fields = None
+        # the metamethods named anywhere; a computed write that could store a function might define any
+        metamethods = frozenset() if fields is None else \
+            frozenset(n for n in fields if n in METAMETHODS) | (frozenset(METAMETHODS) if any_field & (FUN | TAB) else frozenset())
+        if params == current.params and results == current.results and globals_ == current.globals \
+                and fields == current.fields and any_field == current.any_field and metamethods == current.metamethods:
             break
-        current = TypeSummaries(params, results, globals_)
+        current = TypeSummaries(params, results, globals_, fields, any_field, metamethods)
     # nothing seen means never called or never returning: nothing to rely on
     return TypeSummaries(
         params={fid: [t or ANY for t in types] for fid, types in current.params.items()},
         results={fid: t or ANY for fid, t in current.results.items()},
-        globals={name: t or ANY for name, t in current.globals.items()})
+        globals={name: t or ANY for name, t in current.globals.items()},
+        fields=current.fields, any_field=current.any_field, metamethods=current.metamethods)

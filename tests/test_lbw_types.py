@@ -3,12 +3,40 @@ from lbw.parser import parse
 from lbw.resolve import resolve
 
 
-def numeric_names(src: str) -> set[str]:
+def infer(src: str):
+    """The whole-cart summaries for src, as the compiler infers them, with every global function's name."""
+    from lbw import ast as A
+    from lbw.types import escaping_functions, infer_summaries
+    from lbw.summaries import UNKNOWN, single_result_builtin
     tree = parse(src)
     res = resolve(tree)
+    functions, known = [], {}
+    for stmt in tree.stmts:
+        if isinstance(stmt, A.Assign) and isinstance(stmt.values[0], A.Function):
+            known[stmt.targets[0].name] = res.function(stmt.values[0])
+    pending = [res.main]
+    while pending:
+        info = pending.pop()
+        functions.append((info, info.node.body if info.node is not None else tree))
+        pending.extend(info.children)
+    escaping = escaping_functions(res, tree, known, ("_update",), False)
+    count = lambda e: 1 if single_result_builtin(res, e, lambda name: True) else UNKNOWN
+    found = infer_summaries(res, functions, known, lambda name: True, escaping, count, tree)
+    return tree, res, found, known, escaping
+
+
+def analysis_of_first(src: str) -> tuple:
+    """The analysis of src's first function, with nothing assumed about who calls it."""
+    _, res, found, known, _ = infer(src)
     func = res.main.children[0]
-    analysis = TypeAnalysis(res, is_builtin=lambda name: True)
-    numeric = analysis.analyze(func.node.body, lambda s: res.declarations[id(s)], func.params).numeric_vars()
+    analysis = TypeAnalysis(res, lambda name: True, found, known).analyze(
+        func.node.body, lambda s: res.declarations[id(s)], func.params)
+    return func, analysis
+
+
+def numeric_names(src: str) -> set[str]:
+    func, analysis = analysis_of_first(src)
+    numeric = analysis.numeric_vars()
     return {v.name for v in func.locals + func.params if id(v) in numeric}
 
 
@@ -21,7 +49,16 @@ def test_literals_arithmetic_and_loops():
         for i = 1, 10 do a += i end
         local d = flr(p) + band(p, 3)
         local e = p + 1
-    end""") == {"a", "b", "c", "i", "d"}
+    end""") == {"a", "b", "c", "i", "d", "e"}
+
+
+def test_arithmetic_metamethods_keep_tables_unknown():
+    assert numeric_names("""
+    function f(p)
+        local d = flr(p)
+        local e = p + 1
+    end
+    mt = {__add = function(a, b) return a end}""") == {"d"}
 
 
 def test_any_non_numeric_assignment_disqualifies():
@@ -67,11 +104,7 @@ def test_parameters_hold_what_the_caller_passed():
 
 
 def local_types(src: str) -> dict[str, int]:
-    tree = parse(src)
-    res = resolve(tree)
-    func = res.main.children[0]
-    analysis = TypeAnalysis(res, is_builtin=lambda name: True).analyze(
-        func.node.body, lambda s: res.declarations[id(s)], func.params)
+    func, analysis = analysis_of_first(src)
     return {v.name: analysis.var_types[id(v)] for v in func.locals}
 
 
@@ -94,7 +127,7 @@ def test_and_or_keep_what_each_side_can_give():
 
 
 def test_scalar_locals_hold_no_references():
-    tree = parse("""
+    func, analysis = analysis_of_first("""
     function f(c)
         local done = false
         if c then done = true end
@@ -102,34 +135,13 @@ def test_scalar_locals_hold_no_references():
         local m = c and 1
         local s = "a"
     end""")
-    res = resolve(tree)
-    func = res.main.children[0]
-    analysis = TypeAnalysis(res, is_builtin=lambda name: True).analyze(
-        func.node.body, lambda s: res.declarations[id(s)], func.params)
     scalar = {v.name for v in func.locals if id(v) in analysis.scalar_vars()}
     # n is a number, which numeric locals already cover; s holds a string reference
     assert scalar == {"done", "m"}
 
 
 def summaries(src: str):
-    from lbw import ast as A
-    from lbw.types import escaping_functions, infer_summaries
-    tree = parse(src)
-    res = resolve(tree)
-    functions, known = [], {}
-    for stmt in tree.stmts:
-        if isinstance(stmt, A.Assign) and isinstance(stmt.values[0], A.Function):
-            info = res.function(stmt.values[0])
-            known[stmt.targets[0].name] = info
-    pending = [res.main]
-    while pending:
-        info = pending.pop()
-        functions.append((info, info.node.body if info.node is not None else tree))
-        pending.extend(info.children)
-    escaping = escaping_functions(res, tree, known, ("_update",), False)
-    from lbw.summaries import UNKNOWN, single_result_builtin
-    count = lambda e: 1 if single_result_builtin(res, e, lambda name: True) else UNKNOWN
-    found = infer_summaries(res, functions, known, lambda name: True, escaping, count)
+    _, res, found, known, escaping = infer(src)
     return {n: found.params.get(id(i)) for n, i in known.items()}, {n: found.results[id(i)] for n, i in known.items()}, escaping
 
 
