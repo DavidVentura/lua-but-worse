@@ -1,0 +1,86 @@
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Optional
+
+if TYPE_CHECKING:
+    from .effects import EffectSummaries
+
+NIL, FALSE, TRUE, NUM, STR, TAB, FUN, THREAD = (1 << i for i in range(8))
+BOOL = FALSE | TRUE
+ANY = NIL | BOOL | NUM | STR | TAB | FUN | THREAD
+NONE = 0
+# what holds no reference: values of these types need no counting when copied or dropped
+SCALAR = NIL | BOOL | NUM
+FALSY = NIL | FALSE
+
+# builtins (runtime or console) whose result is always a number, whatever their arguments
+NUMERIC_BUILTINS = {
+    "flr", "ceil", "abs", "sgn", "min", "max", "mid", "sqrt", "sin", "cos", "atan2",
+    "band", "bor", "bxor", "bnot", "shl", "shr", "lshr", "rotl", "rotr",
+    "peek", "peek2", "peek4", "mget", "pget", "sget", "time", "t", "dget", "count",
+}
+PURE_MATH_BUILTINS = {
+    "flr", "ceil", "abs", "sgn", "min", "max", "mid", "sqrt", "sin", "cos", "atan2",
+    "band", "bor", "bxor", "bnot", "shl", "shr", "lshr", "rotl", "rotr",
+}
+ARITHMETIC = {"+", "-", "*", "/", "%", "\\", "^"}
+ARITHMETIC_METAMETHODS = ("__add", "__sub", "__mul", "__div", "__mod", "__pow", "__idiv", "__unm")
+# what each operator can call, for telling whether code can run the cart's own code
+OPERATOR_METAMETHODS = {
+    "+": ("__add",), "-": ("__sub",), "*": ("__mul",), "/": ("__div",), "%": ("__mod",), "^": ("__pow",),
+    "\\": ("__idiv",), "..": ("__concat",), "==": ("__eq",), "~=": ("__eq",), "!=": ("__eq",),
+    "<": ("__lt",), ">": ("__lt",), "<=": ("__le",), ">=": ("__le",),
+    "&": ("__band",), "|": ("__bor",), "^^": ("__bxor",), "<<": ("__shl",), ">>": ("__shr",),
+    ">>>": ("__lshr",), "<<>": ("__rotl",), ">><": ("__rotr",),
+}
+UNARY_METAMETHODS = {"-": ("__unm",), "#": ("__len",), "~": ("__bnot",)}
+METAMETHODS = {m for ms in OPERATOR_METAMETHODS.values() for m in ms} | {m for ms in UNARY_METAMETHODS.values() for m in ms} \
+    | {"__newindex", "__pairs"}
+BITWISE = {"&", "|", "^^", "<<", ">>", ">>>", "<<>", ">><"}
+COMPARISON = {"==", "~=", "!=", "<", "<=", ">", ">="}
+
+
+def only(t: int, tags: int) -> bool:
+    """Whether a type can only hold these tags, and has been seen holding something."""
+    return t != NONE and t & ~tags == 0
+
+
+@dataclass
+class TypeSummaries:
+    """What calls to the cart's directly called functions pass and get back (infer_summaries)."""
+    # id(FunctionInfo) -> each parameter's type, for functions that are only ever called directly
+    params: dict[int, list[int]] = field(default_factory=dict)
+    # id(FunctionInfo) -> the type of its first result
+    results: dict[int, int] = field(default_factory=dict)
+    # global name -> what it can hold, for the cart's own globals (not its functions); others are ANY
+    globals: dict[str, int] = field(default_factory=dict)
+    # field name -> what reading it can give, whatever the table; None when something could write any field
+    # with anything, which makes every field ANY
+    fields: Optional[dict[str, int]] = field(default_factory=dict)
+    # what writes with a computed key that could be a string can put in any field
+    any_field: int = NONE
+    # the metamethods the cart can define; without them operators can't run its code
+    metamethods: frozenset = frozenset()
+    effects: Optional["EffectSummaries"] = None
+    call_counts: dict[int, int] = field(default_factory=dict)
+
+    def field_type(self, name: str) -> int:
+        return ANY if self.fields is None else self.fields.get(name, NIL) | self.any_field
+
+    def may_call_index(self) -> bool:
+        # fields are dropped when an __index function may answer a read, or when the cart uses _ENV, whose fields
+        # (and so whether one was given an __index function) aren't tracked
+        return self.fields is None
+
+    def may_define(self, *names: str) -> bool:
+        return self.fields is None or any(n in self.metamethods for n in names)
+
+
+def constant_type(value: bytes | int | bool | None) -> int:
+    if value is None:
+        return NIL
+    if isinstance(value, bool):
+        return TRUE if value else FALSE
+    if isinstance(value, int):
+        return NUM
+    assert isinstance(value, bytes), value
+    return STR

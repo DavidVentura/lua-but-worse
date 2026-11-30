@@ -1,6 +1,6 @@
 from lbw.codegen import CartGen
 from lbw.compile import builtins_from, compile_source
-from lbw.effects import CapturedTable, GlobalTable, Parameter
+from lbw.effect_facts import CapturedTable, GlobalTable, Parameter
 from lbw.parser import parse
 from lbw.resolve import GlobalRef, resolve
 from lbw.types import NUM, TypeAnalysis

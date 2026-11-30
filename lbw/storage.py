@@ -71,6 +71,14 @@ class FunctionStorage:
         return frozenset(seen)
 
 
+# builtins that neither keep their arguments nor hand back anything reachable from them
+NON_RETAINING_BUILTINS = frozenset({
+    "print", "printh", "tostr", "tonum", "type", "rawequal", "rawlen",
+    "flr", "ceil", "abs", "sgn", "min", "max", "mid", "sqrt", "sin", "cos", "atan2",
+    "band", "bor", "bxor", "bnot", "shl", "shr", "lshr", "rotl", "rotr",
+})
+
+
 class StorageAnalysis:
     def __init__(self, functions: dict[int, ir.Function], resumable: set[int], may_equal: bool = True):
         self.functions = functions
@@ -292,7 +300,7 @@ class _Function:
                 raise AssertionError(f"unhandled storage operation {op!r}")
 
     def call(self, op: ir.Call):
-        if isinstance(op.target, ir.NonRetaining):
+        if isinstance(op.target, ir.Builtin) and op.target.name in NON_RETAINING_BUILTINS:
             self.put(op.result, EMPTY)
             return
         if isinstance(op.target, (ir.Indirect, ir.Builtin)):

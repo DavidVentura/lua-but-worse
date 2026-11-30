@@ -3,11 +3,12 @@ from typing import Iterable, Optional
 
 from . import ir
 from .resolve import Binding, GlobalRef, LocalRef, Resolution, is_constant_glyph
-from .summaries import UNKNOWN
-from .types import (ANY, ARITHMETIC, ARITHMETIC_METAMETHODS, BITWISE, BOOL, COMPARISON, FALSE,
+from .effect_facts import builtin_effects
+from .summaries import UNKNOWN, ZERO_RESULT_BUILTINS
+from .lattice import (ANY, ARITHMETIC, ARITHMETIC_METAMETHODS, BITWISE, BOOL, COMPARISON, FALSE,
                     FALSY, FUN, NIL, NONE, NUM, NUMERIC_BUILTINS, OPERATOR_METAMETHODS,
                     PURE_MATH_BUILTINS, SCALAR, STR, TAB, THREAD, TRUE, UNARY_METAMETHODS,
-                    ZERO_RESULT_BUILTINS, TypeSummaries)
+                    TypeSummaries, constant_type)
 
 
 def union(types: Iterable[int]) -> int:
@@ -17,21 +18,31 @@ def union(types: Iterable[int]) -> int:
     return result
 
 
-def constant_type(value: bytes | int | bool | None) -> int:
-    if value is None:
-        return NIL
-    if isinstance(value, bool):
-        return TRUE if value else FALSE
-    if isinstance(value, int):
-        return NUM
-    assert isinstance(value, bytes), value
-    return STR
+@dataclass(frozen=True)
+class Initial:
+    pass
+
+
+@dataclass(frozen=True)
+class Stored:
+    value: ir.Value
+
+
+@dataclass(frozen=True)
+class Clobbered:
+    operation: int
+
+
+# which write a binding's current value came from: the one it had on entry, a store, or an operation that
+# could have changed it
+Version = Initial | Stored | Clobbered
+INITIAL: frozenset[Version] = frozenset({Initial()})
 
 
 @dataclass
 class Facts:
     types: dict[Binding | ir.Cell, int] = field(default_factory=dict)
-    versions: dict[Binding | ir.Cell, frozenset[int]] = field(default_factory=dict)
+    versions: dict[Binding | ir.Cell, frozenset[Version]] = field(default_factory=dict)
     loads: frozenset[ir.Value] = frozenset()
     killed: frozenset[ir.Value] = frozenset()
 
@@ -62,7 +73,7 @@ class TypeFlow:
         self.reachable_blocks = tuple(reversed(order))
         self.ordered_blocks = self.reachable_blocks + function.unreachable
         self.operations = [op for b in self.ordered_blocks for op in b.operations]
-        self.definitions = {op.result: op for op in self.operations if hasattr(op, 'result')}
+        self.definitions = {value: op for op in self.operations for value in ir.results(op)}
         self.constants = {op.result: op.value for op in self.operations if isinstance(op, ir.Constant)}
         self.calls = {call.result: (source, call) for source, call in function.calls.items()}
         self.bindings = {op.binding for op in self.operations if isinstance(op, (ir.Store, ir.Load))}
@@ -83,7 +94,7 @@ class TypeFlow:
         for op in self.operations:
             if isinstance(op, ir.Load):
                 self.loads_by_binding.setdefault(op.binding, set()).add(op.result)
-        self.operation_ids = {id(op): -i - 1 for i, op in enumerate(self.operations)}
+        self.operation_ids = {id(op): i for i, op in enumerate(self.operations)}
 
     def baseline(self, binding):
         if isinstance(binding, LocalRef):
@@ -224,7 +235,7 @@ class TypeFlow:
         keys = set().union(*(p.types for p in paths))
         versions = set().union(*(p.versions for p in paths))
         return Facts({b: union(p.types.get(b, self.baseline(b)) for p in paths) for b in keys},
-                     {b: frozenset().union(*(p.versions.get(b, frozenset({0})) for p in paths)) for b in versions},
+                     {b: frozenset().union(*(p.versions.get(b, INITIAL) for p in paths)) for b in versions},
                      frozenset().union(*(p.loads for p in paths)), frozenset().union(*(p.killed for p in paths)))
 
     def invalidate(self, facts, op, writes=None):
@@ -232,26 +243,25 @@ class TypeFlow:
             if isinstance(binding, GlobalRef) and (writes is None or binding in writes):
                 facts.types.pop(binding, None)
                 facts.killed |= self.loads_by_binding.get(binding, set()) & facts.loads
-                facts.versions[binding] = frozenset({self.operation_ids[id(op)]})
+                facts.versions[binding] = frozenset({Clobbered(self.operation_ids[id(op)])})
 
     def effects(self, op, facts):
         if isinstance(op, ir.Compute) and self.invokes(op) \
-                or isinstance(op, ir.LoadIndex) and op.mode == ir.IndexMode.LUA and self.summaries.fields is None \
+                or isinstance(op, ir.LoadIndex) and op.mode == ir.IndexMode.LUA and self.summaries.may_call_index() \
                 or isinstance(op, ir.StoreIndex) and op.mode == ir.IndexMode.LUA and self.summaries.may_define('__newindex') \
                 or isinstance(op, ir.IteratorNext) and (op.invokes_equality and self.summaries.may_define('__eq')
                     or op.kind == ir.IteratorKind.PAIRS and self.summaries.may_define('__pairs')
-                    or op.kind == ir.IteratorKind.IPAIRS and self.summaries.fields is None):
+                    or op.kind == ir.IteratorKind.IPAIRS and self.summaries.may_call_index()):
             self.invalidate(facts, op)
         if not isinstance(op, ir.Call):
             return
         effects = self.summaries.effects
         if isinstance(op.target, ir.Direct) and effects is not None:
             effect = effects.functions[op.target.function]
-        elif isinstance(op.target, (ir.Builtin, ir.NonRetaining)) and effects is not None:
-            from .effects import builtin_effects
+        elif isinstance(op.target, ir.Builtin) and effects is not None:
             effect = builtin_effects(op.target.name, self.summaries)
         else:
-            if not isinstance(op.target, ir.NonRetaining) or op.target.name not in PURE_MATH_BUILTINS:
+            if not isinstance(op.target, ir.Builtin) or op.target.name not in PURE_MATH_BUILTINS:
                 self.invalidate(facts, op)
             return
         self.invalidate(facts, op, None if effect.invalidates_all_bindings else effect.global_writes)
@@ -264,7 +274,7 @@ class TypeFlow:
         if not (isinstance(binding, GlobalRef) or isinstance(binding, LocalRef) and not binding.var.boxed):
             return None
         return binding if value in facts.loads and value not in facts.killed \
-            and self.load_versions.get(value) == facts.versions.get(binding, frozenset({0})) else None
+            and self.load_versions.get(value) == facts.versions.get(binding, INITIAL) else None
 
     def restrict(self, value, facts, mask):
         binding = self.target(value, facts)
@@ -289,7 +299,7 @@ class TypeFlow:
                 if edge is not None:
                     for binding, t in edge.types.items():
                         witnesses = self.loads_by_binding.get(binding, set()) & edge.loads - edge.killed - path.killed
-                        if witnesses and edge.versions.get(binding, frozenset({0})) == path.versions.get(binding, frozenset({0})):
+                        if witnesses and edge.versions.get(binding, INITIAL) == path.versions.get(binding, INITIAL):
                             path.types[binding] = path.types.get(binding, self.baseline(binding)) & t
                 branch = self.blocks[predecessor].end
                 if isinstance(branch, ir.Branch) and branch.value == incoming and branch.condition == ir.Condition.TRUTHY:
@@ -310,7 +320,7 @@ class TypeFlow:
                 if isinstance(picked, ir.Pick) and picked.index == 0:
                     selected = picked.bundle
                 call = self.definitions.get(selected)
-                if isinstance(call, ir.Call) and isinstance(call.target, ir.NonRetaining) and call.target.name == 'type' \
+                if isinstance(call, ir.Call) and isinstance(call.target, ir.Builtin) and call.target.name == 'type' \
                         and self.argument_count(call.arguments) == 1:
                     tag = {b'nil': NIL, b'boolean': BOOL, b'number': NUM, b'string': STR,
                            b'table': TAB, b'function': FUN, b'thread': THREAD}.get(constant)
@@ -323,7 +333,7 @@ class TypeFlow:
         return self.restrict(value, facts, ~FALSY if truth else FALSY)
 
     def analyze(self):
-        self.value_blocks = {op.result: block.index for block in self.blocks.values() for op in block.operations if hasattr(op, 'result')}
+        self.value_blocks = {value: block.index for block in self.blocks.values() for op in block.operations for value in ir.results(op)}
         changed = True
         while changed:
             previous = dict(self.values), dict(self.var_types)
@@ -356,7 +366,7 @@ class TypeFlow:
                     if isinstance(op, ir.Load):
                         facts.loads |= frozenset({op.result})
                         facts.killed -= frozenset({op.result})
-                        versions = facts.versions.setdefault(op.binding, frozenset({0}))
+                        versions = facts.versions.setdefault(op.binding, INITIAL)
                         self.load_versions[op.result] = self.load_versions.get(op.result, frozenset()) | versions
                     if isinstance(op, ir.NumericNext):
                         self.values[op.value], self.values[op.valid] = NUM, BOOL
@@ -364,7 +374,7 @@ class TypeFlow:
                         facts.killed |= self.loads_by_binding.get(op.binding, set()) & facts.loads
                         if not isinstance(op.binding, LocalRef) or not op.binding.var.boxed:
                             facts.types[op.binding] = self.get(op.value)
-                            facts.versions[op.binding] = frozenset({op.value.index})
+                            facts.versions[op.binding] = frozenset({Stored(op.value)})
                     self.effects(op, facts)
                 match block.end:
                     case ir.Jump(target):

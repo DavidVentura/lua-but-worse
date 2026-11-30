@@ -229,14 +229,9 @@ class Builtin:
 
 
 @dataclass(frozen=True)
-class NonRetaining:
-    name: str
-
-
-@dataclass(frozen=True)
 class Call:
     result: Value
-    target: Direct | Indirect | NonRetaining | Builtin
+    target: Direct | Indirect | Builtin
     arguments: Arguments
     source: Source
 
@@ -275,6 +270,15 @@ class NumericNext:
 Operation = Constant | Load | Store | Variadic | Allocate | LoadIndex | StoreIndex | Compute | ReadMemory | Phi | Alias | Append | AppendResults | Random | SetMetatable | Pick | Closure | Retain | Call | IteratorNext | IteratorState | NumericState | NumericNext
 
 
+def results(op: Operation) -> tuple[Value, ...]:
+    match op:
+        case Store() | StoreIndex() | Append() | AppendResults() | Retain():
+            return ()
+        case NumericNext(_, value, valid):
+            return value, valid
+    return (op.result,)
+
+
 @dataclass(frozen=True)
 class Jump:
     target: int
@@ -304,7 +308,7 @@ class Block:
 @dataclass(frozen=True)
 class Invocation:
     result: Value
-    target: Direct | Indirect | NonRetaining | Builtin
+    target: Direct | Indirect | Builtin
     arguments: Arguments
 
 
@@ -322,7 +326,6 @@ class Function:
 
 
 class BuiltinAction(Enum):
-    NON_RETAINING = auto()
     RAW_GET = auto()
     RAW_SET = auto()
     ADD = auto()
@@ -330,13 +333,9 @@ class BuiltinAction(Enum):
     SET_METATABLE = auto()
 
 
-BUILTIN_ACTIONS = {name: BuiltinAction.NON_RETAINING for name in (
-    "print", "printh", "tostr", "tonum", "type", "rawequal", "rawlen",
-    "flr", "ceil", "abs", "sgn", "min", "max", "mid", "sqrt", "sin", "cos", "atan2",
-    "band", "bor", "bxor", "bnot", "shl", "shr", "lshr", "rotl", "rotr",
-)} | {"rawget": BuiltinAction.RAW_GET, "rawset": BuiltinAction.RAW_SET,
-     "add": BuiltinAction.ADD, "rnd": BuiltinAction.RANDOM,
-     "setmetatable": BuiltinAction.SET_METATABLE}
+BUILTIN_ACTIONS = {"rawget": BuiltinAction.RAW_GET, "rawset": BuiltinAction.RAW_SET,
+                   "add": BuiltinAction.ADD, "rnd": BuiltinAction.RANDOM,
+                   "setmetatable": BuiltinAction.SET_METATABLE}
 ITERATORS = {"all": IteratorKind.ALL, "pairs": IteratorKind.PAIRS, "ipairs": IteratorKind.IPAIRS}
 
 
@@ -521,8 +520,7 @@ class Lowerer:
         if isinstance(e.func, ast.Name) and isinstance(self.res.binding(e.func), GlobalRef) and self.is_builtin(e.func.name):
             builtin = e.func.name
             action = BUILTIN_ACTIONS.get(builtin)
-        target = Direct(id(callee)) if callee is not None else NonRetaining(builtin) if action == BuiltinAction.NON_RETAINING \
-            else Builtin(builtin) if builtin is not None else Indirect(function)
+        target = Direct(id(callee)) if callee is not None else Builtin(builtin) if builtin is not None else Indirect(function)
         self.calls[id(e)] = Invocation(result, target, args)
         if action == BuiltinAction.RAW_GET:
             owner = self.pick(args, 0)
