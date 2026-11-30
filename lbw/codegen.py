@@ -1840,8 +1840,8 @@ class CartGen:
             assert self.builtin_counts.items() <= counts.items()
             self.builtin_counts = counts
             self.result_counts = result_counts(res, self.function_bodies(), self.known_globals, self.is_builtin, counts)
-        self.effects = infer_effects(res, self.function_bodies(), self.known_globals,
-                                     self.is_builtin, self.type_summaries, self.lowered_functions)
+        self.effects = infer_effects(res, self.lowered_functions, self.known_globals, self.is_builtin,
+                                     self.type_summaries)
         self.type_summaries.effects = self.effects
         self.native_functions: dict[int, NativeEntry] = {}
         for info, _ in self.function_bodies():

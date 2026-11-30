@@ -2,10 +2,13 @@ from dataclasses import dataclass, replace
 from typing import Callable
 
 from . import ast, ir
-from .resolve import EnvRef, FunctionInfo, GlobalRef, LocalRef, Resolution, UpvalueRef, Var
+from .resolve import FunctionInfo, GlobalRef, LocalRef, Resolution, UpvalueRef
 from .summaries import direct_callee
 from .effect_facts import CapturedTable, Effects, FreshTable, GlobalTable, Origins, Parameter, TableOrigin, UNKNOWN_TABLE, builtin_effects
 from .types import TypeAnalysis, TypeSummaries
+
+
+ITERATOR_BUILTINS = {kind: name for name, kind in ir.ITERATORS.items()}
 
 
 @dataclass(frozen=True)
@@ -23,208 +26,139 @@ class EffectSummaries:
 
 
 class _FunctionEffects:
-    def __init__(self, info: FunctionInfo, body: ast.Block, analysis: TypeAnalysis):
-        self.info = info
-        self.analysis = analysis
-        self.res = analysis.res
-        self.aliases: dict[Var, Origins] = {var: frozenset({Parameter(i)}) for i, var in enumerate(info.params)}
-        sources: list[tuple[Var, ast.Expr | None]] = []
-
-        def collect(node):
-            if isinstance(node, ast.Function):
-                return
-            if isinstance(node, (list, tuple)):
-                for item in node:
-                    collect(item)
-                return
-            if isinstance(node, ast.Local):
-                for i, var in enumerate(self.res.declarations[id(node)]):
-                    value = node.values[i] if i < len(node.values) else None
-                    sources.append((var, value))
-            if isinstance(node, ast.LocalFunction):
-                (var,) = self.res.declarations[id(node)]
-                sources.append((var, node.func))
-            if isinstance(node, ast.Assign):
-                for i, target in enumerate(node.targets):
-                    if isinstance(target, ast.Name):
-                        binding = self.res.binding(target)
-                        if isinstance(binding, LocalRef):
-                            sources.append((binding.var, node.values[i] if i < len(node.values) else None))
-            if isinstance(node, ast.CompoundAssign) and isinstance(node.target, ast.Name):
-                binding = self.res.binding(node.target)
-                if isinstance(binding, LocalRef):
-                    sources.append((binding.var, None))
-            if isinstance(node, ast.GenericFor):
-                sources.extend((var, None) for var in self.res.declarations[id(node)])
-            if isinstance(node, ast.NumericFor):
-                sources.extend((var, ast.Number(node.line, 0)) for var in self.res.declarations[id(node)])
-            if hasattr(node, "__dataclass_fields__"):
-                for field in node.__dataclass_fields__:
-                    collect(getattr(node, field))
-
-        collect(body.stmts)
-        for var, _ in sources:
-            self.aliases.setdefault(var, frozenset())
+    def __init__(self, function: ir.Function, analysis: TypeAnalysis):
+        self.flow = analysis.flow
+        self.summaries = analysis.summaries
+        self.origins: dict[ir.Value, Origins] = {}
+        self.aliases: dict[LocalRef | ir.Cell, Origins] = {
+            binding: frozenset({Parameter(i)}) for i, binding in enumerate(function.params)}
+        operations = [op for block in function.blocks for op in block.operations]
         while True:
-            aliases = dict(self.aliases)
-            for var, value in sources:
-                aliases[var] |= self.origins(value) if value is not None else frozenset({UNKNOWN_TABLE})
-            if aliases == self.aliases:
+            before = dict(self.origins), dict(self.aliases)
+            for op in operations:
+                self.follow(op)
+            if before == (self.origins, self.aliases):
                 break
-            self.aliases = aliases
-        self.calls: dict[int, ast.Call] = {}
-        self.local = self.node(body)
+        self.calls = [op for op in operations if isinstance(op, ir.Call) and isinstance(op.target, ir.Direct)]
+        self.local = Effects()
+        for op in operations:
+            self.local = self.local.join(self.effect(op))
 
-    def origins(self, e: ast.Expr) -> Origins:
-        if isinstance(e, ast.Paren):
-            return self.origins(e.expr)
-        if isinstance(e, ast.Table):
-            return frozenset({FreshTable(id(e))})
-        if isinstance(e, (ast.Nil, ast.Bool, ast.Number, ast.String, ast.Function)):
-            return frozenset()
-        if isinstance(e, ast.Name):
-            binding = self.res.binding(e)
-            if isinstance(binding, GlobalRef):
-                return frozenset({GlobalTable(binding)})
-            if isinstance(binding, UpvalueRef):
-                return frozenset({CapturedTable(binding.var)})
-            if isinstance(binding, LocalRef):
-                return self.aliases[binding.var]
-            assert isinstance(binding, EnvRef)
-            return frozenset({UNKNOWN_TABLE})
-        if isinstance(e, ast.Index):
-            return frozenset(UNKNOWN_TABLE if isinstance(origin, FreshTable) else origin
-                             for origin in self.origins(e.obj))
-        if isinstance(e, (ast.Call, ast.MethodCall, ast.Vararg, ast.BinOp, ast.UnOp)):
-            return frozenset({UNKNOWN_TABLE})
-        raise AssertionError(f"unhandled origin {e!r}")
+    def get(self, value: ir.Value) -> Origins:
+        return self.origins.get(value, frozenset())
 
-    def instantiate(self, effects: Effects, args: tuple[ast.Expr, ...]) -> Effects:
-        spread = bool(args) and isinstance(args[-1], (ast.Call, ast.MethodCall, ast.Vararg))
-        fixed = len(args) - 1 if spread else len(args)
+    def put(self, value: ir.Value, origins: Origins):
+        self.origins[value] = self.get(value) | origins
 
+    def follow(self, op: ir.Operation):
+        match op:
+            case ir.Load(result, GlobalRef() as binding):
+                self.put(result, frozenset({GlobalTable(binding)}))
+            case ir.Load(result, UpvalueRef(var)):
+                self.put(result, frozenset({CapturedTable(var)}))
+            case ir.Load(result, LocalRef(var) as binding):
+                # a closure sharing the variable can have stored any table in it
+                self.put(result, self.aliases.get(binding, frozenset()) | (frozenset({UNKNOWN_TABLE}) if var.boxed else frozenset()))
+            case ir.Load(result, ir.Cell() as cell):
+                self.put(result, self.aliases.get(cell, frozenset()))
+            case ir.Store(LocalRef() | ir.Cell() as binding, value):
+                self.aliases[binding] = self.aliases.get(binding, frozenset()) | self.get(value)
+            case ir.Allocate(result, source, _):
+                self.put(result, frozenset({FreshTable(source.expression)}))
+            case ir.LoadIndex(result, owner, _, _):
+                # a field of a table is put down to the table itself; a field of a fresh one could be anything
+                self.put(result, frozenset(UNKNOWN_TABLE if isinstance(origin, FreshTable) else origin
+                                           for origin in self.get(owner)))
+            case ir.Phi(result, incoming):
+                self.put(result, frozenset(o for _, value in incoming for o in self.get(value)))
+            case ir.Alias(result, value) | ir.SetMetatable(result, value, _) | ir.IteratorState(result, _, value):
+                self.put(result, self.get(value))
+            case ir.Pick(result, _, _) | ir.Call(result, _, _, _) | ir.Variadic(result) | ir.Random(result, _) \
+                    | ir.IteratorNext(result, _, _, _, _) | ir.Compute(result, _, _, _):
+                self.put(result, frozenset({UNKNOWN_TABLE}))
+
+    def instantiate(self, effects: Effects, arguments: ir.Arguments) -> Effects:
         def roots(origins: Origins) -> Origins:
             result: set[TableOrigin] = set()
             for origin in origins:
                 if not isinstance(origin, Parameter):
                     result.add(origin)
-                elif origin.index < fixed:
-                    result.update(self.origins(args[origin.index]))
-                elif spread:
+                elif origin.index < len(arguments.prefix):
+                    result.update(self.get(arguments.prefix[origin.index]))
+                elif arguments.tail is not None:
                     result.add(UNKNOWN_TABLE)
             return frozenset(result)
 
         return replace(effects, table_reads=roots(effects.table_reads), table_writes=roots(effects.table_writes))
 
-    def assignment(self, target: ast.Expr) -> Effects:
-        if isinstance(target, ast.Name):
-            binding = self.res.binding(target)
-            if isinstance(binding, GlobalRef):
-                return Effects(global_writes=frozenset({binding}))
-            if isinstance(binding, UpvalueRef):
-                return Effects(captured_writes=frozenset({binding.var}))
-            if isinstance(binding, LocalRef):
-                return Effects(captured_writes=frozenset({binding.var})) if binding.var.boxed else Effects()
-            return Effects(table_writes=frozenset({UNKNOWN_TABLE}),
-                           callbacks=self.analysis.summaries.may_define("__newindex"), may_error=True)
-        assert isinstance(target, ast.Index)
-        return self.node(target.obj).join(self.node(target.key)).join(
-            Effects(table_writes=self.origins(target.obj),
-                    callbacks=self.analysis.summaries.may_define("__newindex"), may_error=True))
+    def builtin(self, name: str, *arguments: ir.Value) -> Effects:
+        return self.instantiate(builtin_effects(name, self.summaries), ir.Arguments(arguments))
 
-    def node(self, node) -> Effects:
-        if isinstance(node, (list, tuple)):
-            result = Effects()
-            for item in node:
-                result = result.join(self.node(item))
-            return result
-        if isinstance(node, ast.Function):
-            return Effects(allocates=True, may_error=True)
-        if isinstance(node, ast.Name):
-            binding = self.res.binding(node)
-            if isinstance(binding, GlobalRef):
+    def effect(self, op: ir.Operation) -> Effects:
+        match op:
+            case ir.Load(_, GlobalRef() as binding):
                 return Effects(global_reads=frozenset({binding}))
-            if isinstance(binding, UpvalueRef):
-                return Effects(captured_reads=frozenset({binding.var}))
-            if isinstance(binding, EnvRef):
-                return Effects(table_reads=frozenset({UNKNOWN_TABLE}),
-                               callbacks=self.analysis.summaries.may_call_index(), may_error=True)
-            return Effects()
-        if isinstance(node, (ast.Assign, ast.CompoundAssign)):
-            targets = node.targets if isinstance(node, ast.Assign) else (node.target,)
-            result = Effects()
-            for target in targets:
-                result = result.join(self.assignment(target))
-            if isinstance(node, ast.CompoundAssign):
-                value = ast.BinOp(node.line, node.op, node.target, node.value)
-                return result.join(self.node(value))
-            return result.join(self.node(node.values))
-        if isinstance(node, ast.Call):
-            callee = direct_callee(self.res, node, self.analysis.known_globals)
-            if callee is not None:
-                self.calls[id(node)] = node
-                own = Effects()
-            elif isinstance(node.func, ast.Name) and isinstance(self.res.binding(node.func), GlobalRef) \
-                    and self.analysis.is_builtin(node.func.name):
-                own = builtin_effects(node.func.name, self.analysis.summaries)
-            else:
-                own = Effects(unknown=True, may_error=True)
-            return self.node(node.func).join(self.node(node.args)).join(
-                self.instantiate(own, node.args)).join(Effects(may_error=True))
-        if isinstance(node, ast.MethodCall):
-            return self.node(node.obj).join(self.node(node.args)).join(
-                Effects(unknown=True, callbacks=True, may_error=True))
-        if isinstance(node, ast.Index):
-            return self.node(node.obj).join(self.node(node.key)).join(
-                Effects(table_reads=self.origins(node.obj), callbacks=self.analysis.summaries.may_call_index(),
-                        may_error=True))
-        if isinstance(node, (ast.BinOp, ast.UnOp)):
-            children = (node.left, node.right) if isinstance(node, ast.BinOp) else (node.operand,)
-            return self.node(children).join(Effects(
-                callbacks=self.analysis.operator_runs_code(node), may_error=True,
-                external=isinstance(node, ast.UnOp) and node.op in ("@", "%", "$")))
-        if isinstance(node, ast.GenericFor):
-            iterator = node.exprs[0]
-            func = iterator.func if isinstance(iterator, ast.Call) else iterator
-            raw_iterator = isinstance(func, ast.Name) and isinstance(self.res.binding(func), GlobalRef) \
-                and self.analysis.is_builtin(func.name) and func.name in ("all", "pairs", "ipairs", "next", "inext")
-            return self.node(node.exprs).join(self.node(node.body)).join(
-                Effects(unknown=not raw_iterator,
-                        callbacks=raw_iterator and func.name in ("ipairs", "inext") and self.analysis.summaries.may_call_index(),
-                        may_error=True))
-        containers = (ast.Block, ast.TableField, ast.Table, ast.Paren, ast.Local, ast.LocalFunction, ast.CallStmt,
-                      ast.Do, ast.While, ast.Repeat, ast.If, ast.NumericFor, ast.Return)
-        if isinstance(node, containers):
-            result = Effects(allocates=isinstance(node, ast.Table),
-                             may_error=isinstance(node, (ast.Table, ast.NumericFor)))
-            for field in node.__dataclass_fields__:
-                result = result.join(self.node(getattr(node, field)))
-            return result
-        if isinstance(node, (ast.Nil, ast.Bool, ast.Number, ast.String, ast.Vararg, ast.Break, ast.Goto, ast.Label,
-                             str, bytes, int, type(None))):
-            return Effects()
-        raise AssertionError(f"unhandled effects {node!r}")
+            case ir.Load(_, UpvalueRef(var)) | ir.Load(_, LocalRef(var)) if var.captured:
+                return Effects(captured_reads=frozenset({var}))
+            case ir.Store(GlobalRef() as binding, _):
+                return Effects(global_writes=frozenset({binding}))
+            case ir.Store(UpvalueRef(var), _):
+                return Effects(captured_writes=frozenset({var}))
+            case ir.Store(LocalRef(var), _) if var.boxed:
+                return Effects(captured_writes=frozenset({var}))
+            case ir.LoadIndex(_, owner, _, mode):
+                return Effects(table_reads=self.get(owner), may_error=True,
+                               callbacks=mode == ir.IndexMode.LUA and self.summaries.may_call_index())
+            case ir.StoreIndex(owner, _, _, mode):
+                return Effects(table_writes=self.get(owner), may_error=True,
+                               callbacks=mode == ir.IndexMode.LUA and self.summaries.may_define("__newindex"))
+            case ir.Allocate() | ir.Closure():
+                return Effects(allocates=True, may_error=True)
+            case ir.Append(owner, _, _, _):
+                return self.builtin("add", owner)
+            case ir.AppendResults(owner, _, _):
+                return Effects(table_writes=self.get(owner))
+            case ir.Random(_, owner):
+                return self.builtin("rnd", owner)
+            case ir.SetMetatable(_, owner, _):
+                return self.builtin("setmetatable", owner)
+            case ir.Compute():
+                return Effects(callbacks=self.flow.invokes(op), may_error=True)
+            case ir.ReadMemory():
+                return Effects(external=True, may_error=True)
+            case ir.Call(_, ir.Direct(), _, _):
+                # the callee's own effects are added once the summaries settle
+                return Effects(may_error=True)
+            case ir.Call(_, ir.Builtin(name), arguments, _):
+                return self.instantiate(builtin_effects(name, self.summaries), arguments).join(Effects(may_error=True))
+            case ir.Call(_, ir.Indirect(), _, _):
+                return Effects(unknown=True, may_error=True)
+            case ir.IteratorState(_, kind, table):
+                return self.builtin(ITERATOR_BUILTINS[kind], table)
+            case ir.IteratorNext(_, kind, state, _, invokes_equality):
+                may_define = self.summaries.may_define
+                return Effects(table_reads=self.get(state), may_error=True,
+                               callbacks=kind == ir.IteratorKind.IPAIRS and self.summaries.may_call_index()
+                               or kind == ir.IteratorKind.PAIRS and may_define("__pairs")
+                               or invokes_equality and may_define("__eq"))
+            case ir.NumericState():
+                return Effects(may_error=True)
+        return Effects()
 
 
-def infer_effects(res: Resolution, functions: list[tuple[FunctionInfo, ast.Block]],
-                  known_globals: dict[str, FunctionInfo], is_builtin: Callable[[str], bool],
-                  types: TypeSummaries, lowered: dict[int, ir.Function]) -> EffectSummaries:
+def infer_effects(res: Resolution, lowered: dict[int, ir.Function], known_globals: dict[str, FunctionInfo],
+                  is_builtin: Callable[[str], bool], types: TypeSummaries) -> EffectSummaries:
     types = replace(types, effects=None)
-    scans = []
-    for info, body in functions:
-        analysis = TypeAnalysis(res, is_builtin, types, known_globals).analyze(
-            lowered[id(info)], types.params.get(id(info)))
-        scans.append(_FunctionEffects(info, body, analysis))
-    current = EffectSummaries({id(info): Effects() for info, _ in functions})
+    scans = {fid: _FunctionEffects(function, TypeAnalysis(res, is_builtin, types, known_globals).analyze(
+        function, types.params.get(fid))) for fid, function in lowered.items()}
+    current = EffectSummaries({fid: Effects() for fid in lowered})
     while True:
         found = {}
-        for scan in scans:
+        for fid, scan in scans.items():
             effect = scan.local
-            for call in scan.calls.values():
-                callee = direct_callee(res, call, known_globals)
-                assert callee is not None
-                effect = effect.join(scan.instantiate(current.functions[id(callee)], call.args))
-            found[id(scan.info)] = effect
+            for call in scan.calls:
+                effect = effect.join(scan.instantiate(current.functions[call.target.function], call.arguments))
+            found[fid] = effect
         if found == current.functions:
             return current
         current = EffectSummaries(found)

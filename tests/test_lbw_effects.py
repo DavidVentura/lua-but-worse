@@ -188,3 +188,22 @@ def test_effectful_arguments_are_not_hidden_by_a_harmless_callee():
     analysis = TypeAnalysis(cart.res, cart.is_builtin, cart.type_summaries, cart.known_globals).analyze(
         cart.lowered_functions[id(info)])
     assert analysis.type_of(info.node.body.stmts[-1].values[0]) != NUM
+
+
+def test_all_loops_can_call_eq_and_pairs_loops_can_call_pairs():
+    found, _, _ = summaries("""
+    meta = {__eq = function() changed = 1 return false end, __pairs = function() return next end}
+    function scan(list) for v in all(list) do end end
+    function walk(t) for k, v in pairs(t) do end end
+    function main() scan({}) walk({}) end
+    """)
+    assert found["scan"].callbacks
+    assert found["walk"].callbacks
+
+
+def test_either_side_of_or_can_be_written():
+    found, _, _ = summaries("""
+    function write(a, b) local t = a or b t.x = 1 end
+    function main() write({}, {}) end
+    """)
+    assert found["write"].table_writes == frozenset({Parameter(0), Parameter(1)})
