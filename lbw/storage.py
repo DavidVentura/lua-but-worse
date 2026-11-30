@@ -72,9 +72,10 @@ class FunctionStorage:
 
 
 class StorageAnalysis:
-    def __init__(self, functions: dict[int, ir.Function], resumable: set[int]):
+    def __init__(self, functions: dict[int, ir.Function], resumable: set[int], may_equal: bool = True):
         self.functions = functions
         self.resumable = resumable
+        self.may_equal = may_equal
         self.summaries: dict[int, FunctionStorage] = {}
         self.active: list[int] = []
         self.recursive: set[int] = set()
@@ -215,7 +216,11 @@ class _Function:
             case ir.Constant(result, _):
                 self.put(result, EMPTY)
             case ir.Load(result, binding):
-                self.put(result, self.env.get(binding, EMPTY) if isinstance(binding, (LocalRef, ir.Cell)) else FOREIGN)
+                origins = self.env.get(binding, EMPTY) if isinstance(binding, (LocalRef, ir.Cell)) else FOREIGN
+                # a closure sharing the variable can have stored anything in it
+                if isinstance(binding, LocalRef) and binding.var.boxed:
+                    origins |= FOREIGN
+                self.put(result, origins)
             case ir.Store(binding, value):
                 if isinstance(binding, (LocalRef, ir.Cell)):
                     self.bind(binding, self.get(value))
@@ -273,7 +278,7 @@ class _Function:
                 self.put(result, self.get(table))
             case ir.IteratorNext(result, _, state, _, invokes_equality):
                 values = self.read(self.get(state), None)
-                if invokes_equality:
+                if invokes_equality and self.analysis.may_equal:
                     self.retain(values)
                 self.put(result, values)
             case ir.NumericState(result, _, _, _):
@@ -290,8 +295,9 @@ class _Function:
         if isinstance(op.target, ir.NonRetaining):
             self.put(op.result, EMPTY)
             return
-        if isinstance(op.target, ir.Indirect):
-            self.retain(self.get(op.target.value))
+        if isinstance(op.target, (ir.Indirect, ir.Builtin)):
+            if isinstance(op.target, ir.Indirect):
+                self.retain(self.get(op.target.value))
             for value in op.arguments.values():
                 self.retain(self.get(value))
             self.put(op.result, FOREIGN)

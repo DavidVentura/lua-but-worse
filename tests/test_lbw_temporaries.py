@@ -15,7 +15,7 @@ def preserves_values(expression: str, prefix: str = "") -> bool:
     cart = CartGen(tree, res, builtins_from([]), [], "test.lua", False)
     info = next(info for info in res.main.children if info.node.name == "probe")
     analysis = TypeAnalysis(res, cart.is_builtin, cart.type_summaries, cart.known_globals).analyze(
-        info.node.body, lambda stmt: res.declarations[id(stmt)], info.params,
+        cart.lowered_functions[id(info)],
         cart.type_summaries.params.get(id(info)))
     return analysis.preserves_values(info.node.body.stmts[0].values[0])
 

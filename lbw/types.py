@@ -13,9 +13,9 @@ of calls into Lua code.
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Callable, Optional
 
-from . import ast
-from .resolve import EnvRef, FunctionInfo, GlobalRef, LocalRef, Resolution, Var, is_constant_glyph
-from .summaries import UNKNOWN, ZERO_RESULT_BUILTINS, argument_count, direct_callee, fixed_builtin_results
+from . import ast, ir
+from .resolve import EnvRef, FunctionInfo, GlobalRef, LocalRef, Resolution
+from .summaries import ZERO_RESULT_BUILTINS
 
 if TYPE_CHECKING:
     from .effects import EffectSummaries
@@ -86,12 +86,6 @@ class TypeSummaries:
         return self.fields is None or any(n in self.metamethods for n in names)
 
 
-@dataclass(frozen=True)
-class _Known:
-    """A source whose type is known without an expression: a parameter's, from its callers."""
-    type: int
-
-
 class TypeAnalysis:
     def __init__(self, res: Resolution, is_builtin: Callable[[str], bool],
                  summaries: TypeSummaries, known_globals: dict[str, FunctionInfo]):
@@ -102,35 +96,13 @@ class TypeAnalysis:
         self.var_types: dict[int, int] = {}
         self.read_types: dict[int, int] = {}
 
-    def analyze(self, body: ast.Block, for_vars: Callable[[ast.Stmt], list[Var]],
-                params: list[Var] = (), param_types: Optional[list[int]] = None) -> "TypeAnalysis":
-        """Types for the function's parameters and the locals declared directly in its body (not nested
-        functions). Without param_types, a parameter is whatever a caller could pass."""
-        self.for_vars = for_vars
-        self.read_types = {}
-        # var id -> the expressions assigned to it; None stands for nil or an unknown value
-        self.sources: dict[int, list[Optional[ast.Expr]]] = {}
-        self.vars: dict[int, Var] = {}
-        for i, p in enumerate(params):
-            self._note(p, _Known(param_types[i]) if param_types is not None else None)
-        self._block(body)
-        # captured locals that are reassigned live in shared boxes, which nested functions can write
-        self.var_types = {vid: (ANY if var.boxed else NONE) for vid, var in self.vars.items()}
-        changed = True
-        while changed:
-            changed = False
-            for vid, var in self.vars.items():
-                if var.boxed:
-                    continue
-                t = NONE
-                for src in self.sources[vid]:
-                    t |= ANY if src is None else src.type if isinstance(src, _Known) else self.type_of(src)
-                if t != self.var_types[vid]:
-                    self.var_types[vid] = t
-                    changed = True
-        initial = {LocalRef(p): param_types[i] if param_types is not None else ANY
-                   for i, p in enumerate(params) if not p.boxed}
-        _ReadTypes(self).block(body, initial)
+    def analyze(self, function: ir.Function, param_types: Optional[list[int]] = None) -> "TypeAnalysis":
+        from .typeflow import TypeFlow
+        self.flow = TypeFlow(function, self.res, self.summaries, param_types).analyze()
+        self.var_types = self.flow.var_types
+        self.expression_types = {source: self.flow.get(value) for source, value in function.expressions.items()}
+        self.read_types = {source: self.flow.get(value) for source, value in function.expressions.items()
+                           if isinstance(self.flow.definitions.get(value), ir.Load)}
         return self
 
     def numeric_vars(self) -> set[int]:
@@ -195,379 +167,10 @@ class TypeAnalysis:
         return False
 
     def type_of(self, e: ast.Expr) -> int:
-        match e:
-            case ast.Number():
-                return NUM
-            case ast.Nil():
-                return NIL
-            case ast.Bool(_, value):
-                return TRUE if value else FALSE
-            case ast.String():
-                return STR
-            case ast.Table():
-                return TAB
-            case ast.Function():
-                return FUN
-            case ast.Paren(_, inner):
-                return self.type_of(inner)
-            case ast.Index(_, _, ast.String(_, key)):
-                return self.summaries.field_type(key.decode("latin1"))
-            case ast.Name():
-                if id(e) in self.read_types:
-                    return self.read_types[id(e)]
-                binding = self.res.binding(e)
-                if isinstance(binding, LocalRef):
-                    return self.var_types.get(id(binding.var), ANY)
-                if isinstance(binding, EnvRef):
-                    # a free name under a local _ENV is that table's field
-                    return self.summaries.field_type(e.name)
-                if isinstance(binding, GlobalRef) and is_constant_glyph(self.res, binding.name):
-                    return NUM
-                if isinstance(binding, GlobalRef):
-                    return self.summaries.globals.get(binding.name, ANY)
-                return ANY
-            case ast.UnOp(_, op, operand):
-                if op == "-":
-                    # as for arithmetic: only a table could have __unm
-                    if not self.summaries.may_define("__unm"):
-                        return NUM
-                    return NUM if self.type_of(operand) & ~(SCALAR | STR) == 0 else ANY
-                if op == "#":
-                    # a string's or table's length, unless a table could have __len
-                    return ANY if self.summaries.may_define("__len") else NUM
-                if op == "~":
-                    return NUM
-                if op == "not":
-                    return BOOL
-                return ANY
-            case ast.BinOp(_, op, left, right):
-                if op in ARITHMETIC:
-                    # without a table on either side no metamethod can run: the result is a number, or an
-                    # error for nil and booleans, and strings convert. A cart that never defines an arithmetic
-                    # metamethod has no table that could.
-                    if not self.summaries.may_define(*ARITHMETIC_METAMETHODS):
-                        return NUM
-                    lt, rt = self.type_of(left), self.type_of(right)
-                    return NUM if (lt | rt) & ~(SCALAR | STR) == 0 else ANY
-                if op == "..":
-                    return ANY if self.summaries.may_define("__concat") else STR
-                # bitwise operators return a number or raise an error
-                if op in BITWISE:
-                    return NUM
-                if op in COMPARISON:
-                    return BOOL
-                # `and` gives its left side when that's falsy, `or` when it's truthy, and otherwise its right
-                if op == "and":
-                    return (self.type_of(left) & FALSY) | self.type_of(right)
-                if op == "or":
-                    return (self.type_of(left) & ~FALSY) | self.type_of(right)
-                return ANY
-            case ast.Call(_, func, args):
-                if isinstance(func, ast.Name):
-                    binding = self.res.binding(func)
-                    if isinstance(binding, GlobalRef) and binding.name in NUMERIC_BUILTINS and self.is_builtin(binding.name):
-                        return NUM
-                    if isinstance(binding, GlobalRef) and self.is_builtin(binding.name):
-                        if binding.name in ZERO_RESULT_BUILTINS:
-                            return NIL
-                        if binding.name == "all":
-                            return FUN
-                        if binding.name in ("btn", "btnp"):
-                            count = argument_count(args, self.result_count)
-                            return NUM | BOOL if count == UNKNOWN else NUM if count == 0 else BOOL
-                        if binding.name == "rnd":
-                            # a random number below its argument, unless that's a table to pick an element from
-                            first = argument_types(self, e, 1, self.result_count)[0]
-                            return ANY if first & TAB else NUM
-                        if binding.name == "add":
-                            return argument_types(self, e, 2, self.result_count)[1]
-                        if binding.name == "print":
-                            count = argument_count(args, self.result_count)
-                            return NUM | NIL if count == UNKNOWN else NUM if count >= 3 else NIL
-                callee = direct_callee(self.res, e, self.known_globals)
-                if callee is not None and id(callee) in self.summaries.results:
-                    return self.summaries.results[id(callee)]
-                return ANY
-        return ANY
-
-    def result_count(self, e: ast.Expr) -> int:
-        if id(e) in self.summaries.call_counts:
-            return self.summaries.call_counts[id(e)]
-        return fixed_builtin_results(self.res, e, self.is_builtin)
-
-    # ---- collecting assignments ----
-
-    def _note(self, var: Var, source: Optional[ast.Expr]):
-        self.vars[id(var)] = var
-        self.sources.setdefault(id(var), []).append(source)
-
-    def _block(self, block: ast.Block):
-        for s in block.stmts:
-            self._stmt(s)
-
-    def _stmt(self, s: ast.Stmt):
-        match s:
-            case ast.Local(_, _, values):
-                for i, var in enumerate(self.res.declarations[id(s)]):
-                    self._note(var, self._source(values, i, len(self.res.declarations[id(s)])))
-            case ast.LocalFunction():
-                (var,) = self.res.declarations[id(s)]
-                self._note(var, None)
-            case ast.Assign(_, targets, values):
-                for i, t in enumerate(targets):
-                    if isinstance(t, ast.Name):
-                        binding = self.res.binding(t)
-                        if isinstance(binding, LocalRef):
-                            self._note(binding.var, self._source(values, i, len(targets)))
-            case ast.CompoundAssign(_, target, op, value):
-                if isinstance(target, ast.Name):
-                    binding = self.res.binding(target)
-                    if isinstance(binding, LocalRef):
-                        self._note(binding.var, ast.BinOp(s.line, op, target, value))
-            case ast.Do(_, body) | ast.While(_, _, body):
-                self._block(body)
-            case ast.Repeat(_, body, _):
-                self._block(body)
-            case ast.If(_, clauses, orelse):
-                for _, body in clauses:
-                    self._block(body)
-                if orelse is not None:
-                    self._block(orelse)
-            case ast.NumericFor(_, _, _, _, _, body):
-                (var,) = self.for_vars(s)
-                self._note(var, ast.Number(s.line, 0))
-                self._block(body)
-            case ast.GenericFor(_, _, _, body):
-                for var in self.for_vars(s):
-                    self._note(var, None)
-                self._block(body)
-
-    @staticmethod
-    def _source(values, i: int, ntargets: int) -> Optional[ast.Expr]:
-        # past the listed values a target gets nil or a trailing call's extra results, unknown either way
-        if i >= len(values):
-            return None
-        # a trailing call that fills several targets is spread over them, and its first result may be nil too
-        # (peek4(a, 0) returns nothing), so it isn't the single number its builtin's type says
-        spread = i == len(values) - 1 and ntargets > len(values)
-        if spread and isinstance(values[i], (ast.Call, ast.MethodCall, ast.Vararg)):
-            return None
-        return values[i]
-
-
-_Facts = dict[LocalRef | GlobalRef, int]
-
-
-class _ReadTypes:
-    def __init__(self, analysis: TypeAnalysis):
-        self.analysis = analysis
-        self.res = analysis.res
-
-    def baseline(self, binding: LocalRef | GlobalRef) -> int:
-        if isinstance(binding, LocalRef):
-            return self.analysis.var_types.get(id(binding.var), ANY)
-        if is_constant_glyph(self.res, binding.name):
-            return NUM
-        return self.analysis.summaries.globals.get(binding.name, ANY)
-
-    def target(self, e: ast.Expr | LocalRef) -> Optional[LocalRef | GlobalRef]:
-        if isinstance(e, LocalRef):
-            return e if not e.var.boxed else None
-        if not isinstance(e, ast.Name):
-            return None
-        binding = self.res.binding(e)
-        if isinstance(binding, GlobalRef) or isinstance(binding, LocalRef) and not binding.var.boxed:
-            return binding
-        return None
-
-    def merge(self, paths: list[_Facts]) -> _Facts:
-        assert paths
-        keys = set().union(*(p.keys() for p in paths))
-        return {key: self.union(p.get(key, self.baseline(key)) for p in paths) for key in keys}
-
-    @staticmethod
-    def union(types) -> int:
-        result = NONE
-        for t in types:
-            result |= t
-        return result
-
-    def invalidate_globals(self, facts: _Facts) -> _Facts:
-        return {key: t for key, t in facts.items() if isinstance(key, LocalRef)}
-
-    def expr(self, e: ast.Expr, facts: _Facts) -> _Facts:
-        match e:
-            case ast.Name():
-                binding = self.target(e)
-                if binding is not None:
-                    self.analysis.read_types[id(e)] = facts.get(binding, self.baseline(binding))
-                elif isinstance(self.res.binding(e), EnvRef) and self.analysis.summaries.fields is None:
-                    return self.invalidate_globals(facts)
-            case ast.Paren(_, inner):
-                return self.expr(inner, facts)
-            case ast.BinOp(_, op, left, right):
-                facts = self.expr(left, facts)
-                if op in ("and", "or"):
-                    other = self.expr(right, self.refine(left, facts, op == "and"))
-                    return self.merge([facts, other])
-                facts = self.expr(right, facts)
-                if self.analysis.operator_runs_code(e):
-                    return self.invalidate_globals(facts)
-            case ast.UnOp(_, _, operand):
-                facts = self.expr(operand, facts)
-                if self.analysis.operator_runs_code(e):
-                    return self.invalidate_globals(facts)
-            case ast.Index(_, obj, key):
-                facts = self.expr(key, self.expr(obj, facts))
-                if self.analysis.summaries.fields is None:
-                    return self.invalidate_globals(facts)
-            case ast.Call(_, func, args):
-                facts = self.expr(func, facts)
-                for arg in args:
-                    facts = self.expr(arg, facts)
-                if self.analysis.summaries.effects is not None:
-                    effect = self.analysis.summaries.effects.call(
-                        e, self.res, self.analysis.known_globals, self.analysis.is_builtin, self.analysis.summaries)
-                    if effect.invalidates_all_bindings:
-                        return self.invalidate_globals(facts)
-                    return {key: t for key, t in facts.items() if key not in effect.global_writes}
-                if not self.analysis.preserves_values(e):
-                    return self.invalidate_globals(facts)
-            case ast.MethodCall(_, obj, _, args):
-                facts = self.expr(obj, facts)
-                for arg in args:
-                    facts = self.expr(arg, facts)
-                return self.invalidate_globals(facts)
-            case ast.Table(_, fields):
-                for field in fields:
-                    if field.key is not None:
-                        facts = self.expr(field.key, facts)
-                    facts = self.expr(field.value, facts)
-            case ast.Nil() | ast.Bool() | ast.Number() | ast.String() | ast.Vararg() | ast.Function():
-                pass
-            case _:
-                raise AssertionError(f"unhandled expression {e!r}")
-        return facts
-
-    def refine(self, e: ast.Expr, facts: _Facts, truth: bool) -> _Facts:
-        if isinstance(e, ast.Paren):
-            return self.refine(e.expr, facts, truth)
-        if isinstance(e, ast.UnOp) and e.op == "not":
-            return self.refine(e.operand, facts, not truth)
-        binding = self.target(e)
-        if binding is not None:
-            mask = ~FALSY if truth else FALSY
-            return {**facts, binding: facts.get(binding, self.baseline(binding)) & mask}
-        if not isinstance(e, ast.BinOp):
-            return facts
-        if e.op in ("and", "or") and self.analysis.preserves_values(e):
-            if truth == (e.op == "and"):
-                return self.refine(e.right, self.refine(e.left, facts, truth), truth)
-            return facts
-        if e.op not in ("==", "~=", "!="):
-            return facts
-        equal = truth == (e.op == "==")
-        for value, literal in ((e.left, e.right), (e.right, e.left)):
-            if isinstance(value, ast.Call) and isinstance(value.func, ast.Name) and value.func.name == "type" \
-                    and isinstance(self.res.binding(value.func), GlobalRef) and self.analysis.is_builtin("type") \
-                    and len(value.args) == 1 and isinstance(literal, ast.String):
-                binding = self.target(value.args[0])
-                tags = {b"nil": NIL, b"boolean": BOOL, b"number": NUM, b"string": STR,
-                        b"table": TAB, b"function": FUN, b"thread": THREAD}
-                tag = tags.get(literal.value)
-            elif isinstance(literal, (ast.Nil, ast.Bool, ast.Number, ast.String)) \
-                    and self.analysis.preserves_values(e):
-                binding = self.target(value)
-                tag = self.analysis.type_of(literal) if equal or isinstance(literal, (ast.Nil, ast.Bool)) else None
-            else:
-                continue
-            if binding is not None and tag is not None:
-                mask = tag if equal else ~tag
-                return {**facts, binding: facts.get(binding, self.baseline(binding)) & mask}
-        return facts
-
-    def assign(self, targets, values, facts: _Facts) -> _Facts:
-        for target in targets:
-            if isinstance(target, ast.Index):
-                facts = self.expr(target, facts)
-        types = []
-        for value in values:
-            facts = self.expr(value, facts)
-            types.append(self.analysis.type_of(value))
-        spread = bool(values) and isinstance(values[-1], (ast.Call, ast.MethodCall, ast.Vararg))
-        for i, target in enumerate(targets):
-            binding = self.target(target)
-            if binding is not None:
-                t = types[i] if i < len(types) else ANY if spread else NIL
-                facts = {**facts, binding: t}
-            elif self.analysis.summaries.may_define("__newindex"):
-                facts = self.invalidate_globals(facts)
-        return facts
-
-    def block(self, body: ast.Block, facts: _Facts) -> Optional[_Facts]:
-        for stmt in body.stmts:
-            match stmt:
-                case ast.Local(_, _, values):
-                    variables = self.res.declarations[id(stmt)]
-                    facts = self.assign([LocalRef(v) for v in variables], values, facts)
-                case ast.LocalFunction():
-                    (var,) = self.res.declarations[id(stmt)]
-                    if not var.boxed:
-                        facts = {**facts, LocalRef(var): FUN}
-                case ast.Assign(_, targets, values):
-                    facts = self.assign(targets, values, facts)
-                case ast.CompoundAssign(_, target, op, value):
-                    facts = self.assign([target], [ast.BinOp(stmt.line, op, target, value)], facts)
-                case ast.CallStmt(_, call):
-                    facts = self.expr(call, facts)
-                case ast.If(_, clauses, orelse):
-                    paths = []
-                    for cond, branch in clauses:
-                        facts = self.expr(cond, facts)
-                        result = self.block(branch, self.refine(cond, facts, True))
-                        if result is not None:
-                            paths.append(result)
-                        facts = self.refine(cond, facts, False)
-                    result = self.block(orelse, facts) if orelse is not None else facts
-                    if result is not None:
-                        paths.append(result)
-                    if not paths:
-                        return None
-                    facts = self.merge(paths)
-                case ast.Do(_, nested):
-                    result = self.block(nested, facts)
-                    if result is None:
-                        return None
-                    facts = result
-                case ast.Return(_, values):
-                    for value in values:
-                        facts = self.expr(value, facts)
-                    return None
-                case ast.While(_, cond, nested):
-                    loop = self.expr(cond, {})
-                    self.block(nested, self.refine(cond, loop, True))
-                    facts = {}
-                case ast.Repeat(_, nested, cond):
-                    loop = self.block(nested, {})
-                    self.expr(cond, {} if loop is None else loop)
-                    facts = {}
-                case ast.NumericFor(_, _, start, stop, step, nested):
-                    for value in (start, stop, step):
-                        if value is not None:
-                            facts = self.expr(value, facts)
-                    (var,) = self.res.declarations[id(stmt)]
-                    self.block(nested, {LocalRef(var): NUM} if not var.boxed else {})
-                    facts = {}
-                case ast.GenericFor(_, _, values, nested):
-                    for value in values:
-                        facts = self.expr(value, facts)
-                    self.block(nested, {})
-                    facts = {}
-                case ast.Goto() | ast.Label() | ast.Break():
-                    facts = {}
-                case _:
-                    raise AssertionError(f"unhandled statement {stmt!r}")
-        return facts
+        if isinstance(e, (ast.Nil, ast.Bool, ast.Number, ast.String)):
+            from .typeflow import constant_type
+            return constant_type(None if isinstance(e, ast.Nil) else e.bits if isinstance(e, ast.Number) else e.value)
+        return self.expression_types[id(e)]
 
 
 def _own_calls_and_returns(body: ast.Block) -> tuple[list[ast.Call | ast.MethodCall], list[ast.Return]]:
@@ -594,301 +197,115 @@ def _own_calls_and_returns(body: ast.Block) -> tuple[list[ast.Call | ast.MethodC
     return calls, returns
 
 
-def _own_global_assignments(res: Resolution, body: ast.Block) -> list[tuple[str, Optional[ast.Expr]]]:
-    """(global name, what's assigned) for each assignment to a global in this function's own body; None is a
-    value that can't be told from here: a call or `...` spread over several targets."""
-    found: list[tuple[str, Optional[ast.Expr]]] = []
-
-    def walk(node):
-        if isinstance(node, ast.Function):
-            return
-        if isinstance(node, (list, tuple)):
-            for x in node:
-                walk(x)
-            return
-        if isinstance(node, ast.Assign):
-            for i, t in enumerate(node.targets):
-                if isinstance(t, ast.Name) and isinstance(res.binding(t), GlobalRef):
-                    spread = i >= len(node.values) - 1 and len(node.values) > 0 and \
-                        isinstance(node.values[-1], (ast.Call, ast.MethodCall, ast.Vararg)) and len(node.targets) > len(node.values)
-                    found.append((t.name, None if spread else node.values[i] if i < len(node.values) else ast.Nil(t.line)))
-        if isinstance(node, ast.CompoundAssign) and isinstance(node.target, ast.Name) \
-                and isinstance(res.binding(node.target), GlobalRef):
-            found.append((node.target.name, ast.BinOp(node.line, node.op, node.target, node.value)))
-        if hasattr(node, "__dataclass_fields__"):
-            for f in node.__dataclass_fields__:
-                walk(getattr(node, f))
-
-    walk(body.stmts)
-    return found
-
-
 # builtins that run the cart's own code before they return, through the functions they're given. menuitem
 # only keeps its callback for the pause menu, which can't open before _init.
 _CALLING_BUILTINS = {"foreach", "coresume", "load", "run", "sort"}
 
 
-def _field_name(key: ast.Expr) -> Optional[str]:
-    return key.value.decode("latin1") if isinstance(key, ast.String) else None
-
-
-def _own_field_writes(res: Resolution, body: ast.Block, is_builtin: Callable[[str], bool]):
-    """What this function's own body writes to tables: (field name, value) for writes with a constant key,
-    and (key, value) for writes with a computed one, whose key's type decides whether it could hit a field.
-    A value of None is one that can't be told from here."""
-    named: list[tuple[str, Optional[ast.Expr]]] = []
-    computed: list[tuple[ast.Expr, Optional[ast.Expr]]] = []
-    # loops over pairs(), next or ipairs: id -> (key var, value var)
-    copying: list[tuple] = []
-
-    def preserves_names(key: ast.Expr, value: Optional[ast.Expr]) -> bool:
-        """`dst[k] = v` with k and v straight from an enclosing `for k, v in pairs(src)`: field k gets what
-        field k held, so no field gets anything new."""
-        if not (isinstance(key, ast.Name) and isinstance(value, ast.Name)):
-            return False
-        kb, vb = res.bindings.get(id(key)), res.bindings.get(id(value))
-        if not (isinstance(kb, LocalRef) and isinstance(vb, LocalRef)):
-            return False
-        return any(kb.var is k and vb.var is v and not k.reassigned and not v.reassigned for k, v in copying)
-
-    def value_of(node: ast.Assign, i: int) -> Optional[ast.Expr]:
-        spread = len(node.targets) > len(node.values) and i >= len(node.values) - 1 and node.values and \
-            isinstance(node.values[-1], (ast.Call, ast.MethodCall, ast.Vararg))
-        return None if spread else node.values[i] if i < len(node.values) else ast.Nil(node.line)
-
-    def target(t: ast.Expr, value: Optional[ast.Expr]):
-        if isinstance(t, ast.Index):
-            name = _field_name(t.key)
-            if name is not None:
-                named.append((name, value))
-            elif not preserves_names(t.key, value):
-                computed.append((t.key, value))
-        elif isinstance(t, ast.Name) and isinstance(res.binding(t), EnvRef):
-            named.append((t.name, value))
-
-    def walk(node):
-        if isinstance(node, ast.Function):
-            return
-        if isinstance(node, (list, tuple)):
-            for x in node:
-                walk(x)
-            return
-        if isinstance(node, ast.GenericFor) and len(node.names) >= 2 and node.exprs:
-            first = node.exprs[0]
-            if isinstance(first, ast.Call) and isinstance(first.func, ast.Name) \
-                    and isinstance(res.binding(first.func), GlobalRef) and first.func.name in ("pairs", "ipairs") \
-                    and is_builtin(first.func.name) \
-                    or isinstance(first, ast.Name) and first.name == "next" and is_builtin("next"):
-                k, v = res.declarations[id(node)][:2]
-                copying.append((k, v))
-                walk(node.body)
-                copying.pop()
-                return
-        if isinstance(node, ast.Assign):
-            for i, t in enumerate(node.targets):
-                target(t, value_of(node, i))
-        if isinstance(node, ast.CompoundAssign):
-            target(node.target, ast.BinOp(node.line, node.op, node.target, node.value))
-        if isinstance(node, ast.Table):
-            for f in node.fields:
-                if f.key is None:
-                    continue
-                name = _field_name(f.key)
-                if name is not None:
-                    named.append((name, f.value))
-                else:
-                    computed.append((f.key, f.value))
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) \
-                and isinstance(res.binding(node.func), GlobalRef) and is_builtin(node.func.name):
-            if node.func.name == "rawset" and len(node.args) >= 2:
-                name = _field_name(node.args[1])
-                value = node.args[2] if len(node.args) > 2 else ast.Nil(node.line)
-                if name is not None:
-                    named.append((name, value))
-                else:
-                    computed.append((node.args[1], value))
-            if node.func.name == "pack":
-                named.append(("n", ast.Number(node.line, 0)))
-        if hasattr(node, "__dataclass_fields__"):
-            for f in node.__dataclass_fields__:
-                walk(getattr(node, f))
-
-    walk(body.stmts)
-    return named, computed
-
-
-class _CantFollow(Exception):
-    """Code that could run something the walk can't see: a call through a value or a method, a builtin that calls
-    what it's given, or a metamethod."""
-
-
-# builtins that loop over a table without calling anything of the cart's own (but for __pairs)
-_ITERATOR_BUILTINS = {"all", "pairs", "ipairs", "next", "inext"}
-
-
 class _StartOrder:
-    """Follows what runs before the first frame, in order: the cart's top-level code, then _init. Which globals
-    are assigned before anything could read them: those never read as nil."""
-
-    def __init__(self, res: Resolution, is_builtin: Callable[[str], bool], summaries: TypeSummaries,
-                 known_globals: dict[str, FunctionInfo], bodies: dict[int, ast.Block]):
-        self.res = res
-        self.is_builtin = is_builtin
-        self.summaries = summaries
-        self.known_globals = known_globals
-        self.bodies = bodies
-        # assigned on every way here
-        self.done: set[str] = set()
-        # possibly read before being assigned
+    def __init__(self, functions: dict[int, ir.Function], summaries: TypeSummaries, tracked: set[str]):
+        self.functions, self.summaries, self.tracked = functions, summaries, tracked
         self.read: set[str] = set()
-        # functions being followed, which a recursive call can't be followed into again
         self.active: set[int] = set()
-        self.local_effects: dict[int, tuple[set[str], list[FunctionInfo]]] = {}
+        self.local_reads = {}
+        self.cache = {}
+        self.written: set[str] = set()
+        self.nonreturning: set[int] = set()
 
-    def initialized(self, chunk: ast.Block, init: Optional[FunctionInfo]) -> set[str]:
-        try:
-            self.block(chunk.stmts, definite=True)
-            if init is not None:
-                self.call(init)
-        except _CantFollow:
-            # anything could run from here on, and read whatever isn't assigned yet
-            pass
-        return self.done - self.read
-
-    def builtin(self, f: ast.Expr) -> bool:
-        return isinstance(f, ast.Name) and isinstance(self.res.binding(f), GlobalRef) and self.is_builtin(f.name)
-
-    def effects(self, node) -> tuple[set[str], list[FunctionInfo]]:
-        """The globals that running node reads itself, and the cart functions it calls directly."""
-        reads: set[str] = set()
-        callees: list[FunctionInfo] = []
+    def unknown(self, op):
         may = self.summaries.may_define
-
-        def walk(node):
-            # a function's body doesn't run where it's defined
-            if isinstance(node, ast.Function):
-                return
-            if isinstance(node, (list, tuple)):
-                for x in node:
-                    walk(x)
-                return
-            if isinstance(node, ast.Name) and isinstance(self.res.bindings.get(id(node)), GlobalRef):
-                # through the global _ENV any global could be read or written
-                if node.name == "_ENV":
-                    raise _CantFollow
-                reads.add(node.name)
-                return
-            if isinstance(node, ast.MethodCall):
-                raise _CantFollow
-            if isinstance(node, ast.Call):
-                callee = direct_callee(self.res, node, self.known_globals)
-                if callee is not None:
-                    callees.append(callee)
-                elif not self.builtin(node.func) or node.func.name in _CALLING_BUILTINS:
-                    raise _CantFollow
-                # they compare with ==, which can call __eq
-                elif node.func.name in ("count", "del") and may("__eq"):
-                    raise _CantFollow
-            if isinstance(node, ast.GenericFor):
-                first = node.exprs[0]
-                iterator = first.func if isinstance(first, ast.Call) else first
-                if not (self.builtin(iterator) and iterator.name in _ITERATOR_BUILTINS) or may("__pairs"):
-                    raise _CantFollow
-            # only an __index function runs code on a read, and those leave every field unknown
-            if isinstance(node, ast.Index) and self.summaries.fields is None:
-                raise _CantFollow
-            if isinstance(node, (ast.Assign, ast.CompoundAssign)):
-                targets = node.targets if isinstance(node, ast.Assign) else (node.target,)
-                if any(isinstance(t, ast.Index) for t in targets) and may("__newindex"):
-                    raise _CantFollow
-            if isinstance(node, (ast.BinOp, ast.CompoundAssign)) and may(*OPERATOR_METAMETHODS.get(node.op, ())):
-                raise _CantFollow
-            if isinstance(node, ast.UnOp) and may(*UNARY_METAMETHODS.get(node.op, ())):
-                raise _CantFollow
-            if isinstance(node, ast.Assign):
-                # assigning a global doesn't read it
-                walk([t for t in node.targets if not self.global_target(t)])
-                walk(node.values)
-                return
-            if hasattr(node, "__dataclass_fields__"):
-                for f in node.__dataclass_fields__:
-                    walk(getattr(node, f))
-
-        walk(node)
-        return reads, callees
-
-    def global_target(self, t: ast.Expr) -> bool:
-        return isinstance(t, ast.Name) and isinstance(self.res.binding(t), GlobalRef)
-
-    def reads_of(self, callee: FunctionInfo) -> set[str]:
-        """Every global a call to callee could read, through whatever it calls in turn."""
-        reads: set[str] = set()
-        pending = [callee]
-        seen = {id(callee)}
-        while pending:
-            info = pending.pop()
-            if id(info) not in self.local_effects:
-                self.local_effects[id(info)] = self.effects(self.bodies[id(info)].stmts)
-            own, callees = self.local_effects[id(info)]
-            reads |= own
-            for c in callees:
-                if id(c) not in seen:
-                    seen.add(id(c))
-                    pending.append(c)
-        return reads
-
-    def maybe(self, node):
-        """node runs, or might: whatever it reads before it's assigned can be nil there."""
-        reads, callees = self.effects(node)
-        for c in callees:
-            reads |= self.reads_of(c)
-        self.read |= reads - self.done
-
-    def call(self, callee: FunctionInfo):
-        """A call that runs for sure: its body's straight-line statements assign for sure too."""
-        if id(callee) in self.active:
-            self.maybe(self.bodies[id(callee)].stmts)
-            return
-        self.active.add(id(callee))
-        self.block(self.bodies[id(callee)].stmts, definite=True)
-        self.active.discard(id(callee))
-
-    def block(self, stmts, definite: bool):
-        for stmt in stmts:
-            if isinstance(stmt, (ast.Return, ast.Break, ast.Goto)):
-                self.maybe(stmt)
-                return
-            if not definite:
-                self.maybe(stmt)
-                continue
-            match stmt:
-                case ast.Assign(_, targets, values):
-                    self.maybe([[t for t in targets if not self.global_target(t)], values])
-                    self.done |= {t.name for t in targets if self.global_target(t)}
-                case ast.CallStmt(_, ast.Call(_, _, args) as call) if direct_callee(self.res, call, self.known_globals):
-                    self.maybe(args)
-                    self.call(direct_callee(self.res, call, self.known_globals))
-                case ast.Do(_, body):
-                    self.block(body.stmts, definite=True)
-                case _:
-                    # branches and loops may not run, or not all the way
-                    self.maybe(stmt)
-            # past a return or jump that may be taken, what follows may not run
-            if _jumps(stmt):
-                definite = False
-
-
-def _jumps(node) -> bool:
-    """Whether node holds a return, break or goto of its own function's."""
-    if isinstance(node, ast.Function):
+        if isinstance(op, ir.Call):
+            if isinstance(op.target, ir.Indirect):
+                return True
+            if isinstance(op.target, (ir.Builtin, ir.NonRetaining)):
+                return op.target.name in _CALLING_BUILTINS or op.target.name in ('count', 'del') and may('__eq')
+        if isinstance(op, ir.Load) and isinstance(op.binding, GlobalRef) and op.binding.name == '_ENV':
+            return True
+        if isinstance(op, ir.LoadIndex):
+            return op.mode == ir.IndexMode.LUA and self.summaries.fields is None
+        if isinstance(op, ir.StoreIndex):
+            return op.mode == ir.IndexMode.LUA and may('__newindex')
+        if isinstance(op, ir.Compute):
+            names = (OPERATOR_METAMETHODS if len(op.inputs) == 2 else UNARY_METAMETHODS).get(op.operator.value, ())
+            return bool(names) and may(*names)
+        if isinstance(op, ir.IteratorNext):
+            return may('__pairs') or op.invokes_equality and may('__eq')
         return False
-    if isinstance(node, (ast.Return, ast.Break, ast.Goto)):
-        return True
-    if isinstance(node, (list, tuple)):
-        return any(_jumps(x) for x in node)
-    if hasattr(node, "__dataclass_fields__"):
-        return any(_jumps(getattr(node, f)) for f in node.__dataclass_fields__)
-    return False
+
+    def reads_of(self, fid):
+        if fid not in self.local_reads:
+            pending, seen, reads = [fid], set(), set()
+            while pending:
+                current = pending.pop()
+                if current in seen:
+                    continue
+                seen.add(current)
+                for block in self.functions[current].blocks:
+                    for op in block.operations:
+                        if self.unknown(op):
+                            reads |= self.tracked
+                        if isinstance(op, ir.Load) and isinstance(op.binding, GlobalRef):
+                            reads.add(op.binding.name)
+                        if isinstance(op, ir.Call) and isinstance(op.target, ir.Direct):
+                            pending.append(op.target.function)
+            self.local_reads[fid] = reads
+        return self.local_reads[fid]
+
+    def call(self, fid, initial):
+        if fid in self.active:
+            self.read |= self.reads_of(fid) - initial
+            return initial
+        key = fid, frozenset(initial)
+        if key in self.cache:
+            done, reads = self.cache[key]
+            self.read |= reads
+            return set(done)
+        self.active.add(fid)
+        before = set(self.read)
+        edges, exits = {}, {}
+        changed = True
+        while changed:
+            previous = dict(edges), dict(exits)
+            for block in self.functions[fid].blocks:
+                paths = [done for (pred, target), done in edges.items() if target == block.index]
+                if block.index == 0:
+                    paths.append(initial)
+                if not paths:
+                    continue
+                done = set.intersection(*(set(p) for p in paths))
+                for op in block.operations:
+                    if self.unknown(op):
+                        self.read |= self.tracked - done
+                    if isinstance(op, ir.Load) and isinstance(op.binding, GlobalRef) and op.binding.name not in done:
+                        self.read.add(op.binding.name)
+                    if isinstance(op, ir.Store) and isinstance(op.binding, GlobalRef):
+                        done.add(op.binding.name)
+                        self.written.add(op.binding.name)
+                    if isinstance(op, ir.Call) and isinstance(op.target, ir.Direct):
+                        done = self.call(op.target.function, done)
+                match block.end:
+                    case ir.Jump(target):
+                        edges[block.index, target] = done
+                    case ir.Branch(_, yes, no):
+                        edges[block.index, yes] = done
+                        edges[block.index, no] = done
+                    case ir.Return():
+                        exits[block.index] = done
+            changed = previous != (edges, exits)
+        self.active.remove(fid)
+        if not exits:
+            self.nonreturning.add(fid)
+        result = set.intersection(*(set(p) for p in exits.values())) if exits else set(initial)
+        self.cache[key] = frozenset(result), self.read - before
+        return result
+
+    def initialized(self, main: int, init: Optional[int]):
+        done = self.call(main, set())
+        if main in self.nonreturning:
+            return self.written - self.read
+        if init is not None:
+            done = self.call(init, done)
+        return done - self.read
 
 
 def escaping_functions(res: Resolution, chunk: ast.Block, known_globals: dict[str, FunctionInfo],
@@ -921,32 +338,14 @@ def escaping_functions(res: Resolution, chunk: ast.Block, known_globals: dict[st
     return escaping
 
 
-def argument_types(analysis: "TypeAnalysis", call: ast.Call, nparams: int,
-                   result_count: Callable[[ast.Expr], int]) -> list[int]:
-    """The type each of nparams parameters gets from this call. A trailing call whose results are counted
-    gives its first result's type and then its other results', which aren't known; past them, or past a short
-    argument list, a parameter gets nil. An uncounted trailing call or `...` could put anything there."""
-    args = call.args
-    spread = bool(args) and isinstance(args[-1], (ast.Call, ast.MethodCall, ast.Vararg))
-    fixed = len(args) - 1 if spread else len(args)
-    count = result_count(args[-1]) if spread else 0
-    types = []
-    for i in range(nparams):
-        if i < fixed:
-            types.append(analysis.type_of(args[i]))
-        elif spread and count < 0:
-            types.append(ANY)
-        elif i < fixed + count:
-            types.append(analysis.type_of(args[-1]) if i == fixed else ANY)
-        else:
-            types.append(NIL)
-    return types
+def argument_types(analysis: TypeAnalysis, call: ast.Call, nparams: int) -> list[int]:
+    return analysis.flow.arguments(analysis.flow.function.calls[id(call)].arguments, nparams)
 
 
-def infer_summaries(res: Resolution, functions: list[tuple[FunctionInfo, ast.Block]],
+def infer_summaries(res: Resolution, functions: dict[int, ir.Function],
                     known_globals: dict[str, FunctionInfo], is_builtin: Callable[[str], bool],
-                    escaping: set[str], result_count: Callable[[ast.Expr], int],
-                    chunk: Optional[ast.Block] = None, uses_env: bool = False,
+                    escaping: set[str], call_counts: dict[int, int],
+                    main: Optional[int] = None, uses_env: bool = False,
                     init: Optional[FunctionInfo] = None) -> TypeSummaries:
     """Each directly called function's result type and, for those only ever called directly, its parameters'
     types: what its calls pass. A fixed point over the whole cart, since what a function gets decides what it
@@ -955,9 +354,11 @@ def infer_summaries(res: Resolution, functions: list[tuple[FunctionInfo, ast.Blo
     infos = {id(info): info for info in known_globals.values()}
     # the cart's own globals: everything assigned that isn't one of its functions. Through the global _ENV any
     # name can be written with anything, so then none is tracked.
-    assigned = [_own_global_assignments(res, body) for _, body in functions]
-    tracked = set() if uses_env else {name for found in assigned for name, _ in found} - set(known_globals)
-    bodies = {id(info): body for info, body in functions}
+    operations = {fid: [op for block in function.blocks + function.unreachable for op in block.operations]
+                  for fid, function in functions.items()}
+    assigned = {fid: [op for op in ops if isinstance(op, ir.Store) and isinstance(op.binding, GlobalRef)]
+                for fid, ops in operations.items()}
+    tracked = set() if uses_env else {op.binding.name for found in assigned.values() for op in found} - set(known_globals)
     # through the global _ENV the cart could replace _init itself
     if uses_env:
         init = None
@@ -965,10 +366,6 @@ def infer_summaries(res: Resolution, functions: list[tuple[FunctionInfo, ast.Blo
         params={fid: [NONE] * len(infos[fid].params) for fid in direct_only},
         results={fid: NONE for fid in infos},
         globals={name: NONE for name in tracked})
-    for_vars = lambda stmt: res.declarations[id(stmt)]
-    parts = [(info, body, *_own_calls_and_returns(body), found, *_own_field_writes(res, body, is_builtin))
-             for (info, body), found in zip(functions, assigned)]
-    call_counts = {id(call): result_count(call) for _, _, calls, *_ in parts for call in calls}
     # through the global _ENV a missing field can come from any global, which aren't tracked as fields
     if uses_env:
         current.fields = None
@@ -979,38 +376,43 @@ def infer_summaries(res: Resolution, functions: list[tuple[FunctionInfo, ast.Blo
         globals_ = dict(current.globals)
         # until it's first assigned, a global reads as nil. What can run cart code depends on what the summaries
         # know so far, so this only shrinks as they grow.
-        start = _StartOrder(res, is_builtin, current, known_globals, bodies).initialized(chunk, init) \
-            if chunk is not None else set()
+        start = _StartOrder(functions, current, tracked).initialized(main, id(init) if init is not None else None) \
+            if main is not None else set()
         for name in globals_:
             if name not in start:
                 globals_[name] |= NIL
         fields = None if current.fields is None else dict(current.fields)
         any_field = current.any_field
-        for info, body, calls, returns, found, named, computed in parts:
-            analysis = TypeAnalysis(res, is_builtin, current, known_globals).analyze(
-                body, for_vars, info.params, current.params.get(id(info)))
-            for name, value in found:
-                if name in globals_:
-                    globals_[name] |= ANY if value is None else analysis.type_of(value)
+        for fid, function in functions.items():
+            analysis = TypeAnalysis(res, is_builtin, current, known_globals).analyze(function, current.params.get(fid))
+            flow = analysis.flow
+            for op in assigned[fid]:
+                if op.binding.name in globals_:
+                    globals_[op.binding.name] |= flow.get(op.value)
             if fields is not None:
-                for name, value in named:
-                    fields[name] = fields.get(name, NIL) | (ANY if value is None else analysis.type_of(value))
-                # a computed key that could be a string could put its value in any field
-                for key, value in computed:
-                    if analysis.type_of(key) & STR:
-                        any_field |= ANY if value is None else analysis.type_of(value)
-            for call in calls:
-                callee = direct_callee(res, call, known_globals)
-                if callee is None or id(callee) not in params:
+                for op in operations[fid]:
+                    if not isinstance(op, ir.StoreIndex):
+                        continue
+                    key = flow.constants.get(op.key)
+                    if isinstance(key, bytes):
+                        name = key.decode('latin1')
+                        fields[name] = fields.get(name, NIL) | flow.get(op.value)
+                    elif flow.get(op.key) & STR and not flow.copies_fields(op.key, op.value):
+                        any_field |= flow.get(op.value)
+                for call in function.calls.values():
+                    if isinstance(call.target, (ir.Builtin, ir.NonRetaining)) and call.target.name == 'pack':
+                        fields['n'] = fields.get('n', NIL) | NUM
+            for call in function.calls.values():
+                if not isinstance(call.target, ir.Direct) or call.target.function not in params:
                     continue
-                for i, t in enumerate(argument_types(analysis, call, len(callee.params), result_count)):
-                    params[id(callee)][i] |= t
-            if id(info) in results:
-                for r in returns:
-                    results[id(info)] |= analysis.type_of(r.values[0]) if r.values else NIL
-                body_falls = not body.stmts or not isinstance(body.stmts[-1], ast.Return)
-                if body_falls:
-                    results[id(info)] |= NIL
+                for i, t in enumerate(flow.arguments(call.arguments, len(params[call.target.function]))):
+                    params[call.target.function][i] |= t
+            if fid in results:
+                for block in function.blocks:
+                    if isinstance(block.end, ir.Return):
+                        args = block.end.values
+                        first = args.prefix[0] if args.prefix else args.tail
+                        results[fid] |= NIL if first is None else flow.get(first)
         # an __index function can answer for any missing field with anything
         if fields is not None and (fields.get("__index", NIL) | any_field) & FUN:
             fields = None

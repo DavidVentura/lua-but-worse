@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum, auto
 from typing import Optional
 
@@ -224,6 +224,11 @@ class Indirect:
 
 
 @dataclass(frozen=True)
+class Builtin:
+    name: str
+
+
+@dataclass(frozen=True)
 class NonRetaining:
     name: str
 
@@ -231,7 +236,7 @@ class NonRetaining:
 @dataclass(frozen=True)
 class Call:
     result: Value
-    target: Direct | Indirect | NonRetaining
+    target: Direct | Indirect | NonRetaining | Builtin
     arguments: Arguments
     source: Source
 
@@ -297,6 +302,13 @@ class Block:
 
 
 @dataclass(frozen=True)
+class Invocation:
+    result: Value
+    target: Direct | Indirect | NonRetaining | Builtin
+    arguments: Arguments
+
+
+@dataclass(frozen=True)
 class Function:
     index: int
     params: tuple[LocalRef, ...]
@@ -304,6 +316,9 @@ class Function:
     blocks: tuple[Block, ...]
     regions: dict[Binding | Cell, tuple[int, ...]]
     has_goto: bool
+    expressions: dict[int, Value] = field(default_factory=dict)
+    calls: dict[int, Invocation] = field(default_factory=dict)
+    unreachable: tuple[Block, ...] = ()
 
 
 class BuiltinAction(Enum):
@@ -347,6 +362,8 @@ class Lowerer:
         self.breaks: list[int] = []
         self.labels: dict[int, int] = {}
         self.has_goto = False
+        self.expressions: dict[int, Value] = {}
+        self.calls: dict[int, Invocation] = {}
 
     def value(self) -> Value:
         self.values += 1
@@ -405,6 +422,11 @@ class Lowerer:
         return value
 
     def expression(self, e) -> Value:
+        result = self._expression(e)
+        self.expressions[id(e)] = result
+        return result
+
+    def _expression(self, e) -> Value:
         match e:
             case ast.Nil():
                 return self.constant()
@@ -456,7 +478,9 @@ class Lowerer:
                 self.emit(LoadIndex(fn, obj, self.constant(method.encode()), IndexMode.LUA))
                 arguments = self.arguments(args)
                 result = self.value()
-                self.emit(Call(result, Indirect(fn), Arguments((obj,) + arguments.prefix, arguments.tail), self.source(e)))
+                arguments = Arguments((obj,) + arguments.prefix, arguments.tail)
+                self.calls[id(e)] = Invocation(result, Indirect(fn), arguments)
+                self.emit(Call(result, Indirect(fn), arguments, self.source(e)))
                 return result
             case ast.BinOp(_, op, left, right) if op in ("and", "or"):
                 lhs = self.expr(left)
@@ -493,8 +517,13 @@ class Lowerer:
         args = self.arguments(e.args)
         result = self.value()
         action = None
+        builtin = None
         if isinstance(e.func, ast.Name) and isinstance(self.res.binding(e.func), GlobalRef) and self.is_builtin(e.func.name):
-            action = BUILTIN_ACTIONS.get(e.func.name)
+            builtin = e.func.name
+            action = BUILTIN_ACTIONS.get(builtin)
+        target = Direct(id(callee)) if callee is not None else NonRetaining(builtin) if action == BuiltinAction.NON_RETAINING \
+            else Builtin(builtin) if builtin is not None else Indirect(function)
+        self.calls[id(e)] = Invocation(result, target, args)
         if action == BuiltinAction.RAW_GET:
             owner = self.pick(args, 0)
             key = self.pick(args, 1)
@@ -515,7 +544,6 @@ class Lowerer:
         elif action == BuiltinAction.SET_METATABLE:
             self.emit(SetMetatable(result, self.pick(args, 0), self.pick(args, 1)))
         else:
-            target = Direct(id(callee)) if callee is not None else NonRetaining(e.func.name) if action == BuiltinAction.NON_RETAINING else Indirect(function)
             self.emit(Call(result, target, args, self.source(e)))
         return result
 
@@ -561,6 +589,7 @@ class Lowerer:
                         self.emit(LoadIndex(current, *prepared, IndexMode.LUA))
                     else:
                         self.emit(Load(current, prepared))
+                    self.expressions[id(target)] = current
                     rhs = self.expr(value)
                     result = self.value()
                     self.emit(Compute(result, Operator(op), (current, rhs), True))
@@ -682,7 +711,10 @@ class Lowerer:
         if kind is not None:
             self.emit(IteratorNext(result, kind, state, control, kind == IteratorKind.ALL and self.may_equal))
         else:
-            self.emit(Call(result, Indirect(function), Arguments((state, control)), self.source(stmt)))
+            first = exprs[0] if exprs else None
+            target = Builtin(first.name) if isinstance(first, ast.Name) and isinstance(self.res.binding(first), GlobalRef) \
+                and self.is_builtin(first.name) and first.name in ('next', 'inext') else Indirect(function)
+            self.emit(Call(result, target, Arguments((state, control)), self.source(stmt)))
         first = self.pick(Arguments((), result), 0)
         self.emit(Store(cell, first))
         self.current.end = Branch(first, body.index, end.index, Condition.NON_NIL)
@@ -706,10 +738,11 @@ class Lowerer:
                 pending.append(end.target)
             elif isinstance(end, Branch):
                 pending.extend((end.yes, end.no))
-        blocks = tuple(Block(b.index, tuple(b.operations), b.end or Return(Arguments(())))
-                       for b in self.blocks if b.index in reachable)
+        all_blocks = tuple(Block(b.index, tuple(b.operations), b.end or Return(Arguments(()))) for b in self.blocks)
+        blocks = tuple(b for b in all_blocks if b.index in reachable)
         return Function(id(self.info), tuple(LocalRef(v) for v in self.info.params),
-                        self.info.node is not None and self.info.node.is_vararg, blocks, self.regions, self.has_goto)
+                        self.info.node is not None and self.info.node.is_vararg, blocks, self.regions, self.has_goto, self.expressions, self.calls,
+                        tuple(b for b in all_blocks if b.index not in reachable))
 
 
 def lower(res, functions, known_globals, is_builtin, may_equal=True) -> dict[int, Function]:

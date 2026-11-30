@@ -352,3 +352,21 @@ def test_call_storage_refuses_escaping_result_beside_local_argument_table(tmp_pa
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['2']
+
+
+def test_table_stored_through_closure_assigned_local_keeps_persistent_storage(tmp_path):
+    source = '''
+    store={}
+    function f()
+        local p
+        local function set() p=store end
+        set()
+        local q={x=7}
+        p.item=q
+    end
+    function main() f() printh(store.item.x) return 0 end
+    '''
+    assert 'rt_table_from_shape_local(' not in compile_source(source, test_hooks=True)
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['7']

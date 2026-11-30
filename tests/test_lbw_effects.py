@@ -139,7 +139,7 @@ def test_narrowing_survives_harmless_calls_and_unrelated_global_writes():
     """)
     info = functions["probe"]
     analysis = TypeAnalysis(cart.res, cart.is_builtin, cart.type_summaries, cart.known_globals).analyze(
-        info.node.body, lambda stmt: cart.res.declarations[id(stmt)], info.params)
+        cart.lowered_functions[id(info)])
     returned = info.node.body.stmts[-1].values[0].left
     assert analysis.type_of(returned) == NUM
 
@@ -169,7 +169,7 @@ def test_table_mutations_preserve_scalar_binding_facts():
     """)
     info = functions["probe"]
     analysis = TypeAnalysis(cart.res, cart.is_builtin, cart.type_summaries, cart.known_globals).analyze(
-        info.node.body, lambda stmt: cart.res.declarations[id(stmt)], info.params)
+        cart.lowered_functions[id(info)])
     assert analysis.type_of(info.node.body.stmts[-1].values[0].left) == NUM
 
 
@@ -186,5 +186,5 @@ def test_effectful_arguments_are_not_hidden_by_a_harmless_callee():
     """)
     info = functions["probe"]
     analysis = TypeAnalysis(cart.res, cart.is_builtin, cart.type_summaries, cart.known_globals).analyze(
-        info.node.body, lambda stmt: cart.res.declarations[id(stmt)], info.params)
+        cart.lowered_functions[id(info)])
     assert analysis.type_of(info.node.body.stmts[-1].values[0]) != NUM

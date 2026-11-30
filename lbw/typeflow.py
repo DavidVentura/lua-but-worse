@@ -1,0 +1,379 @@
+from dataclasses import dataclass, field
+from typing import Iterable, Optional
+
+from . import ir
+from .resolve import Binding, GlobalRef, LocalRef, Resolution, is_constant_glyph
+from .summaries import UNKNOWN
+from .types import (ANY, ARITHMETIC, ARITHMETIC_METAMETHODS, BITWISE, BOOL, COMPARISON, FALSE,
+                    FALSY, FUN, NIL, NONE, NUM, NUMERIC_BUILTINS, OPERATOR_METAMETHODS,
+                    PURE_MATH_BUILTINS, SCALAR, STR, TAB, THREAD, TRUE, UNARY_METAMETHODS,
+                    ZERO_RESULT_BUILTINS, TypeSummaries)
+
+
+def union(types: Iterable[int]) -> int:
+    result = NONE
+    for value in types:
+        result |= value
+    return result
+
+
+def constant_type(value: bytes | int | bool | None) -> int:
+    if value is None:
+        return NIL
+    if isinstance(value, bool):
+        return TRUE if value else FALSE
+    if isinstance(value, int):
+        return NUM
+    assert isinstance(value, bytes), value
+    return STR
+
+
+@dataclass
+class Facts:
+    types: dict[Binding | ir.Cell, int] = field(default_factory=dict)
+    versions: dict[Binding | ir.Cell, frozenset[int]] = field(default_factory=dict)
+    loads: frozenset[ir.Value] = frozenset()
+    killed: frozenset[ir.Value] = frozenset()
+
+    def copy(self):
+        return Facts(dict(self.types), dict(self.versions), self.loads, self.killed)
+
+
+class TypeFlow:
+    def __init__(self, function: ir.Function, resolution: Resolution, summaries: TypeSummaries,
+                 param_types: Optional[list[int]]):
+        self.function, self.res, self.summaries = function, resolution, summaries
+        self.blocks = {b.index: b for b in function.blocks + function.unreachable}
+        visited, order, pending = set(), [], [(0, False)]
+        while pending:
+            index, returning = pending.pop()
+            if returning:
+                order.append(self.blocks[index])
+                continue
+            if index in visited:
+                continue
+            visited.add(index)
+            pending.append((index, True))
+            end = self.blocks[index].end
+            if isinstance(end, ir.Jump):
+                pending.append((end.target, False))
+            elif isinstance(end, ir.Branch):
+                pending.extend(((end.no, False), (end.yes, False)))
+        self.reachable_blocks = tuple(reversed(order))
+        self.ordered_blocks = self.reachable_blocks + function.unreachable
+        self.operations = [op for b in self.ordered_blocks for op in b.operations]
+        self.definitions = {op.result: op for op in self.operations if hasattr(op, 'result')}
+        self.constants = {op.result: op.value for op in self.operations if isinstance(op, ir.Constant)}
+        self.calls = {call.result: (source, call) for source, call in function.calls.items()}
+        self.bindings = {op.binding for op in self.operations if isinstance(op, (ir.Store, ir.Load))}
+        self.bindings.update(function.params)
+        self.var_types = {id(b.var): ANY if b.var.boxed else NONE for b in self.bindings if isinstance(b, LocalRef)}
+        self.initial = {b: param_types[i] if param_types is not None and not b.var.boxed else ANY
+                        for i, b in enumerate(function.params)}
+        for b, t in self.initial.items():
+            self.var_types[id(b.var)] |= t
+        self.values = {}
+        self.load_versions = {}
+        self.edges = {}
+        self.stores = {}
+        for op in self.operations:
+            if isinstance(op, ir.Store):
+                self.stores.setdefault(op.binding, []).append(op)
+        self.loads_by_binding = {}
+        for op in self.operations:
+            if isinstance(op, ir.Load):
+                self.loads_by_binding.setdefault(op.binding, set()).add(op.result)
+        self.operation_ids = {id(op): -i - 1 for i, op in enumerate(self.operations)}
+
+    def baseline(self, binding):
+        if isinstance(binding, LocalRef):
+            return self.var_types[id(binding.var)]
+        if isinstance(binding, GlobalRef):
+            return NUM if is_constant_glyph(self.res, binding.name) else self.summaries.globals.get(binding.name, ANY)
+        return ANY
+
+    def get(self, value):
+        return self.values.get(value, NONE)
+
+    def count(self, value):
+        call = self.calls.get(value)
+        return self.summaries.call_counts.get(call[0], UNKNOWN) if call is not None else UNKNOWN
+
+    def argument_count(self, args):
+        tail = self.count(args.tail) if args.tail is not None else 0
+        return UNKNOWN if tail == UNKNOWN else len(args.prefix) + tail
+
+    def arguments(self, args, count):
+        result = []
+        tail_count = self.count(args.tail) if args.tail is not None else 0
+        for i in range(count):
+            if i < len(args.prefix):
+                result.append(self.get(args.prefix[i]))
+            elif tail_count == UNKNOWN:
+                result.append(ANY)
+            elif i < len(args.prefix) + tail_count:
+                result.append(self.get(args.tail) if i == len(args.prefix) else ANY)
+            else:
+                result.append(NIL)
+        return result
+
+    def compute(self, op):
+        operator = op.operator.value
+        operands = union(self.get(v) for v in op.inputs)
+        if operator in ARITHMETIC:
+            names = ARITHMETIC_METAMETHODS if len(op.inputs) == 2 else ('__unm',)
+            return NUM if not self.summaries.may_define(*names) or operands & ~(SCALAR | STR) == 0 else ANY
+        if operator == '#':
+            return ANY if self.summaries.may_define('__len') else NUM
+        if operator == '..':
+            return ANY if self.summaries.may_define('__concat') else STR
+        if operator in BITWISE or operator == '~':
+            return NUM
+        if operator in COMPARISON or operator == 'not':
+            return BOOL
+        raise AssertionError(op)
+
+    def invokes(self, op):
+        operator = op.operator.value
+        names = (OPERATOR_METAMETHODS if len(op.inputs) == 2 else UNARY_METAMETHODS).get(operator, ())
+        return bool(names) and operator not in BITWISE and operator != '~' \
+            and bool(union(self.get(v) for v in op.inputs) & ~(SCALAR | STR)) and self.summaries.may_define(*names)
+
+    def call_type(self, op):
+        if isinstance(op.target, ir.Direct):
+            return self.summaries.results.get(op.target.function, ANY)
+        if isinstance(op.target, ir.Indirect):
+            return ANY
+        name = op.target.name
+        if name in NUMERIC_BUILTINS:
+            return NUM
+        if name in ZERO_RESULT_BUILTINS:
+            return NIL
+        if name == 'all':
+            return FUN
+        if name in ('btn', 'btnp'):
+            count = self.argument_count(op.arguments)
+            return NUM | BOOL if count == UNKNOWN else NUM if count == 0 else BOOL
+        if name == 'print':
+            count = self.argument_count(op.arguments)
+            return NUM | NIL if count == UNKNOWN else NUM if count >= 3 else NIL
+        return ANY
+
+    def edge_type(self, predecessor, target, value):
+        t = self.get(value)
+        branch = self.blocks[predecessor].end
+        if isinstance(branch, ir.Branch) and branch.value == value:
+            falsy = NIL if branch.condition == ir.Condition.NON_NIL else FALSY
+            t &= ~falsy if branch.yes == target else falsy
+        return t
+
+    def operation_type(self, op, facts=None, block=None):
+        match op:
+            case ir.Constant(_, value):
+                return constant_type(value)
+            case ir.Load(_, binding):
+                return self.baseline(binding) if facts is None else facts.types.get(binding, self.baseline(binding))
+            case ir.Allocate():
+                return TAB
+            case ir.Closure():
+                return FUN
+            case ir.LoadIndex(_, _, key, _):
+                name = self.constants.get(key)
+                return self.summaries.field_type(name.decode('latin1')) if isinstance(name, bytes) else ANY
+            case ir.Compute():
+                return self.compute(op)
+            case ir.ReadMemory():
+                return NUM
+            case ir.Alias(_, value) | ir.SetMetatable(_, value, _):
+                return self.get(value)
+            case ir.Random(_, owner):
+                return ANY if self.get(owner) & TAB else NUM
+            case ir.Pick(_, bundle, index):
+                count = self.count(bundle)
+                return NIL if count != UNKNOWN and index >= count else self.get(bundle) if index == 0 else ANY
+            case ir.Phi(_, incoming):
+                return union(self.edge_type(pred, block, value) for pred, value in incoming)
+            case ir.Call():
+                return self.call_type(op)
+            case ir.Variadic() | ir.IteratorNext() | ir.IteratorState() | ir.NumericState():
+                return ANY
+            case ir.Store() | ir.StoreIndex() | ir.Append() | ir.AppendResults() | ir.Retain() | ir.NumericNext():
+                return None
+        raise AssertionError(op)
+
+    def copies_fields(self, key, value):
+        def iterator_pick(value):
+            op = self.definitions.get(value)
+            if isinstance(op, ir.Load) and isinstance(op.binding, LocalRef) and not op.binding.var.reassigned:
+                stores = self.stores.get(op.binding, ())
+                if len(stores) == 1:
+                    op = self.definitions.get(stores[0].value)
+            return op if isinstance(op, ir.Pick) else None
+        key_pick, value_pick = iterator_pick(key), iterator_pick(value)
+        if key_pick is None or value_pick is None or key_pick.bundle != value_pick.bundle \
+                or key_pick.index != 0 or value_pick.index != 1:
+            return False
+        iterator = self.definitions.get(key_pick.bundle)
+        return isinstance(iterator, ir.IteratorNext) and iterator.kind in (ir.IteratorKind.PAIRS, ir.IteratorKind.IPAIRS) \
+            or isinstance(iterator, ir.Call) and isinstance(iterator.target, ir.Builtin) and iterator.target.name == 'next'
+
+    def merge(self, paths):
+        assert paths
+        if len(paths) == 1:
+            return paths[0].copy()
+        keys = set().union(*(p.types for p in paths))
+        versions = set().union(*(p.versions for p in paths))
+        return Facts({b: union(p.types.get(b, self.baseline(b)) for p in paths) for b in keys},
+                     {b: frozenset().union(*(p.versions.get(b, frozenset({0})) for p in paths)) for b in versions},
+                     frozenset().union(*(p.loads for p in paths)), frozenset().union(*(p.killed for p in paths)))
+
+    def invalidate(self, facts, op, writes=None):
+        for binding in facts.types.keys() | facts.versions.keys():
+            if isinstance(binding, GlobalRef) and (writes is None or binding in writes):
+                facts.types.pop(binding, None)
+                facts.killed |= self.loads_by_binding.get(binding, set()) & facts.loads
+                facts.versions[binding] = frozenset({self.operation_ids[id(op)]})
+
+    def effects(self, op, facts):
+        if isinstance(op, ir.Compute) and self.invokes(op) \
+                or isinstance(op, ir.LoadIndex) and op.mode == ir.IndexMode.LUA and self.summaries.fields is None \
+                or isinstance(op, ir.StoreIndex) and op.mode == ir.IndexMode.LUA and self.summaries.may_define('__newindex') \
+                or isinstance(op, ir.IteratorNext) and (op.invokes_equality and self.summaries.may_define('__eq')
+                    or op.kind == ir.IteratorKind.PAIRS and self.summaries.may_define('__pairs')
+                    or op.kind == ir.IteratorKind.IPAIRS and self.summaries.fields is None):
+            self.invalidate(facts, op)
+        if not isinstance(op, ir.Call):
+            return
+        effects = self.summaries.effects
+        if isinstance(op.target, ir.Direct) and effects is not None:
+            effect = effects.functions[op.target.function]
+        elif isinstance(op.target, (ir.Builtin, ir.NonRetaining)) and effects is not None:
+            from .effects import builtin_effects
+            effect = builtin_effects(op.target.name, self.summaries)
+        else:
+            if not isinstance(op.target, ir.NonRetaining) or op.target.name not in PURE_MATH_BUILTINS:
+                self.invalidate(facts, op)
+            return
+        self.invalidate(facts, op, None if effect.invalidates_all_bindings else effect.global_writes)
+
+    def target(self, value, facts):
+        operation = self.definitions.get(value)
+        if not isinstance(operation, ir.Load):
+            return None
+        binding = operation.binding
+        if not (isinstance(binding, GlobalRef) or isinstance(binding, LocalRef) and not binding.var.boxed):
+            return None
+        return binding if value in facts.loads and value not in facts.killed \
+            and self.load_versions.get(value) == facts.versions.get(binding, frozenset({0})) else None
+
+    def restrict(self, value, facts, mask):
+        binding = self.target(value, facts)
+        if binding is not None:
+            facts.types[binding] = facts.types.get(binding, self.baseline(binding)) & mask
+        return facts
+
+    def refine(self, value, facts, truth, seen=frozenset()):
+        if value in seen:
+            return facts
+        seen = seen | {value}
+        op = self.definitions.get(value)
+        if isinstance(op, ir.Compute) and op.operator == ir.Operator.NOT:
+            return self.refine(op.inputs[0], facts, not truth, seen)
+        if isinstance(op, ir.Pick) and op.index == 0:
+            return self.refine(op.bundle, facts, truth, seen)
+        if isinstance(op, ir.Phi):
+            paths = []
+            for predecessor, incoming in op.incoming:
+                path = facts.copy()
+                edge = self.edges.get((predecessor, self.value_blocks[value]))
+                if edge is not None:
+                    for binding, t in edge.types.items():
+                        witnesses = self.loads_by_binding.get(binding, set()) & edge.loads - edge.killed - path.killed
+                        if witnesses and edge.versions.get(binding, frozenset({0})) == path.versions.get(binding, frozenset({0})):
+                            path.types[binding] = path.types.get(binding, self.baseline(binding)) & t
+                branch = self.blocks[predecessor].end
+                if isinstance(branch, ir.Branch) and branch.value == incoming and branch.condition == ir.Condition.TRUTHY:
+                    if (branch.yes == self.value_blocks[value]) != truth:
+                        continue
+                if isinstance(branch, ir.Branch) and branch.condition == ir.Condition.TRUTHY:
+                    path = self.refine(branch.value, path, branch.yes == self.value_blocks[value], seen)
+                paths.append(self.refine(incoming, path, truth, seen))
+            return self.merge(paths) if paths else facts
+        if isinstance(op, ir.Compute) and op.operator.value in ('==', '~=', '!='):
+            equal = truth == (op.operator == ir.Operator.EQUAL)
+            for candidate, literal in (op.inputs, op.inputs[::-1]):
+                if literal not in self.constants:
+                    continue
+                constant = self.constants[literal]
+                selected = candidate
+                picked = self.definitions.get(selected)
+                if isinstance(picked, ir.Pick) and picked.index == 0:
+                    selected = picked.bundle
+                call = self.definitions.get(selected)
+                if isinstance(call, ir.Call) and isinstance(call.target, ir.NonRetaining) and call.target.name == 'type' \
+                        and self.argument_count(call.arguments) == 1:
+                    tag = {b'nil': NIL, b'boolean': BOOL, b'number': NUM, b'string': STR,
+                           b'table': TAB, b'function': FUN, b'thread': THREAD}.get(constant)
+                    if tag is not None:
+                        argument = call.arguments.prefix[0] if call.arguments.prefix else call.arguments.tail
+                        return self.restrict(argument, facts, tag if equal else ~tag)
+                elif not self.invokes(op) and (equal or constant is None or isinstance(constant, bool)):
+                    tag = constant_type(constant)
+                    return self.restrict(candidate, facts, tag if equal else ~tag)
+        return self.restrict(value, facts, ~FALSY if truth else FALSY)
+
+    def analyze(self):
+        self.value_blocks = {op.result: block.index for block in self.blocks.values() for op in block.operations if hasattr(op, 'result')}
+        changed = True
+        while changed:
+            previous = dict(self.values), dict(self.var_types)
+            for block in self.ordered_blocks:
+                for op in block.operations:
+                    result = self.operation_type(op, block=block.index)
+                    if result is not None:
+                        self.values[op.result] = self.get(op.result) | result
+                    if isinstance(op, ir.NumericNext):
+                        self.values[op.value], self.values[op.valid] = NUM, BOOL
+                    if isinstance(op, ir.Store) and isinstance(op.binding, LocalRef) and not op.binding.var.boxed:
+                        self.var_types[id(op.binding.var)] |= self.get(op.value)
+            changed = previous != (self.values, self.var_types)
+        self.baseline_values = dict(self.values)
+        self.values = {}
+        changed = True
+        while changed:
+            previous = dict(self.values), dict(self.edges), dict(self.load_versions)
+            for block in self.reachable_blocks:
+                paths = [facts for (pred, target), facts in self.edges.items() if target == block.index]
+                if block.index == 0:
+                    paths.append(Facts(dict(self.initial)))
+                if not paths:
+                    continue
+                facts = self.merge(paths)
+                for op in block.operations:
+                    result = self.operation_type(op, facts, block.index)
+                    if result is not None:
+                        self.values[op.result] = self.get(op.result) | result
+                    if isinstance(op, ir.Load):
+                        facts.loads |= frozenset({op.result})
+                        facts.killed -= frozenset({op.result})
+                        versions = facts.versions.setdefault(op.binding, frozenset({0}))
+                        self.load_versions[op.result] = self.load_versions.get(op.result, frozenset()) | versions
+                    if isinstance(op, ir.NumericNext):
+                        self.values[op.value], self.values[op.valid] = NUM, BOOL
+                    if isinstance(op, ir.Store):
+                        facts.killed |= self.loads_by_binding.get(op.binding, set()) & facts.loads
+                        if not isinstance(op.binding, LocalRef) or not op.binding.var.boxed:
+                            facts.types[op.binding] = self.get(op.value)
+                            facts.versions[op.binding] = frozenset({op.value.index})
+                    self.effects(op, facts)
+                match block.end:
+                    case ir.Jump(target):
+                        self.edges[block.index, target] = facts
+                    case ir.Branch(value, yes, no, condition):
+                        self.edges[block.index, yes] = self.refine(value, facts.copy(), True) if condition == ir.Condition.TRUTHY else facts.copy()
+                        self.edges[block.index, no] = self.refine(value, facts.copy(), False) if condition == ir.Condition.TRUTHY else facts.copy()
+            changed = previous != (self.values, self.edges, self.load_versions)
+        for value, t in self.baseline_values.items():
+            if value not in self.values:
+                self.values[value] = t
+        return self

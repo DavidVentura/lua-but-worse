@@ -155,7 +155,9 @@ static void pool_release(void* p, size_t bytes) {
     *(void**)p = pool_free_list[k];
     pool_free_list[k] = p;
     pool_count[k]++;
-    POOL_POISON(p, size);
+    // the link stays readable: LeakSanitizer doesn't follow pointers in poisoned memory, so the rest of the
+    // list would be reported as leaked
+    POOL_POISON((uint8_t*)p + sizeof(void*), size - sizeof(void*));
 }
 
 void rt_frame_end(void) {

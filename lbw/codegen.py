@@ -446,8 +446,7 @@ class FunctionGen:
         body = node.body if node is not None else self.cart.chunk
         self.types = TypeAnalysis(self.cart.res, self.cart.is_builtin, self.cart.type_summaries,
                                   self.cart.known_globals).analyze(
-            body, lambda stmt: self.cart.res.declarations[id(stmt)], params,
-            self.cart.type_summaries.params.get(id(self.info)))
+            self.cart.lowered_functions[id(self.info)], self.cart.type_summaries.params.get(id(self.info)))
         self.numeric = self.types.numeric_vars()
         self.scalar = self.types.scalar_vars()
         self.push_scope()
@@ -658,6 +657,14 @@ class FunctionGen:
         self.release_temps(mark)
 
     def local_with_numbers(self, vars_, values):
+        if values and len(vars_) > len(values) and isinstance(values[-1], (ast.Call, ast.MethodCall, ast.Vararg)):
+            operands = self.expr_list(values, len(vars_))
+            for var, operand in zip(vars_, operands):
+                if id(var) in self.numeric:
+                    self.declare_num(var, f"{operand.value()}.num.bits")
+                else:
+                    self.declare(var, operand)
+            return
         # a numeric local always has its own value expression: the analysis rules out nil and expansions
         pending = []
         for i, v in enumerate(values):
@@ -733,7 +740,8 @@ class FunctionGen:
             ops = self.expr_list(values, 1)
             self.store_target(targets[0], ops[0])
             return
-        if any(self.numeric_target(t) for t in targets):
+        spread = values and len(targets) > len(values) and isinstance(values[-1], (ast.Call, ast.MethodCall, ast.Vararg))
+        if any(self.numeric_target(t) for t in targets) and not spread:
             # numbers computed into C temporaries first, as Lua evaluates every value before assigning
             lvalues = [self.prepare_target(t, values) for t in targets]
             computed = []
@@ -832,7 +840,9 @@ class FunctionGen:
         binding = self.cart.res.binding(target)
         match binding:
             case LocalRef(var):
-                if id(var) in self.var_scalar:
+                if id(var) in self.var_num:
+                    self.emit(f"{self.var_num[id(var)]} = {op.value()}.num.bits;")
+                elif id(var) in self.var_scalar:
                     self.emit(f"{self.var_scalar[id(var)]} = {op.value()};")
                 elif id(var) in self.var_slot:
                     self.store_slot(self.var_slot[id(var)], op)
@@ -858,7 +868,7 @@ class FunctionGen:
 
     def compound_assign(self, target: ast.Expr, op: str, value: ast.Expr):
         if self.numeric_target(target):
-            self.emit(f"{self.numeric_target(target)} = {self.num(ast.BinOp(value.line, op, target, value))};")
+            self.emit(f"{self.numeric_target(target)} = {self.num_binary(op, target, value)};")
             return
         if isinstance(target, ast.Index):
             obj = self.hold(self.expr(target.obj))
@@ -1127,7 +1137,7 @@ class FunctionGen:
                 and isinstance(self.cart.res.binding(e.func), GlobalRef) \
                 and self.cart.is_builtin(e.func.name):
             if e.func.name == "rnd":
-                first = argument_types(self.types, e, 1, self.fixed_results)[0]
+                first = argument_types(self.types, e, 1)[0]
                 if first & TAB:
                     entry, symbol = NATIVE_BUILTINS["rnd"], "rt_std_rnd"
                 else:
@@ -1643,20 +1653,8 @@ class FunctionGen:
                 value = self.new_label("n")
                 self.declare_c(CType.NUMBER, value, code)
                 return value
-            case ast.BinOp(_, bop, left, right) if bop in ("+", "-", "*"):
-                a = self.num(left, bop)
-                b = self.num(right, bop)
-                value = self.new_label("n")
-                self.declare_c(CType.NUMBER, value, f"rt_n{ {'+': 'add', '-': 'sub', '*': 'mul'}[bop]}({a}, {b})")
-                return value
-            case ast.BinOp(_, bop, left, right) if bop in ("/", "%", "\\", "^"):
-                op = bop
-                a = self.num(left, bop)
-                b = self.num(right, bop)
-                code = "\\\\" if op == "\\" else op
-                value = self.new_label("n")
-                self.declare_c(CType.NUMBER, value, f"rt_narith('{code}', {a}, {b})")
-                return value
+            case ast.BinOp(_, bop, left, right) if bop in ("+", "-", "*", "/", "%", "\\", "^"):
+                return self.num_binary(bop, left, right)
         # bitwise operators and numeric builtins go through the runtime, whose result is known to be a number
         value = self.expr(e)
         if not only(self.types.type_of(e), NUM):
@@ -1670,6 +1668,20 @@ class FunctionGen:
             self.declare_c(CType.NUMBER, v, f'{value.value()}.num.bits')
             return v
         return f"{value.value()}.num.bits"
+
+    def num_binary(self, op: str, left: ast.Expr, right: ast.Expr) -> str:
+        if op in BITWISE:
+            result = self.binop(op, self.expr(left), self.expr(right), left.line)
+            return f"{result.value()}.num.bits"
+        a, b = self.num(left, op), self.num(right, op)
+        if op in ("+", "-", "*"):
+            code = f"rt_n{ {'+': 'add', '-': 'sub', '*': 'mul'}[op]}({a}, {b})"
+        else:
+            operator = "\\\\" if op == "\\" else op
+            code = f"rt_narith('{operator}', {a}, {b})"
+        value = self.new_label("n")
+        self.declare_c(CType.NUMBER, value, code)
+        return value
 
     def binop_expr(self, e: ast.BinOp) -> Operand:
         folded = self.fold(e)
@@ -1815,10 +1827,12 @@ class CartGen:
         entry_points = ENTRY_POINTS + ("main",) if test_hooks else ENTRY_POINTS
         escaping = escaping_functions(res, chunk, self.known_globals, entry_points, self.uses_env)
         self.escaping = escaping
+        self.lowered_functions = lower_functions(self.res, self.function_bodies(), self.known_globals, self.is_builtin)
         while True:
-            self.type_summaries = infer_summaries(res, self.function_bodies(), self.known_globals, self.is_builtin,
-                                                  escaping, self.call_result_count, chunk, self.uses_env,
-                                                  defined.get("_init"))
+            call_counts = {id(call): self.call_result_count(call) for _, body in self.function_bodies()
+                           for call in _own_calls_and_returns(body)[0]}
+            self.type_summaries = infer_summaries(res, self.lowered_functions, self.known_globals, self.is_builtin,
+                                                 escaping, call_counts, id(res.main), self.uses_env, defined.get("_init"))
             counts = self.refine_builtin_counts()
             if counts == self.builtin_counts:
                 break
@@ -1827,7 +1841,7 @@ class CartGen:
             self.builtin_counts = counts
             self.result_counts = result_counts(res, self.function_bodies(), self.known_globals, self.is_builtin, counts)
         self.effects = infer_effects(res, self.function_bodies(), self.known_globals,
-                                     self.is_builtin, self.type_summaries)
+                                     self.is_builtin, self.type_summaries, self.lowered_functions)
         self.type_summaries.effects = self.effects
         self.native_functions: dict[int, NativeEntry] = {}
         for info, _ in self.function_bodies():
@@ -1845,9 +1859,7 @@ class CartGen:
             if argument_layout == ArgumentLayout.PACKED and result == ReturnKind.VALUE:
                 continue
             self.native_functions[id(info)] = NativeEntry(result, params, bool(info.upvalues), info.node.is_vararg, argument_layout)
-        self.lowered_functions = lower_functions(self.res, self.function_bodies(), self.known_globals,
-                                                self.is_builtin, self.type_summaries.may_define("__eq"))
-        self.storage = StorageAnalysis(self.lowered_functions, self.resumable)
+        self.storage = StorageAnalysis(self.lowered_functions, self.resumable, self.type_summaries.may_define("__eq"))
         self.storage_entries: dict[int, NativeEntry] = {}
         self.used_storage_entries: set[int] = set()
         for info, _ in self.function_bodies():
@@ -1870,11 +1882,10 @@ class CartGen:
             if not relevant:
                 continue
             analysis = TypeAnalysis(self.res, self.is_builtin, self.type_summaries, self.known_globals).analyze(
-                body, lambda stmt: self.res.declarations[id(stmt)], info.params,
-                self.type_summaries.params.get(id(info)))
+                self.lowered_functions[id(info)], self.type_summaries.params.get(id(info)))
             for call in relevant:
                 if call.func.name == "rnd":
-                    first = argument_types(analysis, call, 1, self.call_result_count)[0]
+                    first = argument_types(analysis, call, 1)[0]
                     if not first & TAB:
                         counts[id(call)] = 1
                 else:
@@ -1887,7 +1898,7 @@ class CartGen:
         """The first of a builtin's direct entries that a call to it fits, if any does."""
         calls = self.direct[call.func.name]
         arity = argument_count(call.args, self.call_result_count)
-        inputs = argument_types(types, call, max(len(c.entry.params) for c in calls), self.call_result_count)
+        inputs = argument_types(types, call, max(len(c.entry.params) for c in calls))
         return next((c for c in calls if c.fits(arity, inputs)), None)
 
     def defined_once(self) -> dict[str, FunctionInfo]:

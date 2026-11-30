@@ -1,7 +1,7 @@
 from dataclasses import dataclass, replace
 from typing import Callable
 
-from . import ast
+from . import ast, ir
 from .resolve import EnvRef, FunctionInfo, GlobalRef, LocalRef, Resolution, UpvalueRef, Var
 from .summaries import direct_callee
 from .types import TypeAnalysis, TypeSummaries
@@ -313,12 +313,12 @@ class _FunctionEffects:
 
 def infer_effects(res: Resolution, functions: list[tuple[FunctionInfo, ast.Block]],
                   known_globals: dict[str, FunctionInfo], is_builtin: Callable[[str], bool],
-                  types: TypeSummaries) -> EffectSummaries:
+                  types: TypeSummaries, lowered: dict[int, ir.Function]) -> EffectSummaries:
     types = replace(types, effects=None)
     scans = []
     for info, body in functions:
         analysis = TypeAnalysis(res, is_builtin, types, known_globals).analyze(
-            body, lambda stmt: res.declarations[id(stmt)], info.params, types.params.get(id(info)))
+            lowered[id(info)], types.params.get(id(info)))
         scans.append(_FunctionEffects(info, body, analysis))
     current = EffectSummaries({id(info): Effects() for info, _ in functions})
     while True:

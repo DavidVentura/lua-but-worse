@@ -1,3 +1,4 @@
+from lbw import ir
 from lbw.types import TypeAnalysis
 from lbw.parser import parse
 from lbw.resolve import resolve
@@ -6,7 +7,7 @@ from lbw.resolve import resolve
 def infer(src: str):
     """The whole-cart summaries for src, as the compiler infers them, with every global function's name."""
     from lbw import ast as A
-    from lbw.types import escaping_functions, infer_summaries
+    from lbw.types import escaping_functions, infer_summaries, _own_calls_and_returns
     from lbw.summaries import UNKNOWN, single_result_builtin
     tree = parse(src)
     res = resolve(tree)
@@ -21,7 +22,9 @@ def infer(src: str):
         pending.extend(info.children)
     escaping = escaping_functions(res, tree, known, ("_update",), False)
     count = lambda e: 1 if single_result_builtin(res, e, lambda name: True) else UNKNOWN
-    found = infer_summaries(res, functions, known, lambda name: True, escaping, count, tree, False, known.get("_init"))
+    lowered = ir.lower(res, functions, known, lambda name: True)
+    counts = {id(call): count(call) for _, body in functions for call in _own_calls_and_returns(body)[0]}
+    found = infer_summaries(res, lowered, known, lambda name: True, escaping, counts, id(res.main), False, known.get("_init"))
     return tree, res, found, known, escaping
 
 
@@ -30,7 +33,7 @@ def analysis_of_first(src: str) -> tuple:
     _, res, found, known, _ = infer(src)
     func = res.main.children[0]
     analysis = TypeAnalysis(res, lambda name: True, found, known).analyze(
-        func.node.body, lambda s: res.declarations[id(s)], func.params)
+        ir.lower(res, [(func, func.node.body)], known, lambda name: True)[id(func)])
     return func, analysis
 
 
