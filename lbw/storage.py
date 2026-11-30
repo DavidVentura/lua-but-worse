@@ -224,6 +224,8 @@ class _Function:
 
     def operation(self, op: ir.Operation):
         match op:
+            case ir.Line():
+                pass
             case ir.Constant(result, _):
                 self.put(result, EMPTY)
             case ir.Load(result, binding):

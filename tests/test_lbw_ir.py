@@ -153,3 +153,35 @@ def test_method_call_names_its_method_and_passes_the_receiver_first():
     assert call.target == ir.Method(b'move')
     assert call.arguments.prefix[0] == receiver.result and len(call.arguments.prefix) == 3
     assert not any(isinstance(op, ir.LoadIndex) for op in operations)
+
+
+def test_declarations_are_fresh_stores_and_assignments_are_not():
+    operations, _, _ = lowered_main('local a = 1 a = 2 for i = 1, 2 do end')
+    stores = [op for op in operations if isinstance(op, ir.Store)]
+    assert [op.fresh for op in stores] == [True, False, True]
+
+
+def test_each_statement_starts_with_its_line():
+    operations, _, _ = lowered_main('local a = 1\n\nprint(a)')
+    assert [op.number for op in operations if isinstance(op, ir.Line)] == [1, 3]
+
+
+def test_layout_constructor_names_its_keys_and_others_their_sizes():
+    operations, _, _ = lowered_main('local a = {x = 1, y = 2} local b = {1, 2, k = 3}')
+    allocations = [op for op in operations if isinstance(op, ir.Allocate)]
+    assert (allocations[0].keys, allocations[0].fields) == ((b'x', b'y'), 2)
+    assert (allocations[1].keys, allocations[1].array, allocations[1].hash) == ((), 2, 1)
+
+
+def test_concatenation_chains_are_one_operation_and_literal_chains_fold():
+    operations, _, _ = lowered_main('local s = a .. "x" .. b local t = "p" .. "q"')
+    concats = [op for op in operations if isinstance(op, ir.Compute) and op.operator == ir.Operator.CONCATENATE]
+    assert len(concats) == 1 and len(concats[0].inputs) == 3
+    assert b'pq' in [op.value for op in operations if isinstance(op, ir.Constant)]
+
+
+def test_number_literal_operations_and_glyph_globals_fold():
+    operations, _, _ = lowered_main('local a = -(2 * 3) local b = 1 < 2 local c = 1 ~= 2')
+    assert not any(isinstance(op, ir.Compute) for op in operations)
+    values = [op.value for op in operations if isinstance(op, ir.Constant)]
+    assert -6 << 16 & 0xFFFFFFFF in [v & 0xFFFFFFFF for v in values if type(v) is int] and True in values

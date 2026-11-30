@@ -164,7 +164,7 @@ class _StartOrder:
         if isinstance(op, ir.StoreIndex):
             return op.mode == ir.IndexMode.LUA and may('__newindex')
         if isinstance(op, ir.Compute):
-            names = (OPERATOR_METAMETHODS if len(op.inputs) == 2 else UNARY_METAMETHODS).get(op.operator.value, ())
+            names = (UNARY_METAMETHODS if len(op.inputs) == 1 else OPERATOR_METAMETHODS).get(op.operator.value, ())
             return bool(names) and may(*names)
         if isinstance(op, ir.IteratorNext):
             return may('__pairs') or op.invokes_equality and may('__eq')
