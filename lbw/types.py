@@ -279,9 +279,31 @@ def escaping_functions(res: Resolution, chunk: ast.Block, known_globals: dict[st
     return escaping
 
 
+def argument_types(analysis: "TypeAnalysis", call: ast.Call, nparams: int,
+                   result_count: Callable[[ast.Expr], int]) -> list[int]:
+    """The type each of nparams parameters gets from this call. A trailing call whose results are counted
+    gives its first result's type and then its other results', which aren't known; past them, or past a short
+    argument list, a parameter gets nil. An uncounted trailing call or `...` could put anything there."""
+    args = call.args
+    spread = bool(args) and isinstance(args[-1], (ast.Call, ast.MethodCall, ast.Vararg))
+    fixed = len(args) - 1 if spread else len(args)
+    count = result_count(args[-1]) if spread else 0
+    types = []
+    for i in range(nparams):
+        if i < fixed:
+            types.append(analysis.type_of(args[i]))
+        elif spread and count < 0:
+            types.append(ANY)
+        elif i < fixed + count:
+            types.append(analysis.type_of(args[-1]) if i == fixed else ANY)
+        else:
+            types.append(NIL)
+    return types
+
+
 def infer_summaries(res: Resolution, functions: list[tuple[FunctionInfo, ast.Block]],
                     known_globals: dict[str, FunctionInfo], is_builtin: Callable[[str], bool],
-                    escaping: set[str]) -> TypeSummaries:
+                    escaping: set[str], result_count: Callable[[ast.Expr], int]) -> TypeSummaries:
     """Each directly called function's result type and, for those only ever called directly, its parameters'
     types: what its calls pass. A fixed point over the whole cart, since what a function gets decides what it
     passes on and returns; everything starts as nothing seen and only grows."""
@@ -302,11 +324,7 @@ def infer_summaries(res: Resolution, functions: list[tuple[FunctionInfo, ast.Blo
                 callee = direct_callee(res, call, known_globals)
                 if callee is None or id(callee) not in params:
                     continue
-                spread = bool(call.args) and isinstance(call.args[-1], (ast.Call, ast.MethodCall, ast.Vararg))
-                fixed = len(call.args) - 1 if spread else len(call.args)
-                for i in range(len(callee.params)):
-                    # a spread argument list could put anything after its fixed part; a short one passes nil
-                    t = analysis.type_of(call.args[i]) if i < fixed else ANY if spread else NIL
+                for i, t in enumerate(argument_types(analysis, call, len(callee.params), result_count)):
                     params[id(callee)][i] |= t
             if id(info) in results:
                 for r in returns:

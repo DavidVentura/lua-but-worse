@@ -961,12 +961,7 @@ class FunctionGen:
     def fixed_results(self, e: ast.Expr) -> int:
         """How many values a call always gives, or UNKNOWN: from the summary of a function the cart calls
         directly, or for builtins that always return one."""
-        callee = direct_callee(self.cart.res, e, self.cart.known_globals)
-        if callee is not None:
-            return self.cart.result_counts[id(callee)]
-        if single_result_builtin(self.cart.res, e, self.cart.is_builtin):
-            return 1
-        return UNKNOWN
+        return self.cart.call_result_count(e)
 
     def expand_last(self, ops: list[Operand], last: ast.Expr) -> tuple[str, str]:
         """An array of ops followed by every value of `last`; the expanded values are owned by the array.
@@ -1274,7 +1269,7 @@ class CartGen:
         self.result_counts = result_counts(res, self.function_bodies(), self.known_globals, self.is_builtin)
         escaping = escaping_functions(res, chunk, self.known_globals, ENTRY_POINTS, self.uses_env)
         self.type_summaries = infer_summaries(res, self.function_bodies(), self.known_globals, self.is_builtin,
-                                              escaping)
+                                              escaping, self.call_result_count)
 
     def find_known_globals(self) -> dict[str, FunctionInfo]:
         """Globals whose only assignment is a top-level `function name()`: they always hold that function.
@@ -1333,6 +1328,13 @@ class CartGen:
         if name not in self.globals:
             self.globals[name] = len(self.globals)
         return self.globals[name]
+
+    def call_result_count(self, e: ast.Expr) -> int:
+        """How many values a call always gives, or UNKNOWN (summaries.UNKNOWN)."""
+        callee = direct_callee(self.res, e, self.known_globals)
+        if callee is not None:
+            return self.result_counts[id(callee)]
+        return 1 if single_result_builtin(self.res, e, self.is_builtin) else UNKNOWN
 
     def is_builtin(self, name: str) -> bool:
         # a cart may define its own function under a builtin's name

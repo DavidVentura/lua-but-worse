@@ -127,7 +127,9 @@ def summaries(src: str):
         functions.append((info, info.node.body if info.node is not None else tree))
         pending.extend(info.children)
     escaping = escaping_functions(res, tree, known, ("_update",), False)
-    found = infer_summaries(res, functions, known, lambda name: True, escaping)
+    from lbw.summaries import UNKNOWN, single_result_builtin
+    count = lambda e: 1 if single_result_builtin(res, e, lambda name: True) else UNKNOWN
+    found = infer_summaries(res, functions, known, lambda name: True, escaping, count)
     return {n: found.params.get(id(i)) for n, i in known.items()}, {n: found.results[id(i)] for n, i in known.items()}, escaping
 
 
@@ -137,7 +139,8 @@ def test_parameters_take_what_every_call_passes():
     function scale(v, k) return v * k end
     function show(x) return x end
     function sum(a, b) return a end
-    function _update() scale(1, 2) sum(3) show(4) end
+    function nested(n) return n end
+    function _update() scale(1, 2) sum(3) show(4) nested(flr(5)) end
     keep = show
     """)
     assert params["scale"] == [NUM, NUM]
@@ -145,5 +148,7 @@ def test_parameters_take_what_every_call_passes():
     # passed as a value, so anything could call it with anything
     assert "show" in escaping and params["show"] is None
     assert params["sum"] == [NUM, NIL]
+    # a trailing call known to give one number passes a number
+    assert params["nested"] == [NUM]
     # the engine calls entry points
     assert "_update" in escaping
