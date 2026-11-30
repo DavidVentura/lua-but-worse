@@ -2065,9 +2065,11 @@ class CartGen:
         import os
         from .backend import FunctionEmitter
         generator = FunctionEmitter if os.environ.get("LBW_BACKEND") == "ir" else FunctionGen
+        keep_old = set(filter(None, os.environ.get("LBW_IR_OLD", "").split(",")))
         while pending:
             info = pending.pop()
-            gen = generator(self, info, self.function_name(info), self.allocations[id(info)].normal)
+            chosen = FunctionGen if self.function_name(info) in keep_old else generator
+            gen = chosen(self, info, self.function_name(info), self.allocations[id(info)].normal)
             bodies.append(gen.generate())
             pending.extend(info.children)
         completed = set()

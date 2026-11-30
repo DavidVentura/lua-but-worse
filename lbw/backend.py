@@ -107,6 +107,12 @@ class FunctionEmitter:
         self.local_names[reference] = local
         return reference
 
+    def block_local(self, value: ir.Value) -> bool:
+        if value not in self.definitions:
+            return False
+        block = self.definitions[value][0]
+        return all(b == block for b, _ in self.uses.get(value, []))
+
     def value_local(self, value: ir.Value) -> bool:
         if value not in self.definitions:
             return False
@@ -202,9 +208,11 @@ class FunctionEmitter:
         """For each raw store a layout constructor makes, its constructor and slot; the constructor is emitted
         at its last store, once every value is ready."""
         found = {}
+        self.constructor_ends: dict[ir.Value, tuple[int, int]] = {}
+        # a field value with and/or adds blocks, so a constructor's stores can span them
+        pending: dict[ir.Value, tuple[ir.Allocate, int]] = {}
         for block in self.function.blocks:
-            pending: dict[ir.Value, tuple[ir.Allocate, int]] = {}
-            for op in block.operations:
+            for i, op in enumerate(block.operations):
                 if isinstance(op, ir.Allocate) and op.keys:
                     pending[op.result] = (op, 0)
                 elif isinstance(op, ir.StoreIndex) and op.owner in pending and op.mode == ir.IndexMode.RAW:
@@ -213,14 +221,11 @@ class FunctionEmitter:
                     count += 1
                     if count == len(allocate.keys):
                         del pending[op.owner]
+                        self.constructor_ends[op.owner] = (block.index, i)
                     else:
                         pending[op.owner] = (allocate, count)
-            assert not pending, "a constructor's stores span blocks"
+        assert not pending, "a constructor's stores never finish"
         return found
-
-    def last_constructor_store(self, owner: ir.Value) -> int:
-        allocate = self.definitions[owner][2]
-        return max(i for i, (o, k) in self.constructors.items() if o == owner and k == len(allocate.keys) - 1)
 
     def operation_inputs(self, op) -> list[ir.Value]:
         match op:
@@ -387,12 +392,11 @@ class FunctionEmitter:
         uses: dict[ir.Value, list[tuple[int, int]]] = {}
         for block in self.function.blocks:
             for i, op in enumerate(block.operations):
-                position = i
+                where = (block.index, i)
                 if id(op) in self.constructors:
-                    owner = self.constructors[id(op)][0]
-                    position = self.position_of(block, self.last_constructor_store(owner))
+                    where = self.constructor_ends[self.constructors[id(op)][0]]
                 for value in self.operation_inputs(op):
-                    uses.setdefault(value, []).append((block.index, position))
+                    uses.setdefault(value, []).append(where)
                 if isinstance(op, ir.Phi):
                     for predecessor, value in op.incoming:
                         if predecessor in self.blocks:
@@ -400,9 +404,6 @@ class FunctionEmitter:
             for value in self.end_inputs(block.end):
                 uses.setdefault(value, []).append((block.index, len(block.operations)))
         return uses
-
-    def position_of(self, block: ir.Block, op_id: int) -> int:
-        return next(i for i, op in enumerate(block.operations) if id(op) == op_id)
 
     def successors(self, block: ir.Block) -> tuple[int, ...]:
         match block.end:
@@ -414,28 +415,20 @@ class FunctionEmitter:
 
     def liveness(self):
         """Which owned values and locals each block needs on entry and leaves live on exit."""
+        used_at = {b: {} for b in self.blocks}
+        for value, positions in self.uses.items():
+            for b, position in positions:
+                used_at[b].setdefault(position, set()).add(value)
         use_sets, def_sets = {}, {}
         for block in self.function.blocks:
             used, defined = set(), set()
             for i, op in enumerate(block.operations):
-                for value in self.with_sources(set(self.operation_inputs(op))):
-                    if value not in defined:
-                        used.add(value)
-                for binding in self.binding_uses(op):
-                    if binding not in defined:
-                        used.add(binding)
-                for value in ir.results(op):
-                    defined.add(value)
-                defined |= self.binding_definitions(op)
-            for value in self.with_sources(set(self.end_inputs(block.end))):
-                if value not in defined:
-                    used.add(value)
-            for successor in self.successors(block):
-                for op in self.blocks[successor].operations:
-                    if isinstance(op, ir.Phi):
-                        for predecessor, value in op.incoming:
-                            if predecessor == block.index and value not in defined:
-                                used.add(value)
+                for item in self.with_sources(used_at[block.index].get(i, set()) | self.binding_uses(op)):
+                    if item not in defined:
+                        used.add(item)
+                defined |= set(ir.results(op)) | self.binding_definitions(op)
+            end = self.with_sources(used_at[block.index].get(len(block.operations), set()))
+            used |= end - defined
             use_sets[block.index], def_sets[block.index] = used, defined
         self.live_in = {b: set() for b in self.blocks}
         self.live_out = {b: set() for b in self.blocks}
@@ -645,8 +638,9 @@ class FunctionEmitter:
         if e is None or e.owned is None:
             return
         self.emit(f"rt_release(&{self.slot_ref(e.owned)});")
-        # a slot another pass through a loop writes again stays this value's
-        if e.owned not in self.permanent:
+        # a slot another pass through a loop writes again stays this value's, and one still live on another path
+        # through the function can't be handed out again here
+        if e.owned not in self.permanent and self.block_local(value):
             self.free_slots.append(e.owned)
             e.owned = None
 
@@ -701,15 +695,16 @@ class FunctionEmitter:
             else:
                 self.release_binding(item)
 
-    def edge(self, source: ir.Block, target: int) -> list[str]:
-        """The code run when control passes from source to target: phis take their values, and what target
+    def edge(self, source: ir.Block, target: int, dying: set) -> list[str]:
+        """The code run when control passes from source to target: phis take their values, then what target
         doesn't need is released."""
         saved, self.lines = self.lines, []
         for op in self.blocks[target].operations:
             if isinstance(op, ir.Phi):
                 incoming = dict(op.incoming)[source.index]
                 self.assign_phi(op.result, incoming)
-        for item in sorted(self.live_out[source.index] - self.live_in[target], key=self.sort_key):
+        leaving = (self.live_out[source.index] - self.live_in[target]) | (dying - self.live_in[target])
+        for item in sorted(leaving, key=self.sort_key):
             if isinstance(item, ir.Value):
                 self.release_value_on_edge(item)
             else:
@@ -752,6 +747,11 @@ class FunctionEmitter:
         self.tail_calls: set[ir.Value] = set()
         self.parameters()
         self.declare_phis()
+        # every local starts here, on entry only: declared where first touched, a later block could reset it
+        for block in self.function.blocks:
+            for op in block.operations:
+                if isinstance(op, (ir.Load, ir.Store)) and op.binding in self.kinds:
+                    self.binding_c(op.binding)
         for block in self.function.blocks:
             self.label(f"B{block.index}")
             live_after = self.block_liveness(block)
@@ -861,28 +861,30 @@ class FunctionEmitter:
 
     def terminator(self, block: ir.Block, used: set):
         end = block.end
+        # what dies with this block goes on its edges, after any phi there has read it
+        dying = (self.with_sources(used) | self.phi_inputs(block)) - self.live_out[block.index]
         match end:
             case ir.Jump(target):
-                self.release_set(self.with_sources(used) - self.live_out[block.index])
-                for line in self.edge(block, target):
+                for line in self.edge(block, target, dying):
                     self.emit(line)
                 self.emit(f"goto B{target};")
             case ir.Branch(value, yes, no, condition):
                 test = self.condition_c(value) if condition == ir.Condition.TRUTHY \
                     else f"{self.value_c(value)}.tag != RT_NIL"
-                dying = {v for v in self.with_sources(used) - self.live_out[block.index]
-                         if not isinstance(v, ir.Value) or self.values.get(v) and self.values[v].owned is not None}
-                if dying:
-                    c = self.new_label("c")
-                    self.declare(CType.BOOLEAN, c, test)
-                    test = c
-                    self.release_set(dying)
-                yes_lines, no_lines = self.edge(block, yes), self.edge(block, no)
+                yes_lines, no_lines = self.edge(block, yes, dying), self.edge(block, no, dying)
                 self.emit(f"if ({test}) {{ {' '.join(yes_lines + [f'goto B{yes};'])} }}")
                 self.emit(" ".join(no_lines + [f"goto B{no};"]))
             case ir.Return(values, _):
                 self.return_values(values)
                 self.emit("goto exit;")
+
+    def phi_inputs(self, block: ir.Block) -> set:
+        inputs = set()
+        for successor in self.successors(block):
+            for op in self.blocks[successor].operations:
+                if isinstance(op, ir.Phi):
+                    inputs |= {v for pred, v in op.incoming if pred == block.index}
+        return self.with_sources(inputs)
 
     def release_set(self, items: set):
         for item in sorted(items, key=self.sort_key):
@@ -1062,7 +1064,8 @@ class FunctionEmitter:
 
     def store_slot(self, target: str, value: ir.Value):
         e = self.values[value]
-        if e.owned is not None and e.owned not in self.permanent and value in self.dying_here:
+        if e.owned is not None and e.owned not in self.permanent and value in self.dying_here \
+                and self.block_local(value):
             # the value dies here, so its reference moves instead of being copied
             self.emit(f"rt_move(&{target}, {e.c}); {e.c} = RT_NIL_V;")
             self.free_slots.append(e.owned)
@@ -1222,11 +1225,13 @@ class FunctionEmitter:
             self.emit(f"rt_arith(&{out}, '{code}', {x}, {y});")
 
     def append(self, op: ir.Append):
-        if op.arguments is not None and op.arguments.tail is not None and op.arguments.tail in self.expanded:
-            array, count, _ = self.expanded[op.arguments.tail]
-            self.emit(f"(void)rt_std_add_args({self.arguments_array(op.arguments)}, {count});")
-            self.end_expansion(op.arguments.tail)
-        elif op.position is not None:
+        # add() picks its form by how many arguments it really gets, which a trailing call decides
+        count = self.argument_count(op.arguments) if op.arguments is not None else 2 + (op.position is not None)
+        if count == UNKNOWN:
+            array = self.arguments_array(op.arguments)
+            self.emit(f"(void)rt_std_add_args({array}, {self.arguments_count(op.arguments)});")
+            self.finish_tail(op, op.arguments)
+        elif count >= 3:
             self.emit(f"(void)rt_std_insert({self.value_c(op.owner)}, {self.value_c(op.value)}, {self.value_c(op.position)});")
         else:
             self.emit(f"(void)rt_std_add({self.value_c(op.owner)}, {self.value_c(op.value)});")
@@ -1352,11 +1357,13 @@ class FunctionEmitter:
         self.values[result] = picked
 
     def release_bundle(self, bundle: ir.Value):
+        local = self.block_local(bundle)
         for item in self.bundle_items.get(bundle, []):
             if item.owned is not None:
                 self.emit(f"rt_release(&{self.slot_ref(item.owned)});")
-                self.free_slots.append(item.owned)
-                item.owned = None
+                if local:
+                    self.free_slots.append(item.owned)
+                    item.owned = None
 
     def arguments_array(self, arguments: ir.Arguments) -> str:
         """A C array of the arguments; with a trailing expansion, the expansion's own array, prefix filled in."""
