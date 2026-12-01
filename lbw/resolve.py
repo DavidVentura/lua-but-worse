@@ -17,6 +17,14 @@ class ResolveError(Exception):
         self.line = line
 
 
+# pico-8 reads and writes these on the globals whatever _ENV is in scope, so a function taking a table as its _ENV
+# still draws and does arithmetic; every other free name is a field of that table (as pico-8 0.2.7 behaves)
+GLOBAL_UNDER_ENV = frozenset("""
+    add atan2 band bnot bor bxor ceil chr circ circfill clip color cos del deli fget fillp flr fset line lshr max
+    memcpy memset mget mid min mset ord oval ovalfill pal palt peek peek2 peek4 pget poke poke2 poke4 pset rect
+    rectfill rotl rotr sget shl shr sin spr srand sset sspr sub time tline tonum tostr
+""".split())
+
 @dataclass(eq=False)
 class Var:
     name: str
@@ -153,7 +161,7 @@ class Resolver:
             return
         # as in Lua 5.2, a free name is a field of the _ENV in scope; only the cart's own is the globals
         env = self._lookup("_ENV")
-        if env is not None:
+        if env is not None and name_node.name not in GLOBAL_UNDER_ENV:
             self.bindings[id(name_node)] = EnvRef(self._var_ref(env), name_node.name)
             return
         self.bindings[id(name_node)] = GlobalRef(name_node.name)
