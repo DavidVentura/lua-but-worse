@@ -9,5 +9,10 @@ function main()
 	printh(type(t[1]) .. " " .. t[2] .. " " .. type(t[3]))
 	t = split("1,2", ",", false)
 	printh(type(t[1]))
+	-- pieces of a multi-line string start with the line break, which numbers may be surrounded by
+	t = split([[
+		7,8,
+		9]])
+	printh(type(t[1]) .. " " .. t[2] + t[3] .. " " .. tonum(" \r\n4\n"))
 	return 0
 end

@@ -80,9 +80,14 @@ void rt_bi_tostr(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nar
 }
 
 // parses a pico-8 number literal (decimal, 0x hex, 0b binary, with optional fraction and sign)
+// Lua's whitespace around a number: carts split multi-line strings, whose pieces start with a line break
+static bool number_space(uint8_t c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\v' || c == '\f' || c == '\r';
+}
+
 bool rt_parse_number(const uint8_t* s, uint16_t len, fix32_t* result) {
     uint16_t i = 0;
-    while (i < len && (s[i] == ' ' || s[i] == '\t')) i++;
+    while (i < len && number_space(s[i])) i++;
     bool neg = false;
     if (i < len && (s[i] == '-' || s[i] == '+')) neg = s[i++] == '-';
     uint32_t base = 10;
@@ -129,7 +134,7 @@ bool rt_parse_number(const uint8_t* s, uint16_t len, fix32_t* result) {
         }
     }
 
-    while (i < len && (s[i] == ' ' || s[i] == '\t')) i++;
+    while (i < len && number_space(s[i])) i++;
     if (!any || i != len) return false;
     int32_t bits = (int32_t)((integer << 16) | (uint32_t)(frac >> 16));
     if (dec_scale > 1) {
