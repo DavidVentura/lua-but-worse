@@ -18,6 +18,7 @@ from . import ast, ir
 from .allocation import plan_allocations
 from .api import Identifier, Invocation, Number, ParseError, identifier, natural, read_macro
 from .summaries import UNKNOWN, argument_count, direct_callee, result_counts, fixed_builtin_results
+from .lattice import Body
 from .types import ANY, NUM, SCALAR, TAB, TypeAnalysis, _own_calls_and_returns, argument_types, escaping_functions, infer_summaries, only
 from .effects import borrowed_loops, infer_effects
 from .storage import StorageAnalysis
@@ -233,11 +234,16 @@ class CartGen:
                                      self.type_summaries)
         self.type_summaries.effects = self.effects
         self.native_functions: dict[int, NativeEntry] = {}
+        # functions that can also be called through a value, but whose direct calls pass more than anything: they
+        # get a second body for those calls, typed by what they pass
+        self.specialized: set[int] = set()
         for info, _ in self.function_bodies():
             count = self.result_counts[id(info)]
             if info.node is None or id(info) in self.resumable or count not in (0, 1):
                 continue
-            params = tuple(self.type_summaries.params.get(id(info), [ANY] * len(info.params)))
+            direct = self.type_summaries.parameters(id(info), Body.DIRECT)
+            specialize = id(info) in self.type_summaries.indirect and direct is not None and direct.precise()
+            params = self.entry_params(info, Body.DIRECT if specialize else Body.GENERIC)
             words = sum(1 if t == NUM else 2 for t in params) + bool(info.upvalues) + 2 * info.node.is_vararg
             argument_layout = ArgumentLayout.PACKED if words > MAX_NATIVE_ARG_WORDS else ArgumentLayout.POSITIONAL
             result = ReturnKind.NONE if count == 0 else ReturnKind.VALUE
@@ -248,6 +254,8 @@ class CartGen:
             if argument_layout == ArgumentLayout.PACKED and result == ReturnKind.VALUE:
                 continue
             self.native_functions[id(info)] = NativeEntry(result, params, bool(info.upvalues), info.node.is_vararg, argument_layout)
+            if specialize:
+                self.specialized.add(id(info))
         self.storage = StorageAnalysis(self.lowered_functions, self.resumable, self.type_summaries.may_define("__eq"))
         self.borrowed_loops = frozenset().union(*(
             borrowed_loops(self.effects, function, self.storage.function_id(fid), self.type_summaries)
@@ -258,7 +266,7 @@ class CartGen:
             summary = self.storage.function_id(id(info))
             if info.node is None or not summary.result_fields or self.result_counts[id(info)] != 1:
                 continue
-            params = tuple(self.type_summaries.params.get(id(info), [ANY] * len(info.params)))
+            params = self.entry_params(info, self.direct_body(id(info)))
             words = sum(1 if t == NUM else 2 for t in params) + bool(info.upvalues) + 2 * info.node.is_vararg + 1
             layout = ArgumentLayout.PACKED if words > MAX_NATIVE_ARG_WORDS else ArgumentLayout.POSITIONAL
             self.storage_entries[id(info)] = NativeEntry(ReturnKind.VALUE, params, bool(info.upvalues), info.node.is_vararg, layout)
@@ -266,6 +274,13 @@ class CartGen:
         self.allocations = plan_allocations(self.lowered_functions, summaries, frozenset(self.storage_entries))
         self.function_infos = {id(info): info for info, _ in self.function_bodies()}
         self.function_globals = {id(info): name for name, info in self.known_globals.items()}
+
+    def entry_params(self, info: FunctionInfo, body: Body) -> tuple[int, ...]:
+        parameters = self.type_summaries.parameters(id(info), body)
+        return parameters.types if parameters is not None else (ANY,) * len(info.params)
+
+    def direct_body(self, function: int) -> Body:
+        return Body.DIRECT if function in self.specialized else Body.GENERIC
 
     def refine_builtin_counts(self) -> dict[int, int]:
         counts = {}
@@ -277,8 +292,9 @@ class CartGen:
                         and self.is_builtin(call.func.name)]
             if not relevant:
                 continue
+            # call counts hold for both bodies, so they come from the generic one
             analysis = TypeAnalysis(self.res, self.is_builtin, self.type_summaries, self.known_globals).analyze(
-                self.lowered_functions[id(info)], self.type_summaries.params.get(id(info)))
+                self.lowered_functions[id(info)], self.type_summaries.parameters(id(info), Body.GENERIC))
             for call in relevant:
                 if call.func.name == "rnd":
                     first = argument_types(analysis, call, 1)[0]
@@ -425,8 +441,10 @@ class CartGen:
         self.function_names[id(self.res.main)] = main_name
         while pending:
             info = pending.pop()
-            gen = FunctionEmitter(self, info, self.function_name(info), self.allocations[id(info)].normal)
-            bodies.append(gen.generate())
+            function = self.allocations[id(info)].normal
+            bodies.append(FunctionEmitter(self, info, self.function_name(info), function, Body.GENERIC).generate())
+            if id(info) in self.specialized:
+                bodies.append(FunctionEmitter(self, info, self.function_name(info), function, Body.DIRECT).generate())
             pending.extend(info.children)
         completed = set()
         # in the cart's function order, not by id(): addresses differ between runs and would reorder the output
@@ -436,7 +454,7 @@ class CartGen:
                     continue
                 function = self.allocations[id(info)].caller
                 assert function is not None
-                gen = FunctionEmitter(self, info, self.function_name(info) + "_local", function)
+                gen = FunctionEmitter(self, info, self.function_name(info) + "_local", function, self.direct_body(id(info)))
                 bodies.append(gen.generate())
                 completed.add(id(info))
         # before the constants are counted: the _ENV table names every global by a cart string

@@ -15,7 +15,7 @@ from typing import Callable, Optional
 from . import ast, ir
 from .resolve import FunctionInfo, GlobalRef, LocalRef, Resolution
 from .summaries import ZERO_RESULT_BUILTINS
-from .lattice import (ANY, ARITHMETIC, ARITHMETIC_METAMETHODS, BOOL, COMPARISON, FALSE, FALSY, FUN, METAMETHODS, NIL, NONE, NUM, NUMERIC_BUILTINS, OPERATOR_METAMETHODS, SCALAR, STR, TAB, THREAD, TRUE, TypeSummaries, UNARY_METAMETHODS, constant_type, only, ANY_SHAPE, NO_SHAPES, Shapes)
+from .lattice import (ANY, ARITHMETIC, ARITHMETIC_METAMETHODS, BOOL, COMPARISON, FALSE, FALSY, FUN, METAMETHODS, NIL, NONE, NUM, NUMERIC_BUILTINS, OPERATOR_METAMETHODS, SCALAR, STR, TAB, THREAD, TRUE, TypeSummaries, UNARY_METAMETHODS, constant_type, only, ANY_SHAPE, NO_SHAPES, Body, Parameters, Shapes)
 from .typeflow import TypeFlow
 
 
@@ -29,8 +29,8 @@ class TypeAnalysis:
         self.var_types: dict[int, int] = {}
         self.read_types: dict[int, int] = {}
 
-    def analyze(self, function: ir.Function, param_types: Optional[list[int]] = None) -> "TypeAnalysis":
-        self.flow = TypeFlow(function, self.res, self.summaries, param_types).analyze()
+    def analyze(self, function: ir.Function, parameters: Optional[Parameters] = None) -> "TypeAnalysis":
+        self.flow = TypeFlow(function, self.res, self.summaries, parameters).analyze()
         self.var_types = self.flow.var_types
         self.expression_types = {source: self.flow.get(value) for source, value in function.expressions.items()}
         self.read_types = {source: self.flow.get(value) for source, value in function.expressions.items()
@@ -252,11 +252,11 @@ def infer_summaries(res: Resolution, functions: dict[int, ir.Function],
                     escaping: set[str], call_counts: dict[int, int],
                     main: Optional[int] = None, uses_env: bool = False,
                     init: Optional[FunctionInfo] = None) -> TypeSummaries:
-    """Each directly called function's result type and, for those only ever called directly, its parameters'
-    types: what its calls pass. A fixed point over the whole cart, since what a function gets decides what it
-    passes on and returns; everything starts as nothing seen and only grows."""
-    direct_only = {id(info) for name, info in known_globals.items() if name not in escaping}
+    """Each directly called function's result type and its parameters' types: what the calls naming it pass. A
+    fixed point over the whole cart, since what a function gets decides what it passes on and returns;
+    everything starts as nothing seen and only grows."""
     infos = {id(info): info for info in known_globals.values()}
+    indirect = frozenset(id(info) for name, info in known_globals.items() if name in escaping)
     # the cart's own globals: everything assigned that isn't one of its functions. Through the global _ENV any
     # name can be written with anything, so then none is tracked.
     operations = {fid: [op for block in function.blocks + function.unreachable for op in block.operations]
@@ -268,12 +268,12 @@ def infer_summaries(res: Resolution, functions: dict[int, ir.Function],
     if uses_env:
         init = None
     current = TypeSummaries(
-        params={fid: [NONE] * len(infos[fid].params) for fid in direct_only},
+        params={fid: [NONE] * len(infos[fid].params) for fid in infos},
         results={fid: NONE for fid in infos},
         globals={name: NONE for name in tracked},
         shape_keys=constructor_keys(functions),
-        param_shapes={fid: [NO_SHAPES] * len(infos[fid].params) for fid in direct_only},
-        result_shapes={fid: NO_SHAPES for fid in infos})
+        param_shapes={fid: [NO_SHAPES] * len(infos[fid].params) for fid in infos},
+        result_shapes={fid: NO_SHAPES for fid in infos}, indirect=indirect)
     # through the global _ENV a missing field can come from any global, which aren't tracked as fields
     if uses_env:
         current.fields = None
@@ -297,7 +297,8 @@ def infer_summaries(res: Resolution, functions: dict[int, ir.Function],
         param_shapes = {fid: list(shapes) for fid, shapes in current.param_shapes.items()}
         result_shapes = dict(current.result_shapes)
         for fid, function in functions.items():
-            analysis = TypeAnalysis(res, is_builtin, current, known_globals).analyze(function, current.params.get(fid))
+            analysis = TypeAnalysis(res, is_builtin, current, known_globals).analyze(
+                function, current.parameters(fid, Body.GENERIC))
             flow = analysis.flow
             for op in assigned[fid]:
                 if op.binding.name in globals_:
@@ -333,12 +334,17 @@ def infer_summaries(res: Resolution, functions: dict[int, ir.Function],
                 for i, shapes in enumerate(argument_shapes(flow, call.arguments, len(params[call.target.function]))):
                     param_shapes[call.target.function][i] |= shapes
             if fid in results:
+                # only calls naming the function use these, and they pass what its direct parameters say; a
+                # direct body passes on and stores less than the generic one, which already counted all of that
+                direct = current.parameters(fid, Body.DIRECT)
+                returning = TypeFlow(function, res, current, direct).analyze() \
+                    if fid in indirect and direct is not None and direct.precise() else flow
                 for block in function.blocks:
                     if isinstance(block.end, ir.Return):
                         args = block.end.values
                         first = args.prefix[0] if args.prefix else args.tail
-                        results[fid] |= NIL if first is None else flow.get(first)
-                        result_shapes[fid] |= NO_SHAPES if first is None else flow.shape(first)
+                        results[fid] |= NIL if first is None else returning.get(first)
+                        result_shapes[fid] |= NO_SHAPES if first is None else returning.shape(first)
         # an __index function can answer for any missing field with anything
         if fields is not None and (fields.get("__index", NIL) | any_field) & FUN:
             fields = None
@@ -353,7 +359,8 @@ def infer_summaries(res: Resolution, functions: dict[int, ir.Function],
             break
         current = TypeSummaries(params, results, globals_, fields, any_field, metamethods,
                                 shape_keys=current.shape_keys, shape_fields=shape_fields, loose_fields=loose_fields,
-                                copied_shapes=copied, param_shapes=param_shapes, result_shapes=result_shapes)
+                                copied_shapes=copied, param_shapes=param_shapes, result_shapes=result_shapes,
+                                indirect=indirect)
     # nothing seen means never called or never returning: nothing to rely on
     return TypeSummaries(
         params={fid: [t or ANY for t in types] for fid, types in current.params.items()},
@@ -361,4 +368,5 @@ def infer_summaries(res: Resolution, functions: dict[int, ir.Function],
         globals={name: t or ANY for name, t in current.globals.items()},
         fields=current.fields, any_field=current.any_field, metamethods=current.metamethods, call_counts=call_counts,
         shape_keys=current.shape_keys, shape_fields=current.shape_fields, loose_fields=current.loose_fields,
-        copied_shapes=current.copied_shapes, param_shapes=current.param_shapes, result_shapes=current.result_shapes)
+        copied_shapes=current.copied_shapes, param_shapes=current.param_shapes, result_shapes=current.result_shapes,
+        indirect=indirect)

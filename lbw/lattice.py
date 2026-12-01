@@ -1,4 +1,5 @@
 from dataclasses import dataclass, field
+from enum import Enum
 from typing import TYPE_CHECKING, Optional
 
 if TYPE_CHECKING:
@@ -60,10 +61,24 @@ NO_SHAPES = Shapes()
 ANY_SHAPE = Shapes(unknown=True)
 
 
+class Body(Enum):
+    GENERIC = "generic"
+    DIRECT = "direct"
+
+
+@dataclass(frozen=True)
+class Parameters:
+    types: tuple[int, ...]
+    shapes: tuple[Shapes, ...]
+
+    def precise(self) -> bool:
+        return any(t != ANY for t in self.types) or any(not s.unknown for s in self.shapes)
+
+
 @dataclass
 class TypeSummaries:
     """What calls to the cart's directly called functions pass and get back (infer_summaries)."""
-    # id(FunctionInfo) -> each parameter's type, for functions that are only ever called directly
+    # id(FunctionInfo) -> each parameter's type, over the calls that name the function
     params: dict[int, list[int]] = field(default_factory=dict)
     # id(FunctionInfo) -> the type of its first result
     results: dict[int, int] = field(default_factory=dict)
@@ -86,10 +101,19 @@ class TypeSummaries:
     loose_fields: dict[bytes, int] = field(default_factory=dict)
     # the tables loops copy fields into by computed key, which moves a field's value between tables of any shape
     copied_shapes: Shapes = NO_SHAPES
-    # id(FunctionInfo) -> the constructors each parameter's tables come from, for directly called functions
+    # id(FunctionInfo) -> the constructors each parameter's tables come from, over the calls that name the function
     param_shapes: dict[int, list[Shapes]] = field(default_factory=dict)
     # id(FunctionInfo) -> the constructors its first result's tables come from
     result_shapes: dict[int, Shapes] = field(default_factory=dict)
+    # id(FunctionInfo) of the functions that can also be called through a value, with anything
+    indirect: frozenset[int] = frozenset()
+
+    def parameters(self, function: int, body: Body) -> Optional[Parameters]:
+        # a generic body is reached by calls through values too, so only a direct one can rely on what callers
+        # that name it pass
+        if function not in self.params or (body == Body.GENERIC and function in self.indirect):
+            return None
+        return Parameters(tuple(self.params[function]), tuple(self.param_shapes[function]))
 
     def field_type(self, name: str) -> int:
         return ANY if self.fields is None else self.fields.get(name, NIL) | self.any_field

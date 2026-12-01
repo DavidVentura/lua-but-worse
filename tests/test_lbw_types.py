@@ -145,7 +145,10 @@ def test_scalar_locals_hold_no_references():
 
 def summaries(src: str):
     _, res, found, known, escaping = infer(src)
-    return {n: found.params.get(id(i)) for n, i in known.items()}, {n: found.results[id(i)] for n, i in known.items()}, escaping
+    from lbw.lattice import Body
+    generic = {n: found.parameters(id(i), Body.GENERIC) for n, i in known.items()}
+    return {n: None if p is None else list(p.types) for n, p in generic.items()}, \
+        {n: found.results[id(i)] for n, i in known.items()}, escaping
 
 
 def test_parameters_take_what_every_call_passes():

@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Optional
 from . import ir
 from .c import Declaration as CDeclaration, Locals as CLocals, Type as CType, render_scratch
 from .effect_facts import Effects, builtin_effects
-from .lattice import ANY, NIL, NUM, SCALAR, TAB, only
+from .lattice import ANY, NIL, NUM, SCALAR, TAB, Body, only
 from .liveness import color_locals
 from .resolve import FunctionInfo, GlobalRef, LocalRef, UpvalueRef, Var
 from .summaries import SINGLE_RESULT_BUILTINS, UNKNOWN, ZERO_RESULT_BUILTINS
@@ -57,7 +57,7 @@ SIMPLE_REFERENCE = re.compile(r"[A-Za-z_]\w*(->\w+)?(\[\d+\])?(\.\w+|->\w+)*|sel
 
 
 class FunctionEmitter:
-    def __init__(self, cart: "CartGen", info: FunctionInfo, c_name: str, function: ir.Function):
+    def __init__(self, cart: "CartGen", info: FunctionInfo, c_name: str, function: ir.Function, body: Body):
         from .codegen import ArgumentLayout, ReturnKind
         self.cart = cart
         self.info = info
@@ -67,7 +67,15 @@ class FunctionEmitter:
         self.resumable = id(info) in cart.resumable
         self.c_locals = CLocals("F" if self.resumable else None)
         self.result_storage = "table_storage" if function.result_storage is not None else None
-        self.native_entry = (cart.storage_entries if function.result_storage is not None else cart.native_functions).get(id(info))
+        self.body = body
+        # a specialized function's generic body is its closure entry alone; its direct body is the native entry
+        self.specialized = id(info) in cart.specialized
+        if function.result_storage is not None:
+            self.native_entry = cart.storage_entries.get(id(info))
+        elif self.specialized and body == Body.GENERIC:
+            self.native_entry = None
+        else:
+            self.native_entry = cart.native_functions.get(id(info))
         self.positional_entry = self.native_entry is not None and self.native_entry.layout == ArgumentLayout.POSITIONAL
         self.numeric_entry = self.native_entry is not None and self.native_entry.result == ReturnKind.NUMBER
         self.lines: list[str] = []
@@ -169,7 +177,7 @@ class FunctionEmitter:
     def analyze(self):
         self.types = TypeAnalysis(self.res, self.cart.is_builtin, self.cart.type_summaries,
                                   self.cart.known_globals).analyze(
-            self.cart.lowered_functions[id(self.info)], self.cart.type_summaries.params.get(id(self.info)))
+            self.cart.lowered_functions[id(self.info)], self.cart.type_summaries.parameters(id(self.info), self.body))
         self.flow = self.types.flow
         self.blocks = {block.index: block for block in self.function.blocks}
         self.order = [block.index for block in self.function.blocks]
@@ -1823,6 +1831,9 @@ class FunctionEmitter:
             prologue.append("    (void)self;" if entry.captures else "")
             if self.result_storage:
                 return header + prologue + body + ["    return result;", "}", ""]
+            ending = "    return;" if entry.result == ReturnKind.NONE else "    return result;"
+            if self.specialized:
+                return header + prologue + body + [ending, "}", ""]
             wrapped = ["self"] if entry.captures else []
             if entry.layout == ArgumentLayout.PACKED:
                 wrapped += ["args", "nargs"]
@@ -1845,7 +1856,6 @@ class FunctionEmitter:
                 if entry.result == ReturnKind.VALUE:
                     wrapper.append("    rt_decref(result);")
             wrapper.append("}")
-            ending = "    return;" if entry.result == ReturnKind.NONE else "    return result;"
             return header + prologue + body + [ending, "}", ""] + wrapper
         prologue += ["    (void)self; (void)out; (void)nout; (void)args; (void)nargs;"]
         return header + prologue + body + ["    return;", "}"]

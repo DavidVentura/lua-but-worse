@@ -79,3 +79,27 @@ def test_later_writes_by_name_widen_a_shaped_field(tmp_path):
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['6']
+
+
+def test_functions_called_through_values_read_slots_in_their_direct_body(tmp_path):
+    source = '''
+    function vec(x,y) return {x=x,y=y,plus=add_vec} end
+    function add_vec(a,b) return vec(a.x+b.x,a.y+b.y) end
+    function main()
+        local s=add_vec(vec(1,2),vec(3,4))
+        printh(s.x..","..s.y)
+        local other={x=10,y=20,plus=add_vec}
+        local t=other:plus({x=1,y=1})
+        printh(t.x..","..t.y)
+        return 0
+    end
+    '''
+    generated = compile_source(source, test_hooks=True)
+    bodies = re.findall(r"// add_vec \(line \d+\)\n(static .*?)\n}\n", generated, re.S)
+    generic = [b for b in bodies if b.startswith("static void f")]
+    direct = [b for b in bodies if not b.startswith("static void f")]
+    assert len(generic) == 1 and "rt_get_site(" in generic[0] and "rt_get_field(" not in generic[0]
+    assert direct and all("rt_get_site(" not in b and "rt_get_field(" in b for b in direct)
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['4,6', '11,21']

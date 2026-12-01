@@ -8,7 +8,7 @@ from .summaries import UNKNOWN, ZERO_RESULT_BUILTINS
 from .lattice import (ANY, ARITHMETIC, ARITHMETIC_METAMETHODS, BITWISE, BOOL, COMPARISON, FALSE,
                     FALSY, FUN, NIL, NONE, NUM, NUMERIC_BUILTINS, OPERATOR_METAMETHODS,
                     PURE_MATH_BUILTINS, SCALAR, STR, TAB, THREAD, TRUE, UNARY_METAMETHODS,
-                    ANY_SHAPE, NO_SHAPES, Shapes, TypeSummaries, constant_type, only)
+                    ANY_SHAPE, NO_SHAPES, Parameters, Shapes, TypeSummaries, constant_type, only)
 
 
 def union(types: Iterable[int]) -> int:
@@ -52,7 +52,7 @@ class Facts:
 
 class TypeFlow:
     def __init__(self, function: ir.Function, resolution: Resolution, summaries: TypeSummaries,
-                 param_types: Optional[list[int]]):
+                 parameters: Optional[Parameters]):
         self.function, self.res, self.summaries = function, resolution, summaries
         self.blocks = {b.index: b for b in function.blocks + function.unreachable}
         visited, order, pending = set(), [], [(0, False)]
@@ -79,15 +79,14 @@ class TypeFlow:
         self.bindings = {op.binding for op in self.operations if isinstance(op, (ir.Store, ir.Load))}
         self.bindings.update(function.params)
         self.var_types = {id(b.var): ANY if b.var.boxed else NONE for b in self.bindings if isinstance(b, LocalRef)}
-        self.initial = {b: param_types[i] if param_types is not None and not b.var.boxed else ANY
+        self.initial = {b: parameters.types[i] if parameters is not None and not b.var.boxed else ANY
                         for i, b in enumerate(function.params)}
         for b, t in self.initial.items():
             self.var_types[id(b.var)] |= t
         self.shapes: dict[ir.Value, Shapes] = {}
         self.var_shapes = {id(b.var): ANY_SHAPE if b.var.boxed else NO_SHAPES for b in self.bindings if isinstance(b, LocalRef)}
-        param_shapes = summaries.param_shapes.get(function.index)
         for i, b in enumerate(function.params):
-            self.var_shapes[id(b.var)] |= param_shapes[i] if param_shapes is not None and not b.var.boxed else ANY_SHAPE
+            self.var_shapes[id(b.var)] |= parameters.shapes[i] if parameters is not None and not b.var.boxed else ANY_SHAPE
         self.values = {}
         self.load_versions = {}
         self.edges = {}

@@ -36,8 +36,9 @@ def test_optional_arguments_and_escaping_functions_keep_generic_entries():
         return a + b + sin("0.25")
     end
     """)
-    assert re.search(r"static int32_t f\d+_callback_num\(rt_value a0\)", generated)
-    assert re.search(r"static void f\d+_callback\(rt_closure\*", generated)
+    # calls through the value reach a generic body; the call naming it passes a number to its own
+    assert re.search(r"static int32_t f\d+_callback_num\(int32_t a0\)", generated)
+    assert re.search(r"static void f\d+_callback\(rt_closure\* self, [^)]*\) \{\n(?!.*_callback_num)", generated)
     assert re.search(r"static int32_t f\d+_optional_num\(rt_value a0\)", generated)
     assert "rt_std_sin(" in generated
 
@@ -397,11 +398,11 @@ def test_packed_scalar_results_keep_ownership_separate():
     keep_scalar = scalar
     keep_none = none
     keep_reference = reference
-    function main()
-        number(1,2,3,4)
-        scalar(1,2,3,4)
-        none(1,2,3,4)
-        return reference(1,2,3,4)
+    function main(a,b,c,d)
+        number(a,b,c,d)
+        scalar(a,b,c,d)
+        none(a,b,c,d)
+        return reference(a,b,c,d)
     end
     """)
     assert re.search(r"static int32_t f\d+_number_num\(const rt_value\* args, uint16_t nargs\)", generated)

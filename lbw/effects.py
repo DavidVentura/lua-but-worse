@@ -5,6 +5,7 @@ from . import ir
 from .resolve import FunctionInfo, GlobalRef, LocalRef, Resolution, UpvalueRef
 from .effect_facts import CapturedTable, Effects, FreshTable, GlobalTable, Origins, Parameter, TableOrigin, UNKNOWN_TABLE, builtin_effects
 from .storage import Allocation, FunctionStorage
+from .lattice import Body
 from .types import TypeAnalysis, TypeSummaries
 
 
@@ -145,7 +146,7 @@ def infer_effects(res: Resolution, lowered: dict[int, ir.Function], known_global
                   is_builtin: Callable[[str], bool], types: TypeSummaries) -> EffectSummaries:
     types = replace(types, effects=None)
     scans = {fid: _FunctionEffects(function, TypeAnalysis(res, is_builtin, types, known_globals).analyze(
-        function, types.params.get(fid))) for fid, function in lowered.items()}
+        function, types.parameters(fid, Body.GENERIC))) for fid, function in lowered.items()}
     current = EffectSummaries({fid: Effects() for fid in lowered}, scans)
     while True:
         found = {}
