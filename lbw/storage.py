@@ -183,7 +183,10 @@ class _Function:
                 if depth >= 3:
                     # Widening a recursive field path must not hide aliases into the source object.
                     self.retain(frozenset({parent}))
-                projected = FOREIGN if owner == EXTERNAL or depth >= 3 else frozenset({Projection(owner, key)})
+                # below a parameter's own fields, one object stands for every field: naming each path would
+                # multiply objects by the number of keys at every level, and their contents by that again
+                projected = FOREIGN if owner == EXTERNAL or depth >= 3 else \
+                    frozenset({Projection(owner, key if depth == 0 else None)})
                 values |= projected
                 if owner != EXTERNAL:
                     contents = self.result.contents.setdefault(owner, {})
