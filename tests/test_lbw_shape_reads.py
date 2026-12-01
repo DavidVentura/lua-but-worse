@@ -103,3 +103,69 @@ def test_functions_called_through_values_read_slots_in_their_direct_body(tmp_pat
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['4,6', '11,21']
+
+
+def test_elements_of_tables_held_by_globals_keep_their_shape(tmp_path):
+    source = '''
+    function vec(x,y) return {x=x,y=y} end
+    function fill()
+        pts={}
+        for i=1,3 do add(pts,vec(i,i*2)) end
+        pts[4]=vec(4,8)
+    end
+    function main()
+        fill()
+        local s=0
+        for p in all(pts) do s+=p.x+p.y end
+        for i,p in ipairs(pts) do s+=p.x end
+        s+=pts[2].y
+        printh(s)
+        return 0
+    end
+    '''
+    main = function_body(compile_source(source, test_hooks=True), "main")
+    # pts[2] may be nil, so only the loops' elements are known tables
+    assert main.count("rt_get_site(") == 1 and main.count("rt_get_field(") == 3
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['44']
+
+
+def test_unknown_element_writes_keep_reads_by_name(tmp_path):
+    source = '''
+    function vec(x,y) return {x=x,y=y} end
+    function put(t,v) t[#t+1]=v end
+    function main()
+        local pts={vec(1,2)}
+        local other=split("1,2")
+        local f=add
+        f(pts,{y=5,x=7})
+        put(other,{x=3})
+        for p in all(pts) do printh(p.x) end
+        return 0
+    end
+    keep=put
+    '''
+    main = function_body(compile_source(source, test_hooks=True), "main")
+    assert "rt_get_field(" not in main
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['1', '7']
+
+
+def test_index_metamethods_keep_element_reads_by_name(tmp_path):
+    source = '''
+    function vec(x,y) return {x=x,y=y} end
+    function main()
+        local pts=setmetatable({vec(1,2)},{__index={9,{x=9}}})
+        printh(pts[1].x)
+        printh(pts[2].x)
+        for p in all(pts) do printh(p.x) end
+        return 0
+    end
+    '''
+    main = function_body(compile_source(source, test_hooks=True), "main")
+    assert main.count("rt_get_field(") == 1
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['1', '9', '1']

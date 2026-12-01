@@ -319,6 +319,27 @@ class NumericNext:
 Operation = Line | Constant | Load | Store | Variadic | Allocate | LoadIndex | StoreIndex | Compute | ReadMemory | Phi | Alias | Append | AppendResults | Random | SetMetatable | Pick | Closure | Retain | Call | IteratorNext | IteratorState | NumericState | NumericNext
 
 
+def operands(item) -> tuple[Value, ...]:
+    produced = set(results(item)) if not isinstance(item, (Jump, Branch, Return)) else set()
+    found = []
+
+    def walk(x):
+        if isinstance(x, Value):
+            if x not in produced:
+                found.append(x)
+        elif isinstance(x, (tuple, list)):
+            for y in x:
+                walk(y)
+        elif isinstance(x, Arguments):
+            walk(x.values())
+        elif isinstance(x, Indirect):
+            walk(x.value)
+
+    for name in item.__dataclass_fields__:
+        walk(getattr(item, name))
+    return tuple(found)
+
+
 def results(op: Operation) -> tuple[Value, ...]:
     match op:
         case Line() | Store() | StoreIndex() | Append() | AppendResults() | Retain():

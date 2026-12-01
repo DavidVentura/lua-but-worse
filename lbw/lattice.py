@@ -61,6 +61,19 @@ NO_SHAPES = Shapes()
 ANY_SHAPE = Shapes(unknown=True)
 
 
+@dataclass(frozen=True)
+class Contents:
+    types: int = NONE
+    shapes: Shapes = NO_SHAPES
+
+    def __or__(self, other: "Contents") -> "Contents":
+        return Contents(self.types | other.types, self.shapes | other.shapes)
+
+
+NO_CONTENTS = Contents()
+ANY_CONTENTS = Contents(ANY, ANY_SHAPE)
+
+
 class Body(Enum):
     GENERIC = "generic"
     DIRECT = "direct"
@@ -107,6 +120,29 @@ class TypeSummaries:
     result_shapes: dict[int, Shapes] = field(default_factory=dict)
     # id(FunctionInfo) of the functions that can also be called through a value, with anything
     indirect: frozenset[int] = frozenset()
+    # constructor site -> what its tables hold at keys other than constant strings: their elements
+    elements: dict[int, Contents] = field(default_factory=dict)
+    # what writes that could land in any table put there as elements
+    loose_elements: Contents = NO_CONTENTS
+    # global name -> the constructors its tables come from, for the cart's own globals
+    global_shapes: dict[str, Shapes] = field(default_factory=dict)
+    # field name -> the constructors of the tables any write with that name stores, whichever table it lands in
+    field_shapes: dict[str, Shapes] = field(default_factory=dict)
+    # what writes with a computed key that could be a string can put in any field
+    any_field_shapes: Shapes = NO_SHAPES
+
+    def field_shape(self, name: str) -> Shapes:
+        if self.fields is None:
+            return ANY_SHAPE
+        return self.field_shapes.get(name, NO_SHAPES) | self.any_field_shapes
+
+    def contents(self, shapes: Shapes) -> Contents:
+        if self.fields is None or shapes.unknown:
+            return ANY_CONTENTS
+        result = self.loose_elements
+        for site in shapes.sites:
+            result |= self.elements.get(site, NO_CONTENTS)
+        return result
 
     def parameters(self, function: int, body: Body) -> Optional[Parameters]:
         # a generic body is reached by calls through values too, so only a direct one can rely on what callers

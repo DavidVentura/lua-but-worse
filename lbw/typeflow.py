@@ -8,7 +8,7 @@ from .summaries import UNKNOWN, ZERO_RESULT_BUILTINS
 from .lattice import (ANY, ARITHMETIC, ARITHMETIC_METAMETHODS, BITWISE, BOOL, COMPARISON, FALSE,
                     FALSY, FUN, NIL, NONE, NUM, NUMERIC_BUILTINS, OPERATOR_METAMETHODS,
                     PURE_MATH_BUILTINS, SCALAR, STR, TAB, THREAD, TRUE, UNARY_METAMETHODS,
-                    ANY_SHAPE, NO_SHAPES, Parameters, Shapes, TypeSummaries, constant_type, only)
+                    ANY_SHAPE, NO_SHAPES, ANY_CONTENTS, Contents, Parameters, Shapes, TypeSummaries, constant_type, only)
 
 
 def union(types: Iterable[int]) -> int:
@@ -115,10 +115,16 @@ class TypeFlow:
 
     def operation_shapes(self, op) -> Shapes:
         match op:
-            case ir.Allocate(_, source, fields):
-                return Shapes(frozenset({source.expression})) if fields else ANY_SHAPE
+            case ir.Allocate(_, source):
+                return Shapes(frozenset({source.expression}))
             case ir.Load(_, LocalRef(var)) if not var.boxed:
                 return self.var_shapes[id(var)]
+            case ir.Load(_, GlobalRef(name)):
+                return self.summaries.global_shapes.get(name, ANY_SHAPE)
+            case ir.LoadIndex(_, owner, key, mode) if self.element_key(key):
+                return self.element(owner, mode).shapes
+            case ir.LoadIndex(_, _, key, _) if isinstance(self.constants.get(key), bytes):
+                return self.summaries.field_shape(self.constants[key].decode('latin1'))
             case ir.Constant() | ir.NumericNext():
                 return NO_SHAPES
             case ir.Call(_, ir.Direct(function), _, _):
@@ -127,6 +133,9 @@ class TypeFlow:
                 count = self.count(bundle)
                 if count != UNKNOWN and index >= count:
                     return NO_SHAPES
+                iterated = self.iterated(bundle, index)
+                if iterated is not None:
+                    return iterated.shapes
                 return self.shape(bundle) if index == 0 else ANY_SHAPE
             case ir.Phi(_, incoming):
                 result = NO_SHAPES
@@ -136,6 +145,30 @@ class TypeFlow:
             case ir.Alias(_, value) | ir.SetMetatable(_, value, _):
                 return self.shape(value)
         return ANY_SHAPE
+
+    def element_key(self, key) -> bool:
+        # values only grow while the flow runs, so nothing seen yet has to count as a number for this to only widen
+        return not isinstance(self.constants.get(key), bytes) and self.get(key) & ~NUM == 0
+
+    def element(self, owner, mode: ir.IndexMode) -> Contents:
+        # a missing element asks __index, which can answer with anything
+        if mode != ir.IndexMode.RAW and self.summaries.may_define('__index') or self.get(owner) & ~(TAB | NIL):
+            return ANY_CONTENTS
+        return self.summaries.contents(self.shape(owner))
+
+    def iterated(self, bundle, index) -> Optional[Contents]:
+        step = self.definitions.get(bundle)
+        if not isinstance(step, ir.IteratorNext):
+            return None
+        table = self.definitions[step.state].table
+        # all() reads its elements raw; ipairs' values are read as t[i]. Either stops before a nil.
+        if step.kind == ir.IteratorKind.ALL and index == 0:
+            found = self.element(table, ir.IndexMode.RAW)
+        elif step.kind == ir.IteratorKind.IPAIRS and index == 1:
+            found = self.element(table, ir.IndexMode.LUA)
+        else:
+            return None
+        return Contents(found.types & ~NIL, found.shapes)
 
     def shaped_field(self, owner, key) -> Optional[tuple[int, int]]:
         name = self.constants.get(key)
@@ -229,8 +262,10 @@ class TypeFlow:
                 return TAB
             case ir.Closure():
                 return FUN
-            case ir.LoadIndex(_, owner, key, _):
+            case ir.LoadIndex(_, owner, key, mode):
                 name = self.constants.get(key)
+                if self.element_key(key):
+                    return self.element(owner, mode).types | NIL
                 if not isinstance(name, bytes):
                     return ANY
                 field = self.shaped_field(owner, key)
@@ -247,7 +282,12 @@ class TypeFlow:
                 return ANY if self.get(owner) & TAB else NUM
             case ir.Pick(_, bundle, index):
                 count = self.count(bundle)
-                return NIL if count != UNKNOWN and index >= count else self.get(bundle) if index == 0 else ANY
+                if count != UNKNOWN and index >= count:
+                    return NIL
+                iterated = self.iterated(bundle, index)
+                if iterated is not None:
+                    return iterated.types
+                return self.get(bundle) if index == 0 else ANY
             case ir.Phi(_, incoming):
                 return union(self.edge_type(pred, block, value) for pred, value in incoming)
             case ir.Call():

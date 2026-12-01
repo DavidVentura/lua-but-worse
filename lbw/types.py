@@ -15,7 +15,7 @@ from typing import Callable, Optional
 from . import ast, ir
 from .resolve import FunctionInfo, GlobalRef, LocalRef, Resolution
 from .summaries import ZERO_RESULT_BUILTINS
-from .lattice import (ANY, ARITHMETIC, ARITHMETIC_METAMETHODS, BOOL, COMPARISON, FALSE, FALSY, FUN, METAMETHODS, NIL, NONE, NUM, NUMERIC_BUILTINS, OPERATOR_METAMETHODS, SCALAR, STR, TAB, THREAD, TRUE, TypeSummaries, UNARY_METAMETHODS, constant_type, only, ANY_SHAPE, NO_SHAPES, Body, Parameters, Shapes)
+from .lattice import (ANY, ARITHMETIC, ARITHMETIC_METAMETHODS, BOOL, COMPARISON, FALSE, FALSY, FUN, METAMETHODS, NIL, NONE, NUM, NUMERIC_BUILTINS, OPERATOR_METAMETHODS, SCALAR, STR, TAB, THREAD, TRUE, TypeSummaries, UNARY_METAMETHODS, constant_type, only, ANY_SHAPE, NO_SHAPES, ANY_CONTENTS, NO_CONTENTS, Body, Contents, Parameters, Shapes)
 from .typeflow import TypeFlow
 
 
@@ -247,6 +247,23 @@ def argument_shapes(flow: TypeFlow, arguments: ir.Arguments, count: int) -> list
     return result
 
 
+# builtins that put values into a table they are given; called through a value, nothing shows where
+TABLE_WRITERS = ("add", "rawset")
+
+
+def table_writers_as_values(functions: dict[int, ir.Function], is_builtin: Callable[[str], bool]) -> bool:
+    for function in functions.values():
+        blocks = function.blocks + function.unreachable
+        writers = {op.result for block in blocks for op in block.operations if isinstance(op, ir.Load)
+                   and isinstance(op.binding, GlobalRef) and op.binding.name in TABLE_WRITERS and is_builtin(op.binding.name)}
+        if not writers:
+            continue
+        used = {value for block in blocks for item in block.operations + (block.end,) for value in ir.operands(item)}
+        if writers & used:
+            return True
+    return False
+
+
 def infer_summaries(res: Resolution, functions: dict[int, ir.Function],
                     known_globals: dict[str, FunctionInfo], is_builtin: Callable[[str], bool],
                     escaping: set[str], call_counts: dict[int, int],
@@ -273,7 +290,9 @@ def infer_summaries(res: Resolution, functions: dict[int, ir.Function],
         globals={name: NONE for name in tracked},
         shape_keys=constructor_keys(functions),
         param_shapes={fid: [NO_SHAPES] * len(infos[fid].params) for fid in infos},
-        result_shapes={fid: NO_SHAPES for fid in infos}, indirect=indirect)
+        result_shapes={fid: NO_SHAPES for fid in infos}, indirect=indirect,
+        global_shapes={name: NO_SHAPES for name in tracked})
+    unseen_writes = table_writers_as_values(functions, is_builtin)
     # through the global _ENV a missing field can come from any global, which aren't tracked as fields
     if uses_env:
         current.fields = None
@@ -291,11 +310,16 @@ def infer_summaries(res: Resolution, functions: dict[int, ir.Function],
                 globals_[name] |= NIL
         fields = None if current.fields is None else dict(current.fields)
         any_field = current.any_field
+        field_shapes = dict(current.field_shapes)
+        any_field_shapes = current.any_field_shapes
         shape_fields: dict[int, dict[bytes, int]] = {}
         loose_fields: dict[bytes, int] = {}
         copied = NO_SHAPES
         param_shapes = {fid: list(shapes) for fid, shapes in current.param_shapes.items()}
         result_shapes = dict(current.result_shapes)
+        global_shapes = dict(current.global_shapes)
+        elements: dict[int, Contents] = {}
+        loose_elements = ANY_CONTENTS if unseen_writes else NO_CONTENTS
         for fid, function in functions.items():
             analysis = TypeAnalysis(res, is_builtin, current, known_globals).analyze(
                 function, current.parameters(fid, Body.GENERIC))
@@ -303,6 +327,25 @@ def infer_summaries(res: Resolution, functions: dict[int, ir.Function],
             for op in assigned[fid]:
                 if op.binding.name in globals_:
                     globals_[op.binding.name] |= flow.get(op.value)
+                    global_shapes[op.binding.name] |= flow.shape(op.value)
+            for op in operations[fid]:
+                match op:
+                    case ir.StoreIndex(owner, key, value, _) if not isinstance(flow.constants.get(key), bytes) \
+                            and (flow.get(key) & NUM or flow.get(key) == NONE):
+                        written = [(owner, Contents(flow.get(value), flow.shape(value)))]
+                    case ir.Append(owner, value, _, _):
+                        written = [(owner, Contents(flow.get(value), flow.shape(value)))]
+                    case ir.AppendResults(owner, _, bundle):
+                        single = flow.count(bundle) == 1
+                        written = [(owner, Contents(flow.get(bundle), flow.shape(bundle)) if single else ANY_CONTENTS)]
+                    case _:
+                        written = []
+                for owner, contents in written:
+                    shapes = flow.shape(owner)
+                    if shapes.unknown:
+                        loose_elements |= contents
+                    for site in shapes.sites:
+                        elements[site] = elements.get(site, NO_CONTENTS) | contents
             if fields is not None:
                 for op in operations[fid]:
                     if not isinstance(op, ir.StoreIndex):
@@ -311,6 +354,7 @@ def infer_summaries(res: Resolution, functions: dict[int, ir.Function],
                     if isinstance(key, bytes):
                         name = key.decode('latin1')
                         fields[name] = fields.get(name, NIL) | flow.get(op.value)
+                        field_shapes[name] = field_shapes.get(name, NO_SHAPES) | flow.shape(op.value)
                         # a write straight into the table a constructor just built can only reach that shape
                         built = flow.definitions.get(op.owner)
                         if isinstance(built, ir.Allocate) and built.fields:
@@ -321,6 +365,7 @@ def infer_summaries(res: Resolution, functions: dict[int, ir.Function],
                     elif flow.get(op.key) & STR:
                         if not flow.copies_fields(op.key, op.value):
                             any_field |= flow.get(op.value)
+                            any_field_shapes |= flow.shape(op.value)
                         else:
                             copied |= flow.shape(op.owner)
                 for call in function.calls.values():
@@ -355,12 +400,16 @@ def infer_summaries(res: Resolution, functions: dict[int, ir.Function],
                 and fields == current.fields and any_field == current.any_field and metamethods == current.metamethods \
                 and shape_fields == current.shape_fields and loose_fields == current.loose_fields \
                 and copied == current.copied_shapes and param_shapes == current.param_shapes \
-                and result_shapes == current.result_shapes:
+                and result_shapes == current.result_shapes and global_shapes == current.global_shapes \
+                and elements == current.elements and loose_elements == current.loose_elements \
+                and field_shapes == current.field_shapes and any_field_shapes == current.any_field_shapes:
             break
         current = TypeSummaries(params, results, globals_, fields, any_field, metamethods,
                                 shape_keys=current.shape_keys, shape_fields=shape_fields, loose_fields=loose_fields,
                                 copied_shapes=copied, param_shapes=param_shapes, result_shapes=result_shapes,
-                                indirect=indirect)
+                                indirect=indirect, elements=elements, loose_elements=loose_elements,
+                                global_shapes=global_shapes, field_shapes=field_shapes,
+                                any_field_shapes=any_field_shapes)
     # nothing seen means never called or never returning: nothing to rely on
     return TypeSummaries(
         params={fid: [t or ANY for t in types] for fid, types in current.params.items()},
@@ -369,4 +418,6 @@ def infer_summaries(res: Resolution, functions: dict[int, ir.Function],
         fields=current.fields, any_field=current.any_field, metamethods=current.metamethods, call_counts=call_counts,
         shape_keys=current.shape_keys, shape_fields=current.shape_fields, loose_fields=current.loose_fields,
         copied_shapes=current.copied_shapes, param_shapes=current.param_shapes, result_shapes=current.result_shapes,
-        indirect=indirect)
+        indirect=indirect, elements=current.elements, loose_elements=current.loose_elements,
+        global_shapes=current.global_shapes, field_shapes=current.field_shapes,
+        any_field_shapes=current.any_field_shapes)
