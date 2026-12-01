@@ -1734,7 +1734,7 @@ static bool coerce_number(rt_value v, fix32_t* n) {
     return v.tag == RT_STR && rt_parse_number(rt_str_data(v), rt_str_len(v), n);
 }
 
-fix32_t rt_tonumber_arith(rt_value v, const char* op) {
+fix32_t rt_tonumber_arith_slow(rt_value v, const char* op) {
     fix32_t n;
     if (coerce_number(v, &n)) return n;
     rt_error("attempt to perform arithmetic (%s) on a %s value", op, rt_typename(v));

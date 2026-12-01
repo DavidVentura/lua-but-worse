@@ -288,7 +288,11 @@ bool rt_le(rt_value a, rt_value b);
 static inline bool rt_truthy(rt_value v) {
     return !(v.tag == RT_NIL || (v.tag == RT_BOOL && !v.b));
 }
-fix32_t rt_tonumber_arith(rt_value v, const char* op);
+// a number operand is read inline; the slow path coerces strings and raises the error
+fix32_t rt_tonumber_arith_slow(rt_value v, const char* op);
+static inline fix32_t rt_tonumber_arith(rt_value v, const char* op) {
+    return v.tag == RT_NUM ? v.num : rt_tonumber_arith_slow(v, op);
+}
 void rt_bitop(rt_value* out, char op, rt_value a, rt_value b);     // op: & | ^ < (shl) > (shr) l (lshr) L (rotl) R (rotr)
 void rt_bnot(rt_value* out, rt_value a);
 void rt_tostring(rt_value* out, rt_value v);
@@ -420,7 +424,7 @@ int32_t rt_std_bnot(rt_value a0);
     X(rt_table_new) X(rt_table_from_shape_refs) X(rt_table_from_shape_local) X(rt_get_field) X(rt_set_field) X(rt_rawget) X(rt_rawset) X(rt_rawlen) X(rt_next) X(rt_setmetatable) X(rt_getmetatable) \
     X(rt_table_setlist) X(rt_closure_new) X(rt_closure_get) X(rt_closure_static) X(rt_call) X(rt_method_call) \
     X(rt_return) X(rt_index) X(rt_get) X(rt_setindex) X(rt_register_sites) X(rt_get_site) X(rt_setindex_site) X(rt_arith) X(rt_unm_slow) X(rt_len) X(rt_concat) X(rt_eq) X(rt_lt) \
-    X(rt_le) X(rt_tonumber_arith) X(rt_bitop) X(rt_bnot) X(rt_tostring) X(rt_peek_op) \
+    X(rt_le) X(rt_tonumber_arith_slow) X(rt_bitop) X(rt_bnot) X(rt_tostring) X(rt_peek_op) \
     X(rt_arg_int_slow) X(rt_arg_opt_int_slow) X(rt_arg_num_slow) X(rt_arg_opt_num_slow) X(rt_arg_opt_bool) \
     X(rt_narith) X(rt_expand_results) X(rt_expand_values) X(rt_expand_end) X(rt_frame_enter) X(rt_frame_leave) \
     X(rt_rcall) X(rt_rmethod_call) X(rt_rcall_static) X(rt_yield_point) X(fix32_add) X(fix32_sub) \
