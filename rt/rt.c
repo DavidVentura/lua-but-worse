@@ -2080,6 +2080,28 @@ bool rt_arg_opt_bool(const rt_value* args, uint16_t nargs, uint16_t i, bool dflt
 // debugging
 // ======================================================================
 
+#ifdef ESP_PLATFORM
+#include "esp_memory_utils.h"
+// how many of the hot arrays ended up in PSRAM, which hot_realloc only falls back to
+uint8_t rt_debug_hot_external(void) {
+    const void* hot[] = {table_refs, table_shape, table_fields, strs, strings_owned, intern, tables.items,
+                         closures.items, boxes.items, tables.slots.used, string_slots.used};
+    uint8_t external = 0;
+    for (size_t i = 0; i < sizeof(hot) / sizeof(hot[0]); i++) external += hot[i] != NULL && esp_ptr_external_ram(hot[i]);
+    return external;
+}
+
+// how many live tables keep their struct and fields in internal RAM, which malloc gives small blocks while it can
+uint16_t rt_debug_tables_internal(void) {
+    uint16_t internal = 0;
+    for (uint16_t i = 0; i < tables.slots.cap; i++) {
+        if (!(tables.slots.used[i / 32] >> (i % 32) & 1) || tables.items[i] == NULL) continue;
+        internal += !esp_ptr_external_ram(tables.items[i]);
+    }
+    return internal;
+}
+#endif
+
 uint16_t rt_debug_tables_used(void) {
     return tables.slots.live;
 }

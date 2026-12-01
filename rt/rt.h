@@ -370,6 +370,10 @@ void rt_peek_op(rt_value* out, uint8_t size, rt_value addr);
 
 // ---- debugging and tests ----
 uint16_t rt_debug_tables_used(void);
+#ifdef ESP_PLATFORM
+uint8_t rt_debug_hot_external(void);
+uint16_t rt_debug_tables_internal(void);
+#endif
 uint16_t rt_debug_strings_used(void);
 uint16_t rt_debug_closures_used(void);
 uint16_t rt_debug_max_refcount(void);
