@@ -214,8 +214,13 @@ class Resolver:
                 self.declarations[id(s)] = [self._declare(n, s.line) for n in names]
             case ast.LocalFunction(_, name, func):
                 # in scope inside its own body, so it can recurse
-                self.declarations[id(s)] = [self._declare(name, s.line)]
+                var = self._declare(name, s.line)
+                self.declarations[id(s)] = [var]
                 self._function(func)
+                # its own closure captures it before the function is stored into it, so that capture has to see
+                # the later store: a shared box, as for any local assigned after it's captured
+                if var.captured:
+                    var.reassigned = True
             case ast.Assign(_, targets, values):
                 for v in values:
                     self._expr(v)
