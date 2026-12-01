@@ -247,6 +247,31 @@ def argument_shapes(flow: TypeFlow, arguments: ir.Arguments, count: int) -> list
     return result
 
 
+def grown_keys(res: Resolution, functions: dict[int, ir.Function], known_globals: dict[str, FunctionInfo],
+               is_builtin: Callable[[str], bool], summaries: TypeSummaries) -> dict[int, set[bytes]]:
+    found: dict[int, set[bytes]] = {}
+    for fid, function in functions.items():
+        direct = summaries.parameters(fid, Body.DIRECT)
+        # calls naming a function also called through values pass what its direct parameters say, which can
+        # show the shapes its writes land on
+        bodies = [summaries.parameters(fid, Body.GENERIC)]
+        if fid in summaries.indirect and direct is not None and direct.precise():
+            bodies.append(direct)
+        for parameters in bodies:
+            flow = TypeAnalysis(res, is_builtin, summaries, known_globals).analyze(function, parameters).flow
+            for op in flow.operations:
+                if not isinstance(op, ir.StoreIndex):
+                    continue
+                key, shapes = flow.constants.get(op.key), flow.shape(op.owner)
+                if not isinstance(key, bytes) or shapes.unknown:
+                    continue
+                for site in shapes.sites:
+                    keys = summaries.shape_keys.get(site)
+                    if keys is not None and key not in keys:
+                        found.setdefault(site, set()).add(key)
+    return found
+
+
 # builtins that put values into a table they are given; called through a value, nothing shows where
 TABLE_WRITERS = ("add", "rawset")
 

@@ -1099,6 +1099,11 @@ class FunctionEmitter:
         self.define(result, Repr.VALUE, read, Validity.MUTABLE)
 
     def set_index(self, owner: ir.Value, key: ir.Value, value: ir.Value):
+        shaped = self.flow.shaped_field(owner, key)
+        if shaped is not None:
+            n = self.cart.layout_number(list(self.cart.type_summaries.shape_keys[shaped[0]]), 0)
+            self.emit(f"rt_set_field({self.value_c(owner)}, &LAYOUT{n}, {shaped[1]}, {self.value_c(value)});")
+            return
         site = self.site(key)
         if site is not None:
             self.emit(f"rt_setindex_site({self.value_c(owner)}, {site}, {self.value_c(value)});")

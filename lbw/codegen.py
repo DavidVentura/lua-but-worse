@@ -19,7 +19,7 @@ from .allocation import plan_allocations
 from .api import Identifier, Invocation, Number, ParseError, identifier, natural, read_macro
 from .summaries import UNKNOWN, argument_count, direct_callee, result_counts, fixed_builtin_results
 from .lattice import Body
-from .types import ANY, NUM, SCALAR, TAB, TypeAnalysis, _own_calls_and_returns, argument_types, escaping_functions, infer_summaries, only
+from .types import ANY, NUM, SCALAR, TAB, TypeAnalysis, _own_calls_and_returns, argument_types, escaping_functions, grown_keys, infer_summaries, only
 from .effects import borrowed_loops, infer_effects
 from .storage import StorageAnalysis
 from .ir import lower as lower_functions
@@ -217,19 +217,27 @@ class CartGen:
         entry_points = ENTRY_POINTS + ("main",) if test_hooks else ENTRY_POINTS
         escaping = escaping_functions(res, chunk, self.known_globals, entry_points, self.uses_env)
         self.escaping = escaping
-        self.lowered_functions = lower_functions(self.res, self.function_bodies(), self.known_globals, self.is_builtin)
+        grown: dict[int, tuple[bytes, ...]] = {}
         while True:
-            call_counts = {id(call): self.call_result_count(call) for _, body in self.function_bodies()
-                           for call in _own_calls_and_returns(body)[0]}
-            self.type_summaries = infer_summaries(res, self.lowered_functions, self.known_globals, self.is_builtin,
-                                                 escaping, call_counts, id(res.main), self.uses_env, defined.get("_init"))
-            counts = self.refine_builtin_counts()
-            if counts == self.builtin_counts:
+            self.lowered_functions = lower_functions(self.res, self.function_bodies(), self.known_globals,
+                                                     self.is_builtin, grown=grown)
+            while True:
+                call_counts = {id(call): self.call_result_count(call) for _, body in self.function_bodies()
+                               for call in _own_calls_and_returns(body)[0]}
+                self.type_summaries = infer_summaries(res, self.lowered_functions, self.known_globals, self.is_builtin,
+                                                     escaping, call_counts, id(res.main), self.uses_env, defined.get("_init"))
+                counts = self.refine_builtin_counts()
+                if counts == self.builtin_counts:
+                    break
+                # knowing more counts only narrows types, which only adds counts: a growing set of calls ends
+                assert self.builtin_counts.items() <= counts.items()
+                self.builtin_counts = counts
+                self.result_counts = result_counts(res, self.function_bodies(), self.known_globals, self.is_builtin, counts)
+            # a constructor that gains keys is lowered again with them; its keys only grow, so this ends
+            more = grown_keys(res, self.lowered_functions, self.known_globals, self.is_builtin, self.type_summaries)
+            if not more:
                 break
-            # knowing more counts only narrows types, which only adds counts: a growing set of calls ends
-            assert self.builtin_counts.items() <= counts.items()
-            self.builtin_counts = counts
-            self.result_counts = result_counts(res, self.function_bodies(), self.known_globals, self.is_builtin, counts)
+            grown = {site: tuple(sorted(set(grown.get(site, ())) | more.get(site, set()))) for site in grown.keys() | more.keys()}
         self.effects = infer_effects(res, self.lowered_functions, self.known_globals, self.is_builtin,
                                      self.type_summaries)
         self.type_summaries.effects = self.effects

@@ -1678,6 +1678,26 @@ rt_value rt_get_field(rt_value obj, const rt_layout* layout, uint8_t slot) {
     return value.tag != RT_NIL ? value : rt_get(obj, RT_STR_V(layout->keys[slot]));
 }
 
+void rt_set_field(rt_value obj, const rt_layout* layout, uint8_t slot, rt_value value) {
+    if (!rt_is_table(obj)) rt_error("field write to a non-table value");
+    rt_value* field;
+    if (obj.tag == RT_LOCAL_TAB) {
+        if (obj.local->header.shaped.layout->id != layout->id) rt_error("field write to a table of another shape");
+        field = &obj.local->fields[slot];
+    } else {
+        if (table_shape[obj.idx] != layout->id) rt_error("field write to a table of another shape");
+        field = &table_fields[obj.idx][slot];
+    }
+    rt_table* t = tab(obj);
+    // an absent key asks __newindex like any other write; without a metatable there is none to ask
+    if (field->tag == RT_NIL && t->meta) {
+        rt_setindex(obj, RT_STR_V(layout->keys[slot]), value);
+        return;
+    }
+    rt_store(field, value);
+    mark_release(&t->shaped.release_slots, slot, RT_NIL_V, value);
+}
+
 rt_value rt_get_site(rt_value obj, uint16_t site) {
     rt_icache* ic = &site_caches[site];
     return get_cached(obj, RT_STR_V(ic->key), ic);

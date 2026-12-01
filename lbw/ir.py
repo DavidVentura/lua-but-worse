@@ -1,6 +1,7 @@
 from dataclasses import dataclass, field
 from enum import Enum, auto
-from typing import Optional
+from types import MappingProxyType
+from typing import Mapping, Optional
 
 from . import ast
 from .fix32 import ARITHMETIC, COMPARISON, Fix32, negate
@@ -430,8 +431,10 @@ class _Block:
 
 
 class Lowerer:
-    def __init__(self, res: Resolution, info, known_globals, is_builtin, may_equal: bool):
+    def __init__(self, res: Resolution, info, known_globals, is_builtin, may_equal: bool,
+                 grown: Mapping[int, tuple[bytes, ...]]):
         self.res, self.info = res, info
+        self.grown = grown
         self.known_globals, self.is_builtin = known_globals, is_builtin
         self.may_equal = may_equal
         self.blocks = [_Block(0)]
@@ -558,7 +561,11 @@ class Lowerer:
             case ast.Table(_, fields):
                 result = self.value()
                 keys = [f.key.value for f in fields if isinstance(f.key, ast.String)]
-                layout = keys and len(keys) == len(fields) and len(set(keys)) == len(keys) and len(keys) <= 192
+                # keys written after construction to every table this constructor builds get their slots here,
+                # starting as nil, so those writes and the reads after them use the slot instead of a hash part
+                grown = self.grown.get(id(e), ())
+                layout = keys and len(keys) == len(fields) and len(set(keys)) == len(keys) and len(keys) + len(grown) <= 192
+                keys = keys + list(grown) if layout else keys
                 positional = sum(1 for f in fields if f.key is None)
                 self.emit(Allocate(result, self.source(e), len(keys) if layout else 0, keys=tuple(keys) if layout else (),
                                    array=0 if layout else positional, hash=0 if layout else len(fields) - positional))
@@ -573,6 +580,9 @@ class Lowerer:
                             self.emit(AppendResults(result, position - 1, value))
                             continue
                     self.emit(StoreIndex(result, key, value, IndexMode.RAW))
+                if layout:
+                    for key in grown:
+                        self.emit(StoreIndex(result, self.constant(key), self.constant(None), IndexMode.RAW))
                 return result
             case ast.Function():
                 captures = []
@@ -884,5 +894,6 @@ class Lowerer:
                         tuple(b for b in all_blocks if b.index not in reachable))
 
 
-def lower(res, functions, known_globals, is_builtin, may_equal=True) -> dict[int, Function]:
-    return {id(info): Lowerer(res, info, known_globals, is_builtin, may_equal).lower(body) for info, body in functions}
+def lower(res, functions, known_globals, is_builtin, may_equal=True,
+          grown: Mapping[int, tuple[bytes, ...]] = MappingProxyType({})) -> dict[int, Function]:
+    return {id(info): Lowerer(res, info, known_globals, is_builtin, may_equal, grown).lower(body) for info, body in functions}

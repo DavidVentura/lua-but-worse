@@ -169,3 +169,43 @@ def test_index_metamethods_keep_element_reads_by_name(tmp_path):
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['1', '9', '1']
+
+
+def test_keys_written_after_construction_get_a_slot(tmp_path):
+    source = '''
+    function vec(x,y) return {x=x,y=y} end
+    function main()
+        local v=vec(1,2)
+        local n=0
+        for k in pairs(v) do n+=1 end
+        v.c=7
+        for k in pairs(v) do n+=1 end
+        printh(n.." "..v.c)
+        return 0
+    end
+    '''
+    generated = compile_source(source, test_hooks=True)
+    main = function_body(generated, "main")
+    assert "rt_set_field(" in main and "rt_setindex_site(" not in main
+    assert "rt_get_field(" in main and "rt_get_site(" not in main
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    # the slot holds nil until written, which pairs doesn't see
+    assert run.stdout.splitlines() == ['5 7']
+
+
+def test_absent_grown_keys_still_ask_newindex(tmp_path):
+    source = '''
+    function make() return setmetatable({x=1},{__newindex=function(t,k,v) rawset(t,k,v*10) end}) end
+    function main()
+        local t=make()
+        t.c=2
+        printh(t.c)
+        t.c=3
+        printh(t.c)
+        return 0
+    end
+    '''
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['20', '3']

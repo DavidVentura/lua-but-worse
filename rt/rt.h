@@ -209,6 +209,8 @@ struct rt_table_storage {
 rt_value rt_table_from_shape_refs(const rt_layout* layout, const rt_value* values, const uint8_t* checked_slots, uint8_t nchecked);   // owned; values borrowed       // owned
 // borrowed; for a read the compiler proved lands on a table of this layout
 rt_value rt_get_field(rt_value t, const rt_layout* layout, uint8_t slot);
+// value borrowed; for a write the compiler proved lands on a table of this layout
+void rt_set_field(rt_value t, const rt_layout* layout, uint8_t slot, rt_value value);
 rt_value rt_table_from_shape_local(const rt_layout* layout, const rt_value* values, const uint8_t* checked_slots, uint8_t nchecked, rt_table_storage* storage);
 rt_value rt_table_from_shape_direct(const rt_layout* layout, const rt_value* values, const uint8_t* checked_slots, uint8_t nchecked, rt_table_storage* storage);
 void rt_rawget(rt_value* out, rt_value t, rt_value key);
@@ -415,7 +417,7 @@ int32_t rt_std_bnot(rt_value a0);
 #define RT_EXPORTS(X) \
     X(rt_incref_obj) X(rt_decref_obj) X(rt_box_new) X(rt_box_incref) X(rt_box_decref) X(rt_error) X(rt_typename) \
     X(rt_register_const_strs) X(rt_register_cart_strs) X(rt_str_new) X(rt_str_data) X(rt_str_len) \
-    X(rt_table_new) X(rt_table_from_shape_refs) X(rt_table_from_shape_local) X(rt_get_field) X(rt_rawget) X(rt_rawset) X(rt_rawlen) X(rt_next) X(rt_setmetatable) X(rt_getmetatable) \
+    X(rt_table_new) X(rt_table_from_shape_refs) X(rt_table_from_shape_local) X(rt_get_field) X(rt_set_field) X(rt_rawget) X(rt_rawset) X(rt_rawlen) X(rt_next) X(rt_setmetatable) X(rt_getmetatable) \
     X(rt_table_setlist) X(rt_closure_new) X(rt_closure_get) X(rt_closure_static) X(rt_call) X(rt_method_call) \
     X(rt_return) X(rt_index) X(rt_get) X(rt_setindex) X(rt_register_sites) X(rt_get_site) X(rt_setindex_site) X(rt_arith) X(rt_unm_slow) X(rt_len) X(rt_concat) X(rt_eq) X(rt_lt) \
     X(rt_le) X(rt_tonumber_arith) X(rt_bitop) X(rt_bnot) X(rt_tostring) X(rt_peek_op) \
