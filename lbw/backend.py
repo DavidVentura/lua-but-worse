@@ -1,7 +1,6 @@
 # Values are borrowed where they were read and only held in owned slots when something before a later use could
 # free them; slots and locals are released as soon as liveness says nothing reads them again, and the epilogue
 # releases whatever is still held, so an error or any other exit leaks nothing.
-import re
 from dataclasses import dataclass
 from enum import Enum, auto
 from typing import TYPE_CHECKING, Optional
@@ -32,6 +31,17 @@ class Validity(Enum):
     MUTABLE = auto()    # valid until any code that could free it runs
 
 
+# reading these has no effect, so a value can stay as the expression itself; anything else runs once, where defined
+@dataclass(frozen=True)
+class CReference:
+    code: str
+
+
+@dataclass(frozen=True)
+class CExpression:
+    code: str
+
+
 @dataclass
 class Emitted:
     repr: Repr
@@ -52,8 +62,6 @@ class Bundle:
 ARITH_C = {"+": "add", "-": "sub", "*": "mul"}
 BITWISE_C = {"&": "&", "|": "|", "^^": "^", "<<": "<", ">>": ">", ">>>": "l", "<<>": "L", ">><": "R"}
 COMPARE = {"<", "<=", ">", ">=", "==", "!="}
-# reading these has no effect, so a value can stay as the expression itself; anything else runs once, where defined
-SIMPLE_REFERENCE = re.compile(r"[A-Za-z_]\w*(->\w+)?(\[\d+\])?(\.\w+|->\w+)*|self->up\[\d+\](\.v|\.box->v)|RT_NIL_V|RT_TRUE_V|RT_FALSE_V")
 
 
 class FunctionEmitter:
@@ -114,13 +122,13 @@ class FunctionEmitter:
         if value not in self.definitions:
             return False
         block = self.definitions[value][0]
-        return all(b == block for b, _ in self.uses.get(value, []))
+        return all(b == block for b, _ in self.storage_uses.get(value, []))
 
     def value_local(self, value: ir.Value) -> bool:
         if value not in self.definitions:
             return False
         block, position, _ = self.definitions[value]
-        uses = self.uses.get(value, [])
+        uses = self.storage_uses.get(value, [])
         if any(b != block for b, _ in uses):
             return False
         segment = self.segments[block]
@@ -198,6 +206,7 @@ class FunctionEmitter:
             self.segments[block.index] = marks + [segment]
         self.constructors = self.find_constructors()
         self.uses = self.find_uses()
+        self.storage_uses = self.find_storage_uses()
         self.bundles = self.find_bundles()
         self.borrows = self.find_borrows()
         # generic for loops call their iterator at their own statement: those calls are loop steps too
@@ -418,6 +427,24 @@ class FunctionEmitter:
                 return (yes, no)
         return ()
 
+    def find_storage_uses(self) -> dict[ir.Value, set[tuple[int, int]]]:
+        aliases = {}
+        for block in self.function.blocks:
+            for op in block.operations:
+                if isinstance(op, ir.Alias):
+                    aliases[op.result] = op.value
+                elif isinstance(op, ir.Pick):
+                    aliases[op.result] = op.bundle
+        uses = {value: set(positions) for value, positions in self.uses.items()}
+        for value, positions in self.uses.items():
+            seen = {value}
+            while value in aliases:
+                value = aliases[value]
+                assert value not in seen, "cyclic storage aliases"
+                seen.add(value)
+                uses.setdefault(value, set()).update(positions)
+        return uses
+
     def liveness(self):
         used_at = {b: {} for b in self.blocks}
         for value, positions in self.uses.items():
@@ -511,12 +538,12 @@ class FunctionEmitter:
                 return self.kinds.get(binding, "slot") not in ("num", "scalar")
         return False
 
-    def must_own(self, value: ir.Value, validity: Validity, source) -> bool:
-        # a borrowed value has to be held in a slot when something before its last use could free it
+    def needs_snapshot(self, value: ir.Value, validity: Validity, source) -> bool:
+        # a load must keep what it observed when later operations can change or free its source
         if validity == Validity.ALWAYS:
             return False
         block_index, position, _ = self.definitions[value]
-        uses = self.uses.get(value, [])
+        uses = self.storage_uses.get(value, [])
         if any(b != block_index for b, _ in uses):
             return True
         if not uses:
@@ -565,25 +592,26 @@ class FunctionEmitter:
 
     # ---- defining values ----
 
-    def define(self, value: ir.Value, repr: Repr, c: str, validity: Validity = Validity.ALWAYS, source=None,
+    def define(self, value: ir.Value, repr: Repr, operand: CReference | CExpression,
+               validity: Validity = Validity.ALWAYS, source=None,
                pinned: bool = False):
+        c = operand.code
         if repr == Repr.VALUE and only(self.flow.get(value), SCALAR):
             repr = Repr.SCALAR
-        if repr in (Repr.VALUE, Repr.SCALAR) and not pinned and validity != Validity.ALWAYS \
-                and self.must_own(value, validity, source):
-            if repr == Repr.SCALAR:
-                name = self.new_label("h", value)
-                self.declare(CType.VALUE, name, c)
-                self.values[value] = Emitted(repr, name)
-                return
+        snapshot = not pinned and validity != Validity.ALWAYS and self.needs_snapshot(value, validity, source)
+        if snapshot and repr == Repr.VALUE:
             slot = self.slot()
             self.emit(f"rt_store(&{self.slot_ref(slot)}, {c});")
             self.values[value] = Emitted(repr, self.slot_ref(slot), owned=slot)
             return
-        if repr in (Repr.VALUE, Repr.SCALAR) and not pinned and not SIMPLE_REFERENCE.fullmatch(c):
-            name = self.new_label("v", value)
-            self.declare(CType.VALUE, name, c)
+        if snapshot or isinstance(operand, CExpression):
+            type = {Repr.NUMBER: CType.NUMBER, Repr.BOOLEAN: CType.BOOLEAN,
+                    Repr.SCALAR: CType.VALUE, Repr.VALUE: CType.VALUE}[repr]
+            name = self.new_label("h" if snapshot else "v", value)
+            self.declare(type, name, c)
             c = name
+            if snapshot:
+                validity, source = Validity.ALWAYS, None
         self.values[value] = Emitted(repr, c, validity=validity, source=source, pinned=pinned)
 
     def define_owned(self, value: ir.Value, call: str):
@@ -942,8 +970,8 @@ class FunctionEmitter:
                 pass
             case ir.Alias(result, value):
                 e = self.values[value]
-                self.values[result] = Emitted(e.repr, e.c, validity=Validity.MUTABLE if e.owned is not None else e.validity,
-                                              source=e.source, pinned=e.pinned)
+                self.define(result, e.repr, CReference(e.c),
+                            Validity.ALWAYS if e.owned is not None else e.validity, e.source, e.pinned)
             case ir.Append():
                 self.append(op)
             case ir.AppendResults(owner, start, bundle):
@@ -992,36 +1020,36 @@ class FunctionEmitter:
         if self.is_local_binding(binding):
             kind, name = self.binding_c(binding)
             if kind == "num":
-                self.values[result] = Emitted(Repr.NUMBER, name)
+                self.define(result, Repr.NUMBER, CReference(name), Validity.BINDING, binding)
             elif kind == "scalar":
-                self.values[result] = Emitted(Repr.SCALAR, name)
+                self.define(result, Repr.SCALAR, CReference(name), Validity.BINDING, binding)
             elif kind == "param":
-                self.define(result, Repr.VALUE, name)
+                self.define(result, Repr.VALUE, CReference(name))
             elif kind == "element":
                 e = self.values[self.element_values[binding]]
                 self.values[result] = Emitted(e.repr, e.c, validity=e.validity, source=e.source, pinned=e.pinned)
             elif kind == "box":
-                self.define(result, Repr.VALUE, f"{name}->v", Validity.MUTABLE)
+                self.define(result, Repr.VALUE, CReference(f"{name}->v"), Validity.MUTABLE)
             else:
-                self.define(result, Repr.VALUE, name, Validity.BINDING, binding)
+                self.define(result, Repr.VALUE, CReference(name), Validity.BINDING, binding)
             return
         match binding:
             case UpvalueRef(var, index):
                 if var.boxed:
-                    self.define(result, Repr.VALUE, f"self->up[{index}].box->v", Validity.MUTABLE)
+                    self.define(result, Repr.VALUE, CReference(f"self->up[{index}].box->v"), Validity.MUTABLE)
                 else:
-                    self.define(result, Repr.VALUE, f"self->up[{index}].v")
+                    self.define(result, Repr.VALUE, CReference(f"self->up[{index}].v"))
             case GlobalRef("_ENV"):
-                self.define(result, Repr.VALUE, "ENV")
+                self.define(result, Repr.VALUE, CReference("ENV"))
             case GlobalRef(name) if name in self.cart.type_summaries.globals:
-                self.define(result, Repr.VALUE, f"G[{self.cart.global_index(name)}]", Validity.MUTABLE)
+                self.define(result, Repr.VALUE, CReference(f"G[{self.cart.global_index(name)}]"), Validity.MUTABLE)
             case GlobalRef(name) if self.cart.is_builtin(name):
                 slot = self.slot()
                 wrapper = self.cart.builtin_wrapper(name)
                 self.emit(f"rt_closure_static(&{self.slot_ref(slot)}, {wrapper}, &{wrapper}_cache);")
                 self.values[result] = Emitted(Repr.VALUE, self.slot_ref(slot), owned=slot)
             case GlobalRef(name):
-                self.define(result, Repr.VALUE, f"G[{self.cart.global_index(name)}]", Validity.MUTABLE)
+                self.define(result, Repr.VALUE, CReference(f"G[{self.cart.global_index(name)}]"), Validity.MUTABLE)
             case _:
                 raise AssertionError(f"unhandled binding {binding!r}")
 
@@ -1092,11 +1120,11 @@ class FunctionEmitter:
         if shaped is not None:
             keys = self.cart.type_summaries.shape_keys[shaped[0]]
             n = self.cart.layout_number(list(keys), 0)
-            self.define(result, Repr.VALUE, f"rt_get_field({o}, &LAYOUT{n}, {shaped[1]})", Validity.MUTABLE)
+            self.define(result, Repr.VALUE, CExpression(f"rt_get_field({o}, &LAYOUT{n}, {shaped[1]})"), Validity.MUTABLE)
             return
         site = self.site(key)
         read = f"rt_get_site({o}, {site})" if site is not None else f"rt_get({o}, {k})"
-        self.define(result, Repr.VALUE, read, Validity.MUTABLE)
+        self.define(result, Repr.VALUE, CExpression(read), Validity.MUTABLE)
 
     def set_index(self, owner: ir.Value, key: ir.Value, value: ir.Value):
         shaped = self.flow.shaped_field(owner, key)
@@ -1331,13 +1359,16 @@ class FunctionEmitter:
         source = self.definitions_of(bundle)
         if bundle not in self.bundles:
             e = self.values[bundle]
-            self.values[result] = Emitted(e.repr, e.c, validity=Validity.ALWAYS if e.owned is not None else e.validity,
-                                          source=e.source, pinned=e.pinned) if index == 0 else Emitted(Repr.SCALAR, "RT_NIL_V")
+            if index == 0:
+                self.define(result, e.repr, CReference(e.c),
+                            Validity.ALWAYS if e.owned is not None else e.validity, e.source, e.pinned)
+            else:
+                self.values[result] = Emitted(Repr.SCALAR, "RT_NIL_V")
             return
         if bundle in self.expanded:
             array, count, fixed = self.expanded[bundle]
             # the expansion is freed once its consumer has run
-            self.define(result, Repr.VALUE, f"rt_arg({array}, {count}, {fixed + index})", Validity.MUTABLE, bundle)
+            self.define(result, Repr.VALUE, CExpression(f"rt_arg({array}, {count}, {fixed + index})"), Validity.MUTABLE, bundle)
             return
         if isinstance(source, ir.Variadic):
             base = len(self.info.params)
@@ -1359,7 +1390,10 @@ class FunctionEmitter:
             item.owned = None
         if picked.repr == Repr.VALUE and only(self.flow.get(result), SCALAR):
             picked.repr = Repr.SCALAR
-        self.values[result] = picked
+        if picked.owned is None:
+            self.define(result, picked.repr, CReference(picked.c), picked.validity, picked.source, picked.pinned)
+        else:
+            self.values[result] = picked
 
     def release_bundle(self, bundle: ir.Value):
         local = self.block_local(bundle)

@@ -7,6 +7,136 @@ from lbw.compile import builtins_from, compile_source
 from lbw.parser import parse
 from lbw.resolve import resolve
 from lbw.types import TypeAnalysis
+from test_lbw_cases import run_cart
+
+
+@pytest.mark.parametrize('initial,expected', [
+    ('1,2', ['2', '1']),
+    ('true,false', ['false', 'true']),
+    ('nil,false', ['false', 'nil']),
+    ('1,false', ['false', '1']),
+])
+def test_parallel_scalar_assignment_preserves_rhs_values(tmp_path, initial, expected):
+    run = run_cart('''
+    function main()
+        local a,b=''' + initial + '''
+        a,b=b,a
+        printh(a)
+        printh(b)
+        return 0
+    end
+    ''', tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == expected
+
+
+def test_parallel_assignment_preserves_index_before_overwriting_its_binding(tmp_path):
+    run = run_cart('''
+    function main()
+        local i=1
+        local t={}
+        i,t[i]=2,3
+        printh(i)
+        printh(t[1])
+        printh(t[2])
+        return 0
+    end
+    ''', tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['2', '3', 'nil']
+
+
+def test_parallel_assignment_preserves_scalar_forwarded_by_add(tmp_path):
+    run = run_cart('''
+    function main()
+        local a,b=1,2
+        local values={}
+        a,b=b,add(values,a)
+        printh(a)
+        printh(b)
+        printh(values[1])
+        return 0
+    end
+    ''', tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['2', '1', '1']
+
+
+def test_parallel_numeric_parameter_assignment_preserves_three_way_cycle(tmp_path):
+    run = run_cart('''
+    function rotate(a,b,c)
+        a,b,c=b,c,a
+        return a,b,c
+    end
+    function main()
+        local a,b,c=rotate(1,2,3)
+        printh(a)
+        printh(b)
+        printh(c)
+        return 0
+    end
+    ''', tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['2', '3', '1']
+
+
+def test_parallel_assignment_survives_coroutine_suspensions(tmp_path):
+    run = run_cart('''
+    function worker()
+        local a,b=1,2
+        a,b=b,a
+        yield(a)
+        yield(b)
+    end
+    function main()
+        local co=cocreate(worker)
+        local ok,value=coresume(co)
+        printh(value)
+        ok,value=coresume(co)
+        printh(value)
+        return 0
+    end
+    ''', tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['2', '1']
+
+
+def test_field_expression_is_evaluated_once_before_repeated_uses(tmp_path):
+    run = run_cart('''
+    function main()
+        local reads=0
+        local t=setmetatable({}, {__index=function()
+            reads+=1
+            return reads
+        end})
+        local value=t.x
+        printh(value+value)
+        printh(reads)
+        return 0
+    end
+    ''', tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['2', '1']
+
+
+def test_forwarded_scalar_keeps_coroutine_storage_until_constructor_finishes(tmp_path):
+    run = run_cart('''
+    function worker(flag)
+        local values={}
+        local t={x=add(values,flr(7)+1),y=flag and yield(2) or 0}
+        yield(t.x)
+    end
+    function main()
+        local co=cocreate(worker)
+        local ok,value=coresume(co,true)
+        printh(value)
+        ok,value=coresume(co,9)
+        printh(value)
+        return 0
+    end
+    ''', tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['2', '8']
 
 
 def test_scalar_call_and_operator_results_do_not_use_owned_slots():

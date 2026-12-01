@@ -209,3 +209,39 @@ def test_absent_grown_keys_still_ask_newindex(tmp_path):
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['20', '3']
+
+
+def test_ipairs_includes_types_from_a_table_index_metamethod(tmp_path):
+    run = run_cart('''
+    function main()
+        local t={1}
+        setmetatable(t,{__index={nil,"hello"}})
+        for i,value in ipairs(t) do printh(value) end
+        return 0
+    end
+    ''', tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['1', 'hello']
+
+
+def test_table_index_metamethod_preserves_raw_shapes_and_widens_lua_reads(tmp_path):
+    source = '''
+    function vec(x,y) return {x=x,y=y} end
+    function main()
+        local points={vec(1,2)}
+        setmetatable(points,{__index={nil,{y=8,x=9}}})
+        for p in all(points) do printh(p.x) end
+        local first=rawget(points,1)
+        if first then printh(first.x) end
+        for i,p in ipairs(points) do printh(p.x) end
+        local second=points[2]
+        if second then printh(second.x) end
+        return 0
+    end
+    '''
+    main = function_body(compile_source(source, test_hooks=True), "main")
+    assert main.count("rt_get_field(") == 2
+    assert main.count("rt_get_site(") == 2
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['1', '1', '1', '9', '9']
