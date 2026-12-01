@@ -64,6 +64,11 @@ class LexError(Exception):
         self.line = line
 
 
+# str.isdigit() also takes digits outside ASCII, like the superscripts P8SCII writes control bytes with
+def _is_digit(c: str) -> bool:
+    return c != "" and "0" <= c <= "9"
+
+
 def _is_name_start(c: str) -> bool:
     return c != "" and (c.isalpha() or c == "_" or ord(c) >= 128)
 
@@ -157,7 +162,7 @@ class Lexer:
             word = self.src[start:self.pos].replace(VARIATION_SELECTOR, "")
             return Token(Kind.KEYWORD if word in KEYWORDS else Kind.NAME, word, line, newline_before)
 
-        if c.isdigit() or (c == "." and self._peek(1).isdigit()):
+        if _is_digit(c) or (c == "." and _is_digit(self._peek(1))):
             return Token(Kind.NUMBER, self._number(), line, newline_before)
 
         if c in "\"'":
@@ -188,7 +193,7 @@ class Lexer:
             while self._peek() in "01." and self._peek() != "":
                 self.pos += 1
         else:
-            while self._peek().isdigit() or self._peek() == ".":
+            while _is_digit(self._peek()) or self._peek() == ".":
                 # `1..2` is concatenation of two numbers, not a malformed number
                 if self._peek() == "." and self._peek(1) == ".":
                     break
@@ -196,9 +201,9 @@ class Lexer:
             # an exponent needs its digits: carts write `x=10end` and `1else`, which pico-8 reads as a number and
             # a keyword
             sign = 1 if self._peek(1) in ("+", "-") else 0
-            if self._peek() in ("e", "E") and self._peek(1 + sign).isdigit():
+            if self._peek() in ("e", "E") and _is_digit(self._peek(1 + sign)):
                 self.pos += 1 + sign
-                while self._peek().isdigit():
+                while _is_digit(self._peek()):
                     self.pos += 1
         text = self.src[start:self.pos]
         if text.count(".") > 1:
@@ -236,9 +241,9 @@ class Lexer:
             elif e in P8SCII_ESCAPES:
                 out.append(P8SCII_ESCAPES[e])
                 self.pos += 1
-            elif e.isdigit():
+            elif _is_digit(e):
                 digits = ""
-                while len(digits) < 3 and self._peek().isdigit():
+                while len(digits) < 3 and _is_digit(self._peek()):
                     digits += self._peek()
                     self.pos += 1
                 value = int(digits)

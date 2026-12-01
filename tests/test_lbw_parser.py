@@ -177,3 +177,9 @@ def test_errors_have_lines():
         parse("x = 1\ny = = 2")
     with pytest.raises(LexError, match="line 1"):
         parse('x = "unfinished')
+
+
+def test_decimal_escapes_stop_at_glyphs_that_look_like_digits():
+    # P8SCII writes control bytes as superscripts, which Python counts as digits
+    strings = [t.value for t in tokenize('x="\\0¹\\12³"') if isinstance(t.value, bytes)]
+    assert strings == [b"\x00\x01\x0c\x03"]
