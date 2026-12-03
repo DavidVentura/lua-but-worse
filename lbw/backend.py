@@ -636,18 +636,9 @@ class FunctionEmitter:
         elif kind == "box":
             self.emit(f"if ({name}) {{ rt_box_decref({name}); {name} = NULL; }}")
 
-    def block_liveness(self, block: ir.Block) -> list[set]:
+    def block_liveness(self, block: ir.Block, uses_at: list[set]) -> list[set]:
         count = len(block.operations)
-        uses_at: list[set] = [set() for _ in range(count + 1)]
-        for value, positions in self.uses.items():
-            for b, p in positions:
-                if b == block.index:
-                    uses_at[p].add(value)
-        live = set(self.live_out[block.index])
-        for successor in ir.successors(block.end):
-            for op in self.blocks[successor].operations:
-                if isinstance(op, ir.Phi):
-                    live |= {v for pred, v in op.incoming if pred == block.index}
+        live = self.live_out[block.index] | self.phi_inputs(block)
         live |= self.with_sources(uses_at[count])
         after = [set() for _ in range(count)]
         for i in range(count - 1, -1, -1):
@@ -672,11 +663,7 @@ class FunctionEmitter:
 
     def release_after(self, op, live_after: set, used: set):
         items = self.with_sources(set(ir.results(op)) | used | self.binding_uses(op) | self.binding_definitions(op))
-        for item in sorted(items - live_after, key=self.sort_key):
-            if isinstance(item, ir.Value):
-                self.release_value(item)
-            else:
-                self.release_binding(item)
+        self.release_set(items - live_after)
 
     def edge(self, source: ir.Block, target: int, dying: set) -> list[str]:
         # phis take their values before what the target doesn't need is released
@@ -736,8 +723,8 @@ class FunctionEmitter:
                     self.binding_c(op.binding)
         for block in self.function.blocks:
             self.label(f"B{block.index}")
-            live_after = self.block_liveness(block)
             uses_at = self.block_uses(block)
+            live_after = self.block_liveness(block, uses_at)
             self.c_locals.begin_statement()
             for i, op in enumerate(block.operations):
                 if isinstance(op, ir.Line):
@@ -851,7 +838,7 @@ class FunctionEmitter:
     def terminator(self, block: ir.Block, used: set):
         end = block.end
         # what dies with this block goes on its edges, after any phi there has read it
-        dying = (self.with_sources(used) | self.phi_inputs(block)) - self.live_out[block.index]
+        dying = self.with_sources(used | self.phi_inputs(block)) - self.live_out[block.index]
         match end:
             case ir.Jump(target):
                 for line in self.edge(block, target, dying):
@@ -873,7 +860,7 @@ class FunctionEmitter:
             for op in self.blocks[successor].operations:
                 if isinstance(op, ir.Phi):
                     inputs |= {v for pred, v in op.incoming if pred == block.index}
-        return self.with_sources(inputs)
+        return inputs
 
     def release_set(self, items: set):
         for item in sorted(items, key=self.sort_key):
