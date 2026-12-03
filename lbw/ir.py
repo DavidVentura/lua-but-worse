@@ -380,6 +380,15 @@ class Return:
     source: Optional[int] = None
 
 
+def successors(end: Jump | Branch | Return) -> tuple[int, ...]:
+    match end:
+        case Jump(target):
+            return (target,)
+        case Branch(_, yes, no, _):
+            return (yes, no)
+    return ()
+
+
 @dataclass(frozen=True)
 class Block:
     index: int
@@ -912,11 +921,7 @@ class Lowerer:
             if index in reachable:
                 continue
             reachable.add(index)
-            end = self.blocks[index].end
-            if isinstance(end, Jump):
-                pending.append(end.target)
-            elif isinstance(end, Branch):
-                pending.extend((end.yes, end.no))
+            pending.extend(successors(self.blocks[index].end))
         all_blocks = tuple(Block(b.index, tuple(b.operations), b.end or Return(Arguments(()))) for b in self.blocks)
         blocks = tuple(b for b in all_blocks if b.index in reachable)
         return Function(id(self.info), tuple(LocalRef(v) for v in self.info.params),

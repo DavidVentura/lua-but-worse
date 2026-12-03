@@ -64,11 +64,7 @@ class TypeFlow:
                 continue
             visited.add(index)
             pending.append((index, True))
-            end = self.blocks[index].end
-            if isinstance(end, ir.Jump):
-                pending.append((end.target, False))
-            elif isinstance(end, ir.Branch):
-                pending.extend(((end.no, False), (end.yes, False)))
+            pending.extend((successor, False) for successor in reversed(ir.successors(self.blocks[index].end)))
         self.reachable_blocks = tuple(reversed(order))
         self.ordered_blocks = self.reachable_blocks + function.unreachable
         self.operations = [op for b in self.ordered_blocks for op in b.operations]

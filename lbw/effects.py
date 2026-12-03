@@ -168,11 +168,7 @@ def _loop_body(function: ir.Function, header: ir.Block) -> list[ir.Block]:
             continue
         seen.add(index)
         body.append(blocks[index])
-        match blocks[index].end:
-            case ir.Jump(target):
-                pending.append(target)
-            case ir.Branch(_, yes, no, _):
-                pending += [yes, no]
+        pending += ir.successors(blocks[index].end)
     return body
 
 

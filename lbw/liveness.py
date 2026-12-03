@@ -1,10 +1,28 @@
+from typing import Callable, Sequence
+
 from . import ir
 from .resolve import LocalRef, Var
 
 
+def solve(blocks: Sequence[ir.Block], uses: dict[int, set], definitions: dict[int, set],
+          arriving: Callable[[int, set], set]) -> tuple[dict[int, set], dict[int, set]]:
+    live_in = {block.index: set() for block in blocks}
+    live_out = {block.index: set() for block in blocks}
+    changed = True
+    while changed:
+        changed = False
+        for block in reversed(blocks):
+            outward = set().union(*(arriving(target, live_in[target]) for target in ir.successors(block.end)))
+            inward = uses[block.index] | (outward - definitions[block.index])
+            if inward != live_in[block.index] or outward != live_out[block.index]:
+                live_in[block.index], live_out[block.index] = inward, outward
+                changed = True
+    return live_in, live_out
+
+
 def color_locals(function: ir.Function, variables: frozenset[Var]) -> dict[Var, int]:
     blocks = function.blocks + function.unreachable
-    uses, definitions, successors = {}, {}, {}
+    uses, definitions = {}, {}
     order = list(binding.var for binding in function.params if binding.var in variables)
     for block in blocks:
         seen, needed = set(), set()
@@ -21,24 +39,7 @@ def color_locals(function: ir.Function, variables: frozenset[Var]) -> dict[Var, 
             else:
                 seen.add(var)
         uses[block.index], definitions[block.index] = needed, seen
-        match block.end:
-            case ir.Jump(target):
-                successors[block.index] = (target,)
-            case ir.Branch(_, yes, no):
-                successors[block.index] = (yes, no)
-            case ir.Return():
-                successors[block.index] = ()
-    live_in = {block.index: set() for block in blocks}
-    live_out = {block.index: set() for block in blocks}
-    changed = True
-    while changed:
-        changed = False
-        for block in reversed(blocks):
-            outward = set().union(*(live_in[target] for target in successors[block.index]))
-            inward = uses[block.index] | (outward - definitions[block.index])
-            if inward != live_in[block.index] or outward != live_out[block.index]:
-                live_in[block.index], live_out[block.index] = inward, outward
-                changed = True
+    live_in, live_out = solve(blocks, uses, definitions, lambda target, live: live)
     graph = {var: set() for var in order}
     for block in blocks:
         live = set(live_out[block.index])

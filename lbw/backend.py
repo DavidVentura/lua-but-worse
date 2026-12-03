@@ -9,7 +9,7 @@ from . import ir
 from .c import Declaration as CDeclaration, Locals as CLocals, Type as CType, argument_or_nil, arguments_from, closure_signature, render_scratch
 from .effect_facts import Effects, builtin_effects, runs_code
 from .lattice import ANY, NIL, NUM, SCALAR, Body, only
-from .liveness import color_locals
+from .liveness import color_locals, solve
 from .resolve import FunctionInfo, GlobalRef, LocalRef, UpvalueRef, Var
 from .builtin_facts import NUMERIC, fixed_results, rnd_picks
 from .summaries import UNKNOWN
@@ -415,14 +415,6 @@ class FunctionEmitter:
                 uses.setdefault(value, []).append((block.index, len(block.operations)))
         return uses
 
-    def successors(self, block: ir.Block) -> tuple[int, ...]:
-        match block.end:
-            case ir.Jump(target):
-                return (target,)
-            case ir.Branch(_, yes, no, _):
-                return (yes, no)
-        return ()
-
     def find_storage_uses(self) -> dict[ir.Value, set[tuple[int, int]]]:
         aliases = {}
         for block in self.function.blocks:
@@ -457,20 +449,9 @@ class FunctionEmitter:
             end = self.with_sources(used_at[block.index].get(len(block.operations), set()))
             used |= end - defined
             use_sets[block.index], def_sets[block.index] = used, defined
-        self.live_in = {b: set() for b in self.blocks}
-        self.live_out = {b: set() for b in self.blocks}
-        changed = True
-        while changed:
-            changed = False
-            for index in reversed(self.order):
-                block = self.blocks[index]
-                out = set()
-                for successor in self.successors(block):
-                    out |= self.live_in[successor] - self.phi_results(successor)
-                incoming = use_sets[index] | (out - def_sets[index])
-                if out != self.live_out[index] or incoming != self.live_in[index]:
-                    self.live_out[index], self.live_in[index] = out, incoming
-                    changed = True
+        # a phi's result is defined on entry to its block, so predecessors don't keep it alive
+        self.live_in, self.live_out = solve([self.blocks[index] for index in self.order], use_sets, def_sets,
+                                            lambda target, live: live - self.phi_results(target))
 
     def binding_uses(self, op) -> set:
         # a box is in use while anything reads it, writes through it or a closure captures it
@@ -663,7 +644,7 @@ class FunctionEmitter:
                 if b == block.index:
                     uses_at[p].add(value)
         live = set(self.live_out[block.index])
-        for successor in self.successors(block):
+        for successor in ir.successors(block.end):
             for op in self.blocks[successor].operations:
                 if isinstance(op, ir.Phi):
                     live |= {v for pred, v in op.incoming if pred == block.index}
@@ -888,7 +869,7 @@ class FunctionEmitter:
 
     def phi_inputs(self, block: ir.Block) -> set:
         inputs = set()
-        for successor in self.successors(block):
+        for successor in ir.successors(block.end):
             for op in self.blocks[successor].operations:
                 if isinstance(op, ir.Phi):
                     inputs |= {v for pred, v in op.incoming if pred == block.index}
