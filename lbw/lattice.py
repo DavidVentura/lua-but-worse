@@ -136,6 +136,10 @@ class TypeSummaries:
     loose_entries: Entries = NO_ENTRIES
     # global name -> the constructors its tables come from, for the cart's own globals
     global_shapes: dict[str, Shapes] = field(default_factory=dict)
+    # id(Var) of a local that closures capture and nothing reassigns -> what its declaration stores, which is
+    # what every closure sees
+    captured: dict[int, int] = field(default_factory=dict)
+    captured_shapes: dict[int, Shapes] = field(default_factory=dict)
     # field name -> the constructors of the tables any write with that name stores, whichever table it lands in
     field_shapes: dict[str, Shapes] = field(default_factory=dict)
     # what writes with a computed key that could be a string can put in any field

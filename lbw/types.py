@@ -306,7 +306,9 @@ def within(a: TypeSummaries, b: TypeSummaries) -> bool:
         and all(_entries_within(x, b.entries.get(site, NO_ENTRIES)) for site, x in a.entries.items()) \
         and _entries_within(a.loose_entries, b.loose_entries) \
         and all(_shapes_within(x, b.field_shapes.get(n, NO_SHAPES)) for n, x in a.field_shapes.items()) \
-        and _shapes_within(a.any_field_shapes, b.any_field_shapes)
+        and _shapes_within(a.any_field_shapes, b.any_field_shapes) \
+        and _types_within(a.captured, b.captured, NONE) \
+        and all(_shapes_within(x, b.captured_shapes.get(v, NO_SHAPES)) for v, x in a.captured_shapes.items())
 
 
 def infer_summaries(res: Resolution, functions: dict[int, ir.Function],
@@ -327,6 +329,11 @@ def infer_summaries(res: Resolution, functions: dict[int, ir.Function],
     assigned = {fid: [op for op in ops if isinstance(op, ir.Store) and isinstance(op.binding, GlobalRef)]
                 for fid, ops in operations.items()}
     tracked = set() if uses_env else {op.binding.name for found in assigned.values() for op in found} - set(known_globals)
+    # a captured local that is never reassigned holds what its declaration stored by the time any closure runs
+    declared = {fid: [op for op in ops if isinstance(op, ir.Store) and isinstance(op.binding, LocalRef)
+                      and op.binding.var.captured and not op.binding.var.reassigned]
+                for fid, ops in operations.items()}
+    captured_vars = {id(op.binding.var) for found in declared.values() for op in found}
     # through the global _ENV the cart could replace _init itself
     if uses_env:
         init = None
@@ -337,7 +344,8 @@ def infer_summaries(res: Resolution, functions: dict[int, ir.Function],
         shape_keys=constructor_keys(functions),
         param_shapes={fid: [NO_SHAPES] * len(infos[fid].params) for fid in infos},
         result_shapes={fid: NO_SHAPES for fid in infos}, indirect=indirect,
-        global_shapes={name: NO_SHAPES for name in tracked}, direct=dict(direct), effects=effects)
+        global_shapes={name: NO_SHAPES for name in tracked}, direct=dict(direct), effects=effects,
+        captured={var: NONE for var in captured_vars}, captured_shapes={var: NO_SHAPES for var in captured_vars})
     unseen_writes = builtins_as_values(functions, is_builtin, TABLE_WRITERS)
     # only setmetatable gives a table a metatable; called through a value, nothing shows which tables it is given
     unseen_metatables = builtins_as_values(functions, is_builtin, ("setmetatable",))
@@ -367,6 +375,8 @@ def infer_summaries(res: Resolution, functions: dict[int, ir.Function],
         param_shapes = {fid: list(shapes) if grows else [NO_SHAPES] * len(shapes) for fid, shapes in current.param_shapes.items()}
         result_shapes = dict(current.result_shapes) if grows else {fid: NO_SHAPES for fid in current.result_shapes}
         global_shapes = dict(current.global_shapes) if grows else {name: NO_SHAPES for name in current.global_shapes}
+        captured = dict(current.captured) if grows else {var: NONE for var in current.captured}
+        captured_shapes = dict(current.captured_shapes) if grows else {var: NO_SHAPES for var in current.captured_shapes}
         elements: dict[int, Contents] = {}
         loose_elements = ANY_CONTENTS if unseen_writes else NO_CONTENTS
         entries: dict[int, Entries] = {}
@@ -382,6 +392,9 @@ def infer_summaries(res: Resolution, functions: dict[int, ir.Function],
                 if op.binding.name in globals_:
                     globals_[op.binding.name] |= flow.get(op.value)
                     global_shapes[op.binding.name] |= flow.shape(op.value)
+            for op in declared[fid]:
+                captured[id(op.binding.var)] |= flow.get(op.value)
+                captured_shapes[id(op.binding.var)] |= flow.shape(op.value)
             for op in operations[fid]:
                 if isinstance(op, ir.SetMetatable):
                     metatables |= flow.shape(op.metatable)
@@ -467,7 +480,8 @@ def infer_summaries(res: Resolution, functions: dict[int, ir.Function],
                              indirect=indirect, elements=elements, loose_elements=loose_elements,
                              entries=entries, loose_entries=loose_entries,
                              global_shapes=global_shapes, field_shapes=field_shapes,
-                             any_field_shapes=any_field_shapes, direct=current.direct, effects=current.effects)
+                             any_field_shapes=any_field_shapes, direct=current.direct, effects=current.effects,
+                             captured=captured, captured_shapes=captured_shapes)
 
     current.call_counts = call_counts
     while True:
@@ -495,4 +509,5 @@ def infer_summaries(res: Resolution, functions: dict[int, ir.Function],
         indirect=indirect, elements=current.elements, loose_elements=current.loose_elements,
         entries=current.entries, loose_entries=current.loose_entries,
         global_shapes=current.global_shapes, field_shapes=current.field_shapes,
-        any_field_shapes=current.any_field_shapes, direct=current.direct, effects=current.effects)
+        any_field_shapes=current.any_field_shapes, direct=current.direct, effects=current.effects,
+        captured={var: t or ANY for var, t in current.captured.items()}, captured_shapes=current.captured_shapes)

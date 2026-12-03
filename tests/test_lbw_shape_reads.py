@@ -264,3 +264,21 @@ def test_a_table_that_may_be_nil_still_reads_its_slot(tmp_path):
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['3']
+
+
+def test_a_closure_reads_the_slots_of_a_captured_table(tmp_path):
+    source = '''
+    function main()
+        local v={x=1,y=2}
+        local sum=function() return v.x+v.y end
+        printh(sum())
+        return 0
+    end
+    '''
+    generated = compile_source(source, test_hooks=True)
+    closure = generated[generated.index("_anon_value(rt_closure* self) {"):]
+    closure = closure[:closure.index("\n}\n")]
+    assert closure.count("rt_get_field(") == 2 and "rt_get_site(" not in closure
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['3']

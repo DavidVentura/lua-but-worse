@@ -2,7 +2,7 @@ from dataclasses import dataclass, field
 from typing import Iterable, Optional
 
 from . import ir
-from .resolve import Binding, GlobalRef, LocalRef, Resolution, is_constant_glyph
+from .resolve import Binding, GlobalRef, LocalRef, Resolution, UpvalueRef, is_constant_glyph
 from .effect_facts import builtin_effects, custom_iteration, operator_may_invoke, runs_code
 from .builtin_facts import BUILTINS, NUMERIC, UNKNOWN, rnd_picks
 from .lattice import (ANY, ARITHMETIC, ARITHMETIC_METAMETHODS, BITWISE, BOOL, COMPARISON, FALSE,
@@ -100,6 +100,8 @@ class TypeFlow:
             return self.var_types[id(binding.var)]
         if isinstance(binding, GlobalRef):
             return NUM if is_constant_glyph(self.res, binding.name) else self.summaries.globals.get(binding.name, ANY)
+        if isinstance(binding, UpvalueRef):
+            return self.summaries.captured.get(id(binding.var), ANY)
         return ANY
 
     def get(self, value):
@@ -116,6 +118,8 @@ class TypeFlow:
                 return self.var_shapes[id(var)]
             case ir.Load(_, GlobalRef(name)):
                 return self.summaries.global_shapes.get(name, ANY_SHAPE)
+            case ir.Load(_, UpvalueRef(var)):
+                return self.summaries.captured_shapes.get(id(var), ANY_SHAPE)
             case ir.LoadIndex(_, owner, key, mode) if self.element_key(key):
                 return self.element(owner, mode).shapes
             case ir.LoadIndex(_, _, key, _) if isinstance(self.constants.get(key), bytes):
