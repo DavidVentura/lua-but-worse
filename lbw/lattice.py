@@ -64,6 +64,20 @@ NO_CONTENTS = Contents()
 ANY_CONTENTS = Contents(ANY, ANY_SHAPE)
 
 
+@dataclass(frozen=True)
+class Entries:
+    """The keys a table's writes use and the values they store, whatever the key."""
+    keys: Contents = NO_CONTENTS
+    values: Contents = NO_CONTENTS
+
+    def __or__(self, other: "Entries") -> "Entries":
+        return Entries(self.keys | other.keys, self.values | other.values)
+
+
+NO_ENTRIES = Entries()
+ANY_ENTRIES = Entries(ANY_CONTENTS, ANY_CONTENTS)
+
+
 class Body(Enum):
     GENERIC = "generic"
     DIRECT = "direct"
@@ -116,6 +130,10 @@ class TypeSummaries:
     elements: dict[int, Contents] = field(default_factory=dict)
     # what writes that could land in any table put there as elements
     loose_elements: Contents = NO_CONTENTS
+    # constructor site -> every write to its tables, whatever the key, for what pairs can give
+    entries: dict[int, Entries] = field(default_factory=dict)
+    # every write that could land in any table, whatever the key
+    loose_entries: Entries = NO_ENTRIES
     # global name -> the constructors its tables come from, for the cart's own globals
     global_shapes: dict[str, Shapes] = field(default_factory=dict)
     # field name -> the constructors of the tables any write with that name stores, whichever table it lands in
@@ -134,6 +152,14 @@ class TypeSummaries:
         result = self.loose_elements
         for site in shapes.sites:
             result |= self.elements.get(site, NO_CONTENTS)
+        return result
+
+    def entries_of(self, shapes: Shapes) -> Entries:
+        if self.fields is None or shapes.unknown:
+            return ANY_ENTRIES
+        result = self.loose_entries
+        for site in shapes.sites:
+            result |= self.entries.get(site, NO_ENTRIES)
         return result
 
     def parameters(self, function: int, body: Body) -> Optional[Parameters]:

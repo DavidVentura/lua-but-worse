@@ -289,3 +289,21 @@ def test_a_computed_key_reads_what_keys_of_its_kinds_can_hold():
     assert t["by_index"] == NIL | STR
     # a key that could be a table or a boolean reaches writes no summary keeps
     assert t["unknown"] == ANY
+
+
+def test_pairs_and_ipairs_give_the_keys_and_values_the_table_was_written_with():
+    from lbw.types import NUM, STR, TAB, TRUE, NIL, ANY
+    t = local_types("""
+    function f(unknown)
+        local list = {"a", "b"}
+        for i, v in ipairs(list) do end
+        local objs = {x = 1, y = 2}
+        objs[3] = "s"
+        objs[list] = true
+        for k, o in pairs(objs) do end
+        for uk, uv in pairs(unknown) do end
+    end""")
+    assert (t["i"], t["v"]) == (NUM, STR)
+    assert t["k"] == NUM | STR | TAB
+    assert t["o"] == NUM | STR | TRUE
+    assert (t["uk"], t["uv"]) == (ANY & ~NIL, ANY & ~NIL)

@@ -17,7 +17,7 @@ from typing import Callable, Mapping, Optional
 from . import ast, ir
 from .resolve import FunctionInfo, GlobalRef, LocalRef, Resolution
 from .effect_facts import builtin_effects, operator_may_invoke, runs_code
-from .lattice import (ANY, ARITHMETIC, ARITHMETIC_METAMETHODS, BOOL, COMPARISON, FALSE, FALSY, FUN, METAMETHODS, NIL, NONE, NUM, SCALAR, STR, TAB, THREAD, TRUE, TypeSummaries, constant_type, only, ANY_SHAPE, NO_SHAPES, ANY_CONTENTS, NO_CONTENTS, Body, Contents, Parameters, Shapes)
+from .lattice import (ANY, ARITHMETIC, ARITHMETIC_METAMETHODS, BOOL, COMPARISON, FALSE, FALSY, FUN, METAMETHODS, NIL, NONE, NUM, SCALAR, STR, TAB, THREAD, TRUE, TypeSummaries, constant_type, only, ANY_SHAPE, NO_SHAPES, ANY_CONTENTS, NO_CONTENTS, Body, Contents, Parameters, Shapes, Entries, ANY_ENTRIES, NO_ENTRIES)
 from .typeflow import TypeFlow
 
 
@@ -319,6 +319,8 @@ def infer_summaries(res: Resolution, functions: dict[int, ir.Function],
         global_shapes = dict(current.global_shapes)
         elements: dict[int, Contents] = {}
         loose_elements = ANY_CONTENTS if unseen_writes else NO_CONTENTS
+        entries: dict[int, Entries] = {}
+        loose_entries = ANY_ENTRIES if unseen_writes else NO_ENTRIES
         metatables = ANY_SHAPE if unseen_metatables else NO_SHAPES
         # writes with a string key, by the tables they can land in: a metamethod is such a write into a metatable
         string_writes: list[tuple[Shapes, str | Unnamed, int]] = []
@@ -334,21 +336,26 @@ def infer_summaries(res: Resolution, functions: dict[int, ir.Function],
                 if isinstance(op, ir.SetMetatable):
                     metatables |= flow.shape(op.metatable)
                 match op:
-                    case ir.StoreIndex(owner, key, value, _) if flow.may_be_element_key(key):
-                        written = [(owner, Contents(flow.get(value), flow.shape(value)))]
+                    case ir.StoreIndex(owner, key, value, _):
+                        written = [(owner, Entries(Contents(flow.get(key), flow.shape(key)), Contents(flow.get(value), flow.shape(value))))]
                     case ir.Append(owner, value, _, _):
-                        written = [(owner, Contents(flow.get(value), flow.shape(value)))]
+                        written = [(owner, Entries(Contents(NUM), Contents(flow.get(value), flow.shape(value))))]
                     case ir.AppendResults(owner, _, bundle):
                         single = flow.count(bundle) == 1
-                        written = [(owner, Contents(flow.get(bundle), flow.shape(bundle)) if single else ANY_CONTENTS)]
+                        written = [(owner, Entries(Contents(NUM), Contents(flow.get(bundle), flow.shape(bundle)) if single else ANY_CONTENTS))]
                     case _:
                         written = []
-                for owner, contents in written:
+                for owner, entry in written:
                     shapes = flow.shape(owner)
+                    element = not isinstance(op, ir.StoreIndex) or flow.may_be_element_key(op.key)
                     if shapes.unknown:
-                        loose_elements |= contents
+                        loose_entries |= entry
+                        if element:
+                            loose_elements |= entry.values
                     for site in shapes.sites:
-                        elements[site] = elements.get(site, NO_CONTENTS) | contents
+                        entries[site] = entries.get(site, NO_ENTRIES) | entry
+                        if element:
+                            elements[site] = elements.get(site, NO_CONTENTS) | entry.values
             if fields is not None:
                 for op in operations[fid]:
                     if not isinstance(op, ir.StoreIndex):
@@ -410,12 +417,14 @@ def infer_summaries(res: Resolution, functions: dict[int, ir.Function],
                 and copied == current.copied_shapes and param_shapes == current.param_shapes \
                 and result_shapes == current.result_shapes and global_shapes == current.global_shapes \
                 and elements == current.elements and loose_elements == current.loose_elements \
+                and entries == current.entries and loose_entries == current.loose_entries \
                 and field_shapes == current.field_shapes and any_field_shapes == current.any_field_shapes:
             break
         current = TypeSummaries(params, results, globals_, fields, any_field, metamethods,
                                 shape_keys=current.shape_keys, shape_fields=shape_fields, loose_fields=loose_fields,
                                 copied_shapes=copied, param_shapes=param_shapes, result_shapes=result_shapes,
                                 indirect=indirect, elements=elements, loose_elements=loose_elements,
+                                entries=entries, loose_entries=loose_entries,
                                 global_shapes=global_shapes, field_shapes=field_shapes,
                                 any_field_shapes=any_field_shapes, direct=current.direct)
     # nothing seen means never called or never returning: nothing to rely on
@@ -427,5 +436,6 @@ def infer_summaries(res: Resolution, functions: dict[int, ir.Function],
         shape_keys=current.shape_keys, shape_fields=current.shape_fields, loose_fields=current.loose_fields,
         copied_shapes=current.copied_shapes, param_shapes=current.param_shapes, result_shapes=current.result_shapes,
         indirect=indirect, elements=current.elements, loose_elements=current.loose_elements,
+        entries=current.entries, loose_entries=current.loose_entries,
         global_shapes=current.global_shapes, field_shapes=current.field_shapes,
         any_field_shapes=current.any_field_shapes, direct=current.direct)

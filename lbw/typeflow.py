@@ -7,7 +7,7 @@ from .effect_facts import builtin_effects, custom_iteration, operator_may_invoke
 from .builtin_facts import BUILTINS, NUMERIC, UNKNOWN, rnd_picks
 from .lattice import (ANY, ARITHMETIC, ARITHMETIC_METAMETHODS, BITWISE, BOOL, COMPARISON, FALSE,
                     FALSY, FUN, NIL, NONE, NUM, SCALAR, STR, TAB, THREAD, TRUE,
-                    ANY_SHAPE, NO_SHAPES, ANY_CONTENTS, Contents, Parameters, Shapes, TypeSummaries, constant_type, only)
+                    ANY_SHAPE, NO_SHAPES, ANY_CONTENTS, ANY_ENTRIES, Contents, Parameters, Shapes, TypeSummaries, constant_type, only)
 
 
 def union(types: Iterable[int]) -> int:
@@ -178,8 +178,14 @@ class TypeFlow:
         # all() and ipairs read elements raw, and stop before a nil; an __ipairs may give anything instead
         if step.kind == ir.IteratorKind.ALL and index == 0:
             found = self.element(table, ir.IndexMode.RAW)
+        elif step.kind == ir.IteratorKind.IPAIRS and index == 0 and not custom_iteration(step.kind, self.summaries):
+            return Contents(NUM)
         elif step.kind == ir.IteratorKind.IPAIRS and index == 1 and not custom_iteration(step.kind, self.summaries):
             found = self.element(table, ir.IndexMode.RAW)
+        elif step.kind == ir.IteratorKind.PAIRS and index in (0, 1) and not custom_iteration(step.kind, self.summaries):
+            # pairs walks the raw entries, every key the table was written with, and skips nil values
+            entries = ANY_ENTRIES if self.get(table) & ~(TAB | NIL) else self.summaries.entries_of(self.shape(table))
+            found = entries.keys if index == 0 else entries.values
         else:
             return None
         return Contents(found.types & ~NIL, found.shapes)
