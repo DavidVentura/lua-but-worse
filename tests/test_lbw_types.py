@@ -271,3 +271,21 @@ def test_setmetatable_through_a_value_makes_every_table_a_possible_metatable():
     set({}, {})
     """)[2]
     assert found.may_call_index()
+
+
+def test_a_computed_key_reads_what_keys_of_its_kinds_can_hold():
+    from lbw.types import NUM, NIL, STR, ANY
+    t = local_types("""
+    function f(s, n, any)
+        local list = {"a", "b"}
+        local k = "x" .. s
+        lookup[k] = 5
+        local by_name = lookup[k]
+        local by_index = list[flr(n)]
+        local unknown = lookup[any]
+    end
+    lookup = {}""")
+    assert t["by_name"] == NIL | NUM
+    assert t["by_index"] == NIL | STR
+    # a key that could be a table or a boolean reaches writes no summary keeps
+    assert t["unknown"] == ANY

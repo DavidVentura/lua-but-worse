@@ -120,6 +120,8 @@ class TypeFlow:
                 return self.element(owner, mode).shapes
             case ir.LoadIndex(_, _, key, _) if isinstance(self.constants.get(key), bytes):
                 return self.summaries.field_shape(self.constants[key].decode('latin1'))
+            case ir.LoadIndex(_, owner, key, mode):
+                return self.computed_read(owner, key, mode).shapes
             case ir.Constant() | ir.NumericNext():
                 return NO_SHAPES
             case ir.Call(_, ir.Direct(function), _, _):
@@ -154,6 +156,19 @@ class TypeFlow:
         if mode != ir.IndexMode.RAW and self.summaries.may_define('__index') or self.get(owner) & ~(TAB | NIL):
             return ANY_CONTENTS
         return self.summaries.contents(self.shape(owner))
+
+    def computed_read(self, owner, key, mode: ir.IndexMode) -> Contents:
+        """What a read with a key that isn't a constant string can give, by the kinds of key it can be."""
+        key_type = self.get(key)
+        # writes with any other kind of key are kept in no summary
+        if key_type & ~(NIL | NUM | STR) or self.get(owner) & ~(TAB | NIL):
+            return ANY_CONTENTS
+        found = Contents(NIL, NO_SHAPES)
+        if key_type & NUM:
+            found |= self.element(owner, mode)
+        if key_type & STR:
+            found |= Contents(self.summaries.any_field_type(), self.summaries.any_field_shape())
+        return found
 
     def iterated(self, bundle, index) -> Optional[Contents]:
         step = self.definitions.get(bundle)
@@ -266,7 +281,7 @@ class TypeFlow:
                 if self.element_key(key):
                     return self.element(owner, mode).types | NIL
                 if not isinstance(name, bytes):
-                    return ANY
+                    return self.computed_read(owner, key, mode).types
                 field = self.shaped_field(owner, key)
                 if field is not None:
                     return self.summaries.shape_field_type(field[0], name)

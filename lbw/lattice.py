@@ -146,6 +146,23 @@ class TypeSummaries:
     def field_type(self, name: str) -> int:
         return ANY if self.fields is None else self.fields.get(name, NIL) | self.any_field
 
+    def any_field_type(self) -> int:
+        """What reading a string key that isn't known can give: any field, whatever its name."""
+        if self.fields is None:
+            return ANY
+        result = NIL | self.any_field
+        for t in self.fields.values():
+            result |= t
+        return result
+
+    def any_field_shape(self) -> Shapes:
+        if self.fields is None:
+            return ANY_SHAPE
+        result = self.any_field_shapes
+        for shapes in self.field_shapes.values():
+            result |= shapes
+        return result
+
     def shape_field_type(self, site: int, name: bytes) -> int:
         if self.fields is None:
             return ANY
