@@ -106,8 +106,8 @@ class _FunctionEffects:
             case ir.LoadIndex(_, owner, _, _):
                 return Effects(table_reads=self.get(owner), may_error=True, callbacks=self.runs_code(op))
             case ir.StoreIndex(owner, key, _, _):
-                by_name = isinstance(self.flow.constants.get(key), bytes)
-                return Effects(table_writes=self.get(owner), array_writes=frozenset() if by_name else self.get(owner),
+                return Effects(table_writes=self.get(owner),
+                               array_writes=self.get(owner) if self.flow.may_be_element_key(key) else frozenset(),
                                may_error=True, callbacks=self.runs_code(op))
             case ir.Allocate() | ir.Closure():
                 return Effects(allocates=True, may_error=True)
@@ -194,7 +194,7 @@ def borrowed_loops(effects: EffectSummaries, function: ir.Function, storage: Fun
             for op in block.operations:
                 effect = effect.join(scan.effect(op))
                 match op:
-                    case ir.StoreIndex(owner, key, _, _) if not isinstance(scan.flow.constants.get(key), bytes):
+                    case ir.StoreIndex(owner, key, _, _) if scan.flow.may_be_element_key(key):
                         written.append(owner)
                     case ir.Append(owner, _, _, _) | ir.AppendResults(owner, _, _):
                         written.append(owner)

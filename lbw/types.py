@@ -335,8 +335,7 @@ def infer_summaries(res: Resolution, functions: dict[int, ir.Function],
                     global_shapes[op.binding.name] |= flow.shape(op.value)
             for op in operations[fid]:
                 match op:
-                    case ir.StoreIndex(owner, key, value, _) if not isinstance(flow.constants.get(key), bytes) \
-                            and (flow.get(key) & NUM or flow.get(key) == NONE):
+                    case ir.StoreIndex(owner, key, value, _) if flow.may_be_element_key(key):
                         written = [(owner, Contents(flow.get(value), flow.shape(value)))]
                     case ir.Append(owner, value, _, _):
                         written = [(owner, Contents(flow.get(value), flow.shape(value)))]

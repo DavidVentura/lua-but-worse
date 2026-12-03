@@ -149,6 +149,10 @@ class TypeFlow:
         # values only grow while the flow runs, so nothing seen yet has to count as a number for this to only widen
         return not isinstance(self.constants.get(key), bytes) and self.get(key) & ~NUM == 0
 
+    def may_be_element_key(self, key) -> bool:
+        # a key with no type seen yet is in code the flow hasn't reached, which can still turn out to write one
+        return not isinstance(self.constants.get(key), bytes) and bool(self.get(key) & NUM or self.get(key) == NONE)
+
     def element(self, owner, mode: ir.IndexMode) -> Contents:
         # a missing element asks __index, which can answer with anything
         if mode != ir.IndexMode.RAW and self.summaries.may_define('__index') or self.get(owner) & ~(TAB | NIL):

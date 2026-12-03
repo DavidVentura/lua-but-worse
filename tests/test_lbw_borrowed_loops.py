@@ -74,3 +74,22 @@ def test_loop_over_a_table_reached_through_a_field_of_the_written_one(tmp_path):
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['1', '3']
+
+
+def test_loop_that_writes_only_string_keys_elsewhere_lends_each_element(tmp_path):
+    source = '''
+    names={}
+    function main()
+        local list={{n=1},{n=2},{n=3}}
+        for p in all(list) do
+            printh(p.n)
+            names["n"..p.n]=p.n
+        end
+        printh(names.n2)
+        return 0
+    end
+    '''
+    assert "rt_all_next_borrowed(" in compile_source(source, test_hooks=True)
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['1', '2', '3', '2']
