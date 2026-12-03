@@ -10,6 +10,7 @@ C variables.
 Expressions whose type isn't known here are ANY: parameters, upvalues, globals, table fields and the results
 of calls into Lua code.
 """
+from collections import Counter
 from enum import Enum, auto
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Callable, Mapping, Optional
@@ -312,6 +313,26 @@ def within(a: TypeSummaries, b: TypeSummaries) -> bool:
         and all(_shapes_within(x, b.captured_shapes.get(v, NO_SHAPES)) for v, x in a.captured_shapes.items())
 
 
+def foreach_callbacks(functions: dict[int, ir.Function]) -> dict[int, list[tuple[int, ir.Call]]]:
+    """By the function handing them over: the closures passed straight to foreach and used nowhere else, with
+    that call. foreach is all that calls them, with one argument, each element of its table."""
+    found: dict[int, list[tuple[int, ir.Call]]] = {}
+    for fid, function in functions.items():
+        blocks = function.blocks + function.unreachable
+        closures = {op.result: op.function for block in blocks for op in block.operations if isinstance(op, ir.Closure)}
+        uses = Counter(value for block in blocks for item in block.operations + (block.end,)
+                       if not isinstance(item, ir.Retain) for value in ir.operands(item))
+        for block in blocks:
+            for op in block.operations:
+                if not (isinstance(op, ir.Call) and isinstance(op.target, ir.Builtin) and op.target.name == "foreach"
+                        and len(op.arguments.prefix) >= 2):
+                    continue
+                callback = op.arguments.prefix[1]
+                if callback in closures and uses[callback] == 1:
+                    found.setdefault(fid, []).append((closures[callback], op))
+    return found
+
+
 def infer_summaries(res: Resolution, functions: dict[int, ir.Function],
                     known_globals: dict[str, FunctionInfo], is_builtin: Callable[[str], bool],
                     escaping: set[str], call_counts: dict[int, int],
@@ -335,15 +356,18 @@ def infer_summaries(res: Resolution, functions: dict[int, ir.Function],
                       and op.binding.var.captured and not op.binding.var.reassigned]
                 for fid, ops in operations.items()}
     captured_vars = {id(op.binding.var) for found in declared.values() for op in found}
+    callbacks = foreach_callbacks(functions)
+    called_back = {callback: len(functions[callback].params) for found in callbacks.values() for callback, _ in found}
     # through the global _ENV the cart could replace _init itself
     if uses_env:
         init = None
     current = TypeSummaries(
-        params={fid: [NONE] * len(infos[fid].params) for fid in infos},
+        params={fid: [NONE] * len(infos[fid].params) for fid in infos} | {fid: [NONE] * n for fid, n in called_back.items()},
         results={fid: NONE for fid in infos},
         globals={name: NONE for name in tracked},
         shape_keys=constructor_keys(functions),
-        param_shapes={fid: [NO_SHAPES] * len(infos[fid].params) for fid in infos},
+        param_shapes={fid: [NO_SHAPES] * len(infos[fid].params) for fid in infos}
+        | {fid: [NO_SHAPES] * n for fid, n in called_back.items()},
         result_shapes={fid: NO_SHAPES for fid in infos}, indirect=indirect,
         global_shapes={name: NO_SHAPES for name in tracked}, direct=dict(direct), effects=effects,
         captured={var: NONE for var in captured_vars}, captured_shapes={var: NO_SHAPES for var in captured_vars})
@@ -449,6 +473,12 @@ def infer_summaries(res: Resolution, functions: dict[int, ir.Function],
                 for call in function.calls.values():
                     if isinstance(call.target, ir.Builtin) and call.target.name == 'pack':
                         fields['n'] = fields.get('n', NIL) | NUM
+            for callback, call in callbacks.get(fid, ()):
+                element = flow.element(call.arguments.prefix[0], ir.IndexMode.RAW)
+                passed = [Contents(element.types & ~NIL, element.shapes)] + [Contents(NIL)] * (len(params[callback]) - 1)
+                for i, contents in enumerate(passed[:len(params[callback])]):
+                    params[callback][i] |= contents.types
+                    param_shapes[callback][i] |= contents.shapes
             for call in function.calls.values():
                 if not isinstance(call.target, ir.Direct) or call.target.function not in params:
                     continue

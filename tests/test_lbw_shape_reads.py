@@ -303,3 +303,23 @@ def test_an_empty_constructor_filled_by_name_reads_its_slots(tmp_path):
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['3']
+
+
+def test_a_foreach_callback_reads_the_slots_of_the_elements(tmp_path):
+    source = '''
+    function main()
+        local ps={}
+        for i=1,2 do add(ps,{x=i,y=i*2}) end
+        local s=0
+        foreach(ps,function(p) s+=p.x+p.y end)
+        printh(s)
+        return 0
+    end
+    '''
+    generated = compile_source(source, test_hooks=True)
+    callback = generated[generated.index("_anon_direct(rt_closure* self, rt_value a0) {"):]
+    callback = callback[:callback.index("\n}\n")]
+    assert callback.count("rt_get_field(") == 2 and "rt_get_site(" not in callback
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['9']
