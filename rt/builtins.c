@@ -573,10 +573,16 @@ void rt_bi_sub(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs
         rt_release(&as_str);
         return;
     }
-    if (s.tag != RT_STR) rt_error("bad argument #1 to 'sub' (string expected, got %s)", rt_typename(s));
+    // pico-8 gives nothing for anything else, rather than an error
+    if (s.tag != RT_STR) {
+        rt_return(out, nout, NULL, 0);
+        return;
+    }
     int32_t len = rt_str_len(s);
-    int32_t i = rt_arg_opt_int(args, nargs, 1, 1);
-    int32_t j = rt_arg_opt_int(args, nargs, 2, -1);
+    int32_t i = rt_arg_num(args, nargs, 1, fix32_from_int16(1)).i;
+    // the end must be a number: pico-8 ignores anything else, even a string that spells one
+    rt_value end = rt_arg(args, nargs, 2);
+    int32_t j = end.tag == RT_NUM ? end.num.i : -1;
     if (i < 0) i = len + i + 1;
     if (j < 0) j = len + j + 1;
     if (i < 1) i = 1;
@@ -602,22 +608,30 @@ void rt_bi_chr(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs
 
 void rt_bi_ord(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
     rt_value s = rt_arg(args, nargs, 0);
-    if (s.tag != RT_STR) {
+    if (s.tag == RT_NUM) {
+        rt_value as_str = RT_NIL_V;
+        rt_tostring(&as_str, s);
+        rt_value with_str[3] = {as_str, rt_arg(args, nargs, 1), rt_arg(args, nargs, 2)};
+        rt_bi_ord(out, nout, with_str, nargs < 3 ? nargs : 3);
+        rt_release(&as_str);
+        return;
+    }
+    // a position or count given as nil, or as anything that isn't a number, is 0 in pico-8; only a missing one is 1
+    int32_t i = nargs > 1 ? rt_arg_num(args, nargs, 1, fix32_from_int16(0)).i : 1;
+    int32_t n = nargs > 2 ? rt_arg_num(args, nargs, 2, fix32_from_int16(0)).i : 1;
+    if (n <= 0) {
         rt_return(out, nout, NULL, 0);
         return;
     }
-    int16_t i = rt_arg_opt_int(args, nargs, 1, 1);
-    int16_t n = rt_arg_opt_int(args, nargs, 2, 1);
-    if (n < 0) n = 0;
+    // exactly n results, nil for each position outside the string, and for anything that isn't one
+    int32_t len = s.tag == RT_STR ? rt_str_len(s) : 0;
     rt_value inline_buf[RT_EXPAND_INLINE];
-    rt_value* codes = rt_scratch(inline_buf, RT_EXPAND_INLINE, n);
-    uint16_t count = 0;
-    for (int16_t k = 0; k < n; k++) {
-        int16_t pos = i + k;
-        if (pos < 1 || pos > rt_str_len(s)) break;
-        codes[count++] = RT_INT(rt_str_data(s)[pos - 1]);
+    rt_value* codes = rt_scratch(inline_buf, RT_EXPAND_INLINE, (uint16_t)n);
+    for (int32_t k = 0; k < n; k++) {
+        int32_t pos = i + k;
+        codes[k] = pos >= 1 && pos <= len ? RT_INT(rt_str_data(s)[pos - 1]) : RT_NIL_V;
     }
-    rt_return(out, nout, codes, count);
+    rt_return(out, nout, codes, (uint16_t)n);
     rt_scratch_free(codes, inline_buf);
 }
 

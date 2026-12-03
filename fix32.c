@@ -400,37 +400,36 @@ fix32_t fix32_sin(fix32_t n) {
 	return fix32_from_bits(-turn_sine(turn_index(n)));
 }
 
-/*
- * Multiplying by 100k gives accurate representation down to 0x0001,
- * though it requires spilling to 64bit values. Will revisit
- * if it's a performance concern
- *
- * >>> hex((0xFFFF * 100_000))
- * '0x1869e7960'
- * >>> hex((0xFFFF * 10_000))
- * '0x270fd8f0'
- */
-#define FIX32_DEC_AS_INT(x) (((uint64_t)x) * 100000) >> 16
-// TODO: no sprintf
+// as pico-8 prints numbers: rounded to four decimals, half to even, without trailing zeros, except that within
+// 0.0001 of a whole number it prints that number, keeping the sign of a negative that rounds to 0
 void print_fix32(fix32_t num, char* buf) {
-	if(num.f == 0) {
-		sprintf(buf, "%d", num.i);
-		return;
+	int32_t bits = fix32_to_bits(num);
+	uint32_t magnitude = bits < 0 ? 0u - (uint32_t)bits : (uint32_t)bits;
+	uint32_t whole = magnitude >> 16, fraction = magnitude & 0xFFFF, decimals = 0;
+	if (fraction >= 0x10000 - 6) {
+		whole++;
+	} else if (fraction >= 7) {
+		uint32_t scaled = fraction * 10000;
+		decimals = scaled >> 16;
+		uint32_t rest = scaled & 0xFFFF;
+		if (rest > 0x8000 || (rest == 0x8000 && (decimals & 1))) decimals++;
 	}
-
-	if(num.i < 0) {
-		buf[0] = '-';
-		print_fix32((fix32_t){.i=(int16_t)(-num.i-1), .f=(uint16_t)(0xFFFF-num.f+1)}, buf+1);
-		return;
+	char digits[8];
+	uint8_t n = 0;
+	do {
+		digits[n++] = (char)('0' + whole % 10);
+		whole /= 10;
+	} while (whole);
+	if (bits < 0) *buf++ = '-';
+	while (n) *buf++ = digits[--n];
+	if (decimals) {
+		*buf++ = '.';
+		for (uint32_t place = 1000; decimals; place /= 10) {
+			*buf++ = (char)('0' + decimals / place);
+			decimals %= place;
+		}
 	}
-
-	uint32_t dec_part = FIX32_DEC_AS_INT(num.f);
-	uint8_t leading_zeroes = 5;
-	while (dec_part % 10 == 0) {
-		dec_part /= 10;
-		leading_zeroes--;
-	}
-	sprintf(buf, "%d.%0*" PRIu32, num.i, leading_zeroes, dec_part);
+	*buf = 0;
 }
 
 fix32_t fix32_fdiv(fix32_t a, fix32_t b) {

@@ -1,0 +1,39 @@
+sub 1.5 [hello] []
+ord 1.5 104 104
+sub 2.9 [ello] [e]
+ord 2.9 101 0x0068.0000
+sub -1.5 [lo] [ell]
+ord -1.5 [nil] 
+sub -0.5 [o] [ello]
+ord -0.5 [nil] 
+sub 0.5 [hello] []
+ord 0.5 [nil] 
+sub 2 [ello] [ello]
+ord 2 101 0x0068.0000
+sub 2.7 [ello] [ello]
+ord 2.7 101 0x0068.0000
+sub x [hello] [ello]
+ord x [nil] 
+sub true [hello] [ello]
+ord true [nil] 
+sub false [hello] [ello]
+ord false [nil] 
+sub 0 [hello] []
+ord 0 [nil] 
+sub -10 [hello] []
+ord -10 [nil] 
+sub 10 [] [ello]
+ord 10 [nil] 0x0068.0000
+sub 32767 [] [ello]
+ord 32767 [nil] 0x0068.0000
+sub -32768 [hello] []
+ord -32768 [nil] 
+sub 32768 [] [ello]
+ord 32768 [nil] 0x0068.0000
+sub nil [hello] [ello]
+ord nil [nil] 
+sub3 [el]
+ordn 3 5 0
+num [23] 50
+0 0 1 [nil]
+46 2.5
