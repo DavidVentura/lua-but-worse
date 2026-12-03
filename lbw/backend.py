@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Optional
 
 from . import ir
 from .c import Declaration as CDeclaration, Locals as CLocals, Type as CType, render_scratch
-from .effect_facts import Effects, builtin_effects
+from .effect_facts import Effects, builtin_effects, runs_code
 from .lattice import ANY, NIL, NUM, SCALAR, TAB, Body, only
 from .liveness import color_locals
 from .resolve import FunctionInfo, GlobalRef, LocalRef, UpvalueRef, Var
@@ -286,6 +286,8 @@ class FunctionEmitter:
                 return inputs
             case ir.IteratorState(_, _, table):
                 return [table]
+            case ir.IteratorControl(_, _, state):
+                return [state]
             case ir.IteratorNext(_, kind, state, control, _, _):
                 return [state] if kind == ir.IteratorKind.ALL else [state, control]
             case ir.NumericState(_, start, stop, step):
@@ -511,21 +513,9 @@ class FunctionEmitter:
 
     def runs_code(self, op) -> bool:
         # running cart code can reassign globals and boxes or free any table
-        summaries = self.cart.type_summaries
-        match op:
-            case ir.Call():
-                return not self.call_effect(op).preserves_values
-            case ir.Compute():
-                return self.flow.invokes(op)
-            case ir.LoadIndex(_, _, _, mode):
-                return mode == ir.IndexMode.LUA and summaries.may_call_index()
-            case ir.StoreIndex(_, _, _, mode):
-                return mode == ir.IndexMode.LUA and summaries.may_define("__newindex")
-            case ir.IteratorNext(_, kind, _, _, invokes_equality, _):
-                return kind != ir.IteratorKind.ALL or invokes_equality and summaries.may_define("__eq")
-            case ir.IteratorState(_, kind, _):
-                return kind != ir.IteratorKind.ALL
-        return False
+        if isinstance(op, ir.Call):
+            return not self.call_effect(op).preserves_values
+        return runs_code(op, self.cart.type_summaries, self.flow.invokes)
 
     def frees(self, op) -> bool:
         if self.runs_code(op):
@@ -931,7 +921,7 @@ class FunctionEmitter:
             return
         match op:
             case ir.Line(number):
-                self.lines.append(f'#line {number} "{self.cart.source_name}"')
+                self.lines.append(f'#line {number} {self.cart.c_string(self.cart.source_name.encode())}')
             case ir.Constant(result, value):
                 self.constant(result, value)
             case ir.Load(result, binding):
@@ -989,6 +979,9 @@ class FunctionEmitter:
                 self.call(op)
             case ir.IteratorState():
                 self.iterator_state(op)
+            case ir.IteratorControl(result, _, state):
+                # the triple's slots hold their references until the loop ends
+                self.values[result] = Emitted(Repr.VALUE, self.slot_ref(self.iterators[state]["triple"] + 2))
             case ir.IteratorNext():
                 self.iterator_next(op)
             case ir.NumericState(state, start, stop, step):

@@ -16,6 +16,7 @@ from typing import Optional
 
 from . import ast, ir
 from .allocation import plan_allocations
+from .effect_facts import custom_iteration
 from .api import Identifier, Invocation, Number, ParseError, identifier, natural, read_macro
 from .summaries import UNKNOWN, argument_count, direct_callee, result_counts, fixed_builtin_results
 from .lattice import Body
@@ -264,7 +265,8 @@ class CartGen:
             self.native_functions[id(info)] = NativeEntry(result, params, bool(info.upvalues), info.node.is_vararg, argument_layout)
             if specialize:
                 self.specialized.add(id(info))
-        self.storage = StorageAnalysis(self.lowered_functions, self.resumable, self.type_summaries.may_define("__eq"))
+        self.storage = StorageAnalysis(self.lowered_functions, self.resumable, self.type_summaries.may_define("__eq"),
+                                       frozenset(kind for kind in ir.IteratorKind if custom_iteration(kind, self.type_summaries)))
         self.borrowed_loops = frozenset().union(*(
             borrowed_loops(self.effects, function, self.storage.function_id(fid), self.type_summaries)
             for fid, function in self.lowered_functions.items()))

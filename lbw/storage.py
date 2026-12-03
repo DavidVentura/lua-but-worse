@@ -82,10 +82,13 @@ NON_RETAINING_BUILTINS = frozenset({
 
 
 class StorageAnalysis:
-    def __init__(self, functions: dict[int, ir.Function], resumable: set[int], may_equal: bool = True):
+    def __init__(self, functions: dict[int, ir.Function], resumable: set[int], may_equal: bool = True,
+                 custom_iterations: frozenset[ir.IteratorKind] = frozenset({ir.IteratorKind.PAIRS, ir.IteratorKind.IPAIRS})):
         self.functions = functions
         self.resumable = resumable
         self.may_equal = may_equal
+        # the loop kinds that may iterate with what __pairs or __ipairs gave: the cart's own code, handed the table
+        self.custom_iterations = custom_iterations
         self.summaries: dict[int, FunctionStorage] = {}
         self.active: list[int] = []
         self.recursive: set[int] = set()
@@ -290,8 +293,15 @@ class _Function:
             case ir.Retain(values):
                 for value in values:
                     self.retain(self.get(value))
-            case ir.IteratorState(result, _, table):
+            case ir.IteratorState(result, kind, table):
+                if kind in self.analysis.custom_iterations:
+                    self.retain(self.get(table))
                 self.put(result, self.get(table))
+            case ir.IteratorControl(result, kind, _):
+                self.put(result, FOREIGN if kind in self.analysis.custom_iterations else EMPTY)
+            case ir.IteratorNext(result, kind, _, control, _, _) if kind in self.analysis.custom_iterations:
+                self.retain(self.get(control))
+                self.put(result, FOREIGN)
             case ir.IteratorNext(result, _, state, _, invokes_equality, _):
                 values = self.read(self.get(state), None)
                 if invokes_equality and self.analysis.may_equal:

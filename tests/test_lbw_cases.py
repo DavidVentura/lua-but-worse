@@ -39,3 +39,13 @@ def test_case(lua: Path, expected: Path, tmp_path: Path):
     run = run_cart(lua.read_text(encoding="utf-8"), tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.strip().splitlines() == expected.read_text().strip().splitlines()
+
+
+# the cart's file name goes into #line directives as a C string, so quotes and backslashes in it must be escaped
+def test_source_name_is_escaped_in_line_directives(tmp_path):
+    name = 'we"ird\\cart.lua'
+    c = tmp_path / "cart.c"
+    c.write_text(compile_source("function main() print(1) end", source_name=name))
+    run = subprocess.run(["gcc", "-std=gnu11", "-E", f"-I{ROOT / 'rt'}", str(c)], capture_output=True, text=True)
+    assert run.returncode == 0, run.stderr
+    assert '"we\\"ird\\\\cart.lua"' in run.stdout

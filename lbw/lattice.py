@@ -35,7 +35,7 @@ OPERATOR_METAMETHODS = {
 }
 UNARY_METAMETHODS = {"-": ("__unm",), "#": ("__len",), "~": ("__bnot",)}
 METAMETHODS = {m for ms in OPERATOR_METAMETHODS.values() for m in ms} | {m for ms in UNARY_METAMETHODS.values() for m in ms} \
-    | {"__index", "__newindex", "__pairs"}
+    | {"__index", "__newindex", "__pairs", "__ipairs"}
 BITWISE = {"&", "|", "^^", "<<", ">>", ">>>", "<<>", ">><"}
 COMPARISON = {"==", "~=", "!=", "<", "<=", ">", ">="}
 

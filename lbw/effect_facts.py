@@ -1,6 +1,8 @@
 from dataclasses import dataclass
+from typing import Callable
 
-from .lattice import TypeSummaries
+from . import ir
+from .lattice import BITWISE, OPERATOR_METAMETHODS, TypeSummaries, UNARY_METAMETHODS
 from .resolve import GlobalRef, Var
 
 
@@ -72,6 +74,36 @@ class Effects:
             allocates=self.allocates or other.allocates, may_error=self.may_error or other.may_error)
 
 
+def custom_iteration(kind: ir.IteratorKind, summaries: TypeSummaries) -> bool:
+    """Whether a pairs or ipairs loop may iterate with what the table's __pairs or __ipairs gave instead."""
+    return kind == ir.IteratorKind.PAIRS and summaries.may_define("__pairs") \
+        or kind == ir.IteratorKind.IPAIRS and summaries.may_define("__ipairs")
+
+
+def operator_may_invoke(op: ir.Compute, summaries: TypeSummaries) -> bool:
+    """Whether an operator may call a metamethod, whatever its operands; bitwise ones never do in pico-8."""
+    operator = op.operator.value
+    names = (UNARY_METAMETHODS if len(op.inputs) == 1 else OPERATOR_METAMETHODS).get(operator, ())
+    return bool(names) and operator not in BITWISE and operator != "~" and summaries.may_define(*names)
+
+
+def runs_code(op, summaries: TypeSummaries, invokes: Callable[[ir.Compute], bool]) -> bool:
+    """Whether an operation other than a call may run the cart's own code; `invokes` answers for operators, as
+    precisely as its caller knows the operand types."""
+    match op:
+        case ir.Compute():
+            return invokes(op)
+        case ir.LoadIndex(_, _, _, mode):
+            return mode == ir.IndexMode.LUA and summaries.may_call_index()
+        case ir.StoreIndex(_, _, _, mode):
+            return mode == ir.IndexMode.LUA and summaries.may_define("__newindex")
+        case ir.IteratorState(_, kind, _):
+            return custom_iteration(kind, summaries)
+        case ir.IteratorNext(_, kind, _, _, invokes_equality, _):
+            return custom_iteration(kind, summaries) or invokes_equality and summaries.may_define("__eq")
+    return False
+
+
 VALUE_BUILTINS = frozenset({
     "flr", "ceil", "abs", "sgn", "min", "max", "mid", "sqrt", "sin", "cos", "atan2",
     "band", "bor", "bxor", "bnot", "shl", "shr", "lshr", "rotl", "rotr",
@@ -85,7 +117,7 @@ EXTERNAL_BUILTINS = frozenset({
     "btn", "btnp", "camera", "cartdata", "circ", "circfill", "clip", "cls", "color", "cstore", "cursor",
     "dget", "dset", "fget", "fillp", "fset", "line", "ls", "map", "memcpy", "memset", "mget", "mset",
     "music", "oval", "ovalfill", "pal", "palt", "peek", "peek2", "peek4", "pget", "poke", "poke2",
-    "poke4", "print", "pset", "rect", "rectfill", "reload", "rrect", "rrectfill", "sfx", "sget",
+    "poke4", "print", "pset", "rect", "rectfill", "reload", "reset", "rrect", "rrectfill", "sfx", "sget",
     "spr", "sset", "sspr", "stat", "tline", "t", "time",
 })
 
@@ -96,10 +128,10 @@ def builtin_effects(name: str, summaries: TypeSummaries) -> Effects:
     if name in READ_BUILTINS:
         # count compares with ==, which can call __eq
         return Effects(table_reads=frozenset({Parameter(0)}), may_error=True,
-                       callbacks=name == "inext" and summaries.may_call_index()
-                       or name == "count" and summaries.may_define("__eq"))
+                       callbacks=name == "count" and summaries.may_define("__eq"))
     if name in ALLOCATING_BUILTINS:
-        return Effects(table_reads=frozenset({Parameter(0)}), allocates=True, may_error=True)
+        return Effects(table_reads=frozenset({Parameter(0)}), allocates=True, may_error=True,
+                       callbacks=name in ir.ITERATORS and custom_iteration(ir.ITERATORS[name], summaries))
     if name in EXTERNAL_BUILTINS:
         return Effects(external=True, may_error=True,
                        table_reads=frozenset({Parameter(0)}) if name == "rnd" else frozenset())

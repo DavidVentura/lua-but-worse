@@ -409,6 +409,7 @@ static void next_closure(rt_closure* self, rt_value* out, uint8_t nout, const rt
 }
 
 void rt_bi_pairs(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
+    if (rt_iteration_mm(out, nout, rt_arg(args, nargs, 0), RT_ITERATE_PAIRS)) return;
     rt_value results[3] = {RT_NIL_V, rt_arg(args, nargs, 0), RT_NIL_V};
     rt_closure_static(&results[0], next_closure, &next_cache);
     rt_return(out, nout, results, 3);
@@ -418,10 +419,11 @@ void rt_bi_pairs(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nar
 // the entry after index i of t's sequence, and that index; `for k, v in inext, t` starts it from nil. ipairs
 // iterates with it too.
 void rt_bi_inext(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
-    rt_value t = rt_arg(args, nargs, 0);
+    // read raw, as pico-8's is, without __index
+    rt_value t = arg_table(args, nargs, 0, "inext");
     int16_t i = rt_arg_opt_int(args, nargs, 1, 0) + 1;
     rt_value kv[2] = {RT_INT(i), RT_NIL_V};
-    rt_index(&kv[1], t, kv[0]);
+    rt_rawget(&kv[1], t, kv[0]);
     // past the end it's one nil, as pico-8 gives, not nothing
     if (kv[1].tag == RT_NIL) {
         ret1(out, nout, RT_NIL_V);
@@ -432,10 +434,16 @@ void rt_bi_inext(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nar
 }
 
 static void ipairs_iter(rt_closure* self, rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
+    // pico-8's ipairs(nil) runs no iterations, where inext(nil) is an error
+    if (rt_arg(args, nargs, 0).tag == RT_NIL) {
+        ret1(out, nout, RT_NIL_V);
+        return;
+    }
     rt_bi_inext(out, nout, args, nargs);
 }
 
 void rt_bi_ipairs(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
+    if (rt_iteration_mm(out, nout, rt_arg(args, nargs, 0), RT_ITERATE_IPAIRS)) return;
     rt_value results[3] = {RT_NIL_V, rt_arg(args, nargs, 0), RT_INT(0)};
     rt_closure_static(&results[0], ipairs_iter, &iter_cache);
     rt_return(out, nout, results, 3);

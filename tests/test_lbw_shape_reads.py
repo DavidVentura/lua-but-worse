@@ -211,7 +211,8 @@ def test_absent_grown_keys_still_ask_newindex(tmp_path):
     assert run.stdout.splitlines() == ['20', '3']
 
 
-def test_ipairs_includes_types_from_a_table_index_metamethod(tmp_path):
+# pico-8's ipairs reads raw, so an __index table doesn't extend the sequence
+def test_ipairs_ignores_a_table_index_metamethod(tmp_path):
     run = run_cart('''
     function main()
         local t={1}
@@ -221,7 +222,7 @@ def test_ipairs_includes_types_from_a_table_index_metamethod(tmp_path):
     end
     ''', tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
-    assert run.stdout.splitlines() == ['1', 'hello']
+    assert run.stdout.splitlines() == ['1']
 
 
 def test_table_index_metamethod_preserves_raw_shapes_and_widens_lua_reads(tmp_path):
@@ -240,8 +241,9 @@ def test_table_index_metamethod_preserves_raw_shapes_and_widens_lua_reads(tmp_pa
     end
     '''
     main = function_body(compile_source(source, test_hooks=True), "main")
-    assert main.count("rt_get_field(") == 2
-    assert main.count("rt_get_site(") == 2
+    # all(), rawget and ipairs read raw and keep the shape; only points[2] goes through __index
+    assert main.count("rt_get_field(") == 3
+    assert main.count("rt_get_site(") == 1
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
-    assert run.stdout.splitlines() == ['1', '1', '1', '9', '9']
+    assert run.stdout.splitlines() == ['1', '1', '1', '9']

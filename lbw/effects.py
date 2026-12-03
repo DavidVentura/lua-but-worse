@@ -3,7 +3,7 @@ from typing import Callable, Optional
 
 from . import ir
 from .resolve import FunctionInfo, GlobalRef, LocalRef, Resolution, UpvalueRef
-from .effect_facts import CapturedTable, Effects, FreshTable, GlobalTable, Origins, Parameter, TableOrigin, UNKNOWN_TABLE, builtin_effects
+from .effect_facts import CapturedTable, Effects, FreshTable, GlobalTable, Origins, Parameter, TableOrigin, UNKNOWN_TABLE, builtin_effects, runs_code
 from .storage import Allocation, FunctionStorage
 from .lattice import Body
 from .types import TypeAnalysis, TypeSummaries
@@ -67,7 +67,7 @@ class _FunctionEffects:
             case ir.Alias(result, value) | ir.SetMetatable(result, value, _) | ir.IteratorState(result, _, value):
                 self.put(result, self.get(value))
             case ir.Pick(result, _, _) | ir.Call(result, _, _, _) | ir.Variadic(result) | ir.Random(result, _) \
-                    | ir.IteratorNext(result, _, _, _, _, _) | ir.Compute(result, _, _, _):
+                    | ir.IteratorNext(result, _, _, _, _, _) | ir.IteratorControl(result, _, _) | ir.Compute(result, _, _, _):
                 self.put(result, frozenset({UNKNOWN_TABLE}))
 
     def instantiate(self, effects: Effects, arguments: ir.Arguments) -> Effects:
@@ -85,6 +85,9 @@ class _FunctionEffects:
         return replace(effects, table_reads=roots(effects.table_reads), table_writes=roots(effects.table_writes),
                        array_writes=roots(effects.array_writes))
 
+    def runs_code(self, op) -> bool:
+        return runs_code(op, self.summaries, self.flow.invokes)
+
     def builtin(self, name: str, *arguments: ir.Value) -> Effects:
         return self.instantiate(builtin_effects(name, self.summaries), ir.Arguments(arguments))
 
@@ -100,14 +103,12 @@ class _FunctionEffects:
                 return Effects(captured_writes=frozenset({var}))
             case ir.Store(LocalRef(var), _) if var.boxed:
                 return Effects(captured_writes=frozenset({var}))
-            case ir.LoadIndex(_, owner, _, mode):
-                return Effects(table_reads=self.get(owner), may_error=True,
-                               callbacks=mode == ir.IndexMode.LUA and self.summaries.may_call_index())
-            case ir.StoreIndex(owner, key, _, mode):
+            case ir.LoadIndex(_, owner, _, _):
+                return Effects(table_reads=self.get(owner), may_error=True, callbacks=self.runs_code(op))
+            case ir.StoreIndex(owner, key, _, _):
                 by_name = isinstance(self.flow.constants.get(key), bytes)
                 return Effects(table_writes=self.get(owner), array_writes=frozenset() if by_name else self.get(owner),
-                               may_error=True,
-                               callbacks=mode == ir.IndexMode.LUA and self.summaries.may_define("__newindex"))
+                               may_error=True, callbacks=self.runs_code(op))
             case ir.Allocate() | ir.Closure():
                 return Effects(allocates=True, may_error=True)
             case ir.Append(owner, _, _, _):
@@ -119,7 +120,7 @@ class _FunctionEffects:
             case ir.SetMetatable(_, owner, _):
                 return self.builtin("setmetatable", owner)
             case ir.Compute():
-                return Effects(callbacks=self.flow.invokes(op), may_error=True)
+                return Effects(callbacks=self.runs_code(op), may_error=True)
             case ir.ReadMemory():
                 return Effects(external=True, may_error=True)
             case ir.Call(_, ir.Direct(), _, _):
@@ -131,12 +132,8 @@ class _FunctionEffects:
                 return Effects(unknown=True, may_error=True)
             case ir.IteratorState(_, kind, table):
                 return self.builtin(ITERATOR_BUILTINS[kind], table)
-            case ir.IteratorNext(_, kind, state, _, invokes_equality, _):
-                may_define = self.summaries.may_define
-                return Effects(table_reads=self.get(state), may_error=True,
-                               callbacks=kind == ir.IteratorKind.IPAIRS and self.summaries.may_call_index()
-                               or kind == ir.IteratorKind.PAIRS and may_define("__pairs")
-                               or invokes_equality and may_define("__eq"))
+            case ir.IteratorNext(_, _, state, _, _, _):
+                return Effects(table_reads=self.get(state), may_error=True, callbacks=self.runs_code(op))
             case ir.NumericState():
                 return Effects(may_error=True)
         return Effects()

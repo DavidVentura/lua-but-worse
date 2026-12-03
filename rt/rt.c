@@ -1515,7 +1515,7 @@ void rt_bi_yield(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nar
 // ======================================================================
 
 static uint16_t mm_index, mm_newindex, mm_add, mm_sub, mm_mul, mm_div, mm_mod, mm_pow, mm_idiv, mm_unm,
-    mm_len, mm_concat, mm_eq, mm_lt, mm_le;
+    mm_len, mm_concat, mm_eq, mm_lt, mm_le, mm_pairs, mm_ipairs;
 
 // Calls a metamethod's handler. Compiled code may pass borrowed values, and user code in the handler could free
 // them, or the handler itself by dropping its metatable, mid-call; they're held until it returns.
@@ -1834,6 +1834,16 @@ void rt_len(rt_value* out, rt_value a) {
         return;
     }
     rt_error("attempt to get length of a %s value", rt_typename(a));
+}
+
+bool rt_iteration_mm(rt_value* out, uint8_t nout, rt_value t, rt_iteration kind) {
+    rt_value handler = kind == RT_ITERATE_PAIRS ? metamethod(t, "__pairs", &mm_pairs) : metamethod(t, "__ipairs", &mm_ipairs);
+    if (handler.tag == RT_NIL) return false;
+    rt_value results[3] = {RT_NIL_V, RT_NIL_V, RT_NIL_V};
+    call_mm(results, 3, handler, &t, 1);
+    rt_return(out, nout, results, 3);
+    for (uint8_t i = 0; i < 3; i++) rt_release(&results[i]);
+    return true;
 }
 
 void rt_bitop(rt_value* out, char op, rt_value a, rt_value b) {
@@ -2258,6 +2268,6 @@ void rt_reset(void) {
     co_pending_resumable = false;
     // the metamethod names were interned strings
     mm_index = mm_newindex = mm_add = mm_sub = mm_mul = mm_div = mm_mod = mm_pow = mm_idiv = mm_unm = 0;
-    mm_len = mm_concat = mm_eq = mm_lt = mm_le = mm_call = 0;
+    mm_len = mm_concat = mm_eq = mm_lt = mm_le = mm_call = mm_pairs = mm_ipairs = 0;
     rt_builtins_reset();
 }

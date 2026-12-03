@@ -302,6 +302,14 @@ class IteratorState:
     table: Value
 
 
+# the control value a pairs or ipairs loop starts from: the third of what pairs or ipairs gave
+@dataclass(frozen=True)
+class IteratorControl:
+    result: Value
+    kind: IteratorKind
+    state: Value
+
+
 @dataclass(frozen=True)
 class NumericState:
     result: Value
@@ -317,7 +325,7 @@ class NumericNext:
     valid: Value
 
 
-Operation = Line | Constant | Load | Store | Variadic | Allocate | LoadIndex | StoreIndex | Compute | ReadMemory | Phi | Alias | Append | AppendResults | Random | SetMetatable | Pick | Closure | Retain | Call | IteratorNext | IteratorState | NumericState | NumericNext
+Operation = Line | Constant | Load | Store | Variadic | Allocate | LoadIndex | StoreIndex | Compute | ReadMemory | Phi | Alias | Append | AppendResults | Random | SetMetatable | Pick | Closure | Retain | Call | IteratorNext | IteratorState | IteratorControl | NumericState | NumericNext
 
 
 def operands(item) -> tuple[Value, ...]:
@@ -862,7 +870,11 @@ class Lowerer:
             state = self.value()
             self.emit(IteratorState(state, kind, table))
             function = None
-            control = self.constant()
+            if kind == IteratorKind.ALL:
+                control = self.constant()
+            else:
+                control = self.value()
+                self.emit(IteratorControl(control, kind, state))
         else:
             args = self.arguments(exprs, every=False)
             function, state, control = (self.pick(args, i) for i in range(3))

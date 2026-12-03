@@ -1,0 +1,11 @@
+pairs 9 x
+before / set by __pairs
+3
+p 1 5
+p 2 6
+ipairs 1 1
+inext [nil]
+w 1 w0
+w 2 w1
+nil 0
+[nil] z

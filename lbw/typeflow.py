@@ -3,11 +3,11 @@ from typing import Iterable, Optional
 
 from . import ir
 from .resolve import Binding, GlobalRef, LocalRef, Resolution, is_constant_glyph
-from .effect_facts import builtin_effects
+from .effect_facts import builtin_effects, custom_iteration, operator_may_invoke, runs_code
 from .summaries import UNKNOWN, ZERO_RESULT_BUILTINS
 from .lattice import (ANY, ARITHMETIC, ARITHMETIC_METAMETHODS, BITWISE, BOOL, COMPARISON, FALSE,
-                    FALSY, FUN, NIL, NONE, NUM, NUMERIC_BUILTINS, OPERATOR_METAMETHODS,
-                    PURE_MATH_BUILTINS, SCALAR, STR, TAB, THREAD, TRUE, UNARY_METAMETHODS,
+                    FALSY, FUN, NIL, NONE, NUM, NUMERIC_BUILTINS,
+                    PURE_MATH_BUILTINS, SCALAR, STR, TAB, THREAD, TRUE,
                     ANY_SHAPE, NO_SHAPES, ANY_CONTENTS, Contents, Parameters, Shapes, TypeSummaries, constant_type, only)
 
 
@@ -161,11 +161,11 @@ class TypeFlow:
         if not isinstance(step, ir.IteratorNext):
             return None
         table = self.definitions[step.state].table
-        # all() reads its elements raw; ipairs' values are read as t[i]. Either stops before a nil.
+        # all() and ipairs read elements raw, and stop before a nil; an __ipairs may give anything instead
         if step.kind == ir.IteratorKind.ALL and index == 0:
             found = self.element(table, ir.IndexMode.RAW)
-        elif step.kind == ir.IteratorKind.IPAIRS and index == 1:
-            found = self.element(table, ir.IndexMode.LUA)
+        elif step.kind == ir.IteratorKind.IPAIRS and index == 1 and not custom_iteration(step.kind, self.summaries):
+            found = self.element(table, ir.IndexMode.RAW)
         else:
             return None
         return Contents(found.types & ~NIL, found.shapes)
@@ -217,10 +217,7 @@ class TypeFlow:
         raise AssertionError(op)
 
     def invokes(self, op):
-        operator = op.operator.value
-        names = (UNARY_METAMETHODS if len(op.inputs) == 1 else OPERATOR_METAMETHODS).get(operator, ())
-        return bool(names) and operator not in BITWISE and operator != '~' \
-            and bool(union(self.get(v) for v in op.inputs) & ~(SCALAR | STR)) and self.summaries.may_define(*names)
+        return bool(union(self.get(v) for v in op.inputs) & ~(SCALAR | STR)) and operator_may_invoke(op, self.summaries)
 
     def call_type(self, op):
         if isinstance(op.target, ir.Direct):
@@ -292,7 +289,7 @@ class TypeFlow:
                 return union(self.edge_type(pred, block, value) for pred, value in incoming)
             case ir.Call():
                 return self.call_type(op)
-            case ir.Variadic() | ir.IteratorNext() | ir.IteratorState() | ir.NumericState():
+            case ir.Variadic() | ir.IteratorNext() | ir.IteratorState() | ir.IteratorControl() | ir.NumericState():
                 return ANY
             case ir.Line() | ir.Store() | ir.StoreIndex() | ir.Append() | ir.AppendResults() | ir.Retain() | ir.NumericNext():
                 return None
@@ -312,6 +309,7 @@ class TypeFlow:
             return False
         iterator = self.definitions.get(key_pick.bundle)
         return isinstance(iterator, ir.IteratorNext) and iterator.kind in (ir.IteratorKind.PAIRS, ir.IteratorKind.IPAIRS) \
+            and not custom_iteration(iterator.kind, self.summaries) \
             or isinstance(iterator, ir.Call) and isinstance(iterator.target, ir.Builtin) and iterator.target.name == 'next'
 
     def merge(self, paths):
@@ -332,12 +330,7 @@ class TypeFlow:
                 facts.versions[binding] = frozenset({Clobbered(self.operation_ids[id(op)])})
 
     def effects(self, op, facts):
-        if isinstance(op, ir.Compute) and self.invokes(op) \
-                or isinstance(op, ir.LoadIndex) and op.mode == ir.IndexMode.LUA and self.summaries.may_call_index() \
-                or isinstance(op, ir.StoreIndex) and op.mode == ir.IndexMode.LUA and self.summaries.may_define('__newindex') \
-                or isinstance(op, ir.IteratorNext) and (op.invokes_equality and self.summaries.may_define('__eq')
-                    or op.kind == ir.IteratorKind.PAIRS and self.summaries.may_define('__pairs')
-                    or op.kind == ir.IteratorKind.IPAIRS and self.summaries.may_call_index()):
+        if runs_code(op, self.summaries, self.invokes):
             self.invalidate(facts, op)
         if not isinstance(op, ir.Call):
             return

@@ -14,8 +14,9 @@ from typing import Callable, Optional
 
 from . import ast, ir
 from .resolve import FunctionInfo, GlobalRef, LocalRef, Resolution
+from .effect_facts import builtin_effects, operator_may_invoke, runs_code
 from .summaries import ZERO_RESULT_BUILTINS
-from .lattice import (ANY, ARITHMETIC, ARITHMETIC_METAMETHODS, BOOL, COMPARISON, FALSE, FALSY, FUN, METAMETHODS, NIL, NONE, NUM, NUMERIC_BUILTINS, OPERATOR_METAMETHODS, SCALAR, STR, TAB, THREAD, TRUE, TypeSummaries, UNARY_METAMETHODS, constant_type, only, ANY_SHAPE, NO_SHAPES, ANY_CONTENTS, NO_CONTENTS, Body, Contents, Parameters, Shapes)
+from .lattice import (ANY, ARITHMETIC, ARITHMETIC_METAMETHODS, BOOL, COMPARISON, FALSE, FALSY, FUN, METAMETHODS, NIL, NONE, NUM, NUMERIC_BUILTINS, SCALAR, STR, TAB, THREAD, TRUE, TypeSummaries, constant_type, only, ANY_SHAPE, NO_SHAPES, ANY_CONTENTS, NO_CONTENTS, Body, Contents, Parameters, Shapes)
 from .typeflow import TypeFlow
 
 
@@ -77,9 +78,6 @@ def _own_calls_and_returns(body: ast.Block) -> tuple[list[ast.Call | ast.MethodC
 
 # builtins that run the cart's own code before they return, through the functions they're given. menuitem
 # only keeps its callback for the pause menu, which can't open before _init.
-_CALLING_BUILTINS = {"foreach", "coresume", "load", "run", "sort"}
-
-
 class _StartOrder:
     def __init__(self, functions: dict[int, ir.Function], summaries: TypeSummaries, tracked: set[str]):
         self.functions, self.summaries, self.tracked = functions, summaries, tracked
@@ -91,24 +89,16 @@ class _StartOrder:
         self.nonreturning: set[int] = set()
 
     def unknown(self, op):
-        may = self.summaries.may_define
         if isinstance(op, ir.Call):
             if isinstance(op.target, (ir.Indirect, ir.Method)):
                 return True
             if isinstance(op.target, ir.Builtin):
-                return op.target.name in _CALLING_BUILTINS or op.target.name in ('count', 'del') and may('__eq')
+                effect = builtin_effects(op.target.name, self.summaries)
+                return effect.callbacks or effect.unknown
         if isinstance(op, ir.Load) and isinstance(op.binding, GlobalRef) and op.binding.name == '_ENV':
             return True
-        if isinstance(op, ir.LoadIndex):
-            return op.mode == ir.IndexMode.LUA and self.summaries.may_call_index()
-        if isinstance(op, ir.StoreIndex):
-            return op.mode == ir.IndexMode.LUA and may('__newindex')
-        if isinstance(op, ir.Compute):
-            names = (UNARY_METAMETHODS if len(op.inputs) == 1 else OPERATOR_METAMETHODS).get(op.operator.value, ())
-            return bool(names) and may(*names)
-        if isinstance(op, ir.IteratorNext):
-            return may('__pairs') or op.invokes_equality and may('__eq')
-        return False
+        # without the operand types the flow would give, any operator that can call a metamethod might
+        return runs_code(op, self.summaries, lambda compute: operator_may_invoke(compute, self.summaries))
 
     def reads_of(self, fid):
         if fid not in self.local_reads:

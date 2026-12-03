@@ -5,6 +5,11 @@
 // forgets the builtins' cached closures and strings, for rt_reset
 void rt_builtins_reset(void);
 
+typedef enum { RT_ITERATE_PAIRS, RT_ITERATE_IPAIRS } rt_iteration;
+// pico-8, like Lua 5.2, lets a table's metatable give its own pairs (__pairs) and ipairs (__ipairs): if t's does,
+// out gets the handler's first three results and this is true
+bool rt_iteration_mm(rt_value* out, uint8_t nout, rt_value t, rt_iteration kind);
+
 // the number a string spells the way tonum() reads it (decimal, 0x, 0b, fractions), if it is one
 bool rt_parse_number(const uint8_t* s, uint16_t len, fix32_t* result);
 
