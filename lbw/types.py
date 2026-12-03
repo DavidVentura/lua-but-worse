@@ -188,18 +188,6 @@ def constructor_keys(functions: dict[int, ir.Function]) -> dict[int, tuple[bytes
             if isinstance(op, ir.Allocate) and op.keys}
 
 
-def argument_shapes(flow: TypeFlow, arguments: ir.Arguments, count: int) -> list[Shapes]:
-    result = []
-    for i in range(count):
-        if i < len(arguments.prefix):
-            result.append(flow.shape(arguments.prefix[i]))
-        elif arguments.tail is not None:
-            result.append(flow.shape(arguments.tail) if i == len(arguments.prefix) else ANY_SHAPE)
-        else:
-            result.append(NO_SHAPES)
-    return result
-
-
 def grown_keys(res: Resolution, functions: dict[int, ir.Function], known_globals: dict[str, FunctionInfo],
                is_builtin: Callable[[str], bool], summaries: TypeSummaries) -> dict[int, set[bytes]]:
     found: dict[int, set[bytes]] = {}
@@ -353,7 +341,7 @@ def infer_summaries(res: Resolution, functions: dict[int, ir.Function],
                     continue
                 for i, t in enumerate(flow.arguments(call.arguments, len(params[call.target.function]))):
                     params[call.target.function][i] |= t
-                for i, shapes in enumerate(argument_shapes(flow, call.arguments, len(params[call.target.function]))):
+                for i, shapes in enumerate(flow.spread(call.arguments, len(params[call.target.function]), flow.shape, ANY_SHAPE, NO_SHAPES)):
                     param_shapes[call.target.function][i] |= shapes
             if fid in results:
                 # only calls naming the function use these, and they pass what its direct parameters say; a

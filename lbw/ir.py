@@ -1,5 +1,6 @@
 from dataclasses import dataclass, field
 from enum import Enum, auto
+from functools import cached_property
 from types import MappingProxyType
 from typing import Mapping, Optional
 
@@ -416,6 +417,11 @@ class Function:
     unreachable: tuple[Block, ...] = ()
     frame_storage: tuple[FrameStorage, ...] = ()
     result_storage: Optional[CallerStorage] = None
+
+    @cached_property
+    def constants(self) -> dict[Value, bytes | int | bool | None]:
+        return {op.result: op.value for block in self.blocks + self.unreachable for op in block.operations
+                if isinstance(op, Constant)}
 
 
 class BuiltinAction(Enum):

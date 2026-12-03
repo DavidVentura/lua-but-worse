@@ -69,7 +69,7 @@ class TypeFlow:
         self.ordered_blocks = self.reachable_blocks + function.unreachable
         self.operations = [op for b in self.ordered_blocks for op in b.operations]
         self.definitions = {value: op for op in self.operations for value in ir.results(op)}
-        self.constants = {op.result: op.value for op in self.operations if isinstance(op, ir.Constant)}
+        self.constants = function.constants
         self.calls = {call.result: (source, call) for source, call in function.calls.items()}
         self.bindings = {op.binding for op in self.operations if isinstance(op, (ir.Store, ir.Load))}
         self.bindings.update(function.params)
@@ -185,19 +185,25 @@ class TypeFlow:
         tail = self.count(args.tail) if args.tail is not None else 0
         return UNKNOWN if tail == UNKNOWN else len(args.prefix) + tail
 
-    def arguments(self, args, count):
+    def spread(self, args, count, read, unknown, missing):
         result = []
         tail_count = self.count(args.tail) if args.tail is not None else 0
         for i in range(count):
             if i < len(args.prefix):
-                result.append(self.get(args.prefix[i]))
+                result.append(read(args.prefix[i]))
+            elif i >= len(args.prefix) + tail_count and tail_count != UNKNOWN:
+                result.append(missing)
+            elif i > len(args.prefix):
+                result.append(unknown)
             elif tail_count == UNKNOWN:
-                result.append(ANY)
-            elif i < len(args.prefix) + tail_count:
-                result.append(self.get(args.tail) if i == len(args.prefix) else ANY)
+                # the tail's own value is its first result, which a tail giving nothing doesn't pass
+                result.append(read(args.tail) | missing)
             else:
-                result.append(NIL)
+                result.append(read(args.tail))
         return result
+
+    def arguments(self, args, count):
+        return self.spread(args, count, self.get, ANY, NIL)
 
     def compute(self, op):
         operator = op.operator.value

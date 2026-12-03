@@ -114,7 +114,7 @@ class _Function:
         self.result = FunctionStorage(disabled=function.index in analysis.resumable or function.has_goto)
         self.env = {binding: frozenset({Parameter(i)}) for i, binding in enumerate(function.params)}
         self.values: dict[ir.Value, Origins] = {}
-        self.constants = {op.result: op.value for block in function.blocks for op in block.operations if isinstance(op, ir.Constant)}
+        self.constants = function.constants
         self.regions = function.regions
 
     def get(self, value: ir.Value) -> Origins:
