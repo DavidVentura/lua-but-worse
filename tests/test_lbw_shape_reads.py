@@ -124,8 +124,8 @@ def test_elements_of_tables_held_by_globals_keep_their_shape(tmp_path):
     end
     '''
     main = function_body(compile_source(source, test_hooks=True), "main")
-    # pts[2] may be nil, so only the loops' elements are known tables
-    assert main.count("rt_get_site(") == 1 and main.count("rt_get_field(") == 3
+    # pts[2] may be nil, which a shaped read raises on like any index of nil
+    assert main.count("rt_get_site(") == 0 and main.count("rt_get_field(") == 4
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['44']
@@ -247,3 +247,20 @@ def test_table_index_metamethod_preserves_raw_shapes_and_widens_lua_reads(tmp_pa
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['1', '1', '1', '9']
+
+
+def test_a_table_that_may_be_nil_still_reads_its_slot(tmp_path):
+    source = '''
+    function find(c)
+        if c then return {x=1,y=2} end
+    end
+    function main()
+        local v=find(true)
+        printh(v.x+v.y)
+        return 0
+    end
+    '''
+    assert "rt_get_field(" in function_body(compile_source(source, test_hooks=True), "main")
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['3']

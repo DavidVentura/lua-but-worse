@@ -203,7 +203,8 @@ class TypeFlow:
     def shaped_field(self, owner, key) -> Optional[tuple[int, int]]:
         name = self.constants.get(key)
         site = self.shape(owner).single()
-        if not isinstance(name, bytes) or site is None or not only(self.get(owner), TAB):
+        # indexing nil is an error, which the shaped access raises as well
+        if not isinstance(name, bytes) or site is None or not only(self.get(owner), TAB | NIL) or not self.get(owner) & TAB:
             return None
         keys = self.summaries.shape_keys.get(site, ())
         return (site, keys.index(name)) if name in keys else None
