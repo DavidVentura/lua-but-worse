@@ -9,12 +9,21 @@ from lbw.codegen import NATIVE_BUILTINS, NUMERIC_BUILTINS, builtin_names, RT_DIR
 from test_lbw_cases import ROOT, RUNTIME, run_cart
 
 
-# what a cart can call: the runtime's exports, and the inline functions of the headers it compiles in
-def reachable_symbols() -> set[str]:
+def inline_symbols() -> set[str]:
     inline = set()
     for header in (RT_DIR / "rt.h", RT_DIR.parent / "fix32.h"):
-        inline |= set(re.findall(r"^static inline \w+ (\w+)\(", header.read_text(), re.M))
-    return set(builtin_names(RT_DIR / "rt.h", "RT_EXPORTS")) | inline
+        inline |= set(re.findall(r"^static inline (?:__attribute__\(\(\w+\)\) )?\w+\*? (\w+)\(", header.read_text(), re.M))
+    return inline
+
+
+# what a cart can call: the runtime's exports, and the inline functions of the headers it compiles in
+def reachable_symbols() -> set[str]:
+    return set(builtin_names(RT_DIR / "rt.h", "RT_EXPORTS")) | inline_symbols()
+
+
+# an operation compiled into carts has no exported copy, so a cart can never end up calling the runtime for it
+def test_inline_operations_are_not_exported():
+    assert set(builtin_names(RT_DIR / "rt.h", "RT_EXPORTS")) & inline_symbols() == set()
 
 
 def test_numeric_builtin_symbols_are_reachable():
