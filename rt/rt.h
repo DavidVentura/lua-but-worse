@@ -421,7 +421,7 @@ int32_t rt_std_bnot(rt_value a0);
 
 // Every out-of-line symbol compiled carts may reference: the ELF loader resolves carts against this list,
 // so a function added above but missing here fails to load instead of linking against garbage.
-// The static inline helpers compile into each cart; fix32_add/fix32_sub are what their fast paths call.
+// The static inline helpers compile into each cart, the small fix32 operations (fix32.h) among them.
 #define RT_EXPORTS(X) \
     X(rt_incref_obj) X(rt_decref_obj) X(rt_box_new) X(rt_box_incref) X(rt_box_decref) X(rt_error) X(rt_typename) \
     X(rt_register_const_strs) X(rt_register_cart_strs) X(rt_str_new) X(rt_str_data) X(rt_str_len) \
@@ -431,13 +431,12 @@ int32_t rt_std_bnot(rt_value a0);
     X(rt_le) X(rt_tonumber_arith_slow) X(rt_bitop) X(rt_bnot) X(rt_tostring) X(rt_peek_op) \
     X(rt_arg_int_slow) X(rt_arg_opt_int_slow) X(rt_arg_num_slow) X(rt_arg_opt_num_slow) X(rt_arg_opt_bool) \
     X(rt_narith) X(rt_expand_results) X(rt_expand_values) X(rt_expand_end) X(rt_frame_enter) X(rt_frame_leave) \
-    X(rt_rcall) X(rt_rmethod_call) X(rt_rcall_static) X(rt_yield_point) X(fix32_add) X(fix32_sub) \
+    X(rt_rcall) X(rt_rmethod_call) X(rt_rcall_static) X(rt_yield_point) \
     X(rt_all_check) X(rt_all_next) X(rt_all_next_borrowed) X(rt_std_all) \
     X(rt_std_add) X(rt_std_insert) X(rt_std_add_args) X(rt_rnd_limit) X(rt_std_rnd_number) X(rt_std_rnd) \
     X(rt_std_pack) X(rt_std_setmetatable) X(rt_std_getmetatable) X(rt_std_rawget) X(rt_std_rawset) X(rt_std_rawequal) X(rt_std_rawlen) \
     X(rt_bitop_value) X(rt_std_flr) X(rt_std_ceil) X(rt_std_abs) X(rt_std_sgn) X(rt_std_sqrt) X(rt_std_sin) X(rt_std_cos) X(rt_std_min) X(rt_std_max) X(rt_std_mid) X(rt_std_atan2) X(rt_std_band) X(rt_std_bor) X(rt_std_bxor) X(rt_std_shl) X(rt_std_shr) X(rt_std_lshr) X(rt_std_rotl) X(rt_std_rotr) X(rt_std_bnot) \
-    X(fix32_flr) X(fix32_ceil) X(fix32_abs) X(fix32_sign) X(fix32_sqrt) X(fix32_sin) X(fix32_cos) \
-    X(fix32_band) X(fix32_bor) X(fix32_bxor) X(fix32_bnot) X(fix32_shl) X(fix32_shr) X(fix32_lshr) X(fix32_rotl) X(fix32_rotr) \
+    X(fix32_sqrt) X(fix32_sin) X(fix32_cos) \
     X(rt_table_from_shape_direct)
 
 #endif

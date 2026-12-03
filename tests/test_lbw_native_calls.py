@@ -9,9 +9,11 @@ from lbw.codegen import NATIVE_BUILTINS, NUMERIC_BUILTINS, builtin_names, RT_DIR
 from test_lbw_cases import ROOT, RUNTIME, run_cart
 
 
-def test_numeric_builtin_symbols_are_exported():
+# a cart reaches each numeric builtin either through the runtime's exports or compiled in from fix32.h
+def test_numeric_builtin_symbols_are_reachable():
     exports = set(builtin_names(RT_DIR / "rt.h", "RT_EXPORTS"))
-    assert {symbol for symbol, _ in NUMERIC_BUILTINS.values()} <= exports
+    inline = set(re.findall(r"^static inline \w+ (fix32_\w+)\(", (RT_DIR.parent / "fix32.h").read_text(), re.M))
+    assert {symbol for symbol, _ in NUMERIC_BUILTINS.values()} <= exports | inline
 
 
 def test_numeric_calls_use_primitive_signatures():
