@@ -43,7 +43,6 @@ GLYPH_GLOBALS = {
     "☉": 0xb5bf, "웃": 0x999f, "⌂": 0xb11f, "😐": 0xa0e0, "♪": 0x9b3f, "◆": 0xb1bf, "…": 0xf5ff,
     "★": 0xb15f, "⧗": 0x1b1f, "ˇ": 0xf5bf, "∧": 0x7adf, "▤": 0x0f0f, "▥": 0x5555,
 }
-VARIATION_SELECTOR = "\ufe0f"
 
 # P8SCII control characters produced by pico-8's extra string escapes
 P8SCII_ESCAPES = {"*": 1, "#": 2, "-": 3, "|": 4, "+": 5, "^": 6}
@@ -159,7 +158,7 @@ class Lexer:
             while _is_name_char(self._peek()):
                 self.pos += 1
             # `⬅️` and `⬅` are the same name: editors and fonts differ in whether they emit the selector
-            word = self.src[start:self.pos].replace(VARIATION_SELECTOR, "")
+            word = self.src[start:self.pos].replace(p8scii.VARIATION_SELECTOR, "")
             return Token(Kind.KEYWORD if word in KEYWORDS else Kind.NAME, word, line, newline_before)
 
         if _is_digit(c) or (c == "." and _is_digit(self._peek(1))):
