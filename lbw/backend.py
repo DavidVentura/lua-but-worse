@@ -1351,7 +1351,7 @@ class FunctionEmitter:
         if isinstance(source, ir.Variadic):
             base = len(self.info.params)
             self.values[result] = Emitted(Repr.VALUE, f"(nvarargs > {index} ? varargs[{index}] : RT_NIL_V)"
-                                          if self.positional_entry else f"(nargs > {base + index} ? args[{base + index}] : RT_NIL_V)")
+                                          if self.positional_entry else argument_or_nil(base + index))
             return
         items = self.items(bundle)
         if index >= len(items):
