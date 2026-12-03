@@ -210,18 +210,9 @@ def argument_types(analysis: TypeAnalysis, call: ast.Call, nparams: int) -> list
 
 
 def constructor_keys(functions: dict[int, ir.Function]) -> dict[int, tuple[bytes, ...]]:
-    found = {}
-    for function in functions.values():
-        operations = [op for block in function.blocks + function.unreachable for op in block.operations]
-        constants = {op.result: op.value for op in operations if isinstance(op, ir.Constant)}
-        built = {op.result: op for op in operations if isinstance(op, ir.Allocate) and op.fields}
-        for op in operations:
-            # the constructor's own stores come first, one per key; a later rawset on the same value isn't one
-            if isinstance(op, ir.StoreIndex) and op.owner in built and op.mode == ir.IndexMode.RAW:
-                site = built[op.owner].source.expression
-                if len(found.get(site, ())) < built[op.owner].fields:
-                    found[site] = found.get(site, ()) + (constants[op.key],)
-    return found
+    return {op.source.expression: op.keys for function in functions.values()
+            for block in function.blocks + function.unreachable for op in block.operations
+            if isinstance(op, ir.Allocate) and op.keys}
 
 
 def argument_shapes(flow: TypeFlow, arguments: ir.Arguments, count: int) -> list[Shapes]:

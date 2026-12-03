@@ -228,20 +228,16 @@ class FunctionEmitter:
         found = {}
         self.constructor_ends: dict[ir.Value, tuple[int, int]] = {}
         # a field value with and/or adds blocks, so a constructor's stores can span them
-        pending: dict[ir.Value, tuple[ir.Allocate, int]] = {}
+        pending: dict[ir.Value, int] = {}
         for block in self.function.blocks:
             for i, op in enumerate(block.operations):
                 if isinstance(op, ir.Allocate) and op.keys:
-                    pending[op.result] = (op, 0)
-                elif isinstance(op, ir.StoreIndex) and op.owner in pending and op.mode == ir.IndexMode.RAW:
-                    allocate, count = pending[op.owner]
-                    found[id(op)] = (op.owner, count)
-                    count += 1
-                    if count == len(allocate.keys):
+                    pending[op.result] = len(op.keys)
+                elif isinstance(op, ir.StoreIndex) and op.slot is not None:
+                    found[id(op)] = (op.owner, op.slot)
+                    if op.slot == pending[op.owner] - 1:
                         del pending[op.owner]
                         self.constructor_ends[op.owner] = (block.index, i)
-                    else:
-                        pending[op.owner] = (allocate, count)
         assert not pending, "a constructor's stores never finish"
         return found
 

@@ -5,6 +5,7 @@ from typing import Mapping, Optional
 
 from . import ast
 from .fix32 import ARITHMETIC, COMPARISON, Fix32, negate
+from .layout import MAX_KEYS
 from .lexer import GLYPH_GLOBALS
 from .resolve import Binding, EnvRef, GlobalRef, LocalRef, Resolution, UpvalueRef, is_constant_glyph
 from .summaries import direct_callee
@@ -127,7 +128,7 @@ class FrameStorage:
     fields: int
 
     def __post_init__(self):
-        assert self.index >= 0 and 1 <= self.fields <= 192
+        assert self.index >= 0 and 1 <= self.fields <= MAX_KEYS
 
 
 @dataclass(frozen=True)
@@ -135,7 +136,7 @@ class CallerStorage:
     fields: int
 
     def __post_init__(self):
-        assert 1 <= self.fields <= 192
+        assert 1 <= self.fields <= MAX_KEYS
 
 
 StorageTarget = HeapStorage | FrameStorage | CallerStorage
@@ -148,7 +149,7 @@ class Allocate:
     source: Source
     fields: int
     storage: StorageTarget = HEAP_STORAGE
-    # a constructor of only constant string keys: its keys in slot order, whose values are its first raw stores
+    # a constructor of only constant string keys: its keys in slot order, whose values are the stores naming their slot
     keys: tuple[bytes, ...] = ()
     # the array and hash entries a constructor of any other keys starts with
     array: int = 0
@@ -169,6 +170,8 @@ class StoreIndex:
     key: Value
     value: Value
     mode: IndexMode
+    # a constructor's own store into the slot of this index among its keys; a later rawset on the table isn't one
+    slot: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -574,12 +577,13 @@ class Lowerer:
                 # keys written after construction to every table this constructor builds get their slots here,
                 # starting as nil, so those writes and the reads after them use the slot instead of a hash part
                 grown = self.grown.get(id(e), ())
-                layout = keys and len(keys) == len(fields) and len(set(keys)) == len(keys) and len(keys) + len(grown) <= 192
+                layout = keys and len(keys) == len(fields) and len(set(keys)) == len(keys) and len(keys) + len(grown) <= MAX_KEYS
                 keys = keys + list(grown) if layout else keys
                 positional = sum(1 for f in fields if f.key is None)
                 self.emit(Allocate(result, self.source(e), len(keys) if layout else 0, keys=tuple(keys) if layout else (),
                                    array=0 if layout else positional, hash=0 if layout else len(fields) - positional))
                 position = 1
+                slots = iter(range(len(keys))) if layout else None
                 for i, item in enumerate(fields):
                     key = self.expr(item.key) if item.key is not None else self.constant(position << 16)
                     expanded = item.key is None and i == len(fields) - 1 and isinstance(item.value, (ast.Call, ast.MethodCall, ast.Vararg))
@@ -589,10 +593,10 @@ class Lowerer:
                         if expanded:
                             self.emit(AppendResults(result, position - 1, value))
                             continue
-                    self.emit(StoreIndex(result, key, value, IndexMode.RAW))
+                    self.emit(StoreIndex(result, key, value, IndexMode.RAW, next(slots) if layout else None))
                 if layout:
                     for key in grown:
-                        self.emit(StoreIndex(result, self.constant(key), self.constant(None), IndexMode.RAW))
+                        self.emit(StoreIndex(result, self.constant(key), self.constant(None), IndexMode.RAW, next(slots)))
                 return result
             case ast.Function():
                 captures = []
