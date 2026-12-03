@@ -368,3 +368,18 @@ def test_the_falsy_side_of_and_brings_no_shape():
     owner = next(op.owner for op in analysis.flow.operations if isinstance(op, ir.LoadIndex))
     shapes = analysis.flow.shape(owner)
     assert not shapes.unknown and len(shapes.sites) == 2
+
+
+
+def test_a_field_of_tables_of_several_shapes_holds_what_those_shapes_put_there():
+    from lbw.types import NUM, NIL, STR
+    t = local_types("""
+    function f(c)
+        local v = c and {x = 1} or {y = "a", x = 2}
+        local n = v.x
+        local s = v.y
+    end
+    other = {x = "elsewhere"}""")
+    assert t["n"] == NUM
+    # not every shape has y, so it reads like any y
+    assert t["s"] == NIL | STR

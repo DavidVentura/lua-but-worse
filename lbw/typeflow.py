@@ -308,6 +308,11 @@ class TypeFlow:
                 field = self.shaped_field(owner, key)
                 if field is not None:
                     return self.summaries.shape_field_type(field[0], name)
+                shapes = self.shape(owner)
+                # tables of several shapes that all have the key hold in it what those shapes do
+                if shapes.sites and not shapes.unknown and only(self.get(owner), TAB | NIL) \
+                        and all(name in self.summaries.shape_keys.get(site, ()) for site in shapes.sites):
+                    return union(self.summaries.shape_field_type(site, name) for site in shapes.sites)
                 return self.summaries.field_type(name.decode('latin1'))
             case ir.Compute():
                 return self.compute(op)
