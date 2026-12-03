@@ -429,12 +429,13 @@ def infer_summaries(res: Resolution, functions: dict[int, ir.Function],
                         string_writes.append((flow.shape(op.owner), name, flow.get(op.value)))
                         fields[name] = fields.get(name, NIL) | flow.get(op.value)
                         field_shapes[name] = field_shapes.get(name, NO_SHAPES) | flow.shape(op.value)
-                        # a write straight into the table a constructor just built can only reach that shape
-                        built = flow.definitions.get(op.owner)
-                        if isinstance(built, ir.Allocate) and built.fields:
-                            found = shape_fields.setdefault(built.source.expression, {})
+                        # a write straight into the table a constructor just built can only reach that shape, as
+                        # any write only reaches the shapes its table can have; one of unknown shape can reach any
+                        owners = flow.shape(op.owner)
+                        for site in owners.sites:
+                            found = shape_fields.setdefault(site, {})
                             found[key] = found.get(key, NONE) | flow.get(op.value)
-                        else:
+                        if owners.unknown:
                             loose_fields[key] = loose_fields.get(key, NONE) | flow.get(op.value)
                     elif flow.get(op.key) & STR:
                         if not flow.copies_fields(op.key, op.value):

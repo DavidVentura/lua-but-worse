@@ -383,3 +383,18 @@ def test_a_field_of_tables_of_several_shapes_holds_what_those_shapes_put_there()
     assert t["n"] == NUM
     # not every shape has y, so it reads like any y
     assert t["s"] == NIL | STR
+
+
+def test_a_write_through_a_table_of_known_shape_reaches_only_that_shape():
+    from lbw.types import NUM, STR
+    t = local_types("""
+    function f()
+        local a = {x = 1}
+        local b = {x = 2}
+        set_x(a, "s")
+        local from_a = a.x
+        local from_b = b.x
+    end
+    function set_x(v, s) v.x = s end""")
+    assert t["from_a"] == NUM | STR
+    assert t["from_b"] == NUM
