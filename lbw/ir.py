@@ -674,15 +674,12 @@ class Lowerer:
         function = self.expr(e.func)
         args = self.arguments(e.args)
         result = self.value()
-        action = None
-        builtin = None
-        if isinstance(e.func, ast.Name) and isinstance(self.res.binding(e.func), GlobalRef) and self.is_builtin(e.func.name):
-            builtin = e.func.name
-            action = BUILTIN_ACTIONS.get(builtin)
-            # where every result counts, these give nothing back in cases an action's single result can't show:
-            # rnd({}) and add() with no table, which the builtins themselves handle
-            if action in (BuiltinAction.RANDOM, BuiltinAction.ADD) and whole_results:
-                action = None
+        builtin = self.res.builtin_name(e.func, self.is_builtin)
+        action = BUILTIN_ACTIONS.get(builtin)
+        # where every result counts, these give nothing back in cases an action's single result can't show:
+        # rnd({}) and add() with no table, which the builtins themselves handle
+        if action in (BuiltinAction.RANDOM, BuiltinAction.ADD) and whole_results:
+            action = None
         target = Direct(id(callee)) if callee is not None else Builtin(builtin) if builtin is not None else Indirect(function)
         self.calls[id(e)] = Invocation(result, target, args)
         if action == BuiltinAction.RAW_GET:
@@ -862,8 +859,7 @@ class Lowerer:
         kind = None
         if len(exprs) == 1 and isinstance(exprs[0], ast.Call):
             function = exprs[0].func
-            if isinstance(function, ast.Name) and isinstance(self.res.binding(function), GlobalRef) and self.is_builtin(function.name):
-                kind = ITERATORS.get(function.name)
+            kind = ITERATORS.get(self.res.builtin_name(function, self.is_builtin))
         if kind is not None:
             args = self.arguments(exprs[0].args)
             table = self.pick(args, 0)
@@ -891,8 +887,8 @@ class Lowerer:
             self.emit(IteratorNext(result, kind, state, control, kind == IteratorKind.ALL and self.may_equal, id(stmt)))
         else:
             first = exprs[0] if exprs else None
-            target = Builtin(first.name) if isinstance(first, ast.Name) and isinstance(self.res.binding(first), GlobalRef) \
-                and self.is_builtin(first.name) and first.name in ('next', 'inext') else Indirect(function)
+            name = self.res.builtin_name(first, self.is_builtin) if first is not None else None
+            target = Builtin(name) if name in ('next', 'inext') else Indirect(function)
             self.emit(Call(result, target, Arguments((state, control)), self.source(stmt)))
         first = self.pick(Arguments((), result), 0)
         self.emit(Store(cell, first))

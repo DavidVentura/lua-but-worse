@@ -40,22 +40,20 @@ def resumable_functions(res: Resolution, functions: list[tuple[FunctionInfo, ast
     for info, body in functions:
         callees[id(info)] = []
         for call in _calls(body):
-            if not isinstance(call.func, ast.Name):
+            if not isinstance(call.func, ast.Name) or not isinstance(res.binding(call.func), GlobalRef):
                 continue
-            binding = res.binding(call.func)
-            if not isinstance(binding, GlobalRef):
-                continue
-            if binding.name == "yield" and is_builtin("yield"):
+            builtin = res.builtin_name(call.func, is_builtin)
+            if builtin == "yield":
                 yields.add(id(info))
-            elif binding.name == "cocreate" and is_builtin("cocreate") and call.args:
+            elif builtin == "cocreate" and call.args:
                 body_fn = call.args[0]
                 if isinstance(body_fn, ast.Function):
                     yields.add(id(res.function(body_fn)))
                 elif isinstance(body_fn, ast.Name) and isinstance(res.binding(body_fn), GlobalRef) \
                         and body_fn.name in known_globals:
                     yields.add(id(known_globals[body_fn.name]))
-            elif binding.name in known_globals:
-                callees[id(info)].append(known_globals[binding.name])
+            elif call.func.name in known_globals:
+                callees[id(info)].append(known_globals[call.func.name])
     changed = True
     while changed:
         changed = False

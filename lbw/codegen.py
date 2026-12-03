@@ -272,10 +272,8 @@ class CartGen:
         counts = {}
         for info, body in self.function_bodies():
             calls, _ = _own_calls_and_returns(body)
-            relevant = [call for call in calls if isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
-                        and isinstance(self.res.binding(call.func), GlobalRef)
-                        and (call.func.name == "rnd" or call.func.name in self.direct)
-                        and self.is_builtin(call.func.name)]
+            relevant = [call for call in calls if isinstance(call, ast.Call)
+                        and self.res.builtin_name(call.func, self.is_builtin) in {"rnd", *self.direct}]
             if not relevant:
                 continue
             # call counts hold for both bodies, so they come from the generic one

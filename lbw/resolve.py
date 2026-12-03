@@ -5,7 +5,7 @@ declaration need a shared box, so the declaring function and its closures see ea
 captured variables are copied into the closure when it is created.
 """
 from dataclasses import dataclass, field
-from typing import Optional, Union
+from typing import Callable, Optional, Union
 
 from . import ast
 from .lexer import GLYPH_GLOBALS
@@ -96,6 +96,11 @@ class Resolution:
 
     def binding(self, name: ast.Name) -> Binding:
         return self.bindings[id(name)]
+
+    def builtin_name(self, e: ast.Expr, is_builtin: Callable[[str], bool]) -> Optional[str]:
+        if isinstance(e, ast.Name) and isinstance(self.binding(e), GlobalRef) and is_builtin(e.name):
+            return e.name
+        return None
 
 
 @dataclass

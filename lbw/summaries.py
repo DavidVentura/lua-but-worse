@@ -65,10 +65,8 @@ def direct_callee(res: Resolution, call: ast.Expr, known_globals: dict[str, Func
 
 
 def fixed_builtin_results(res: Resolution, call: ast.Expr, is_builtin: Callable[[str], bool]) -> int:
-    if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name) \
-            or not isinstance(res.binding(call.func), GlobalRef) or not is_builtin(call.func.name):
-        return UNKNOWN
-    return fixed_results(call.func.name)
+    name = res.builtin_name(call.func, is_builtin) if isinstance(call, ast.Call) else None
+    return UNKNOWN if name is None else fixed_results(name)
 
 
 def result_counts(res: Resolution, functions: list[tuple[FunctionInfo, ast.Block]],
