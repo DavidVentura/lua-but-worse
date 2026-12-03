@@ -3,6 +3,7 @@ from functools import cache
 from typing import Optional
 
 from . import ir
+from .builtin_facts import BUILTINS
 from .resolve import LocalRef
 
 
@@ -71,14 +72,6 @@ class FunctionStorage:
                     seen.add(value)
                     pending.append(value)
         return frozenset(seen)
-
-
-# builtins that neither keep their arguments nor hand back anything reachable from them
-NON_RETAINING_BUILTINS = frozenset({
-    "print", "printh", "tostr", "tonum", "type", "rawequal", "rawlen",
-    "flr", "ceil", "abs", "sgn", "min", "max", "mid", "sqrt", "sin", "cos", "atan2",
-    "band", "bor", "bxor", "bnot", "shl", "shr", "lshr", "rotl", "rotr",
-})
 
 
 class StorageAnalysis:
@@ -318,7 +311,7 @@ class _Function:
                 raise AssertionError(f"unhandled storage operation {op!r}")
 
     def call(self, op: ir.Call):
-        if isinstance(op.target, ir.Builtin) and op.target.name in NON_RETAINING_BUILTINS:
+        if isinstance(op.target, ir.Builtin) and op.target.name in BUILTINS and not BUILTINS[op.target.name].retains:
             self.put(op.result, EMPTY)
             return
         if isinstance(op.target, (ir.Indirect, ir.Method, ir.Builtin)):

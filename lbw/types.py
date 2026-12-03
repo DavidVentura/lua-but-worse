@@ -15,8 +15,7 @@ from typing import Callable, Optional
 from . import ast, ir
 from .resolve import FunctionInfo, GlobalRef, LocalRef, Resolution
 from .effect_facts import builtin_effects, operator_may_invoke, runs_code
-from .summaries import ZERO_RESULT_BUILTINS
-from .lattice import (ANY, ARITHMETIC, ARITHMETIC_METAMETHODS, BOOL, COMPARISON, FALSE, FALSY, FUN, METAMETHODS, NIL, NONE, NUM, NUMERIC_BUILTINS, SCALAR, STR, TAB, THREAD, TRUE, TypeSummaries, constant_type, only, ANY_SHAPE, NO_SHAPES, ANY_CONTENTS, NO_CONTENTS, Body, Contents, Parameters, Shapes)
+from .lattice import (ANY, ARITHMETIC, ARITHMETIC_METAMETHODS, BOOL, COMPARISON, FALSE, FALSY, FUN, METAMETHODS, NIL, NONE, NUM, SCALAR, STR, TAB, THREAD, TRUE, TypeSummaries, constant_type, only, ANY_SHAPE, NO_SHAPES, ANY_CONTENTS, NO_CONTENTS, Body, Contents, Parameters, Shapes)
 from .typeflow import TypeFlow
 
 

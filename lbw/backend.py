@@ -11,7 +11,8 @@ from .effect_facts import Effects, builtin_effects, runs_code
 from .lattice import ANY, NIL, NUM, SCALAR, TAB, Body, only
 from .liveness import color_locals
 from .resolve import FunctionInfo, GlobalRef, LocalRef, UpvalueRef, Var
-from .summaries import SINGLE_RESULT_BUILTINS, UNKNOWN, ZERO_RESULT_BUILTINS
+from .builtin_facts import NUMERIC, fixed_results
+from .summaries import UNKNOWN
 from .types import TypeAnalysis
 
 if TYPE_CHECKING:
@@ -1329,9 +1330,7 @@ class FunctionEmitter:
                 ast_id = self.call_ast.get(result)
                 if ast_id in self.cart.builtin_counts:
                     return self.cart.builtin_counts[ast_id]
-                if name in ZERO_RESULT_BUILTINS:
-                    return 0
-                return 1 if name in SINGLE_RESULT_BUILTINS else UNKNOWN
+                return fixed_results(name)
         return UNKNOWN
 
     def wanted(self, op) -> int:
@@ -1547,7 +1546,7 @@ class FunctionEmitter:
     def native_call(self, op: ir.Call) -> Optional[Emitted]:
         """The call made through a native entry or straight to numeric code, if it has one: its single result
         (an empty item for calls that give none)."""
-        from .codegen import NATIVE_BUILTINS, NUMERIC_BUILTINS, ArgumentLayout, NativeEntry, ResultShape, ReturnKind
+        from .codegen import NATIVE_BUILTINS, ArgumentLayout, NativeEntry, ResultShape, ReturnKind
         arguments = op.arguments
         numeric = self.numeric_call(op)
         if numeric is not None:
@@ -1680,15 +1679,13 @@ class FunctionEmitter:
         return Emitted(Repr.VALUE, self.slot_ref(slot), owned=slot)
 
     def numeric_call(self, op: ir.Call) -> Optional[Emitted]:
-        from .codegen import NUMERIC_BUILTINS
         if not isinstance(op.target, ir.Builtin) or op.arguments.tail is not None:
             return None
         name = op.target.name
-        if name in NUMERIC_BUILTINS:
-            symbol, arity = NUMERIC_BUILTINS[name]
-            fixed = True
+        if name in NUMERIC and NUMERIC[name].fix32 is not None:
+            symbol, arity, fixed = NUMERIC[name].fix32, NUMERIC[name].arity, True
         elif name in ("min", "max", "mid"):
-            symbol, arity, fixed = name, 3 if name == "mid" else 2, False
+            symbol, arity, fixed = name, NUMERIC[name].arity, False
         else:
             return None
         values = op.arguments.prefix

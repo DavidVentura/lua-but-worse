@@ -5,7 +5,8 @@ import subprocess
 import pytest
 
 from lbw.compile import compile_source
-from lbw.codegen import NATIVE_BUILTINS, NUMERIC_BUILTINS, builtin_names, RT_DIR
+from lbw.builtin_facts import NUMERIC
+from lbw.codegen import NATIVE_BUILTINS, builtin_names, RT_DIR
 from test_lbw_cases import ROOT, RUNTIME, run_cart
 
 
@@ -27,7 +28,7 @@ def test_inline_operations_are_not_exported():
 
 
 def test_numeric_builtin_symbols_are_reachable():
-    assert {symbol for symbol, _ in NUMERIC_BUILTINS.values()} <= reachable_symbols()
+    assert {b.fix32 for b in NUMERIC.values() if b.fix32 is not None} <= reachable_symbols()
 
 
 def test_numeric_calls_use_primitive_signatures():
@@ -76,8 +77,7 @@ def test_expanding_and_extra_arguments_use_tagged_numeric_entries():
 
 def test_numeric_builtin_edges_match_generic_calls(tmp_path):
     source = []
-    builtins = {name: arity for name, (_, arity) in NUMERIC_BUILTINS.items()}
-    builtins.update({"min": 2, "max": 2, "mid": 3})
+    builtins = {name: b.arity for name, b in NUMERIC.items() if name != "atan2"}
     source += [f"via_{name} = {name}" for name in builtins]
     source.append("function main()")
     for name, arity in builtins.items():
@@ -299,8 +299,7 @@ def test_tagged_numeric_calls_have_no_result_slots():
 
 
 def test_tagged_numeric_coercions_match_generic_calls(tmp_path):
-    builtins = {name: arity for name, (_, arity) in NUMERIC_BUILTINS.items()}
-    builtins.update({"min": 2, "max": 2, "mid": 3, "atan2": 2})
+    builtins = {name: b.arity for name, b in NUMERIC.items()}
     source = [f"via_{name} = {name}" for name in builtins]
     source.append("function main()")
     bitwise = {"band", "bor", "bxor", "bnot", "shl", "shr", "lshr", "rotl", "rotr"}

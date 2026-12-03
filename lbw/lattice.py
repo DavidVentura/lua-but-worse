@@ -13,16 +13,6 @@ NONE = 0
 SCALAR = NIL | BOOL | NUM
 FALSY = NIL | FALSE
 
-# builtins (runtime or console) whose result is always a number, whatever their arguments
-NUMERIC_BUILTINS = {
-    "flr", "ceil", "abs", "sgn", "min", "max", "mid", "sqrt", "sin", "cos", "atan2",
-    "band", "bor", "bxor", "bnot", "shl", "shr", "lshr", "rotl", "rotr",
-    "peek", "peek2", "peek4", "mget", "pget", "sget", "time", "t", "dget", "count",
-}
-PURE_MATH_BUILTINS = {
-    "flr", "ceil", "abs", "sgn", "min", "max", "mid", "sqrt", "sin", "cos", "atan2",
-    "band", "bor", "bxor", "bnot", "shl", "shr", "lshr", "rotl", "rotr",
-}
 ARITHMETIC = {"+", "-", "*", "/", "%", "\\", "^"}
 ARITHMETIC_METAMETHODS = ("__add", "__sub", "__mul", "__div", "__mod", "__pow", "__idiv", "__unm")
 # what each operator can call, for telling whether code can run the cart's own code

@@ -4,10 +4,9 @@ from typing import Iterable, Optional
 from . import ir
 from .resolve import Binding, GlobalRef, LocalRef, Resolution, is_constant_glyph
 from .effect_facts import builtin_effects, custom_iteration, operator_may_invoke, runs_code
-from .summaries import UNKNOWN, ZERO_RESULT_BUILTINS
+from .builtin_facts import BUILTINS, NUMERIC, UNKNOWN
 from .lattice import (ANY, ARITHMETIC, ARITHMETIC_METAMETHODS, BITWISE, BOOL, COMPARISON, FALSE,
-                    FALSY, FUN, NIL, NONE, NUM, NUMERIC_BUILTINS,
-                    PURE_MATH_BUILTINS, SCALAR, STR, TAB, THREAD, TRUE,
+                    FALSY, FUN, NIL, NONE, NUM, SCALAR, STR, TAB, THREAD, TRUE,
                     ANY_SHAPE, NO_SHAPES, ANY_CONTENTS, Contents, Parameters, Shapes, TypeSummaries, constant_type, only)
 
 
@@ -225,21 +224,15 @@ class TypeFlow:
         if isinstance(op.target, (ir.Indirect, ir.Method)):
             return ANY
         name = op.target.name
-        if name in NUMERIC_BUILTINS:
-            return NUM
         if name == 'rnd':
             return ANY if self.arguments(op.arguments, 1)[0] & TAB else NUM
-        if name in ZERO_RESULT_BUILTINS:
-            return NIL
-        if name == 'all':
-            return FUN
         if name in ('btn', 'btnp'):
             count = self.argument_count(op.arguments)
             return NUM | BOOL if count == UNKNOWN else NUM if count == 0 else BOOL
         if name == 'print':
             count = self.argument_count(op.arguments)
             return NUM | NIL if count == UNKNOWN else NUM if count >= 3 else NIL
-        return ANY
+        return BUILTINS[name].type if name in BUILTINS else ANY
 
     def edge_type(self, predecessor, target, value):
         t = self.get(value)
@@ -340,7 +333,7 @@ class TypeFlow:
         elif isinstance(op.target, ir.Builtin) and effects is not None:
             effect = builtin_effects(op.target.name, self.summaries)
         else:
-            if not isinstance(op.target, ir.Builtin) or op.target.name not in PURE_MATH_BUILTINS:
+            if not isinstance(op.target, ir.Builtin) or op.target.name not in NUMERIC:
                 self.invalidate(facts, op)
             return
         self.invalidate(facts, op, None if effect.invalidates_all_bindings else effect.global_writes)

@@ -16,6 +16,7 @@ from typing import Optional
 
 from . import ast, ir
 from .allocation import plan_allocations
+from .builtin_facts import NUMERIC
 from .effect_facts import custom_iteration
 from .api import Identifier, Invocation, Number, ParseError, identifier, natural, read_macro
 from .summaries import UNKNOWN, argument_count, direct_callee, result_counts, fixed_builtin_results
@@ -52,13 +53,6 @@ def builtin_names(header: Path, macro: str) -> list[str]:
 ENTRY_POINTS = ("_init", "_update", "_update60", "_draw")
 MAX_INLINE_ARGS = 32
 MAX_NATIVE_ARG_WORDS = 6
-NUMERIC_BUILTINS = {
-    "flr": ("fix32_flr", 1), "ceil": ("fix32_ceil", 1), "abs": ("fix32_abs", 1),
-    "sgn": ("fix32_sign", 1), "sqrt": ("fix32_sqrt", 1), "sin": ("fix32_sin", 1), "cos": ("fix32_cos", 1),
-    "band": ("fix32_band", 2), "bor": ("fix32_bor", 2), "bxor": ("fix32_bxor", 2), "bnot": ("fix32_bnot", 1),
-    "shl": ("fix32_shl", 2), "shr": ("fix32_shr", 2), "lshr": ("fix32_lshr", 2),
-    "rotl": ("fix32_rotl", 2), "rotr": ("fix32_rotr", 2),
-}
 
 
 class ReturnKind(Enum):
@@ -114,13 +108,7 @@ NATIVE_BUILTINS = {
     "rawlen": NativeEntry(ReturnKind.NUMBER, (ANY,)),
 }
 
-NATIVE_BUILTINS.update({
-    name: NativeEntry(ReturnKind.NUMBER, (ANY,) * arity)
-    for name, arity in {
-        **{name: arity for name, (_, arity) in NUMERIC_BUILTINS.items()},
-        "min": 2, "max": 2, "mid": 3, "atan2": 2,
-    }.items()
-})
+NATIVE_BUILTINS.update({name: NativeEntry(ReturnKind.NUMBER, (ANY,) * builtin.arity) for name, builtin in NUMERIC.items()})
 
 
 @dataclass(frozen=True)

@@ -2,6 +2,7 @@ from dataclasses import dataclass
 from typing import Callable
 
 from . import ir
+from .builtin_facts import BUILTINS, Calls
 from .lattice import BITWISE, OPERATOR_METAMETHODS, TypeSummaries, UNARY_METAMETHODS
 from .resolve import GlobalRef, Var
 
@@ -104,43 +105,22 @@ def runs_code(op, summaries: TypeSummaries, invokes: Callable[[ir.Compute], bool
     return False
 
 
-VALUE_BUILTINS = frozenset({
-    "flr", "ceil", "abs", "sgn", "min", "max", "mid", "sqrt", "sin", "cos", "atan2",
-    "band", "bor", "bxor", "bnot", "shl", "shr", "lshr", "rotl", "rotr",
-    "tonum", "type", "assert", "rawequal", "select", "__internal_debug_assert_eq",
-})
-READ_BUILTINS = frozenset({"count", "next", "rawget", "rawlen", "getmetatable", "unpack", "inext"})
-ALLOCATING_BUILTINS = frozenset({"tostring", "tostr", "sub", "chr", "ord", "split", "pack", "cocreate",
-                                "all", "pairs", "ipairs"})
-EXTERNAL_BUILTINS = frozenset({
-    "printh", "srand", "rnd", "costatus", "__internal_debug_tables_used", "__internal_debug_str_used",
-    "btn", "btnp", "camera", "cartdata", "circ", "circfill", "clip", "cls", "color", "cstore", "cursor",
-    "dget", "dset", "fget", "fillp", "fset", "line", "ls", "map", "memcpy", "memset", "mget", "mset",
-    "music", "oval", "ovalfill", "pal", "palt", "peek", "peek2", "peek4", "pget", "poke", "poke2",
-    "poke4", "print", "pset", "rect", "rectfill", "reload", "reset", "rrect", "rrectfill", "sfx", "sget",
-    "spr", "sset", "sspr", "stat", "tline", "t", "time",
-})
-
-
 def builtin_effects(name: str, summaries: TypeSummaries) -> Effects:
-    if name in VALUE_BUILTINS:
-        return Effects(may_error=True)
-    if name in READ_BUILTINS:
-        # count compares with ==, which can call __eq
-        return Effects(table_reads=frozenset({Parameter(0)}), may_error=True,
-                       callbacks=name == "count" and summaries.may_define("__eq"))
-    if name in ALLOCATING_BUILTINS:
-        return Effects(table_reads=frozenset({Parameter(0)}), allocates=True, may_error=True,
-                       callbacks=name in ir.ITERATORS and custom_iteration(ir.ITERATORS[name], summaries))
-    if name in EXTERNAL_BUILTINS:
-        return Effects(external=True, may_error=True,
-                       table_reads=frozenset({Parameter(0)}) if name == "rnd" else frozenset())
-    if name in ("add", "del", "deli", "rawset", "setmetatable"):
-        return Effects(table_reads=frozenset({Parameter(0)}), table_writes=frozenset({Parameter(0)}),
-                       array_writes=frozenset() if name == "setmetatable" else frozenset({Parameter(0)}),
-                       callbacks=name == "del" and summaries.may_define("__eq"), may_error=True)
-    if name == "yield":
-        return Effects(suspends=True, may_error=True)
-    if name in ("foreach", "coresume", "menuitem", "load", "run", "flip", "extcmd"):
-        return Effects(callbacks=True, suspends=name in ("coresume", "flip"), external=True, may_error=True)
-    return Effects(unknown=True, may_error=True)
+    builtin = BUILTINS.get(name)
+    if builtin is None:
+        return Effects(unknown=True, may_error=True)
+    first = frozenset({Parameter(0)})
+    match builtin.calls:
+        case Calls.NEVER:
+            callbacks = False
+        case Calls.EQUALITY:
+            callbacks = summaries.may_define("__eq")
+        case Calls.ITERATION:
+            callbacks = custom_iteration(ir.ITERATORS[name], summaries)
+        case Calls.ALWAYS:
+            callbacks = True
+    return Effects(table_reads=first if builtin.reads else frozenset(),
+                   table_writes=first if builtin.writes else frozenset(),
+                   array_writes=first if builtin.array_writes else frozenset(),
+                   allocates=builtin.allocates, external=builtin.external, suspends=builtin.suspends,
+                   callbacks=callbacks, may_error=True)

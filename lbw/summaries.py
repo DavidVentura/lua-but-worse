@@ -9,23 +9,9 @@ values or builtins, makes it unknown.
 from typing import Callable, Optional, Sequence
 
 from . import ast
+from .builtin_facts import UNKNOWN, fixed_results
 from .resolve import FunctionInfo, GlobalRef, Resolution
 
-UNKNOWN = -1
-
-# builtins (runtime or console) that always return exactly one value; peek, ord and the iterators can return
-# several, console functions like sfx return none, and rnd, tonum, del, deli, add (with no table) and sub (of
-# something that is neither a string nor a number) return nothing in some cases
-SINGLE_RESULT_BUILTINS = {
-    "flr", "ceil", "abs", "sgn", "min", "max", "mid", "sqrt", "sin", "cos", "atan2",
-    "band", "bor", "bxor", "bnot", "shl", "shr", "lshr", "rotl", "rotr",
-    "tostr", "tostring", "type", "chr", "split", "count", "all", "pack",
-    "setmetatable", "getmetatable", "rawget", "rawset", "rawequal", "rawlen", "cocreate", "costatus",
-    "btn", "btnp", "mget", "pget", "sget", "fget", "stat", "time", "t", "dget", "cartdata",
-}
-
-
-ZERO_RESULT_BUILTINS = frozenset({"sfx", "spr", "pal"})
 
 
 def argument_count(args: Sequence[ast.Expr], result_count: Callable[[ast.Expr], int]) -> int:
@@ -78,20 +64,11 @@ def direct_callee(res: Resolution, call: ast.Expr, known_globals: dict[str, Func
     return known_globals.get(call.func.name) if isinstance(binding, GlobalRef) else None
 
 
-def single_result_builtin(res: Resolution, call: ast.Expr, is_builtin: Callable[[str], bool]) -> bool:
-    """Whether a call reaches one of SINGLE_RESULT_BUILTINS."""
-    return isinstance(call, ast.Call) and isinstance(call.func, ast.Name) \
-        and isinstance(res.binding(call.func), GlobalRef) \
-        and call.func.name in SINGLE_RESULT_BUILTINS and is_builtin(call.func.name)
-
-
-
 def fixed_builtin_results(res: Resolution, call: ast.Expr, is_builtin: Callable[[str], bool]) -> int:
-    if isinstance(call, ast.Call) and isinstance(call.func, ast.Name) \
-            and isinstance(res.binding(call.func), GlobalRef) and is_builtin(call.func.name) \
-            and call.func.name in ZERO_RESULT_BUILTINS:
-        return 0
-    return 1 if single_result_builtin(res, call, is_builtin) else UNKNOWN
+    if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name) \
+            or not isinstance(res.binding(call.func), GlobalRef) or not is_builtin(call.func.name):
+        return UNKNOWN
+    return fixed_results(call.func.name)
 
 
 def result_counts(res: Resolution, functions: list[tuple[FunctionInfo, ast.Block]],
