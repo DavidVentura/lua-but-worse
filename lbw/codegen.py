@@ -61,12 +61,6 @@ class ReturnKind(Enum):
     BOOLEAN = ("bool", "boolean")
     SCALAR = ("rt_value", "scalar")
     VALUE = ("rt_value", "value")
-    BORROWED = ("rt_value", "borrowed")
-
-
-class ResultShape(Enum):
-    EXACT = "exact"
-    FIRST_VALUE = "first_value"
 
 
 class ArgumentLayout(Enum):
@@ -81,7 +75,6 @@ class NativeEntry:
     captures: bool = False
     vararg: bool = False
     layout: ArgumentLayout = ArgumentLayout.POSITIONAL
-    shape: ResultShape = ResultShape.EXACT
     defaults: tuple[int, ...] = ()
 
     def signature(self, name: str, extra: tuple[str, ...] = ()) -> str:
@@ -97,13 +90,8 @@ class NativeEntry:
 
 NATIVE_BUILTINS = {
     "all": NativeEntry(ReturnKind.VALUE, (ANY,)),
-    "rnd": NativeEntry(ReturnKind.VALUE, (ANY,), shape=ResultShape.FIRST_VALUE),
-    "add": NativeEntry(ReturnKind.BORROWED, (ANY, ANY)),
     "pack": NativeEntry(ReturnKind.VALUE, (), vararg=True),
-    "setmetatable": NativeEntry(ReturnKind.VALUE, (ANY, ANY)),
     "getmetatable": NativeEntry(ReturnKind.VALUE, (ANY,)),
-    "rawget": NativeEntry(ReturnKind.VALUE, (ANY, ANY)),
-    "rawset": NativeEntry(ReturnKind.VALUE, (ANY, ANY, ANY)),
     "rawequal": NativeEntry(ReturnKind.SCALAR, (ANY, ANY)),
     "rawlen": NativeEntry(ReturnKind.NUMBER, (ANY,)),
 }

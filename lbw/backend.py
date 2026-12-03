@@ -1546,7 +1546,7 @@ class FunctionEmitter:
     def native_call(self, op: ir.Call) -> Optional[Emitted]:
         """The call made through a native entry or straight to numeric code, if it has one: its single result
         (an empty item for calls that give none)."""
-        from .codegen import NATIVE_BUILTINS, ArgumentLayout, NativeEntry, ResultShape, ReturnKind
+        from .codegen import NATIVE_BUILTINS, ArgumentLayout
         arguments = op.arguments
         numeric = self.numeric_call(op)
         if numeric is not None:
@@ -1570,12 +1570,10 @@ class FunctionEmitter:
                 if direct is None:
                     return None
                 symbol, entry = direct.symbol, direct.entry
-            case ir.Builtin(name) if name in NATIVE_BUILTINS and name not in ("rnd", "add", "rawget", "rawset", "setmetatable"):
+            case ir.Builtin(name) if name in NATIVE_BUILTINS:
                 entry, symbol = NATIVE_BUILTINS[name], "rt_std_" + name
             case _:
                 return None
-        if entry.shape == ResultShape.FIRST_VALUE and self.bundles[op.result].consumer is not None:
-            return None
         tail = arguments.tail
         tail_source = self.definitions_of(tail) if tail is not None else None
         forward_varargs = entry.vararg and isinstance(tail_source, ir.Variadic) and len(arguments.prefix) == len(entry.params)
@@ -1670,10 +1668,6 @@ class FunctionEmitter:
             name = self.new_label("v", value)
             self.declare(CType.VALUE, name, call)
             return Emitted(Repr.SCALAR, name)
-        if kind == ReturnKind.BORROWED:
-            name = self.new_label("v", value)
-            self.declare(CType.VALUE, name, call)
-            return Emitted(Repr.VALUE, name, validity=Validity.MUTABLE)
         slot = self.slot()
         self.emit(f"rt_move(&{self.slot_ref(slot)}, {call});")
         return Emitted(Repr.VALUE, self.slot_ref(slot), owned=slot)
