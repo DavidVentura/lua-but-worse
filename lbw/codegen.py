@@ -57,6 +57,8 @@ def builtin_names(header: Path, macro: str) -> list[str]:
 ENTRY_POINTS = ("_init", "_update", "_update60", "_draw")
 MAX_INLINE_ARGS = 32
 MAX_NATIVE_ARG_WORDS = 6
+# the storage a caller passes for a function to build its returned table in
+STORAGE_PARAMETER = ("rt_table_storage* table_storage",)
 
 
 class ReturnKind(Enum):
@@ -129,6 +131,11 @@ class Builtins:
 
 DIRECT_RESULTS = {"NONE": ReturnKind.NONE, "NUMBER": ReturnKind.NUMBER, "BOOLEAN": ReturnKind.BOOLEAN,
                   "SCALAR": ReturnKind.SCALAR}
+
+
+def native_layout(info: FunctionInfo, params: tuple[int, ...], extra: tuple[str, ...]) -> ArgumentLayout:
+    words = sum(1 if t == NUM else 2 for t in params) + bool(info.upvalues) + 2 * info.node.is_vararg + len(extra)
+    return ArgumentLayout.PACKED if words > MAX_NATIVE_ARG_WORDS else ArgumentLayout.POSITIONAL
 
 
 def select_direct(calls: tuple[DirectCall, ...], flow: TypeFlow, arguments: ir.Arguments) -> Optional[DirectCall]:
@@ -239,8 +246,7 @@ class CartGen:
             direct = self.type_summaries.parameters(id(info), Body.DIRECT)
             specialize = id(info) in self.type_summaries.indirect and direct is not None and direct.precise()
             params = self.entry_params(info, Body.DIRECT if specialize else Body.GENERIC)
-            words = sum(1 if t == NUM else 2 for t in params) + bool(info.upvalues) + 2 * info.node.is_vararg
-            argument_layout = ArgumentLayout.PACKED if words > MAX_NATIVE_ARG_WORDS else ArgumentLayout.POSITIONAL
+            argument_layout = native_layout(info, params, ())
             result = ReturnKind.NONE if count == 0 else ReturnKind.VALUE
             if count == 1 and self.type_summaries.results.get(id(info)) == NUM:
                 result = ReturnKind.NUMBER
@@ -263,8 +269,7 @@ class CartGen:
             if info.node is None or not summary.result_fields or self.result_counts[id(info)] != 1:
                 continue
             params = self.entry_params(info, self.direct_body(id(info)))
-            words = sum(1 if t == NUM else 2 for t in params) + bool(info.upvalues) + 2 * info.node.is_vararg + 1
-            layout = ArgumentLayout.PACKED if words > MAX_NATIVE_ARG_WORDS else ArgumentLayout.POSITIONAL
+            layout = native_layout(info, params, STORAGE_PARAMETER)
             self.storage_entries[id(info)] = NativeEntry(ReturnKind.VALUE, params, bool(info.upvalues), info.node.is_vararg, layout)
         summaries = {fid: self.storage.function_id(fid) for fid in self.lowered_functions}
         self.allocations = plan_allocations(self.lowered_functions, summaries, frozenset(self.storage_entries))
@@ -448,7 +453,7 @@ class CartGen:
             if info_id in self.native_functions:
                 out.append(self.native_functions[info_id].signature(name) + ";")
             if info_id in self.used_storage_entries:
-                out.append(self.storage_entries[info_id].signature(name + "_local", ("rt_table_storage* table_storage",)) + ";")
+                out.append(self.storage_entries[info_id].signature(name + "_local", STORAGE_PARAMETER) + ";")
             out.append(f"static uint32_t {name}_cache;")
         for name in sorted(self.used_wrappers):
             w = self.builtin_wrapper(name)
