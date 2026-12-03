@@ -311,3 +311,48 @@ def test_pairs_and_ipairs_give_the_keys_and_values_the_table_was_written_with():
     assert t["k"] == NUM | STR | TAB
     assert t["o"] == NUM | STR | TRUE
     assert (t["uk"], t["uv"]) == (ANY & ~NIL, ANY & ~NIL)
+
+
+def test_summaries_drop_what_only_passes_before_a_shape_was_known_saw():
+    from lbw.types import NUM
+    params, _, _ = summaries("""
+    p = {x = 1}
+    function show(v) return v end
+    function _update() show(p.x) end
+    """)
+    # until p's shape is known, p.x reads as any x, which could be nil
+    assert params["show"] == [NUM]
+
+
+def test_summaries_inferred_with_effects_keep_globals_across_calls_that_cant_write_them():
+    from lbw import ast as A
+    from lbw.effects import infer_effects
+    from lbw.lattice import Body
+    from lbw.summaries import fixed_builtin_results
+    from lbw.types import NUM, NIL, escaping_functions, infer_summaries, own_calls
+    tree = parse("""
+    function fmt(t) return t end
+    function show(a, c) return c end
+    function _draw()
+        col = 6
+        show(fmt(1), col)
+    end""")
+    res = resolve(tree)
+    known = {s.targets[0].name: res.function(s.values[0]) for s in tree.stmts
+             if isinstance(s, A.Assign) and isinstance(s.values[0], A.Function)}
+    functions, pending = [], [res.main]
+    while pending:
+        info = pending.pop()
+        functions.append((info, info.node.body if info.node is not None else tree))
+        pending.extend(info.children)
+    escaping = escaping_functions(res, tree, known, ("_draw",), False)
+    lowered = ir.lower(res, functions, known, lambda name: True)
+    counts = {id(call): fixed_builtin_results(res, call, lambda name: True) for _, body in functions for call in own_calls(body)}
+    infer = lambda effects: infer_summaries(res, lowered, known, lambda name: True, escaping, counts, id(res.main),
+                                            False, None, effects=effects)
+    wide = infer(None)
+    narrow = infer(infer_effects(res, lowered, known, lambda name: True, wide))
+    show = id(known["show"])
+    # without effects, fmt could have changed col, which reads as nil before anything assigns it
+    assert wide.parameters(show, Body.GENERIC).types[1] == NIL | NUM
+    assert narrow.parameters(show, Body.GENERIC).types[1] == NUM

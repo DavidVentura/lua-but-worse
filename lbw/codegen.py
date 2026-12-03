@@ -232,7 +232,14 @@ class CartGen:
             grown = {site: tuple(sorted(set(grown.get(site, ())) | more.get(site, set()))) for site in grown.keys() | more.keys()}
         self.effects = infer_effects(res, self.lowered_functions, self.known_globals, self.is_builtin,
                                      self.type_summaries)
-        self.type_summaries.effects = self.effects
+        # knowing what each call can change keeps what a flow knows across it, which narrows what calls pass;
+        # the effects came from wider summaries, so they hold for these too
+        self.type_summaries = infer_summaries(res, self.lowered_functions, self.known_globals, self.is_builtin,
+                                              escaping, call_counts, id(res.main), self.uses_env, defined.get("_init"),
+                                              self.direct, self.effects)
+        # the result counts came from the wider summaries; a call these narrowed onto another direct entry would
+        # give a count the code above didn't plan for
+        assert self.refine_builtin_counts() == self.builtin_counts
         self.native_functions: dict[int, NativeEntry] = {}
         # functions that can also be called through a value, but whose direct calls pass more than anything: they
         # get a second body for those calls, typed by what they pass

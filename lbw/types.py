@@ -12,13 +12,16 @@ of calls into Lua code.
 """
 from enum import Enum, auto
 from types import MappingProxyType
-from typing import Callable, Mapping, Optional
+from typing import TYPE_CHECKING, Callable, Mapping, Optional
 
 from . import ast, ir
 from .resolve import FunctionInfo, GlobalRef, LocalRef, Resolution
 from .effect_facts import builtin_effects, operator_may_invoke, runs_code
 from .lattice import (ANY, ARITHMETIC, ARITHMETIC_METAMETHODS, BOOL, COMPARISON, FALSE, FALSY, FUN, METAMETHODS, NIL, NONE, NUM, SCALAR, STR, TAB, THREAD, TRUE, TypeSummaries, constant_type, only, ANY_SHAPE, NO_SHAPES, ANY_CONTENTS, NO_CONTENTS, Body, Contents, Parameters, Shapes, Entries, ANY_ENTRIES, NO_ENTRIES)
 from .typeflow import TypeFlow
+
+if TYPE_CHECKING:
+    from .effects import EffectSummaries
 
 
 class TypeAnalysis:
@@ -261,11 +264,57 @@ def metatable_fields(metatables: Shapes, string_writes: list[tuple[Shapes, str |
     return named, computed
 
 
+class Growth(Enum):
+    """How a pass over the cart builds the next summaries from the current ones."""
+    # joined with them: passes only grow, so they settle
+    ACCUMULATE = auto()
+    # from nothing: only what the current summaries lead to
+    RECOMPUTE = auto()
+
+
+def _types_within(a: dict, b: dict, default: int) -> bool:
+    return all(t & ~b.get(k, default) == 0 for k, t in a.items())
+
+
+def _shapes_within(a: Shapes, b: Shapes) -> bool:
+    return b.unknown or not a.unknown and a.sites <= b.sites
+
+
+def _contents_within(a: Contents, b: Contents) -> bool:
+    return a.types & ~b.types == 0 and _shapes_within(a.shapes, b.shapes)
+
+
+def _entries_within(a: Entries, b: Entries) -> bool:
+    return _contents_within(a.keys, b.keys) and _contents_within(a.values, b.values)
+
+
+def within(a: TypeSummaries, b: TypeSummaries) -> bool:
+    """Whether everything a holds, b holds too."""
+    if a.fields is None and b.fields is not None:
+        return False
+    return all(_types_within(dict(enumerate(t)), dict(enumerate(b.params[f])), NONE) for f, t in a.params.items()) \
+        and _types_within(a.results, b.results, NONE) and _types_within(a.globals, b.globals, NONE) \
+        and (b.fields is None or _types_within(a.fields, b.fields, NIL) and a.any_field & ~b.any_field == 0) \
+        and a.metamethods <= b.metamethods \
+        and all(_types_within(found, b.shape_fields.get(site, {}), NONE) for site, found in a.shape_fields.items()) \
+        and _types_within(a.loose_fields, b.loose_fields, NONE) and _shapes_within(a.copied_shapes, b.copied_shapes) \
+        and all(_shapes_within(x, y) for f, shapes in a.param_shapes.items() for x, y in zip(shapes, b.param_shapes[f])) \
+        and all(_shapes_within(x, b.result_shapes.get(f, NO_SHAPES)) for f, x in a.result_shapes.items()) \
+        and all(_shapes_within(x, b.global_shapes.get(n, NO_SHAPES)) for n, x in a.global_shapes.items()) \
+        and all(_contents_within(x, b.elements.get(site, NO_CONTENTS)) for site, x in a.elements.items()) \
+        and _contents_within(a.loose_elements, b.loose_elements) \
+        and all(_entries_within(x, b.entries.get(site, NO_ENTRIES)) for site, x in a.entries.items()) \
+        and _entries_within(a.loose_entries, b.loose_entries) \
+        and all(_shapes_within(x, b.field_shapes.get(n, NO_SHAPES)) for n, x in a.field_shapes.items()) \
+        and _shapes_within(a.any_field_shapes, b.any_field_shapes)
+
+
 def infer_summaries(res: Resolution, functions: dict[int, ir.Function],
                     known_globals: dict[str, FunctionInfo], is_builtin: Callable[[str], bool],
                     escaping: set[str], call_counts: dict[int, int],
                     main: Optional[int] = None, uses_env: bool = False,
-                    init: Optional[FunctionInfo] = None, direct: Mapping[str, tuple] = MappingProxyType({})) -> TypeSummaries:
+                    init: Optional[FunctionInfo] = None, direct: Mapping[str, tuple] = MappingProxyType({}),
+                    effects: Optional["EffectSummaries"] = None) -> TypeSummaries:
     """Each directly called function's result type and its parameters' types: what the calls naming it pass. A
     fixed point over the whole cart, since what a function gets decides what it passes on and returns;
     everything starts as nothing seen and only grows."""
@@ -288,18 +337,19 @@ def infer_summaries(res: Resolution, functions: dict[int, ir.Function],
         shape_keys=constructor_keys(functions),
         param_shapes={fid: [NO_SHAPES] * len(infos[fid].params) for fid in infos},
         result_shapes={fid: NO_SHAPES for fid in infos}, indirect=indirect,
-        global_shapes={name: NO_SHAPES for name in tracked}, direct=dict(direct))
+        global_shapes={name: NO_SHAPES for name in tracked}, direct=dict(direct), effects=effects)
     unseen_writes = builtins_as_values(functions, is_builtin, TABLE_WRITERS)
     # only setmetatable gives a table a metatable; called through a value, nothing shows which tables it is given
     unseen_metatables = builtins_as_values(functions, is_builtin, ("setmetatable",))
     # through the global _ENV a missing field can come from any global, which aren't tracked as fields
     if uses_env:
         current.fields = None
-    while True:
-        current.call_counts = call_counts
-        params = {fid: list(types) for fid, types in current.params.items()}
-        results = dict(current.results)
-        globals_ = dict(current.globals)
+
+    def step(current: TypeSummaries, growth: Growth) -> TypeSummaries:
+        grows = growth == Growth.ACCUMULATE
+        params = {fid: list(types) if grows else [NONE] * len(types) for fid, types in current.params.items()}
+        results = dict(current.results) if grows else {fid: NONE for fid in current.results}
+        globals_ = dict(current.globals) if grows else {name: NONE for name in current.globals}
         # until it's first assigned, a global reads as nil. What can run cart code depends on what the summaries
         # know so far, so this only shrinks as they grow.
         start = _StartOrder(functions, current, tracked).initialized(main, id(init) if init is not None else None) \
@@ -307,16 +357,16 @@ def infer_summaries(res: Resolution, functions: dict[int, ir.Function],
         for name in globals_:
             if name not in start:
                 globals_[name] |= NIL
-        fields = None if current.fields is None else dict(current.fields)
-        any_field = current.any_field
-        field_shapes = dict(current.field_shapes)
-        any_field_shapes = current.any_field_shapes
+        fields = None if current.fields is None else dict(current.fields) if grows else {}
+        any_field = current.any_field if grows else NONE
+        field_shapes = dict(current.field_shapes) if grows else {}
+        any_field_shapes = current.any_field_shapes if grows else NO_SHAPES
         shape_fields: dict[int, dict[bytes, int]] = {}
         loose_fields: dict[bytes, int] = {}
         copied = NO_SHAPES
-        param_shapes = {fid: list(shapes) for fid, shapes in current.param_shapes.items()}
-        result_shapes = dict(current.result_shapes)
-        global_shapes = dict(current.global_shapes)
+        param_shapes = {fid: list(shapes) if grows else [NO_SHAPES] * len(shapes) for fid, shapes in current.param_shapes.items()}
+        result_shapes = dict(current.result_shapes) if grows else {fid: NO_SHAPES for fid in current.result_shapes}
+        global_shapes = dict(current.global_shapes) if grows else {name: NO_SHAPES for name in current.global_shapes}
         elements: dict[int, Contents] = {}
         loose_elements = ANY_CONTENTS if unseen_writes else NO_CONTENTS
         entries: dict[int, Entries] = {}
@@ -411,22 +461,29 @@ def infer_summaries(res: Resolution, functions: dict[int, ir.Function],
         # the metamethods put in a metatable; a computed write that could store a function there might define any
         metamethods = frozenset() if fields is None else \
             frozenset(n for n in meta_fields if n in METAMETHODS) | (frozenset(METAMETHODS) if meta_any & (FUN | TAB) else frozenset())
-        if params == current.params and results == current.results and globals_ == current.globals \
-                and fields == current.fields and any_field == current.any_field and metamethods == current.metamethods \
-                and shape_fields == current.shape_fields and loose_fields == current.loose_fields \
-                and copied == current.copied_shapes and param_shapes == current.param_shapes \
-                and result_shapes == current.result_shapes and global_shapes == current.global_shapes \
-                and elements == current.elements and loose_elements == current.loose_elements \
-                and entries == current.entries and loose_entries == current.loose_entries \
-                and field_shapes == current.field_shapes and any_field_shapes == current.any_field_shapes:
+        return TypeSummaries(params, results, globals_, fields, any_field, metamethods, call_counts=call_counts,
+                             shape_keys=current.shape_keys, shape_fields=shape_fields, loose_fields=loose_fields,
+                             copied_shapes=copied, param_shapes=param_shapes, result_shapes=result_shapes,
+                             indirect=indirect, elements=elements, loose_elements=loose_elements,
+                             entries=entries, loose_entries=loose_entries,
+                             global_shapes=global_shapes, field_shapes=field_shapes,
+                             any_field_shapes=any_field_shapes, direct=current.direct, effects=current.effects)
+
+    current.call_counts = call_counts
+    while True:
+        following = step(current, Growth.ACCUMULATE)
+        if following == current:
             break
-        current = TypeSummaries(params, results, globals_, fields, any_field, metamethods,
-                                shape_keys=current.shape_keys, shape_fields=shape_fields, loose_fields=loose_fields,
-                                copied_shapes=copied, param_shapes=param_shapes, result_shapes=result_shapes,
-                                indirect=indirect, elements=elements, loose_elements=loose_elements,
-                                entries=entries, loose_entries=loose_entries,
-                                global_shapes=global_shapes, field_shapes=field_shapes,
-                                any_field_shapes=any_field_shapes, direct=current.direct)
+        current = following
+    # Growing only ever joins, which settles, but keeps what early, less informed passes saw: knowing a table's
+    # shape narrows what reading its fields gives. A pass from scratch drops that, yet the flow isn't monotone in
+    # the summaries, so its result is only kept once one more pass shows it holds everything it leads to.
+    narrowed = step(current, Growth.RECOMPUTE)
+    while narrowed != current:
+        after = step(narrowed, Growth.RECOMPUTE)
+        if not within(after, narrowed):
+            break
+        current, narrowed = narrowed, after
     # nothing seen means never called or never returning: nothing to rely on
     return TypeSummaries(
         params={fid: [t or ANY for t in types] for fid, types in current.params.items()},
@@ -438,4 +495,4 @@ def infer_summaries(res: Resolution, functions: dict[int, ir.Function],
         indirect=indirect, elements=current.elements, loose_elements=current.loose_elements,
         entries=current.entries, loose_entries=current.loose_entries,
         global_shapes=current.global_shapes, field_shapes=current.field_shapes,
-        any_field_shapes=current.any_field_shapes, direct=current.direct)
+        any_field_shapes=current.any_field_shapes, direct=current.direct, effects=current.effects)
