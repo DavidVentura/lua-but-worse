@@ -6,7 +6,7 @@ from enum import Enum, auto
 from typing import TYPE_CHECKING, Optional
 
 from . import ir
-from .c import Declaration as CDeclaration, Locals as CLocals, Type as CType, render_scratch
+from .c import Declaration as CDeclaration, Locals as CLocals, Type as CType, argument_or_nil, arguments_from, closure_signature, render_scratch
 from .effect_facts import Effects, builtin_effects, runs_code
 from .lattice import ANY, NIL, NUM, SCALAR, Body, only
 from .liveness import color_locals
@@ -171,9 +171,6 @@ class FunctionEmitter:
 
     def slot_ref(self, slot: int) -> str:
         return f"{self.owned}[{slot}]"
-
-    def number_literal(self, bits: int) -> str:
-        return self.cart_number(bits)
 
     @staticmethod
     def cart_number(bits: int) -> str:
@@ -552,12 +549,7 @@ class FunctionEmitter:
     # ---- reading values ----
 
     def value_c(self, value: ir.Value) -> str:
-        e = self.values[value]
-        if e.repr == Repr.NUMBER:
-            return f"RT_NUM_BITS({e.c})"
-        if e.repr == Repr.BOOLEAN:
-            return f"RT_BOOL_V({e.c})"
-        return e.c
+        return self.value_of(self.values[value])
 
     def number_c(self, value: ir.Value) -> str:
         e = self.values[value]
@@ -791,7 +783,7 @@ class FunctionEmitter:
         for i, binding in enumerate(self.function.params):
             var = binding.var
             kind = self.kinds.get(binding, "param" if not var.reassigned else "slot")
-            arg = f"(nargs > {i} ? args[{i}] : RT_NIL_V)"
+            arg = argument_or_nil(i)
             if self.positional_entry:
                 arg = f"RT_NUM_BITS(a{i})" if self.native_entry.params[i] == NUM else f"a{i}"
             if kind == "num":
@@ -1427,8 +1419,7 @@ class FunctionEmitter:
         source = self.definitions_of(bundle)
         if isinstance(source, ir.Variadic):
             base = len(self.info.params)
-            values = "varargs" if self.positional_entry else f"(nargs > {base} ? args + {base} : NULL)"
-            size = "nvarargs" if self.positional_entry else f"(nargs > {base} ? nargs - {base} : 0)"
+            values, size = ("varargs", "nvarargs") if self.positional_entry else arguments_from(base)
             self.declare(CType.VALUES, array, f"rt_expand_values({inline}, {fixed}, {values}, {size}, &{count})")
         else:
             call_emit("NULL", "RT_MULTRET")
@@ -1622,8 +1613,7 @@ class FunctionEmitter:
                 args.append(arg)
             if forward_varargs:
                 base = len(self.info.params)
-                args += (["varargs", "nvarargs"] if self.positional_entry else
-                         [f"(nargs > {base} ? args + {base} : NULL)", f"(nargs > {base} ? nargs - {base} : 0)"])
+                args += ["varargs", "nvarargs"] if self.positional_entry else list(arguments_from(base))
             elif entry.vararg:
                 rest = values[len(entry.params):]
                 if rest:
@@ -1822,7 +1812,7 @@ class FunctionEmitter:
             self.emit(f'if ({name}.table.tag != RT_NIL) rt_error("local table outlived its storage");')
         epilogue = self.lines
         body = lines + epilogue
-        header = [f"static void {self.c_name}(rt_closure* self, rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {{"]
+        header = [closure_signature(self.c_name) + " {"]
         if self.native_entry:
             extra = ("rt_table_storage* " + self.result_storage,) if self.result_storage else ()
             header[0] = self.native_entry.signature(self.c_name, extra) + " {"
@@ -1853,14 +1843,14 @@ class FunctionEmitter:
             if entry.layout == ArgumentLayout.PACKED:
                 wrapped += ["args", "nargs"]
             else:
-                wrapped += [f"args[{i}].num.bits" if t == NUM else f"(nargs > {i} ? args[{i}] : RT_NIL_V)"
+                wrapped += [f"args[{i}].num.bits" if t == NUM else argument_or_nil(i)
                             for i, t in enumerate(entry.params)]
                 if entry.vararg:
                     base = len(entry.params)
-                    wrapped += [f"(nargs > {base} ? args + {base} : NULL)", f"(nargs > {base} ? nargs - {base} : 0)"]
+                    wrapped += list(arguments_from(base))
             call = f"{self.c_name}_{entry.result.value[1]}({', '.join(wrapped)})"
             wrapper = [
-                f"static void {self.c_name}(rt_closure* self, rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {{",
+                closure_signature(self.c_name) + " {",
                 "    (void)self; (void)args; (void)nargs;",
             ]
             if entry.result == ReturnKind.NONE:

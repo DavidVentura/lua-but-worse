@@ -3,6 +3,18 @@ from enum import Enum
 from typing import Optional
 
 
+def closure_signature(name: str) -> str:
+    return f"static void {name}(rt_closure* self, rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs)"
+
+
+def argument_or_nil(index: int) -> str:
+    return f"(nargs > {index} ? args[{index}] : RT_NIL_V)"
+
+
+def arguments_from(base: int) -> tuple[str, str]:
+    return f"(nargs > {base} ? args + {base} : NULL)", f"(nargs > {base} ? nargs - {base} : 0)"
+
+
 class Type(Enum):
     VALUE = "rt_value"
     VALUES = "rt_value*"

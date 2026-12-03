@@ -19,6 +19,7 @@ from . import ast, ir
 from .allocation import plan_allocations
 from .fix32 import decimal_bits
 from .builtin_facts import NUMERIC, rnd_picks
+from .c import closure_signature
 from .typeflow import TypeFlow
 from .effect_facts import custom_iteration
 from .api import Identifier, Invocation, Number, ParseError, identifier, natural, read_macro
@@ -443,16 +444,16 @@ class CartGen:
             out.append("    {\"\", 0},")
         out.append("};")
         for info_id, name in self.function_names.items():
-            out.append(f"static void {name}(rt_closure* self, rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs);")
+            out.append(closure_signature(name) + ";")
             if info_id in self.native_functions:
                 out.append(self.native_functions[info_id].signature(name) + ";")
             if info_id in self.used_storage_entries:
                 out.append(self.storage_entries[info_id].signature(name + "_local", ("rt_table_storage* table_storage",)) + ";")
             out.append(f"static uint32_t {name}_cache;")
         for name in sorted(self.used_wrappers):
-            w = f"bw_{self.global_safe(name)}"
+            w = self.builtin_wrapper(name)
             out.append(f"static uint32_t {w}_cache;")
-            out.append(f"static void {w}(rt_closure* self, rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {{ (void)self; {self.builtins[name]}(out, nout, args, nargs); }}")
+            out.append(closure_signature(w) + f" {{ (void)self; {self.builtins[name]}(out, nout, args, nargs); }}")
         out.append("")
         for body in bodies:
             out.extend(body)
@@ -499,7 +500,7 @@ class CartGen:
             "    return ENV_NAMES[key.idx];",
             "}",
             "",
-            "static void env_index(rt_closure* self, rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {",
+            closure_signature("env_index") + " {",
             "    env_name n = env_name_of(args[1]);",
             "    if (n.kind == ENV_SLOT || n.kind == ENV_FIXED) {",
             "        rt_return(out, nout, &G[n.index], 1);",
@@ -515,7 +516,7 @@ class CartGen:
             "    rt_release(&v);",
             "}",
             "",
-            "static void env_newindex(rt_closure* self, rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {",
+            closure_signature("env_newindex") + " {",
             "    env_name n = env_name_of(args[1]);",
             "    if (n.kind == ENV_FIXED || n.kind == ENV_BUILTIN) {",
             '        rt_error("_ENV: %.*s is called directly by the compiled cart and can\'t be replaced", rt_str_len(args[1]), rt_str_data(args[1]));',
@@ -560,7 +561,7 @@ class CartGen:
             # the sites keep their keys; only what they found is forgotten
             f"    for (uint16_t i = 0; i < {max(len(self.site_keys), 1)}; i++) IC[i].cap = 0;",
         ] + [f"    {name}_cache = 0;" for name in self.function_names.values()
-        ] + [f"    {w}_cache = 0;" for w in sorted(f"bw_{self.global_safe(n)}" for n in self.used_wrappers)
+        ] + [f"    {w}_cache = 0;" for w in sorted(self.builtin_wrapper(n) for n in self.used_wrappers)
         ] + (["    env_index_cache = 0;", "    env_newindex_cache = 0;"] if self.uses_env else []) + [
             f"    rt_register_cart_strs(K_SRC, {nconsts}, K);",
             "    rt_register_sites(IC);",
