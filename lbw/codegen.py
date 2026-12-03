@@ -24,7 +24,7 @@ from .effect_facts import custom_iteration
 from .api import Identifier, Invocation, Number, ParseError, identifier, natural, read_macro
 from .summaries import UNKNOWN, direct_callee, result_counts, fixed_builtin_results
 from .lattice import Body
-from .types import ANY, NUM, SCALAR, TypeAnalysis, _own_calls_and_returns, argument_types, escaping_functions, grown_keys, infer_summaries, only
+from .types import ANY, NUM, SCALAR, TypeAnalysis, argument_types, escaping_functions, grown_keys, infer_summaries, only, own_calls
 from .effects import borrowed_loops, infer_effects
 from .storage import StorageAnalysis
 from .ir import lower as lower_functions
@@ -209,7 +209,7 @@ class CartGen:
                                                      self.is_builtin, grown=grown)
             while True:
                 call_counts = {id(call): self.call_result_count(call) for _, body in self.function_bodies()
-                               for call in _own_calls_and_returns(body)[0]}
+                               for call in own_calls(body)}
                 self.type_summaries = infer_summaries(res, self.lowered_functions, self.known_globals, self.is_builtin,
                                                      escaping, call_counts, id(res.main), self.uses_env, defined.get("_init"))
                 counts = self.refine_builtin_counts()
@@ -280,7 +280,7 @@ class CartGen:
     def refine_builtin_counts(self) -> dict[int, int]:
         counts = {}
         for info, body in self.function_bodies():
-            calls, _ = _own_calls_and_returns(body)
+            calls = own_calls(body)
             relevant = [call for call in calls if isinstance(call, ast.Call)
                         and self.res.builtin_name(call.func, self.is_builtin) in {"rnd", *self.direct}]
             if not relevant:
@@ -304,20 +304,11 @@ class CartGen:
         it's defined."""
         assignments: dict[str, int] = {}
 
-        def count(node):
-            if isinstance(node, (list, tuple)):
-                for x in node:
-                    count(x)
-                return
+        for node in ast.nodes(self.chunk.stmts):
             if isinstance(node, (ast.Assign, ast.CompoundAssign)):
                 for t in (node.targets if isinstance(node, ast.Assign) else (node.target,)):
                     if isinstance(t, ast.Name) and isinstance(self.res.binding(t), GlobalRef):
                         assignments[t.name] = assignments.get(t.name, 0) + 1
-            if hasattr(node, "__dataclass_fields__"):
-                for f in node.__dataclass_fields__:
-                    count(getattr(node, f))
-
-        count(self.chunk.stmts)
         defined = {}
         for stmt in self.chunk.stmts:
             if not (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and len(stmt.values) == 1):
@@ -334,21 +325,9 @@ class CartGen:
         A call that runs before the definition would find nil in pico-8; calling the function directly instead
         only differs for carts that error."""
         # only functions something calls directly gain from a direct entry; others would just carry a wrapper
-        direct_calls: set[str] = set()
-
-        def calls(node):
-            if isinstance(node, (list, tuple)):
-                for x in node:
-                    calls(x)
-                return
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) \
-                    and isinstance(self.res.binding(node.func), GlobalRef):
-                direct_calls.add(node.func.name)
-            if hasattr(node, "__dataclass_fields__"):
-                for f in node.__dataclass_fields__:
-                    calls(getattr(node, f))
-
-        calls(self.chunk.stmts)
+        direct_calls = {node.func.name for node in ast.nodes(self.chunk.stmts)
+                        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                        and isinstance(self.res.binding(node.func), GlobalRef)}
         return {name: info for name, info in defined.items() if name in direct_calls}
 
     def layout_number(self, keys: list[bytes], line: int) -> int:

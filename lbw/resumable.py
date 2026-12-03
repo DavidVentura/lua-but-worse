@@ -13,23 +13,7 @@ from .resolve import FunctionInfo, GlobalRef, Resolution
 
 def _calls(body: ast.Block) -> list[ast.Call]:
     """Calls made by this function's own body; nested functions make theirs."""
-    found: list[ast.Call] = []
-
-    def walk(node):
-        if isinstance(node, ast.Function):
-            return
-        if isinstance(node, (list, tuple)):
-            for x in node:
-                walk(x)
-            return
-        if isinstance(node, ast.Call):
-            found.append(node)
-        if hasattr(node, "__dataclass_fields__"):
-            for f in node.__dataclass_fields__:
-                walk(getattr(node, f))
-
-    walk(body.stmts)
-    return found
+    return [node for node in ast.own_nodes(body.stmts) if isinstance(node, ast.Call)]
 
 
 def resumable_functions(res: Resolution, functions: list[tuple[FunctionInfo, ast.Block]],

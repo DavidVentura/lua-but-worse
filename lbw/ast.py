@@ -2,7 +2,7 @@
 assignment of a function with a `self` parameter, compound assignment keeps its operator, `?` becomes print.
 """
 from dataclasses import dataclass, field
-from typing import Optional, Union
+from typing import Callable, Iterator, Optional, Union
 
 
 @dataclass(frozen=True)
@@ -205,3 +205,26 @@ Stmt = Union[Local, LocalFunction, Assign, CompoundAssign, CallStmt, Do, While, 
 @dataclass(frozen=True)
 class Block:
     stmts: tuple[Stmt, ...]
+
+
+def _walk(node, enters: Callable[["Node"], bool]) -> Iterator["Node"]:
+    if isinstance(node, (list, tuple)):
+        for item in node:
+            yield from _walk(item, enters)
+        return
+    if not hasattr(node, "__dataclass_fields__"):
+        return
+    yield node
+    if not enters(node):
+        return
+    for name in node.__dataclass_fields__:
+        yield from _walk(getattr(node, name), enters)
+
+
+def nodes(root) -> Iterator["Node"]:
+    return _walk(root, lambda node: True)
+
+
+def own_nodes(root) -> Iterator["Node"]:
+    """The nodes of a function's own body: a nested function is yielded, but its body has its own."""
+    return _walk(root, lambda node: not isinstance(node, Function))

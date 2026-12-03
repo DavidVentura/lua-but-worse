@@ -7,7 +7,7 @@ from lbw.resolve import resolve
 def infer(src: str):
     """The whole-cart summaries for src, as the compiler infers them, with every global function's name."""
     from lbw import ast as A
-    from lbw.types import escaping_functions, infer_summaries, _own_calls_and_returns
+    from lbw.types import escaping_functions, infer_summaries, own_calls
     from lbw.summaries import fixed_builtin_results
     tree = parse(src)
     res = resolve(tree)
@@ -23,7 +23,7 @@ def infer(src: str):
     escaping = escaping_functions(res, tree, known, ("_update",), False)
     count = lambda e: fixed_builtin_results(res, e, lambda name: True)
     lowered = ir.lower(res, functions, known, lambda name: True)
-    counts = {id(call): count(call) for _, body in functions for call in _own_calls_and_returns(body)[0]}
+    counts = {id(call): count(call) for _, body in functions for call in own_calls(body)}
     found = infer_summaries(res, lowered, known, lambda name: True, escaping, counts, id(res.main), False, known.get("_init"))
     return tree, res, found, known, escaping
 

@@ -51,28 +51,9 @@ class TypeAnalysis:
         return self.expression_types[id(e)]
 
 
-def _own_calls_and_returns(body: ast.Block) -> tuple[list[ast.Call | ast.MethodCall], list[ast.Return]]:
-    """The calls and returns of this function's own body; nested functions have theirs."""
-    calls: list[ast.Call | ast.MethodCall] = []
-    returns: list[ast.Return] = []
-
-    def walk(node):
-        if isinstance(node, ast.Function):
-            return
-        if isinstance(node, (list, tuple)):
-            for x in node:
-                walk(x)
-            return
-        if isinstance(node, (ast.Call, ast.MethodCall)):
-            calls.append(node)
-        if isinstance(node, ast.Return):
-            returns.append(node)
-        if hasattr(node, "__dataclass_fields__"):
-            for f in node.__dataclass_fields__:
-                walk(getattr(node, f))
-
-    walk(body.stmts)
-    return calls, returns
+def own_calls(body: ast.Block) -> list[ast.Call | ast.MethodCall]:
+    """The calls of this function's own body; nested functions have theirs."""
+    return [node for node in ast.own_nodes(body.stmts) if isinstance(node, (ast.Call, ast.MethodCall))]
 
 
 # builtins that run the cart's own code before they return, through the functions they're given. menuitem
@@ -184,11 +165,8 @@ def escaping_functions(res: Resolution, chunk: ast.Block, known_globals: dict[st
     escaping = {name for name in entry_points if name in known_globals}
     called: set[int] = set()
 
-    def walk(node):
-        if isinstance(node, (list, tuple)):
-            for x in node:
-                walk(x)
-            return
+    # parents come before what's inside them, so a call's callee and an assignment's targets are marked first
+    for node in ast.nodes(chunk.stmts):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
             called.add(id(node.func))
         # a known global's one assignment is its definition, not a use
@@ -197,11 +175,6 @@ def escaping_functions(res: Resolution, chunk: ast.Block, known_globals: dict[st
         if isinstance(node, ast.Name) and node.name in known_globals and id(node) not in called \
                 and isinstance(res.bindings.get(id(node)), GlobalRef):
             escaping.add(node.name)
-        if hasattr(node, "__dataclass_fields__"):
-            for f in node.__dataclass_fields__:
-                walk(getattr(node, f))
-
-    walk(chunk.stmts)
     return escaping
 
 

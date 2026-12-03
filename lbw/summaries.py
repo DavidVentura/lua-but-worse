@@ -32,23 +32,7 @@ def _join(a: Optional[int], b: Optional[int]) -> Optional[int]:
 
 def _returns(body: ast.Block) -> list[ast.Return]:
     """This function's own return statements; nested functions have theirs."""
-    found: list[ast.Return] = []
-
-    def walk(node):
-        if isinstance(node, ast.Function):
-            return
-        if isinstance(node, (list, tuple)):
-            for x in node:
-                walk(x)
-            return
-        if isinstance(node, ast.Return):
-            found.append(node)
-        if hasattr(node, "__dataclass_fields__"):
-            for f in node.__dataclass_fields__:
-                walk(getattr(node, f))
-
-    walk(body.stmts)
-    return found
+    return [node for node in ast.own_nodes(body.stmts) if isinstance(node, ast.Return)]
 
 
 def _falls_through(body: ast.Block) -> bool:
