@@ -61,7 +61,8 @@ def test_arithmetic_metamethods_keep_tables_unknown():
         local d = flr(p)
         local e = p + 1
     end
-    mt = {__add = function(a, b) return a end}""") == {"d"}
+    mt = {__add = function(a, b) return a end}
+    setmetatable({}, mt)""") == {"d"}
 
 
 def test_any_non_numeric_assignment_disqualifies():
@@ -234,3 +235,39 @@ def test_code_that_cant_be_followed_ends_the_proof():
     end""")
     # the method could read b while it's still nil
     assert (g["a"], g["b"]) == (NUM, NIL | NUM)
+
+
+def test_only_tables_given_as_metatables_define_metamethods():
+    found = infer("""
+    handlers = {}
+    function register(k, f) handlers[k] = f end
+    register("hit", function() end)
+    ops = {__add = function(a, b) return a end}
+    mt = {__eq = function(a, b) return true end}
+    setmetatable({}, mt)
+    p = {x = 1}
+    """)[2]
+    # a function stored by computed key in a table no setmetatable sees can't answer a read
+    assert found.fields is not None
+    assert found.metamethods == frozenset({"__eq"})
+
+
+def test_a_computed_write_into_a_metatable_can_define_any_metamethod():
+    found = infer("""
+    mt = {}
+    function register(k, f) mt[k] = f end
+    register("__index", function() end)
+    setmetatable({}, mt)
+    """)[2]
+    assert found.may_call_index()
+
+
+def test_setmetatable_through_a_value_makes_every_table_a_possible_metatable():
+    found = infer("""
+    handlers = {}
+    function register(k, f) handlers[k] = f end
+    register("__index", function() end)
+    local set = setmetatable
+    set({}, {})
+    """)[2]
+    assert found.may_call_index()

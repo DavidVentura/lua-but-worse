@@ -10,6 +10,7 @@ C variables.
 Expressions whose type isn't known here are ANY: parameters, upvalues, globals, table fields and the results
 of calls into Lua code.
 """
+from enum import Enum, auto
 from types import MappingProxyType
 from typing import Callable, Mapping, Optional
 
@@ -218,17 +219,46 @@ def grown_keys(res: Resolution, functions: dict[int, ir.Function], known_globals
 TABLE_WRITERS = ("add", "rawset")
 
 
-def table_writers_as_values(functions: dict[int, ir.Function], is_builtin: Callable[[str], bool]) -> bool:
+def builtins_as_values(functions: dict[int, ir.Function], is_builtin: Callable[[str], bool], names: tuple[str, ...]) -> bool:
     for function in functions.values():
         blocks = function.blocks + function.unreachable
         writers = {op.result for block in blocks for op in block.operations if isinstance(op, ir.Load)
-                   and isinstance(op.binding, GlobalRef) and op.binding.name in TABLE_WRITERS and is_builtin(op.binding.name)}
+                   and isinstance(op.binding, GlobalRef) and op.binding.name in names and is_builtin(op.binding.name)}
         if not writers:
             continue
         used = {value for block in blocks for item in block.operations + (block.end,) for value in ir.operands(item)}
         if writers & used:
             return True
     return False
+
+
+class Unnamed(Enum):
+    """A write with a string key that isn't a constant."""
+    COMPUTED = auto()
+    # a loop copying every field of one table into another
+    COPIED = auto()
+
+
+def metatable_fields(metatables: Shapes, string_writes: list[tuple[Shapes, str | Unnamed, int]],
+                     fields: Optional[dict[str, int]], any_field: int, unseen: bool) -> tuple[dict[str, int], int]:
+    """What the writes that can land in a metatable store by name, and what those with a computed key store."""
+    named: dict[str, int] = {}
+    computed = ANY if unseen else NONE
+    for shapes, name, t in string_writes:
+        # a table of unknown origin can be any table, a metatable among them once there is one
+        if not (metatables.unknown or shapes.sites & metatables.sites
+                or shapes.unknown and (metatables.unknown or metatables.sites)):
+            continue
+        if name == Unnamed.COMPUTED:
+            computed |= t
+        elif name == Unnamed.COPIED:
+            # a copy can bring any table's fields, metamethods included
+            for n, ft in (fields or {}).items():
+                named[n] = named.get(n, NONE) | ft
+            computed |= any_field
+        else:
+            named[name] = named.get(name, NONE) | t
+    return named, computed
 
 
 def infer_summaries(res: Resolution, functions: dict[int, ir.Function],
@@ -259,7 +289,9 @@ def infer_summaries(res: Resolution, functions: dict[int, ir.Function],
         param_shapes={fid: [NO_SHAPES] * len(infos[fid].params) for fid in infos},
         result_shapes={fid: NO_SHAPES for fid in infos}, indirect=indirect,
         global_shapes={name: NO_SHAPES for name in tracked}, direct=dict(direct))
-    unseen_writes = table_writers_as_values(functions, is_builtin)
+    unseen_writes = builtins_as_values(functions, is_builtin, TABLE_WRITERS)
+    # only setmetatable gives a table a metatable; called through a value, nothing shows which tables it is given
+    unseen_metatables = builtins_as_values(functions, is_builtin, ("setmetatable",))
     # through the global _ENV a missing field can come from any global, which aren't tracked as fields
     if uses_env:
         current.fields = None
@@ -287,6 +319,9 @@ def infer_summaries(res: Resolution, functions: dict[int, ir.Function],
         global_shapes = dict(current.global_shapes)
         elements: dict[int, Contents] = {}
         loose_elements = ANY_CONTENTS if unseen_writes else NO_CONTENTS
+        metatables = ANY_SHAPE if unseen_metatables else NO_SHAPES
+        # writes with a string key, by the tables they can land in: a metamethod is such a write into a metatable
+        string_writes: list[tuple[Shapes, str | Unnamed, int]] = []
         for fid, function in functions.items():
             analysis = TypeAnalysis(res, is_builtin, current, known_globals).analyze(
                 function, current.parameters(fid, Body.GENERIC))
@@ -296,6 +331,8 @@ def infer_summaries(res: Resolution, functions: dict[int, ir.Function],
                     globals_[op.binding.name] |= flow.get(op.value)
                     global_shapes[op.binding.name] |= flow.shape(op.value)
             for op in operations[fid]:
+                if isinstance(op, ir.SetMetatable):
+                    metatables |= flow.shape(op.metatable)
                 match op:
                     case ir.StoreIndex(owner, key, value, _) if flow.may_be_element_key(key):
                         written = [(owner, Contents(flow.get(value), flow.shape(value)))]
@@ -319,6 +356,7 @@ def infer_summaries(res: Resolution, functions: dict[int, ir.Function],
                     key = flow.constants.get(op.key)
                     if isinstance(key, bytes):
                         name = key.decode('latin1')
+                        string_writes.append((flow.shape(op.owner), name, flow.get(op.value)))
                         fields[name] = fields.get(name, NIL) | flow.get(op.value)
                         field_shapes[name] = field_shapes.get(name, NO_SHAPES) | flow.shape(op.value)
                         # a write straight into the table a constructor just built can only reach that shape
@@ -332,8 +370,10 @@ def infer_summaries(res: Resolution, functions: dict[int, ir.Function],
                         if not flow.copies_fields(op.key, op.value):
                             any_field |= flow.get(op.value)
                             any_field_shapes |= flow.shape(op.value)
+                            string_writes.append((flow.shape(op.owner), Unnamed.COMPUTED, flow.get(op.value)))
                         else:
                             copied |= flow.shape(op.owner)
+                            string_writes.append((flow.shape(op.owner), Unnamed.COPIED, NONE))
                 for call in function.calls.values():
                     if isinstance(call.target, ir.Builtin) and call.target.name == 'pack':
                         fields['n'] = fields.get('n', NIL) | NUM
@@ -356,12 +396,14 @@ def infer_summaries(res: Resolution, functions: dict[int, ir.Function],
                         first = args.prefix[0] if args.prefix else args.tail
                         results[fid] |= NIL if first is None else returning.get(first)
                         result_shapes[fid] |= NO_SHAPES if first is None else returning.shape(first)
+        meta_fields, meta_any = metatable_fields(metatables, string_writes, fields, any_field,
+                                                 unseen_writes and (metatables.unknown or bool(metatables.sites)))
         # an __index function can answer for any missing field with anything
-        if fields is not None and (fields.get("__index", NIL) | any_field) & FUN:
+        if fields is not None and (meta_fields.get("__index", NIL) | meta_any) & FUN:
             fields = None
-        # the metamethods named anywhere; a computed write that could store a function might define any
+        # the metamethods put in a metatable; a computed write that could store a function there might define any
         metamethods = frozenset() if fields is None else \
-            frozenset(n for n in fields if n in METAMETHODS) | (frozenset(METAMETHODS) if any_field & (FUN | TAB) else frozenset())
+            frozenset(n for n in meta_fields if n in METAMETHODS) | (frozenset(METAMETHODS) if meta_any & (FUN | TAB) else frozenset())
         if params == current.params and results == current.results and globals_ == current.globals \
                 and fields == current.fields and any_field == current.any_field and metamethods == current.metamethods \
                 and shape_fields == current.shape_fields and loose_fields == current.loose_fields \

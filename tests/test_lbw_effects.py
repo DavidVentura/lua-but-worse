@@ -107,6 +107,7 @@ def test_captured_bindings_and_tables_remain_mutable():
 def test_metamethods_are_callbacks_but_numeric_operands_are_not():
     found, _, _ = summaries("""
     meta = {__add = function() changed = 1 return 0 end}
+    setmetatable({}, meta)
     function generic(a, b) return a + b end
     function numeric() return 1 + 2 end
     function main() generic(unknown, unknown) numeric() end
@@ -193,6 +194,7 @@ def test_effectful_arguments_are_not_hidden_by_a_harmless_callee():
 def test_all_loops_can_call_eq_and_pairs_loops_can_call_pairs():
     found, _, _ = summaries("""
     meta = {__eq = function() changed = 1 return false end, __pairs = function() return next end}
+    setmetatable({}, meta)
     function scan(list) for v in all(list) do end end
     function walk(t) for k, v in pairs(t) do end end
     function main() scan({}) walk({}) end
