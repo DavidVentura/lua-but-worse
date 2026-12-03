@@ -19,7 +19,7 @@ from . import ast, ir
 from .allocation import plan_allocations
 from .fix32 import decimal_bits
 from .builtin_facts import NUMERIC, rnd_picks
-from .c import closure_signature
+from .c import KindChecks, closure_signature
 from .effect_facts import custom_iteration
 from .api import Identifier, Invocation, Number, ParseError, identifier, natural, read_macro
 from .summaries import UNKNOWN, direct_callee, result_counts, fixed_builtin_results
@@ -179,9 +179,10 @@ def direct_calls(header: Path, macro: str) -> dict[str, tuple[DirectCall, ...]]:
 
 class CartGen:
     def __init__(self, chunk: ast.Block, res: Resolution, builtins: Builtins, extra_headers: list[str],
-                 source_name: str, test_hooks: bool):
+                 source_name: str, test_hooks: bool, kind_checks: KindChecks = KindChecks.TRUSTED):
         self.chunk = chunk
         self.test_hooks = test_hooks
+        self.kind_checks = kind_checks
         self.source_name = source_name
         self.extra_headers = extra_headers
         self.res = res
@@ -639,5 +640,6 @@ class CartGen:
 
 
 def generate(chunk: ast.Block, res: Resolution, builtins: Builtins, extra_headers: list[str],
-             entry_c_name: str = "cart_exports", source_name: str = "cart.lua", test_hooks: bool = False) -> str:
-    return CartGen(chunk, res, builtins, extra_headers, source_name, test_hooks).generate(entry_c_name)
+             entry_c_name: str = "cart_exports", source_name: str = "cart.lua", test_hooks: bool = False,
+             kind_checks: KindChecks = KindChecks.TRUSTED) -> str:
+    return CartGen(chunk, res, builtins, extra_headers, source_name, test_hooks, kind_checks).generate(entry_c_name)

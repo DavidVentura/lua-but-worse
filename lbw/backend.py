@@ -6,9 +6,10 @@ from enum import Enum, auto
 from typing import TYPE_CHECKING, Optional
 
 from . import ir
-from .c import Declaration as CDeclaration, Locals as CLocals, Type as CType, argument_or_nil, arguments_from, closure_signature, render_scratch
+from .c import Declaration as CDeclaration, KindChecks, Locals as CLocals, Type as CType, argument_or_nil, arguments_from, \
+    closure_signature, kinds, render_scratch
 from .effect_facts import Effects, builtin_effects, runs_code
-from .lattice import ANY, NIL, NUM, SCALAR, Body, only
+from .lattice import ANY, NIL, NONE, NUM, SCALAR, Body, only
 from .liveness import color_locals, solve
 from .resolve import FunctionInfo, GlobalRef, LocalRef, UpvalueRef, Var
 from .builtin_facts import NUMERIC, fixed_results, rnd_picks
@@ -714,6 +715,7 @@ class FunctionEmitter:
         self.live_here: set = set()
         self.bundle_items: dict[ir.Value, list[Emitted]] = {}
         self.tail_calls: set[ir.Value] = set()
+        self.line = node.line if node is not None else 0
         self.parameters()
         self.declare_phis()
         # every local starts here, on entry only: declared where first touched, a later block could reset it
@@ -730,13 +732,28 @@ class FunctionEmitter:
                 if isinstance(op, ir.Line):
                     self.c_locals.end_statement()
                     self.c_locals.begin_statement()
+                    self.line = op.number
                 self.dying_here = uses_at[i] - live_after[i]
                 self.live_here = live_after[i]
                 self.operation(op)
+                if self.cart.kind_checks == KindChecks.CHECKED:
+                    self.check_kinds(ir.results(op))
                 self.release_after(op, live_after[i], uses_at[i])
             self.terminator(block, uses_at[len(block.operations)])
             self.c_locals.end_statement()
         return self.assemble(node, ReturnKind)
+
+    def check_kinds(self, values):
+        # numbers and booleans held unboxed were converted from values already checked here
+        for value in values:
+            e = self.values.get(value)
+            t = self.flow.get(value)
+            if e is None or e.repr in (Repr.NUMBER, Repr.BOOLEAN) or t in (NONE, ANY):
+                continue
+            self.emit(f"rt_check_kind({self.value_of(e)}, {kinds(t)}, {self.where()});")
+
+    def where(self) -> str:
+        return self.cart.c_string(f"{self.cart.source_name}:{self.line} in {self.c_name}".encode())
 
     def block_uses(self, block: ir.Block) -> list[set]:
         uses_at: list[set] = [set() for _ in range(len(block.operations) + 1)]
@@ -754,6 +771,9 @@ class FunctionEmitter:
             arg = argument_or_nil(i)
             if self.positional_entry:
                 arg = f"RT_NUM_BITS(a{i})" if self.native_entry.params[i] == NUM else f"a{i}"
+            t = self.flow.initial.get(binding, ANY)
+            if self.cart.kind_checks == KindChecks.CHECKED and t not in (NONE, ANY):
+                self.emit(f"rt_check_kind({arg}, {kinds(t)}, {self.where()});")
             if kind == "num":
                 name = self.c_locals.reference(self.colors.get(var, f"n_{var.name}_{i}" if var.name.isidentifier() else f"n{i}"))
                 self.declare(CType.NUMBER, name, f"a{i}" if self.positional_entry and self.native_entry.params[i] == NUM

@@ -266,6 +266,21 @@ const char* rt_typename(rt_value v) {
     return "?";
 }
 
+void rt_check_kind(rt_value v, uint8_t kinds, const char* where) {
+    uint8_t kind = 0;
+    switch (v.tag) {
+        case RT_NIL: kind = RT_KIND_NIL; break;
+        case RT_BOOL: kind = v.b ? RT_KIND_TRUE : RT_KIND_FALSE; break;
+        case RT_NUM: kind = RT_KIND_NUM; break;
+        case RT_STR: kind = RT_KIND_STR; break;
+        case RT_TAB:
+        case RT_LOCAL_TAB: kind = RT_KIND_TAB; break;
+        case RT_FUN: kind = RT_KIND_FUN; break;
+        case RT_THREAD: kind = RT_KIND_THREAD; break;
+    }
+    if (!(kind & kinds)) rt_error("%s: a %s, which the compiler proved it can't be (kinds 0x%02x)", where, rt_typename(v), kinds);
+}
+
 // ======================================================================
 // strings: interned, so equal contents share one id
 // ======================================================================

@@ -6,6 +6,7 @@ import argparse
 import sys
 from pathlib import Path
 
+from .c import KindChecks
 from .codegen import RT_DIR, Builtins, builtin_names, direct_calls, generate
 from .parser import parse
 from .resolve import resolve
@@ -27,11 +28,12 @@ def builtins_from(apis: list[tuple[Path, str, str, str]]) -> Builtins:
 
 
 def compile_source(src: str, apis: list[tuple[Path, str, str, str]] = (), entry: str = "cart_exports",
-                   source_name: str = "cart.lua", test_hooks: bool = False) -> str:
+                   source_name: str = "cart.lua", test_hooks: bool = False,
+                   kind_checks: KindChecks = KindChecks.TRUSTED) -> str:
     tree = parse(src)
     res = resolve(tree)
     headers = [h.name for h, _, _, _ in apis]
-    return generate(tree, res, builtins_from(list(apis)), headers, entry, source_name, test_hooks)
+    return generate(tree, res, builtins_from(list(apis)), headers, entry, source_name, test_hooks, kind_checks)
 
 
 def main():
@@ -42,12 +44,14 @@ def main():
                         "and the list of their direct entries")
     p.add_argument("--entry", default="cart_exports", help="name of the generated entry function")
     p.add_argument("--test-hooks", action="store_true", help="also let the host call any global function by name")
+    p.add_argument("--checked-kinds", action="store_true", help="test at runtime every kind the compiler relies on")
     args = p.parse_args()
     apis = []
     for spec in args.api:
         header, macro, prefix, direct = spec.split(":")
         apis.append((Path(header), macro, prefix, direct))
-    sys.stdout.write(compile_source(args.source.read_text(encoding="utf-8"), apis, args.entry, args.source.name, args.test_hooks))
+    sys.stdout.write(compile_source(args.source.read_text(encoding="utf-8"), apis, args.entry, args.source.name, args.test_hooks,
+                                    KindChecks.CHECKED if args.checked_kinds else KindChecks.TRUSTED))
 
 
 if __name__ == "__main__":

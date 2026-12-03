@@ -146,6 +146,20 @@ void rt_box_decref(rt_box* box);
 // ---- errors ----
 _Noreturn void rt_error(const char* fmt, ...);
 const char* rt_typename(rt_value v);
+// What a value can be, as the compiler proves it: a set of these. Carts compiled with checked kinds test every
+// proof they rely on, so an unsound analysis stops at the first value that breaks it instead of misreading memory.
+enum {
+    RT_KIND_NIL = 1 << 0,
+    RT_KIND_FALSE = 1 << 1,
+    RT_KIND_TRUE = 1 << 2,
+    RT_KIND_NUM = 1 << 3,
+    RT_KIND_STR = 1 << 4,
+    RT_KIND_TAB = 1 << 5,
+    RT_KIND_FUN = 1 << 6,
+    RT_KIND_THREAD = 1 << 7,
+};
+// where names the value in the cart's source, for the error
+void rt_check_kind(rt_value v, uint8_t kinds, const char* where);
 
 // ---- strings ----
 typedef struct {
@@ -499,7 +513,7 @@ static inline int32_t rt_std_bnot(rt_value a) {
 // so a function added above but missing here fails to load instead of linking against garbage.
 // The static inline helpers compile into each cart, the small fix32 operations (fix32.h) among them.
 #define RT_EXPORTS(X) \
-    X(rt_incref_obj) X(rt_decref_obj) X(rt_box_new) X(rt_box_incref) X(rt_box_decref) X(rt_error) X(rt_typename) \
+    X(rt_incref_obj) X(rt_decref_obj) X(rt_box_new) X(rt_box_incref) X(rt_box_decref) X(rt_error) X(rt_typename) X(rt_check_kind) \
     X(rt_register_const_strs) X(rt_register_cart_strs) X(rt_str_new) X(rt_str_data) X(rt_str_len) \
     X(rt_table_new) X(rt_table_from_shape_refs) X(rt_table_from_shape_local) X(rt_get_field) X(rt_set_field) X(rt_rawget) X(rt_rawset) X(rt_rawlen) X(rt_next) X(rt_setmetatable) X(rt_getmetatable) \
     X(rt_table_setlist) X(rt_closure_new) X(rt_closure_get) X(rt_closure_static) X(rt_call) X(rt_method_call) \

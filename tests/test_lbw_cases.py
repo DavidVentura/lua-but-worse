@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from lbw.c import KindChecks
 from lbw.compile import compile_source
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -25,7 +26,7 @@ def cases():
 def run_cart(src: str, tmp_path: Path) -> subprocess.CompletedProcess:
     """Compiles `src`, builds it sanitized with the test runner and runs its main()."""
     c = tmp_path / "cart.c"
-    c.write_text(compile_source(src, test_hooks=True))
+    c.write_text(compile_source(src, test_hooks=True, kind_checks=KindChecks.CHECKED))
     exe = tmp_path / "cart"
     subprocess.run(["gcc", "-std=gnu11", "-g", "-O0", "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
                     f"-I{ROOT / 'rt'}", str(c), str(RUNNER), *map(str, RUNTIME), "-lm", "-o", str(exe)],

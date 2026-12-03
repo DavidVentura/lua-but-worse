@@ -2,6 +2,21 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Optional
 
+from .lattice import FALSE, FUN, NIL, NUM, STR, TAB, THREAD, TRUE
+
+
+class KindChecks(Enum):
+    """Whether generated code trusts the kinds the analysis proves, or tests each one it relies on (rt_check_kind)."""
+    TRUSTED = "trusted"
+    CHECKED = "checked"
+
+
+def kinds(t: int) -> str:
+    """The runtime's spelling of a set of the lattice's kinds."""
+    names = {NIL: "RT_KIND_NIL", FALSE: "RT_KIND_FALSE", TRUE: "RT_KIND_TRUE", NUM: "RT_KIND_NUM", STR: "RT_KIND_STR",
+             TAB: "RT_KIND_TAB", FUN: "RT_KIND_FUN", THREAD: "RT_KIND_THREAD"}
+    return " | ".join(name for bit, name in names.items() if t & bit)
+
 
 def closure_signature(name: str) -> str:
     return f"static void {name}(rt_closure* self, rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs)"
