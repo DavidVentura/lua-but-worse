@@ -188,9 +188,10 @@ def argument_types(analysis: TypeAnalysis, call: ast.Call, nparams: int) -> list
 
 
 def constructor_keys(functions: dict[int, ir.Function]) -> dict[int, tuple[bytes, ...]]:
+    # an empty constructor is a shape with no keys yet, which writes after it can grow
     return {op.source.expression: op.keys for function in functions.values()
             for block in function.blocks + function.unreachable for op in block.operations
-            if isinstance(op, ir.Allocate) and op.keys}
+            if isinstance(op, ir.Allocate) and (op.keys or op.array == op.hash == 0)}
 
 
 def grown_keys(res: Resolution, functions: dict[int, ir.Function], known_globals: dict[str, FunctionInfo],

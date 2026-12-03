@@ -592,7 +592,9 @@ class Lowerer:
                 # keys written after construction to every table this constructor builds get their slots here,
                 # starting as nil, so those writes and the reads after them use the slot instead of a hash part
                 grown = self.grown.get(id(e), ())
-                layout = keys and len(keys) == len(fields) and len(set(keys)) == len(keys) and len(keys) + len(grown) <= MAX_KEYS
+                # an empty constructor has no keys of its own, but takes a layout once writes give it some
+                layout = (keys or grown) and len(keys) == len(fields) and len(set(keys)) == len(keys) \
+                    and len(keys) + len(grown) <= MAX_KEYS
                 keys = keys + list(grown) if layout else keys
                 positional = sum(1 for f in fields if f.key is None)
                 self.emit(Allocate(result, self.source(e), len(keys) if layout else 0, keys=tuple(keys) if layout else (),

@@ -282,3 +282,24 @@ def test_a_closure_reads_the_slots_of_a_captured_table(tmp_path):
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['3']
+
+
+def test_an_empty_constructor_filled_by_name_reads_its_slots(tmp_path):
+    source = '''
+    function make()
+        local p={}
+        p.x=1
+        p.y=2
+        return p
+    end
+    function main()
+        local p=make()
+        printh(p.x+p.y)
+        return 0
+    end
+    '''
+    main = function_body(compile_source(source, test_hooks=True), "main")
+    assert main.count("rt_get_field(") == 2 and "rt_get_site(" not in main
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['3']

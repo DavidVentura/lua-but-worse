@@ -170,7 +170,10 @@ def test_callee_stores_fresh_table_in_parameter(store, read, tmp_path):
         return 0
     end
     '''
-    assert 'rt_table_from_shape_direct(' not in compile_source(source, test_hooks=True)
+    generated = compile_source(source, test_hooks=True)
+    put = generated[generated.index("// put (line"):]
+    # the table put stores outlives its frame; the caller's own box may live in the caller's
+    assert 'rt_table_from_shape_direct(' not in put[:put.index("\n}\n")]
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['7']
