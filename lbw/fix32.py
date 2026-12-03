@@ -37,6 +37,12 @@ class Fix32:
         return self.bits & 0xFFFF
 
 
+def decimal_bits(value: Fraction) -> int:
+    # a minus sign negates the literal after it, so the magnitude is what gets truncated
+    magnitude = math.floor(abs(value) * 65536)
+    return -magnitude if value < 0 else magnitude
+
+
 def literal(text: str) -> Fix32:
     """The value of a numeric literal token, as the runtime would have produced it."""
     lowered = text.lower()
@@ -53,7 +59,7 @@ def literal(text: str) -> Fix32:
         return Fix32(_wrap(int(lowered, 10), 16) << 16)
 
     # pico-8 truncates the exact decimal to 16.16, as the runtime's rt_parse_number does
-    return Fix32.wrapping(math.floor(Fraction(lowered) * 65536))
+    return Fix32.wrapping(decimal_bits(Fraction(lowered)))
 
 
 def _floor(a: Fix32) -> Fix32:

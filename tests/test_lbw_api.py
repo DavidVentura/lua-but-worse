@@ -4,6 +4,7 @@ import pytest
 
 from lbw.api import Identifier, Invocation, Number, ParseError, read_macro
 from lbw.codegen import builtin_names, direct_calls
+from lbw.fix32 import literal
 
 
 def test_api_macro_parser_handles_comments_and_nested_parameters(tmp_path):
@@ -19,6 +20,12 @@ def test_api_macro_parser_handles_comments_and_nested_parameters(tmp_path):
     calls = direct_calls(path, 'API')
     assert calls['foo'][0].entry.defaults == (-32768,)
     assert calls['bar'][0].entry.defaults == (65536,)
+
+
+def test_direct_api_defaults_read_like_pico8_literals(tmp_path):
+    path = tmp_path / 'api.h'
+    path.write_text('#define API(X) X(foo, foo_impl, NONE, 0, 2, NUM(0.1), NUM(-0.1))\n')
+    assert direct_calls(path, 'API')['foo'][0].entry.defaults == (literal('0.1').bits, -literal('0.1').bits)
 
 
 @pytest.mark.parametrize('body', [

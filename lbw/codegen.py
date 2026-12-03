@@ -11,11 +11,13 @@ loops count with raw fixed-point integers.
 """
 from dataclasses import dataclass
 from enum import Enum
+from fractions import Fraction
 from pathlib import Path
 from typing import Optional
 
 from . import ast, ir
 from .allocation import plan_allocations
+from .fix32 import decimal_bits
 from .builtin_facts import NUMERIC
 from .effect_facts import custom_iteration
 from .api import Identifier, Invocation, Number, ParseError, identifier, natural, read_macro
@@ -147,7 +149,7 @@ def direct_calls(header: Path, macro: str) -> dict[str, tuple[DirectCall, ...]]:
             types, defaults = [], []
             for param in params:
                 if isinstance(param, Invocation) and param.name == "NUM" and len(param.arguments) == 1 and isinstance(param.arguments[0], Number):
-                    bits = round(param.arguments[0].value * 65536)
+                    bits = decimal_bits(Fraction(param.arguments[0].value))
                     if not -(1 << 31) <= bits < (1 << 31):
                         raise ParseError(f"{header}: {symbol} has an out-of-range numeric default")
                     types.append(NUM)
