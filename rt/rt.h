@@ -290,7 +290,7 @@ static inline bool rt_truthy(rt_value v) {
 }
 // a number operand is read inline; the slow path coerces strings and raises the error
 fix32_t rt_tonumber_arith_slow(rt_value v, const char* op);
-static inline fix32_t rt_tonumber_arith(rt_value v, const char* op) {
+static inline __attribute__((always_inline)) fix32_t rt_tonumber_arith(rt_value v, const char* op) {
     return v.tag == RT_NUM ? v.num : rt_tonumber_arith_slow(v, op);
 }
 void rt_bitop(rt_value* out, char op, rt_value a, rt_value b);     // op: & | ^ < (shl) > (shr) l (lshr) L (rotl) R (rotr)
@@ -346,14 +346,14 @@ int16_t rt_int_value(rt_value v, uint16_t i, const char* fname);
 int16_t rt_opt_int_value(rt_value v, uint16_t i, int16_t dflt);
 fix32_t rt_num_value_slow(rt_value v, uint16_t i, const char* fname);
 fix32_t rt_opt_num_value_slow(rt_value v, uint16_t i, fix32_t dflt);
-static inline fix32_t rt_num_value(rt_value v, uint16_t i, const char* fname) {
+static inline __attribute__((always_inline)) fix32_t rt_num_value(rt_value v, uint16_t i, const char* fname) {
     return v.tag == RT_NUM ? v.num : rt_num_value_slow(v, i, fname);
 }
-static inline fix32_t rt_opt_num_value(rt_value v, uint16_t i, fix32_t dflt) {
+static inline __attribute__((always_inline)) fix32_t rt_opt_num_value(rt_value v, uint16_t i, fix32_t dflt) {
     return v.tag == RT_NUM ? v.num : rt_opt_num_value_slow(v, i, dflt);
 }
 // op is always a literal, so the switch folds away wherever this is inlined
-static inline int32_t rt_bitop_value(char op, rt_value a, rt_value b) {
+static inline __attribute__((always_inline)) int32_t rt_bitop_value(char op, rt_value a, rt_value b) {
     fix32_t x = rt_tonumber_arith(a, "bitwise"), y = rt_tonumber_arith(b, "bitwise");
     fix32_t r;
     switch (op) {
@@ -420,41 +420,41 @@ rt_value rt_std_rawset(rt_value t, rt_value key, rt_value value);
 rt_value rt_std_rawequal(rt_value a, rt_value b);
 int32_t rt_std_rawlen(rt_value v);
 
-// The math builtins on values the compiler couldn't prove are numbers: the number case compiles into the cart, and
-// only nil, numeric strings and errors call into the runtime. atan2 needs the C library's atan2f, which carts
+// The math builtins on values the compiler couldn't prove are numbers: the number case compiles into the cart,
+// always inlined and never exported, and only nil, numeric strings and errors call into the runtime. atan2 needs the C library's atan2f, which carts
 // can't link, so it stays out of line.
-static inline int32_t rt_std_flr(rt_value a) {
+static inline __attribute__((always_inline)) int32_t rt_std_flr(rt_value a) {
     return fix32_flr(rt_opt_num_value(a, 0, __ZERO)).bits;
 }
-static inline int32_t rt_std_ceil(rt_value a) {
+static inline __attribute__((always_inline)) int32_t rt_std_ceil(rt_value a) {
     return fix32_ceil(rt_opt_num_value(a, 0, __ZERO)).bits;
 }
-static inline int32_t rt_std_abs(rt_value a) {
+static inline __attribute__((always_inline)) int32_t rt_std_abs(rt_value a) {
     return fix32_abs(rt_num_value(a, 0, "abs")).bits;
 }
-static inline int32_t rt_std_sgn(rt_value a) {
+static inline __attribute__((always_inline)) int32_t rt_std_sgn(rt_value a) {
     return fix32_sign(rt_opt_num_value(a, 0, __ZERO)).bits;
 }
-static inline int32_t rt_std_sqrt(rt_value a) {
+static inline __attribute__((always_inline)) int32_t rt_std_sqrt(rt_value a) {
     return fix32_sqrt(rt_num_value(a, 0, "sqrt")).bits;
 }
-static inline int32_t rt_std_sin(rt_value a) {
+static inline __attribute__((always_inline)) int32_t rt_std_sin(rt_value a) {
     return fix32_sin(rt_num_value(a, 0, "sin")).bits;
 }
-static inline int32_t rt_std_cos(rt_value a) {
+static inline __attribute__((always_inline)) int32_t rt_std_cos(rt_value a) {
     return fix32_cos(rt_num_value(a, 0, "cos")).bits;
 }
-static inline int32_t rt_std_min(rt_value a, rt_value b) {
+static inline __attribute__((always_inline)) int32_t rt_std_min(rt_value a, rt_value b) {
     int32_t a_bits = rt_opt_num_value(a, 0, __ZERO).bits;
     int32_t b_bits = rt_opt_num_value(b, 1, __ZERO).bits;
     return a_bits < b_bits ? a_bits : b_bits;
 }
-static inline int32_t rt_std_max(rt_value a, rt_value b) {
+static inline __attribute__((always_inline)) int32_t rt_std_max(rt_value a, rt_value b) {
     int32_t a_bits = rt_opt_num_value(a, 0, __ZERO).bits;
     int32_t b_bits = rt_opt_num_value(b, 1, __ZERO).bits;
     return a_bits > b_bits ? a_bits : b_bits;
 }
-static inline int32_t rt_std_mid(rt_value a, rt_value b, rt_value c) {
+static inline __attribute__((always_inline)) int32_t rt_std_mid(rt_value a, rt_value b, rt_value c) {
     int32_t a_bits = rt_opt_num_value(a, 0, __ZERO).bits;
     int32_t b_bits = rt_opt_num_value(b, 1, __ZERO).bits;
     int32_t c_bits = rt_opt_num_value(c, 2, __ZERO).bits;
@@ -462,31 +462,31 @@ static inline int32_t rt_std_mid(rt_value a, rt_value b, rt_value c) {
     return (x > y) ? ((y > z) ? y : (x > z ? z : x)) : ((x > z) ? x : (y > z ? z : y));
 }
 int32_t rt_std_atan2(rt_value a0, rt_value a1);
-static inline int32_t rt_std_band(rt_value a, rt_value b) {
+static inline __attribute__((always_inline)) int32_t rt_std_band(rt_value a, rt_value b) {
     return rt_bitop_value('&', a, b);
 }
-static inline int32_t rt_std_bor(rt_value a, rt_value b) {
+static inline __attribute__((always_inline)) int32_t rt_std_bor(rt_value a, rt_value b) {
     return rt_bitop_value('|', a, b);
 }
-static inline int32_t rt_std_bxor(rt_value a, rt_value b) {
+static inline __attribute__((always_inline)) int32_t rt_std_bxor(rt_value a, rt_value b) {
     return rt_bitop_value('^', a, b);
 }
-static inline int32_t rt_std_shl(rt_value a, rt_value b) {
+static inline __attribute__((always_inline)) int32_t rt_std_shl(rt_value a, rt_value b) {
     return rt_bitop_value('<', a, b);
 }
-static inline int32_t rt_std_shr(rt_value a, rt_value b) {
+static inline __attribute__((always_inline)) int32_t rt_std_shr(rt_value a, rt_value b) {
     return rt_bitop_value('>', a, b);
 }
-static inline int32_t rt_std_lshr(rt_value a, rt_value b) {
+static inline __attribute__((always_inline)) int32_t rt_std_lshr(rt_value a, rt_value b) {
     return rt_bitop_value('l', a, b);
 }
-static inline int32_t rt_std_rotl(rt_value a, rt_value b) {
+static inline __attribute__((always_inline)) int32_t rt_std_rotl(rt_value a, rt_value b) {
     return rt_bitop_value('L', a, b);
 }
-static inline int32_t rt_std_rotr(rt_value a, rt_value b) {
+static inline __attribute__((always_inline)) int32_t rt_std_rotr(rt_value a, rt_value b) {
     return rt_bitop_value('R', a, b);
 }
-static inline int32_t rt_std_bnot(rt_value a) {
+static inline __attribute__((always_inline)) int32_t rt_std_bnot(rt_value a) {
     return fix32_bnot(rt_tonumber_arith(a, "bitwise")).bits;
 }
 
