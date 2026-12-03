@@ -136,7 +136,7 @@ class TypeFlow:
                 count = self.count(bundle)
                 if count != UNKNOWN and index >= count:
                     return NO_SHAPES
-                iterated = self.iterated(bundle, index)
+                iterated = self.iterated(op)
                 if iterated is not None:
                     return iterated.shapes
                 return self.shape(bundle) if index == 0 else ANY_SHAPE
@@ -186,7 +186,8 @@ class TypeFlow:
             found |= self.summaries.contents(self.shape(owner)) | Contents(NIL)
         return found
 
-    def iterated(self, bundle, index) -> Optional[Contents]:
+    def iterated(self, pick: ir.Pick) -> Optional[Contents]:
+        bundle, index = pick.bundle, pick.index
         step = self.definitions.get(bundle)
         if not isinstance(step, ir.IteratorNext):
             return None
@@ -195,7 +196,7 @@ class TypeFlow:
         if step.kind == ir.IteratorKind.ALL and index == 0:
             found = self.element(table, ir.IndexMode.RAW)
         elif step.kind == ir.IteratorKind.IPAIRS and index == 0 and not custom_iteration(step.kind, self.summaries):
-            return Contents(NUM)
+            found = Contents(NUM)
         elif step.kind == ir.IteratorKind.IPAIRS and index == 1 and not custom_iteration(step.kind, self.summaries):
             found = self.element(table, ir.IndexMode.RAW)
         elif step.kind == ir.IteratorKind.PAIRS and index in (0, 1) and not custom_iteration(step.kind, self.summaries):
@@ -204,7 +205,9 @@ class TypeFlow:
             found = entries.keys if index == 0 else entries.values
         else:
             return None
-        return Contents(found.types & ~NIL, found.shapes)
+        # the step that ends iteration gives nil, which only a pick in the loop's body has passed
+        return Contents(found.types & ~NIL, found.shapes) if isinstance(pick, ir.IterationPick) \
+            else Contents(found.types | NIL, found.shapes)
 
     def shaped_field(self, owner, key) -> Optional[tuple[int, int]]:
         name = self.constants.get(key)
@@ -326,7 +329,7 @@ class TypeFlow:
                 count = self.count(bundle)
                 if count != UNKNOWN and index >= count:
                     return NIL
-                iterated = self.iterated(bundle, index)
+                iterated = self.iterated(op)
                 if iterated is not None:
                     return iterated.types
                 return self.get(bundle) if index == 0 else ANY

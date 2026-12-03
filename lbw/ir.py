@@ -237,6 +237,13 @@ class Pick:
     index: int
 
 
+# A value of a for-in step taken inside the loop's body, which only runs once the step's first value passed the
+# end test: none of its values is the nil that ends iteration. The header's own pick, the one tested, can be.
+@dataclass(frozen=True)
+class IterationPick(Pick):
+    pass
+
+
 @dataclass(frozen=True)
 class CaptureValue:
     value: Value
@@ -918,7 +925,9 @@ class Lowerer:
         for i, var in enumerate(self.res.declarations[id(stmt)]):
             binding = LocalRef(var)
             self.regions[binding] = self.region + (id(stmt),)
-            self.emit(Store(binding, self.pick(Arguments((), result), i), fresh=True))
+            value = self.value()
+            self.emit(IterationPick(value, result, i))
+            self.emit(Store(binding, value, fresh=True))
         self.loop_body(stmt, nested, body, header, end)
 
     def lower(self, body) -> Function:
