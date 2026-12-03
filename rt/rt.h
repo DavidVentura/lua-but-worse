@@ -344,9 +344,31 @@ int16_t rt_arg_int_slow(const rt_value* args, uint16_t nargs, uint16_t i, const 
 int16_t rt_arg_opt_int_slow(const rt_value* args, uint16_t nargs, uint16_t i, int16_t dflt);
 int16_t rt_int_value(rt_value v, uint16_t i, const char* fname);
 int16_t rt_opt_int_value(rt_value v, uint16_t i, int16_t dflt);
-fix32_t rt_num_value(rt_value v, uint16_t i, const char* fname);
-fix32_t rt_opt_num_value(rt_value v, uint16_t i, fix32_t dflt);
-int32_t rt_bitop_value(char op, rt_value a, rt_value b);
+fix32_t rt_num_value_slow(rt_value v, uint16_t i, const char* fname);
+fix32_t rt_opt_num_value_slow(rt_value v, uint16_t i, fix32_t dflt);
+static inline fix32_t rt_num_value(rt_value v, uint16_t i, const char* fname) {
+    return v.tag == RT_NUM ? v.num : rt_num_value_slow(v, i, fname);
+}
+static inline fix32_t rt_opt_num_value(rt_value v, uint16_t i, fix32_t dflt) {
+    return v.tag == RT_NUM ? v.num : rt_opt_num_value_slow(v, i, dflt);
+}
+// op is always a literal, so the switch folds away wherever this is inlined
+static inline int32_t rt_bitop_value(char op, rt_value a, rt_value b) {
+    fix32_t x = rt_tonumber_arith(a, "bitwise"), y = rt_tonumber_arith(b, "bitwise");
+    fix32_t r;
+    switch (op) {
+        case '&': r = fix32_band(x, y); break;
+        case '|': r = fix32_bor(x, y); break;
+        case '^': r = fix32_bxor(x, y); break;
+        case '<': r = fix32_shl(x, y); break;
+        case '>': r = fix32_shr(x, y); break;
+        case 'l': r = fix32_lshr(x, y); break;
+        case 'L': r = fix32_rotl(x, y); break;
+        case 'R': r = fix32_rotr(x, y); break;
+        default: rt_error("unknown bitwise operator '%c'", op);
+    }
+    return r.bits;
+}
 fix32_t rt_arg_num_slow(const rt_value* args, uint16_t nargs, uint16_t i, const char* fname);
 fix32_t rt_arg_opt_num_slow(const rt_value* args, uint16_t nargs, uint16_t i, fix32_t dflt);
 static inline int16_t rt_arg_int(const rt_value* args, uint16_t nargs, uint16_t i, const char* fname) {
@@ -398,26 +420,75 @@ rt_value rt_std_rawset(rt_value t, rt_value key, rt_value value);
 rt_value rt_std_rawequal(rt_value a, rt_value b);
 int32_t rt_std_rawlen(rt_value v);
 
-int32_t rt_std_flr(rt_value a0);
-int32_t rt_std_ceil(rt_value a0);
-int32_t rt_std_abs(rt_value a0);
-int32_t rt_std_sgn(rt_value a0);
-int32_t rt_std_sqrt(rt_value a0);
-int32_t rt_std_sin(rt_value a0);
-int32_t rt_std_cos(rt_value a0);
-int32_t rt_std_min(rt_value a0, rt_value a1);
-int32_t rt_std_max(rt_value a0, rt_value a1);
-int32_t rt_std_mid(rt_value a0, rt_value a1, rt_value a2);
+// The math builtins on values the compiler couldn't prove are numbers: the number case compiles into the cart, and
+// only nil, numeric strings and errors call into the runtime. atan2 needs the C library's atan2f, which carts
+// can't link, so it stays out of line.
+static inline int32_t rt_std_flr(rt_value a) {
+    return fix32_flr(rt_opt_num_value(a, 0, __ZERO)).bits;
+}
+static inline int32_t rt_std_ceil(rt_value a) {
+    return fix32_ceil(rt_opt_num_value(a, 0, __ZERO)).bits;
+}
+static inline int32_t rt_std_abs(rt_value a) {
+    return fix32_abs(rt_num_value(a, 0, "abs")).bits;
+}
+static inline int32_t rt_std_sgn(rt_value a) {
+    return fix32_sign(rt_opt_num_value(a, 0, __ZERO)).bits;
+}
+static inline int32_t rt_std_sqrt(rt_value a) {
+    return fix32_sqrt(rt_num_value(a, 0, "sqrt")).bits;
+}
+static inline int32_t rt_std_sin(rt_value a) {
+    return fix32_sin(rt_num_value(a, 0, "sin")).bits;
+}
+static inline int32_t rt_std_cos(rt_value a) {
+    return fix32_cos(rt_num_value(a, 0, "cos")).bits;
+}
+static inline int32_t rt_std_min(rt_value a, rt_value b) {
+    int32_t a_bits = rt_opt_num_value(a, 0, __ZERO).bits;
+    int32_t b_bits = rt_opt_num_value(b, 1, __ZERO).bits;
+    return a_bits < b_bits ? a_bits : b_bits;
+}
+static inline int32_t rt_std_max(rt_value a, rt_value b) {
+    int32_t a_bits = rt_opt_num_value(a, 0, __ZERO).bits;
+    int32_t b_bits = rt_opt_num_value(b, 1, __ZERO).bits;
+    return a_bits > b_bits ? a_bits : b_bits;
+}
+static inline int32_t rt_std_mid(rt_value a, rt_value b, rt_value c) {
+    int32_t a_bits = rt_opt_num_value(a, 0, __ZERO).bits;
+    int32_t b_bits = rt_opt_num_value(b, 1, __ZERO).bits;
+    int32_t c_bits = rt_opt_num_value(c, 2, __ZERO).bits;
+    int32_t x = a_bits, y = b_bits, z = c_bits;
+    return (x > y) ? ((y > z) ? y : (x > z ? z : x)) : ((x > z) ? x : (y > z ? z : y));
+}
 int32_t rt_std_atan2(rt_value a0, rt_value a1);
-int32_t rt_std_band(rt_value a0, rt_value a1);
-int32_t rt_std_bor(rt_value a0, rt_value a1);
-int32_t rt_std_bxor(rt_value a0, rt_value a1);
-int32_t rt_std_shl(rt_value a0, rt_value a1);
-int32_t rt_std_shr(rt_value a0, rt_value a1);
-int32_t rt_std_lshr(rt_value a0, rt_value a1);
-int32_t rt_std_rotl(rt_value a0, rt_value a1);
-int32_t rt_std_rotr(rt_value a0, rt_value a1);
-int32_t rt_std_bnot(rt_value a0);
+static inline int32_t rt_std_band(rt_value a, rt_value b) {
+    return rt_bitop_value('&', a, b);
+}
+static inline int32_t rt_std_bor(rt_value a, rt_value b) {
+    return rt_bitop_value('|', a, b);
+}
+static inline int32_t rt_std_bxor(rt_value a, rt_value b) {
+    return rt_bitop_value('^', a, b);
+}
+static inline int32_t rt_std_shl(rt_value a, rt_value b) {
+    return rt_bitop_value('<', a, b);
+}
+static inline int32_t rt_std_shr(rt_value a, rt_value b) {
+    return rt_bitop_value('>', a, b);
+}
+static inline int32_t rt_std_lshr(rt_value a, rt_value b) {
+    return rt_bitop_value('l', a, b);
+}
+static inline int32_t rt_std_rotl(rt_value a, rt_value b) {
+    return rt_bitop_value('L', a, b);
+}
+static inline int32_t rt_std_rotr(rt_value a, rt_value b) {
+    return rt_bitop_value('R', a, b);
+}
+static inline int32_t rt_std_bnot(rt_value a) {
+    return fix32_bnot(rt_tonumber_arith(a, "bitwise")).bits;
+}
 
 // Every out-of-line symbol compiled carts may reference: the ELF loader resolves carts against this list,
 // so a function added above but missing here fails to load instead of linking against garbage.
@@ -435,7 +506,7 @@ int32_t rt_std_bnot(rt_value a0);
     X(rt_all_check) X(rt_all_next) X(rt_all_next_borrowed) X(rt_std_all) \
     X(rt_std_add) X(rt_std_insert) X(rt_std_add_args) X(rt_rnd_limit) X(rt_std_rnd_number) X(rt_std_rnd) \
     X(rt_std_pack) X(rt_std_setmetatable) X(rt_std_getmetatable) X(rt_std_rawget) X(rt_std_rawset) X(rt_std_rawequal) X(rt_std_rawlen) \
-    X(rt_bitop_value) X(rt_std_flr) X(rt_std_ceil) X(rt_std_abs) X(rt_std_sgn) X(rt_std_sqrt) X(rt_std_sin) X(rt_std_cos) X(rt_std_min) X(rt_std_max) X(rt_std_mid) X(rt_std_atan2) X(rt_std_band) X(rt_std_bor) X(rt_std_bxor) X(rt_std_shl) X(rt_std_shr) X(rt_std_lshr) X(rt_std_rotl) X(rt_std_rotr) X(rt_std_bnot) \
+    X(rt_num_value_slow) X(rt_opt_num_value_slow) X(rt_std_atan2) \
     X(fix32_sqrt) X(fix32_sin) X(fix32_cos) \
     X(rt_table_from_shape_direct)
 

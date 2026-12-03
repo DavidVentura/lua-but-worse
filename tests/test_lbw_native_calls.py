@@ -9,11 +9,16 @@ from lbw.codegen import NATIVE_BUILTINS, NUMERIC_BUILTINS, builtin_names, RT_DIR
 from test_lbw_cases import ROOT, RUNTIME, run_cart
 
 
-# a cart reaches each numeric builtin either through the runtime's exports or compiled in from fix32.h
+# what a cart can call: the runtime's exports, and the inline functions of the headers it compiles in
+def reachable_symbols() -> set[str]:
+    inline = set()
+    for header in (RT_DIR / "rt.h", RT_DIR.parent / "fix32.h"):
+        inline |= set(re.findall(r"^static inline \w+ (\w+)\(", header.read_text(), re.M))
+    return set(builtin_names(RT_DIR / "rt.h", "RT_EXPORTS")) | inline
+
+
 def test_numeric_builtin_symbols_are_reachable():
-    exports = set(builtin_names(RT_DIR / "rt.h", "RT_EXPORTS"))
-    inline = set(re.findall(r"^static inline \w+ (fix32_\w+)\(", (RT_DIR.parent / "fix32.h").read_text(), re.M))
-    assert {symbol for symbol, _ in NUMERIC_BUILTINS.values()} <= exports | inline
+    assert {symbol for symbol, _ in NUMERIC_BUILTINS.values()} <= reachable_symbols()
 
 
 def test_numeric_calls_use_primitive_signatures():
@@ -76,9 +81,8 @@ def test_numeric_builtin_edges_match_generic_calls(tmp_path):
     assert run.stdout.splitlines() == ["ok"]
 
 
-def test_normal_stdlib_symbols_are_exported():
-    exports = set(builtin_names(RT_DIR / "rt.h", "RT_EXPORTS"))
-    assert {"rt_std_" + name for name in NATIVE_BUILTINS} <= exports
+def test_normal_stdlib_symbols_are_reachable():
+    assert {"rt_std_" + name for name in NATIVE_BUILTINS} <= reachable_symbols()
 
 
 def test_normal_calls_cover_values_void_captures_and_varargs():

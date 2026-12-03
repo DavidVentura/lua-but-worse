@@ -1831,23 +1831,6 @@ void rt_len(rt_value* out, rt_value a) {
     rt_error("attempt to get length of a %s value", rt_typename(a));
 }
 
-int32_t rt_bitop_value(char op, rt_value a, rt_value b) {
-    fix32_t x = rt_tonumber_arith(a, "bitwise"), y = rt_tonumber_arith(b, "bitwise");
-    fix32_t r;
-    switch (op) {
-        case '&': r = fix32_band(x, y); break;
-        case '|': r = fix32_bor(x, y); break;
-        case '^': r = fix32_bxor(x, y); break;
-        case '<': r = fix32_shl(x, y); break;
-        case '>': r = fix32_shr(x, y); break;
-        case 'l': r = fix32_lshr(x, y); break;
-        case 'L': r = fix32_rotl(x, y); break;
-        case 'R': r = fix32_rotr(x, y); break;
-        default: rt_error("unknown bitwise operator '%c'", op);
-    }
-    return r.bits;
-}
-
 void rt_bitop(rt_value* out, char op, rt_value a, rt_value b) {
     rt_move(out, RT_NUM_BITS(rt_bitop_value(op, a, b)));
 }
@@ -2046,7 +2029,7 @@ int16_t rt_arg_opt_int_slow(const rt_value* args, uint16_t nargs, uint16_t i, in
     return rt_opt_int_value(rt_arg(args, nargs, i), i, dflt);
 }
 
-fix32_t rt_num_value(rt_value v, uint16_t i, const char* fname) {
+fix32_t rt_num_value_slow(rt_value v, uint16_t i, const char* fname) {
     if (v.tag == RT_NUM) return v.num;
     if (v.tag == RT_NIL) return __ZERO;
     fix32_t n;
@@ -2054,7 +2037,7 @@ fix32_t rt_num_value(rt_value v, uint16_t i, const char* fname) {
     return n;
 }
 
-fix32_t rt_opt_num_value(rt_value v, uint16_t i, fix32_t dflt) {
+fix32_t rt_opt_num_value_slow(rt_value v, uint16_t i, fix32_t dflt) {
     if (v.tag == RT_NUM) return v.num;
     if (v.tag == RT_NIL) return dflt;
     fix32_t n;

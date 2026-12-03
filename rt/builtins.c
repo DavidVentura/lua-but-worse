@@ -614,88 +614,40 @@ void rt_bi_split(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nar
 
 // ---- math ----
 
-int32_t rt_std_flr(rt_value a) {
-    return fix32_flr(rt_opt_num_value(a, 0, __ZERO)).bits;
-}
-
 void rt_bi_flr(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
     ret1(out, nout, RT_NUM_BITS(rt_std_flr(rt_arg(args, nargs, 0))));
-}
-
-int32_t rt_std_ceil(rt_value a) {
-    return fix32_ceil(rt_opt_num_value(a, 0, __ZERO)).bits;
 }
 
 void rt_bi_ceil(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
     ret1(out, nout, RT_NUM_BITS(rt_std_ceil(rt_arg(args, nargs, 0))));
 }
 
-int32_t rt_std_abs(rt_value a) {
-    return fix32_abs(rt_num_value(a, 0, "abs")).bits;
-}
-
 void rt_bi_abs(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
     ret1(out, nout, RT_NUM_BITS(rt_std_abs(rt_arg(args, nargs, 0))));
-}
-
-int32_t rt_std_sgn(rt_value a) {
-    return fix32_sign(rt_opt_num_value(a, 0, __ZERO)).bits;
 }
 
 void rt_bi_sgn(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
     ret1(out, nout, RT_NUM_BITS(rt_std_sgn(rt_arg(args, nargs, 0))));
 }
 
-int32_t rt_std_sqrt(rt_value a) {
-    return fix32_sqrt(rt_num_value(a, 0, "sqrt")).bits;
-}
-
 void rt_bi_sqrt(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
     ret1(out, nout, RT_NUM_BITS(rt_std_sqrt(rt_arg(args, nargs, 0))));
-}
-
-int32_t rt_std_sin(rt_value a) {
-    return fix32_sin(rt_num_value(a, 0, "sin")).bits;
 }
 
 void rt_bi_sin(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
     ret1(out, nout, RT_NUM_BITS(rt_std_sin(rt_arg(args, nargs, 0))));
 }
 
-int32_t rt_std_cos(rt_value a) {
-    return fix32_cos(rt_num_value(a, 0, "cos")).bits;
-}
-
 void rt_bi_cos(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
     ret1(out, nout, RT_NUM_BITS(rt_std_cos(rt_arg(args, nargs, 0))));
-}
-
-int32_t rt_std_min(rt_value a, rt_value b) {
-    int32_t a_bits = rt_opt_num_value(a, 0, __ZERO).bits;
-    int32_t b_bits = rt_opt_num_value(b, 1, __ZERO).bits;
-    return a_bits < b_bits ? a_bits : b_bits;
 }
 
 void rt_bi_min(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
     ret1(out, nout, RT_NUM_BITS(rt_std_min(rt_arg(args, nargs, 0), rt_arg(args, nargs, 1))));
 }
 
-int32_t rt_std_max(rt_value a, rt_value b) {
-    int32_t a_bits = rt_opt_num_value(a, 0, __ZERO).bits;
-    int32_t b_bits = rt_opt_num_value(b, 1, __ZERO).bits;
-    return a_bits > b_bits ? a_bits : b_bits;
-}
-
 void rt_bi_max(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
     ret1(out, nout, RT_NUM_BITS(rt_std_max(rt_arg(args, nargs, 0), rt_arg(args, nargs, 1))));
-}
-
-int32_t rt_std_mid(rt_value a, rt_value b, rt_value c) {
-    int32_t a_bits = rt_opt_num_value(a, 0, __ZERO).bits;
-    int32_t b_bits = rt_opt_num_value(b, 1, __ZERO).bits;
-    int32_t c_bits = rt_opt_num_value(c, 2, __ZERO).bits;
-    int32_t x = a_bits, y = b_bits, z = c_bits;
-    return (x > y) ? ((y > z) ? y : (x > z ? z : x)) : ((x > z) ? x : (y > z ? z : y));
 }
 
 void rt_bi_mid(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
@@ -755,72 +707,36 @@ void rt_bi_rnd(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs
     ret1_owned(out, nout, rt_std_rnd(a));
 }
 
-int32_t rt_std_band(rt_value a, rt_value b) {
-    return rt_bitop_value('&', a, b);
-}
-
 void rt_bi_band(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
     ret1(out, nout, RT_NUM_BITS(rt_std_band(rt_arg(args, nargs, 0), rt_arg(args, nargs, 1))));
-}
-
-int32_t rt_std_bor(rt_value a, rt_value b) {
-    return rt_bitop_value('|', a, b);
 }
 
 void rt_bi_bor(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
     ret1(out, nout, RT_NUM_BITS(rt_std_bor(rt_arg(args, nargs, 0), rt_arg(args, nargs, 1))));
 }
 
-int32_t rt_std_bxor(rt_value a, rt_value b) {
-    return rt_bitop_value('^', a, b);
-}
-
 void rt_bi_bxor(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
     ret1(out, nout, RT_NUM_BITS(rt_std_bxor(rt_arg(args, nargs, 0), rt_arg(args, nargs, 1))));
-}
-
-int32_t rt_std_shl(rt_value a, rt_value b) {
-    return rt_bitop_value('<', a, b);
 }
 
 void rt_bi_shl(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
     ret1(out, nout, RT_NUM_BITS(rt_std_shl(rt_arg(args, nargs, 0), rt_arg(args, nargs, 1))));
 }
 
-int32_t rt_std_shr(rt_value a, rt_value b) {
-    return rt_bitop_value('>', a, b);
-}
-
 void rt_bi_shr(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
     ret1(out, nout, RT_NUM_BITS(rt_std_shr(rt_arg(args, nargs, 0), rt_arg(args, nargs, 1))));
-}
-
-int32_t rt_std_lshr(rt_value a, rt_value b) {
-    return rt_bitop_value('l', a, b);
 }
 
 void rt_bi_lshr(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
     ret1(out, nout, RT_NUM_BITS(rt_std_lshr(rt_arg(args, nargs, 0), rt_arg(args, nargs, 1))));
 }
 
-int32_t rt_std_rotl(rt_value a, rt_value b) {
-    return rt_bitop_value('L', a, b);
-}
-
 void rt_bi_rotl(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
     ret1(out, nout, RT_NUM_BITS(rt_std_rotl(rt_arg(args, nargs, 0), rt_arg(args, nargs, 1))));
 }
 
-int32_t rt_std_rotr(rt_value a, rt_value b) {
-    return rt_bitop_value('R', a, b);
-}
-
 void rt_bi_rotr(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
     ret1(out, nout, RT_NUM_BITS(rt_std_rotr(rt_arg(args, nargs, 0), rt_arg(args, nargs, 1))));
-}
-
-int32_t rt_std_bnot(rt_value a) {
-    return fix32_bnot(rt_tonumber_arith(a, "bitwise")).bits;
 }
 
 void rt_bi_bnot(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
