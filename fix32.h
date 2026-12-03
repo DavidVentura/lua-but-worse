@@ -51,8 +51,8 @@ fix32_t fix32_fdiv(fix32_t a, fix32_t b);
 void print_fix32(fix32_t num, char* buf);
 
 // The operations carts use most, defined here so they compile into each cart: a call into the firmware for a single
-// instruction like band would cost more than the instruction. Always inlined, since -Os would otherwise keep some
-// as calls, and none is exported (rt.h's RT_EXPORTS), so no cart can call a copy outside itself.
+// instruction like band would cost more than the instruction. None is exported (rt.h's RT_EXPORTS), so no cart can
+// call a copy outside itself; the single-instruction ones are always inlined, the rest are left to the compiler.
 
 static inline __attribute__((always_inline)) int32_t fix32_to_bits(fix32_t f) {
 	return f.bits;
@@ -70,7 +70,7 @@ static inline __attribute__((always_inline)) fix32_t fix32_from_int8(int8_t i) {
 	return (fix32_t){.i = i, .f = 0};
 }
 
-static inline __attribute__((always_inline)) fix32_t fix32_invert_sign(fix32_t a) {
+static inline fix32_t fix32_invert_sign(fix32_t a) {
 	if (a.f == 0) return (fix32_t){.i = (int16_t)(-a.i), .f = 0};
 	return (fix32_t){.i = (int16_t)(-a.i-1), .f = (uint16_t)(0xFFFF - a.f + 1)};
 }
@@ -89,18 +89,18 @@ static inline __attribute__((always_inline)) fix32_t fix32_flr(fix32_t a) {
 	return (fix32_t){.i = a.i, .f = 0};
 }
 
-static inline __attribute__((always_inline)) fix32_t fix32_ceil(fix32_t a) {
+static inline fix32_t fix32_ceil(fix32_t a) {
 	if(a.f==0) return a;
 	return (fix32_t){.i=(int16_t)(a.i+1), .f=0};
 }
 
-static inline __attribute__((always_inline)) fix32_t fix32_abs(fix32_t v) {
+static inline fix32_t fix32_abs(fix32_t v) {
 	if (v.i >= 0) return v;
 	return fix32_invert_sign(v);
 }
 
 // pico-8's sgn(0) is 1
-static inline __attribute__((always_inline)) fix32_t fix32_sign(fix32_t a) {
+static inline fix32_t fix32_sign(fix32_t a) {
 	return fix32_from_int8(a.i >= 0 ? 1 : -1);
 }
 
@@ -122,37 +122,37 @@ static inline __attribute__((always_inline)) fix32_t fix32_bnot(fix32_t a) {
 
 // Shift amounts use the integer part and a negative amount shifts the other way; >> is arithmetic, >>> (lshr)
 // is logical. The amount is turned around as an int32_t: -0x8000 has no positive int16_t.
-static inline __attribute__((always_inline)) int32_t fix32_shifted_left(fix32_t a, int32_t y) {
+static inline int32_t fix32_shifted_left(fix32_t a, int32_t y) {
 	return y >= 32 ? 0 : (int32_t)((uint32_t)fix32_to_bits(a) << y);
 }
 
-static inline __attribute__((always_inline)) int32_t fix32_shifted_right(fix32_t a, int32_t y) {
+static inline int32_t fix32_shifted_right(fix32_t a, int32_t y) {
 	return y >= 32 ? 0 : (int32_t)((uint32_t)fix32_to_bits(a) >> y);
 }
 
-static inline __attribute__((always_inline)) fix32_t fix32_lshr(fix32_t a, fix32_t b) {
+static inline fix32_t fix32_lshr(fix32_t a, fix32_t b) {
 	int32_t y = b.i;
 	return fix32_from_bits(y < 0 ? fix32_shifted_left(a, -y) : fix32_shifted_right(a, y));
 }
 
-static inline __attribute__((always_inline)) fix32_t fix32_shl(fix32_t a, fix32_t b) {
+static inline fix32_t fix32_shl(fix32_t a, fix32_t b) {
 	int32_t y = b.i;
 	return fix32_from_bits(y < 0 ? fix32_shifted_right(a, -y) : fix32_shifted_left(a, y));
 }
 
-static inline __attribute__((always_inline)) fix32_t fix32_shr(fix32_t a, fix32_t b) {
+static inline fix32_t fix32_shr(fix32_t a, fix32_t b) {
 	int32_t y = b.i;
 	if (y < 0) return fix32_from_bits(fix32_shifted_left(a, -y));
 	return fix32_from_bits(fix32_to_bits(a) >> (y < 31 ? y : 31));
 }
 
-static inline __attribute__((always_inline)) fix32_t fix32_rotl(fix32_t a, fix32_t b) {
+static inline fix32_t fix32_rotl(fix32_t a, fix32_t b) {
 	uint8_t y = b.i & 0x1f;
 	uint32_t bits = (uint32_t)fix32_to_bits(a);
 	return fix32_from_bits((int32_t)((bits << y) | (bits >> ((32 - y) & 0x1f))));
 }
 
-static inline __attribute__((always_inline)) fix32_t fix32_rotr(fix32_t a, fix32_t b) {
+static inline fix32_t fix32_rotr(fix32_t a, fix32_t b) {
 	uint8_t y = b.i & 0x1f;
 	uint32_t bits = (uint32_t)fix32_to_bits(a);
 	return fix32_from_bits((int32_t)((bits >> y) | (bits << ((32 - y) & 0x1f))));
