@@ -18,12 +18,13 @@ from typing import Optional
 from . import ast, ir
 from .allocation import plan_allocations
 from .fix32 import decimal_bits
-from .builtin_facts import NUMERIC
+from .builtin_facts import NUMERIC, rnd_picks
+from .typeflow import TypeFlow
 from .effect_facts import custom_iteration
 from .api import Identifier, Invocation, Number, ParseError, identifier, natural, read_macro
-from .summaries import UNKNOWN, argument_count, direct_callee, result_counts, fixed_builtin_results
+from .summaries import UNKNOWN, direct_callee, result_counts, fixed_builtin_results
 from .lattice import Body
-from .types import ANY, NUM, SCALAR, TAB, TypeAnalysis, _own_calls_and_returns, argument_types, escaping_functions, grown_keys, infer_summaries, only
+from .types import ANY, NUM, SCALAR, TypeAnalysis, _own_calls_and_returns, argument_types, escaping_functions, grown_keys, infer_summaries, only
 from .effects import borrowed_loops, infer_effects
 from .storage import StorageAnalysis
 from .ir import lower as lower_functions
@@ -127,6 +128,12 @@ class Builtins:
 
 DIRECT_RESULTS = {"NONE": ReturnKind.NONE, "NUMBER": ReturnKind.NUMBER, "BOOLEAN": ReturnKind.BOOLEAN,
                   "SCALAR": ReturnKind.SCALAR}
+
+
+def select_direct(calls: tuple[DirectCall, ...], flow: TypeFlow, arguments: ir.Arguments) -> Optional[DirectCall]:
+    """The first of a builtin's direct entries that a call to it fits, if any does."""
+    inputs = flow.arguments(arguments, max(len(c.entry.params) for c in calls))
+    return next((c for c in calls if c.fits(flow.argument_count(arguments), inputs)), None)
 
 
 def direct_calls(header: Path, macro: str) -> dict[str, tuple[DirectCall, ...]]:
@@ -283,21 +290,14 @@ class CartGen:
                 self.lowered_functions[id(info)], self.type_summaries.parameters(id(info), Body.GENERIC))
             for call in relevant:
                 if call.func.name == "rnd":
-                    first = argument_types(analysis, call, 1)[0]
-                    if not first & TAB:
+                    if not rnd_picks(argument_types(analysis, call, 1)[0]):
                         counts[id(call)] = 1
                 else:
-                    direct = self.direct_call(call, analysis)
+                    direct = select_direct(self.direct[call.func.name], analysis.flow,
+                                           analysis.flow.function.calls[id(call)].arguments)
                     if direct is not None:
                         counts[id(call)] = int(direct.entry.result != ReturnKind.NONE)
         return counts
-
-    def direct_call(self, call: ast.Call, types: TypeAnalysis) -> Optional[DirectCall]:
-        """The first of a builtin's direct entries that a call to it fits, if any does."""
-        calls = self.direct[call.func.name]
-        arity = argument_count(call.args, self.call_result_count)
-        inputs = argument_types(types, call, max(len(c.entry.params) for c in calls))
-        return next((c for c in calls if c.fits(arity, inputs)), None)
 
     def defined_once(self) -> dict[str, FunctionInfo]:
         """Globals whose only assignment is a top-level `function name()`: they always hold that function, once

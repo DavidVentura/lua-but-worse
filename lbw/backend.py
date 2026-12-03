@@ -8,10 +8,10 @@ from typing import TYPE_CHECKING, Optional
 from . import ir
 from .c import Declaration as CDeclaration, Locals as CLocals, Type as CType, render_scratch
 from .effect_facts import Effects, builtin_effects, runs_code
-from .lattice import ANY, NIL, NUM, SCALAR, TAB, Body, only
+from .lattice import ANY, NIL, NUM, SCALAR, Body, only
 from .liveness import color_locals
 from .resolve import FunctionInfo, GlobalRef, LocalRef, UpvalueRef, Var
-from .builtin_facts import NUMERIC, fixed_results
+from .builtin_facts import NUMERIC, fixed_results, rnd_picks
 from .summaries import UNKNOWN
 from .types import TypeAnalysis
 
@@ -1269,8 +1269,7 @@ class FunctionEmitter:
             self.emit(f"rt_rawset({self.value_c(owner)}, RT_INT({start + i}), {self.value_of(item)});")
 
     def random(self, result: ir.Value, owner: ir.Value):
-        t = self.flow.get(owner)
-        if t & TAB:
+        if rnd_picks(self.flow.get(owner)):
             self.define_owned(result, f"rt_std_rnd({self.value_c(owner)})")
         elif self.is_num(owner):
             self.define_number(result, f"rt_rnd_limit({self.number_c(owner)})")
@@ -1542,7 +1541,7 @@ class FunctionEmitter:
     def native_call(self, op: ir.Call) -> Optional[Emitted]:
         """The call made through a native entry or straight to numeric code, if it has one: its single result
         (an empty item for calls that give none)."""
-        from .codegen import NATIVE_BUILTINS, ArgumentLayout
+        from .codegen import NATIVE_BUILTINS, ArgumentLayout, select_direct
         arguments = op.arguments
         numeric = self.numeric_call(op)
         if numeric is not None:
@@ -1560,9 +1559,7 @@ class FunctionEmitter:
                     name += "_local"
                 symbol = name + "_" + entry.result.value[1]
             case ir.Builtin(name) if name in self.cart.direct:
-                arity = self.argument_count(arguments)
-                inputs = self.flow.arguments(arguments, max(len(c.entry.params) for c in self.cart.direct[name]))
-                direct = next((c for c in self.cart.direct[name] if c.fits(arity, inputs)), None)
+                direct = select_direct(self.cart.direct[name], self.flow, arguments)
                 if direct is None:
                     return None
                 symbol, entry = direct.symbol, direct.entry

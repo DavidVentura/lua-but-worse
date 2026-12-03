@@ -2,7 +2,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Optional
 
-from .lattice import ANY, FUN, NIL, NUM
+from .lattice import ANY, FUN, NIL, NUM, TAB
 
 UNKNOWN = -1
 
@@ -130,6 +130,11 @@ BUILTINS = {
         "poke4", "pset", "rect", "rectfill", "reload", "reset", "rrect", "rrectfill", "sset", "sspr", "tline",
     )},
 }
+
+def rnd_picks(argument: int) -> bool:
+    # rnd of a table picks one of its elements, which can hold anything, and gives nothing for an empty table
+    return bool(argument & TAB)
+
 
 NUMERIC = {name: builtin for name, builtin in BUILTINS.items() if builtin.arity is not None}
 

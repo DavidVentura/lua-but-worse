@@ -4,7 +4,7 @@ from typing import Iterable, Optional
 from . import ir
 from .resolve import Binding, GlobalRef, LocalRef, Resolution, is_constant_glyph
 from .effect_facts import builtin_effects, custom_iteration, operator_may_invoke, runs_code
-from .builtin_facts import BUILTINS, NUMERIC, UNKNOWN
+from .builtin_facts import BUILTINS, NUMERIC, UNKNOWN, rnd_picks
 from .lattice import (ANY, ARITHMETIC, ARITHMETIC_METAMETHODS, BITWISE, BOOL, COMPARISON, FALSE,
                     FALSY, FUN, NIL, NONE, NUM, SCALAR, STR, TAB, THREAD, TRUE,
                     ANY_SHAPE, NO_SHAPES, ANY_CONTENTS, Contents, Parameters, Shapes, TypeSummaries, constant_type, only)
@@ -229,7 +229,7 @@ class TypeFlow:
             return ANY
         name = op.target.name
         if name == 'rnd':
-            return ANY if self.arguments(op.arguments, 1)[0] & TAB else NUM
+            return ANY if rnd_picks(self.arguments(op.arguments, 1)[0]) else NUM
         if name in ('btn', 'btnp'):
             count = self.argument_count(op.arguments)
             return NUM | BOOL if count == UNKNOWN else NUM if count == 0 else BOOL
@@ -273,7 +273,7 @@ class TypeFlow:
             case ir.Alias(_, value) | ir.SetMetatable(_, value, _):
                 return self.get(value)
             case ir.Random(_, owner):
-                return ANY if self.get(owner) & TAB else NUM
+                return ANY if rnd_picks(self.get(owner)) else NUM
             case ir.Pick(_, bundle, index):
                 count = self.count(bundle)
                 if count != UNKNOWN and index >= count:
