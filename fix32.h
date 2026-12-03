@@ -52,8 +52,6 @@ void print_fix32(fix32_t num, char* buf);
 
 // The operations carts use most, defined here so they compile into each cart: a call into the firmware for a single
 // instruction like band would cost more than the instruction.
-static inline fix32_t fix32_lshr(fix32_t a, fix32_t b);
-static inline fix32_t fix32_shl(fix32_t a, fix32_t b);
 
 static inline int32_t fix32_to_bits(fix32_t f) {
 	return f.bits;
@@ -121,25 +119,29 @@ static inline fix32_t fix32_bnot(fix32_t a) {
 	return fix32_from_bits(~fix32_to_bits(a));
 }
 
-// shift amounts use the integer part and a negative amount shifts the other way;
-// >> is arithmetic, >>> (lshr) is logical
+// Shift amounts use the integer part and a negative amount shifts the other way; >> is arithmetic, >>> (lshr)
+// is logical. The amount is turned around as an int32_t: -0x8000 has no positive int16_t.
+static inline int32_t fix32_shifted_left(fix32_t a, int32_t y) {
+	return y >= 32 ? 0 : (int32_t)((uint32_t)fix32_to_bits(a) << y);
+}
+
+static inline int32_t fix32_shifted_right(fix32_t a, int32_t y) {
+	return y >= 32 ? 0 : (int32_t)((uint32_t)fix32_to_bits(a) >> y);
+}
+
 static inline fix32_t fix32_lshr(fix32_t a, fix32_t b) {
-	int16_t y = b.i;
-	if (y < 0) return fix32_shl(a, fix32_from_int16(-y));
-	if (y >= 32) return fix32_from_bits(0);
-	return fix32_from_bits((int32_t)((uint32_t)fix32_to_bits(a) >> y));
+	int32_t y = b.i;
+	return fix32_from_bits(y < 0 ? fix32_shifted_left(a, -y) : fix32_shifted_right(a, y));
 }
 
 static inline fix32_t fix32_shl(fix32_t a, fix32_t b) {
-	int16_t y = b.i;
-	if (y < 0) return fix32_lshr(a, fix32_from_int16(-y));
-	if (y >= 32) return fix32_from_bits(0);
-	return fix32_from_bits((int32_t)((uint32_t)fix32_to_bits(a) << y));
+	int32_t y = b.i;
+	return fix32_from_bits(y < 0 ? fix32_shifted_right(a, -y) : fix32_shifted_left(a, y));
 }
 
 static inline fix32_t fix32_shr(fix32_t a, fix32_t b) {
-	int16_t y = b.i;
-	if (y < 0) return fix32_shl(a, fix32_from_int16(-y));
+	int32_t y = b.i;
+	if (y < 0) return fix32_from_bits(fix32_shifted_left(a, -y));
 	return fix32_from_bits(fix32_to_bits(a) >> (y < 31 ? y : 31));
 }
 

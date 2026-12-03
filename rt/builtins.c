@@ -143,7 +143,8 @@ bool rt_parse_number(const uint8_t* s, uint16_t len, fix32_t* result) {
         float f = (float)((double)integer + (double)dec_digits / (double)dec_scale);
         bits = (int32_t)(int64_t)(f * 65536.0f);
     }
-    result->bits = neg ? -bits : bits;
+    // in unsigned arithmetic, since -0x8000 is a number and negating its bits as an int overflows
+    result->bits = neg ? (int32_t)(0u - (uint32_t)bits) : bits;
     return true;
 }
 

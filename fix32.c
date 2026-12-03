@@ -24,7 +24,7 @@ fix32_t fix32_from_float(float f) {
 }
 
 float fix32_to_float(fix32_t a) {
-	return a.i + (float)((float)a.f/0xFFFF);
+	return (float)a.bits / 65536.0f;
 }
 
 uint16_t uint_pow(uint16_t base, uint16_t exp) {
@@ -59,13 +59,14 @@ fix32_t fix32_div(fix32_t a, fix32_t b) {
 	// This special case ensures 0x8000/0x1 = 0x8000, not 0x8000.0001
 	if (_b == 0x10000) return a;
 
+	// a quotient past either end clamps to it, as dividing by zero does; the negative end is 0x8000.0001, not
+	// 0x8000.0000, just like PICO-8
 	if (_b) {
 		int64_t result = ((int64_t)_a) * 0x10000 / _b;
-		int64_t pos_result = result & 0x7fffffffu; // drop sign bit
-		if (pos_result <= 0x7fffffffu)
-			return fix32_from_bits(((int32_t)result));
+		if (result > 0x7fffffff) return fix32_from_bits(0x7fffffff);
+		if (result < -0x7fffffff) return fix32_from_bits((int32_t)0x80000001u);
+		return fix32_from_bits((int32_t)result);
 	}
-	// Return 0x8000.0001 (not 0x8000.0000) for -Inf, just like PICO-8
 	return fix32_from_bits((_a ^ _b) >= 0 ? 0x7fffffffu : 0x80000001u);
 }
 

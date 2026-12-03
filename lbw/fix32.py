@@ -94,7 +94,8 @@ def _div(a: Fix32, b: Fix32) -> Fix32:
     quotient = abs(numerator) // abs(b.bits)
     if (numerator < 0) != (b.bits < 0):
         quotient = -quotient
-    return Fix32.wrapping(quotient)
+    # past either end it clamps, as fix32_div does
+    return Fix32(_wrap(max(-0x7FFFFFFF, min(0x7FFFFFFF, quotient)), 32))
 
 
 def _mod(a: Fix32, b: Fix32) -> Fix32:

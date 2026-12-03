@@ -1,0 +1,42 @@
+shl 1 -32768 0x0000.0000
+lshr 1 -32768 0x0000.0000
+shr -1 -32768 0x0000.0000
+<< 1 -32768 0x0000.0000
+>> -1 -32768 0x0000.0000
+>>> -1 -32768 0x0000.0000
+shl 1 -1 0x0000.8000
+shl 0x4000 -31 0x0000.0000
+rotl 1 -32768 0x0001.0000
+div 32767 0.5 0x7fff.ffff
+div -32768 0.5 0x8000.0001
+div max tiny 0x7fff.ffff
+div -0x7fff tiny 0x8000.0001
+div 1 -tiny 0x8000.0001
+div 1 0 0x7fff.ffff
+div -1 0 0x8000.0001
+idiv 32767 0.5 0x7fff.0000
+pow 2 0.5 0x0001.6a09
+pow 2 -0.5 0x0000.b504
+pow -0.5 2 0x0000.4000
+pow -2 1.5 0x0000.0000
+pow 0x7fff 2 0x0001.0000
+atan2 1 -tiny 0x0000.0000
+atan2 0x0.8 -tiny 0x0000.0000
+sqrt tiny 0x0000.0100
+mod -tiny 1 0x0000.ffff
+c div 32767 0.5 0x7fff.ffff
+c div max tiny 0x7fff.ffff
+c div 1 -tiny 0x8000.0001
+c div -32768 0.5 0x8000.0001
+c shl 1 -32768 0x0000.0000
+c pow 2 0.5 0x0001.6a09
+div -16384 0.5 0x8000.0001
+div -32768 1 0x8000.0000
+div -32768 -1 0x7fff.ffff
+div 0x4000 0x0.0002 0x7fff.ffff
+div -0x4000 0x0.0002 0x8000.0001
+idiv -16384 0.5 0x8000.0000
+idiv -32768 -1 0x7fff.0000
+idiv 32767 -1 0x8001.0000
+idiv 1 0 0x7fff.0000
+idiv -1 0 0x8000.0000
