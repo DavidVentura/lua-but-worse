@@ -124,7 +124,7 @@ void test_cos_matches_fpcos() {
 
 void test_cos() {
 	assert_eq(fix32_cos(ZERO 	),  		ONE);
-	assert_very_close(fix32_cos(ONE_EIGHTH 	),  	(fix32_t){.i=0, .f=0xb532});
+	assert_eq(fix32_cos(ONE_EIGHTH 	),  	(fix32_t){.i=0, .f=0xb505});
 	assert_eq(fix32_cos(TWO_EIGHTHS	), 		ZERO);
 	assert_eq(fix32_cos(HALF 		), 		MINUS_ONE);
 	assert_eq(fix32_cos(THREE_QUARTERS), 	ZERO);
@@ -148,7 +148,7 @@ void test_mod() {
 
 void test_sin() {
 	assert_eq(fix32_sin(ZERO 	),  	ZERO);
-	assert_very_close(fix32_sin(ONE_EIGHTH 	),   fix32_invert_sign((fix32_t){.i=0, .f=0xb534}));
+	assert_eq(fix32_sin(ONE_EIGHTH 	),   fix32_invert_sign((fix32_t){.i=0, .f=0xb505}));
 	assert_eq(fix32_sin(TWO_EIGHTHS	), 	MINUS_ONE);
 	assert_eq(fix32_sin(HALF 		), 	ZERO);
 	assert_eq(fix32_sin(THREE_QUARTERS), ONE);
