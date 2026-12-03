@@ -48,8 +48,8 @@ fix32_t fix32_fdiv(fix32_t a, fix32_t b);
 void print_fix32(fix32_t num, char* buf);
 // pico-8's atan2(dx, dy): turns counter-clockwise from +x, with y pointing down, to its precision
 fix32_t fix32_atan2(fix32_t dx, fix32_t dy);
-// x^y for a y with a fraction, in integers: the exact value truncated to 16.16
-fix32_t fix32_pow_fraction(fix32_t x, fix32_t y);
+// pico-8's x^y: integer powers by squaring, times a truncated square root for each bit of the fraction
+fix32_t fix32_pow(fix32_t x, fix32_t y);
 
 // The operations carts use most, defined here so they compile into each cart: a call into the firmware for a single
 // instruction like band would cost more than the instruction. None is exported (rt.h's RT_EXPORTS), so no cart can

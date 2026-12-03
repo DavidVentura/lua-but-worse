@@ -1761,21 +1761,6 @@ fix32_t rt_for_number_slow(rt_value v, const char* what) {
     rt_error("'for' %s must be a number", what);
 }
 
-static fix32_t fix32_pico8_pow(fix32_t a, fix32_t b) {
-    if (b.f != 0) {
-        return fix32_pow_fraction(a, b);
-    }
-    // integer exponents multiply exactly in fixed point, by squaring
-    fix32_t result = __ONE, base = a;
-    int32_t e = b.i < 0 ? -(int32_t)b.i : b.i;
-    while (e) {
-        if (e & 1) result = fix32_mul(result, base);
-        base = fix32_mul(base, base);
-        e >>= 1;
-    }
-    return b.i < 0 ? fix32_div(__ONE, result) : result;
-}
-
 static fix32_t number_arith(char op, fix32_t a, fix32_t b) {
     switch (op) {
         case '+': return fix32_add(a, b);
@@ -1784,7 +1769,7 @@ static fix32_t number_arith(char op, fix32_t a, fix32_t b) {
         case '/': return fix32_div(a, b);
         case '\\': return fix32_fdiv(a, b);
         case '%': return fix32_mod(a, b);
-        case '^': return fix32_pico8_pow(a, b);
+        case '^': return fix32_pow(a, b);
     }
     rt_error("unknown arithmetic operator '%c'", op);
 }

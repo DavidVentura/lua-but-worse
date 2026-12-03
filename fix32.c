@@ -93,22 +93,20 @@ fix32_t fix32_mod(fix32_t a, fix32_t b) {
 }
 
 fix32_t fix32_sqrt(fix32_t v) {
-    // from fpsqrt.c, sqrt_fx16_16_to_fx16_16
-    uint32_t t, q, b, r;
-    r = (uint32_t)fix32_to_bits(v); // can't sqrt on negative
-    b = 0x40000000;
-    q = 0;
-    while( b > 0x40 ) {
-        t = q + b;
-        if( r >= t ) {
-            r -= t;
-            q = t + b; // equivalent to q += 2*b
-        }
-        r <<= 1;
-        b >>= 1;
-    }
-    q >>= 8;
-    return fix32_from_bits(q);
+	// pico-8 gives 0 for a negative
+	if (v.bits <= 0) return fix32_from_bits(0);
+	// the root of the 16.32 value, truncated: a digit of the result per pair of bits
+	uint64_t rest = (uint64_t)(uint32_t)v.bits << 16, root = 0;
+	uint64_t bit = 1ull << (2 * ((63 - __builtin_clzll(rest)) / 2));
+	for (; bit; bit >>= 2) {
+		if (rest >= root + bit) {
+			rest -= root + bit;
+			root = (root >> 1) + bit;
+		} else {
+			root >>= 1;
+		}
+	}
+	return fix32_from_bits((int32_t)root);
 }
 
 // sin(k/16384 of a turn) in 16.16, rounded, for the first quarter turn, as pico-8 looks its sine up at that
@@ -602,42 +600,29 @@ fix32_t fix32_atan2(fix32_t dx, fix32_t dy) {
 	return fix32_from_bits((int32_t)(turns & 0xffff));
 }
 
-// log2 of x > 0 in 16.16, with 24 fraction bits: the exponent, then the mantissa's bits by repeated squaring
-static int32_t log2_q24(uint32_t x) {
-	uint8_t msb = 31 - __builtin_clz(x);
-	int32_t log = ((int32_t)msb - 16) * (1 << 24);
-	uint32_t m = x << (31 - msb);   // the mantissa in [1, 2), as 1.31
-	for (uint8_t bit = 23; bit < 24; bit--) {
-		uint64_t square = (uint64_t)m * m;   // [1, 4), as 2.62
-		if (square >> 63) {
-			log |= 1 << bit;
-			m = (uint32_t)(square >> 32);
-		} else {
-			m = (uint32_t)(square >> 31);
+fix32_t fix32_pow(fix32_t x, fix32_t y) {
+	const fix32_t one = fix32_from_bits(0x10000);
+	int32_t e = fix32_to_bits(y);
+	// pico-8 raises 1/x to -y, negated in 32 bits: -0x8000 stays negative, raising nothing and giving 1
+	if (e < 0) {
+		x = fix32_div(one, x);
+		e = (int32_t)(0u - (uint32_t)e);
+	}
+	fix32_t result = one, square = x;
+	for (int32_t n = e >> 16; n > 0; n >>= 1) {
+		if (n & 1) result = fix32_mul(result, square);
+		square = fix32_mul(square, square);
+	}
+	uint32_t fraction = (uint32_t)e & 0xFFFF;
+	if (fraction == 0) return result;
+	// then x^(1/2), x^(1/4), ... for each bit of the fraction, each root truncated before the next is taken
+	fix32_t root = x;
+	for (uint32_t bit = 0x8000; fraction; bit >>= 1) {
+		root = fix32_sqrt(root);
+		if (fraction & bit) {
+			result = fix32_mul(result, root);
+			fraction ^= bit;
 		}
 	}
-	return log;
-}
-
-// 2^(2^-k) for k = 1..24, as 1.31
-static const uint32_t exp2_steps[24] = { 0xb504f334, 0x9837f052, 0x8b95c1e4, 0x85aac368, 0x82cd8699, 0x8164d1f4, 0x80b1ed50, 0x8058d7d3, 0x802c6437, 0x8016302f, 0x800b179d, 0x80058baf, 0x8002c5d0, 0x800162e6, 0x8000b173, 0x800058b9, 0x80002c5d, 0x8000162e, 0x80000b17, 0x8000058c, 0x800002c6, 0x80000163, 0x800000b1, 0x80000059 };
-
-// 2^p for p with 24 fraction bits, in 16.16, wrapping past 32 bits as pico-8's does
-static int32_t exp2_q24(int64_t p) {
-	int64_t n = p >> 24;   // floor
-	uint32_t f = (uint32_t)p & 0xffffff;
-	uint32_t r = 0x80000000u;   // 1.0 as 1.31; each step keeps it below 2
-	for (uint8_t k = 0; k < 24; k++) {
-		if (f & (1u << (23 - k))) r = (uint32_t)(((uint64_t)r * exp2_steps[k]) >> 31);
-	}
-	int64_t shift = n - 15;   // 1.31 to 16.16 is 15 places right
-	if (shift <= -32 || shift >= 32) return 0;
-	return (int32_t)(shift >= 0 ? (uint32_t)(r << shift) : r >> -shift);
-}
-
-fix32_t fix32_pow_fraction(fix32_t x, fix32_t y) {
-	// pico-8 gives 0 for a negative base, and 0^y as if log2(0) were -15
-	if (x.bits < 0) return fix32_from_bits(0);
-	if (x.bits == 0) return fix32_from_bits(y.bits > 0 ? 0 : exp2_q24(((int64_t)y.bits * (-15 * (1 << 24))) >> 16));
-	return fix32_from_bits(exp2_q24(((int64_t)y.bits * log2_q24((uint32_t)x.bits)) >> 16));
+	return result;
 }
