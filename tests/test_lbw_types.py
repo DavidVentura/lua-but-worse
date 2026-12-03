@@ -181,9 +181,13 @@ def test_rnd_gives_a_number_unless_it_picks_from_a_table():
         local c = rnd(flr(n))
         local d = rnd({1, 2})
         local e = rnd(n)
+        local picks = {{x = 1}, {x = 2}}
+        local p = rnd(picks)
     end""")
-    from lbw.types import NUM, ANY
-    assert (t["a"], t["b"], t["c"], t["d"], t["e"]) == (NUM, NUM, NUM, ANY, ANY)
+    from lbw.types import NUM, NIL, TAB, ANY
+    # an empty table gives nil
+    assert (t["a"], t["b"], t["c"], t["d"], t["e"]) == (NUM, NUM, NUM, NUM | NIL, ANY)
+    assert t["p"] == TAB | NIL
 
 
 def global_types(src: str) -> dict[str, int]:

@@ -7,7 +7,7 @@ from .effect_facts import builtin_effects, custom_iteration, operator_may_invoke
 from .builtin_facts import BUILTINS, NUMERIC, UNKNOWN, rnd_picks
 from .lattice import (ANY, ARITHMETIC, ARITHMETIC_METAMETHODS, BITWISE, BOOL, COMPARISON, FALSE,
                     FALSY, FUN, NIL, NONE, NUM, SCALAR, STR, TAB, THREAD, TRUE,
-                    ANY_SHAPE, NO_SHAPES, ANY_CONTENTS, ANY_ENTRIES, Contents, Parameters, Shapes, TypeSummaries, constant_type, only)
+                    ANY_SHAPE, NO_SHAPES, ANY_CONTENTS, NO_CONTENTS, ANY_ENTRIES, Contents, Parameters, Shapes, TypeSummaries, constant_type, only)
 
 
 def union(types: Iterable[int]) -> int:
@@ -124,6 +124,8 @@ class TypeFlow:
                 return self.computed_read(owner, key, mode).shapes
             case ir.Constant() | ir.NumericNext():
                 return NO_SHAPES
+            case ir.Random(_, owner):
+                return self.random_pick(owner).shapes
             case ir.Call(_, ir.Direct(function), _, _):
                 return self.summaries.result_shapes.get(function, ANY_SHAPE)
             case ir.Pick(_, bundle, index):
@@ -168,6 +170,14 @@ class TypeFlow:
             found |= self.element(owner, mode)
         if key_type & STR:
             found |= Contents(self.summaries.any_field_type(), self.summaries.any_field_shape())
+        return found
+
+    def random_pick(self, owner) -> Contents:
+        # rnd of a table reads one of its elements raw, and gives nil for an empty one; of anything else, a number
+        owner_type = self.get(owner)
+        found = NO_CONTENTS if only(owner_type, TAB) else Contents(NUM)
+        if owner_type & TAB:
+            found |= self.summaries.contents(self.shape(owner)) | Contents(NIL)
         return found
 
     def iterated(self, bundle, index) -> Optional[Contents]:
@@ -299,7 +309,7 @@ class TypeFlow:
             case ir.Alias(_, value) | ir.SetMetatable(_, value, _):
                 return self.get(value)
             case ir.Random(_, owner):
-                return ANY if rnd_picks(self.get(owner)) else NUM
+                return self.random_pick(owner).types
             case ir.Pick(_, bundle, index):
                 count = self.count(bundle)
                 if count != UNKNOWN and index >= count:
