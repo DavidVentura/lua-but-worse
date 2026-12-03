@@ -2081,6 +2081,27 @@ uint16_t rt_debug_tables_internal(void) {
     }
     return internal;
 }
+
+// prints each pool class's free blocks by placement, and the live tables by kind and placement: what decides
+// which tables a cart reads from PSRAM
+void rt_debug_pool(void) {
+    for (uint8_t k = 0; k < POOL_CLASSES; k++) {
+        if (pool_count[k] == 0 && pool_taken[k] == 0) continue;
+        uint32_t internal = 0;
+        for (void* p = pool_free_list[k]; p != NULL; p = *(void**)p) internal += !esp_ptr_external_ram(p);
+        printf("pool %u: free %lu (internal %lu, psram %lu), taken this frame %lu\n", (unsigned)pool_class_size(k),
+               (unsigned long)pool_count[k], (unsigned long)internal, (unsigned long)(pool_count[k] - internal),
+               (unsigned long)pool_taken[k]);
+    }
+    uint32_t live[2][2] = {{0}};
+    for (uint16_t i = 0; i < tables.slots.cap; i++) {
+        if (!(tables.slots.used[i / 32] >> (i % 32) & 1) || tables.items[i] == NULL) continue;
+        rt_table* t = tables.items[i];
+        live[t->kind == TABLE_SHAPED][esp_ptr_external_ram(t)]++;
+    }
+    printf("tables: shaped internal %lu, psram %lu; other internal %lu, psram %lu\n", (unsigned long)live[1][0],
+           (unsigned long)live[1][1], (unsigned long)live[0][0], (unsigned long)live[0][1]);
+}
 #endif
 
 uint16_t rt_debug_tables_used(void) {

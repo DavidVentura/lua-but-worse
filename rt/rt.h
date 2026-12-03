@@ -393,6 +393,7 @@ uint16_t rt_debug_tables_used(void);
 #ifdef ESP_PLATFORM
 uint8_t rt_debug_hot_external(void);
 uint16_t rt_debug_tables_internal(void);
+void rt_debug_pool(void);
 #endif
 uint16_t rt_debug_strings_used(void);
 uint16_t rt_debug_closures_used(void);
