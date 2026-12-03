@@ -10,7 +10,8 @@ C variables.
 Expressions whose type isn't known here are ANY: parameters, upvalues, globals, table fields and the results
 of calls into Lua code.
 """
-from typing import Callable, Optional
+from types import MappingProxyType
+from typing import Callable, Mapping, Optional
 
 from . import ast, ir
 from .resolve import FunctionInfo, GlobalRef, LocalRef, Resolution
@@ -234,7 +235,7 @@ def infer_summaries(res: Resolution, functions: dict[int, ir.Function],
                     known_globals: dict[str, FunctionInfo], is_builtin: Callable[[str], bool],
                     escaping: set[str], call_counts: dict[int, int],
                     main: Optional[int] = None, uses_env: bool = False,
-                    init: Optional[FunctionInfo] = None) -> TypeSummaries:
+                    init: Optional[FunctionInfo] = None, direct: Mapping[str, tuple] = MappingProxyType({})) -> TypeSummaries:
     """Each directly called function's result type and its parameters' types: what the calls naming it pass. A
     fixed point over the whole cart, since what a function gets decides what it passes on and returns;
     everything starts as nothing seen and only grows."""
@@ -257,7 +258,7 @@ def infer_summaries(res: Resolution, functions: dict[int, ir.Function],
         shape_keys=constructor_keys(functions),
         param_shapes={fid: [NO_SHAPES] * len(infos[fid].params) for fid in infos},
         result_shapes={fid: NO_SHAPES for fid in infos}, indirect=indirect,
-        global_shapes={name: NO_SHAPES for name in tracked})
+        global_shapes={name: NO_SHAPES for name in tracked}, direct=dict(direct))
     unseen_writes = table_writers_as_values(functions, is_builtin)
     # through the global _ENV a missing field can come from any global, which aren't tracked as fields
     if uses_env:
@@ -374,7 +375,7 @@ def infer_summaries(res: Resolution, functions: dict[int, ir.Function],
                                 copied_shapes=copied, param_shapes=param_shapes, result_shapes=result_shapes,
                                 indirect=indirect, elements=elements, loose_elements=loose_elements,
                                 global_shapes=global_shapes, field_shapes=field_shapes,
-                                any_field_shapes=any_field_shapes)
+                                any_field_shapes=any_field_shapes, direct=current.direct)
     # nothing seen means never called or never returning: nothing to rely on
     return TypeSummaries(
         params={fid: [t or ANY for t in types] for fid, types in current.params.items()},
@@ -385,4 +386,4 @@ def infer_summaries(res: Resolution, functions: dict[int, ir.Function],
         copied_shapes=current.copied_shapes, param_shapes=current.param_shapes, result_shapes=current.result_shapes,
         indirect=indirect, elements=current.elements, loose_elements=current.loose_elements,
         global_shapes=current.global_shapes, field_shapes=current.field_shapes,
-        any_field_shapes=current.any_field_shapes)
+        any_field_shapes=current.any_field_shapes, direct=current.direct)

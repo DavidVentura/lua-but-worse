@@ -185,6 +185,12 @@ class TypeFlow:
         tail = self.count(args.tail) if args.tail is not None else 0
         return UNKNOWN if tail == UNKNOWN else len(args.prefix) + tail
 
+    def direct_entry(self, name: str, args):
+        """The first of a builtin's direct entries that a call to it fits, if any does."""
+        calls = self.summaries.direct[name]
+        inputs = self.arguments(args, max(len(c.entry.params) for c in calls))
+        return next((c for c in calls if c.fits(self.argument_count(args), inputs)), None)
+
     def spread(self, args, count, read, unknown, missing):
         result = []
         tail_count = self.count(args.tail) if args.tail is not None else 0
@@ -232,12 +238,9 @@ class TypeFlow:
         name = op.target.name
         if name == 'rnd':
             return ANY if rnd_picks(self.arguments(op.arguments, 1)[0]) else NUM
-        if name in ('btn', 'btnp'):
-            count = self.argument_count(op.arguments)
-            return NUM | BOOL if count == UNKNOWN else NUM if count == 0 else BOOL
-        if name == 'print':
-            count = self.argument_count(op.arguments)
-            return NUM | NIL if count == UNKNOWN else NUM if count >= 3 else NIL
+        if name in self.summaries.direct:
+            direct = self.direct_entry(name, op.arguments)
+            return ANY if direct is None else direct.entry.result.type
         return BUILTINS[name].type if name in BUILTINS else ANY
 
     def edge_type(self, predecessor, target, value):

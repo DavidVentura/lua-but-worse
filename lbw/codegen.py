@@ -20,11 +20,10 @@ from .allocation import plan_allocations
 from .fix32 import decimal_bits
 from .builtin_facts import NUMERIC, rnd_picks
 from .c import closure_signature
-from .typeflow import TypeFlow
 from .effect_facts import custom_iteration
 from .api import Identifier, Invocation, Number, ParseError, identifier, natural, read_macro
 from .summaries import UNKNOWN, direct_callee, result_counts, fixed_builtin_results
-from .lattice import Body
+from .lattice import BOOL, NIL, Body
 from .types import ANY, NUM, SCALAR, TypeAnalysis, argument_types, escaping_functions, grown_keys, infer_summaries, only, own_calls
 from .effects import borrowed_loops, infer_effects
 from .storage import StorageAnalysis
@@ -62,11 +61,15 @@ STORAGE_PARAMETER = ("rt_table_storage* table_storage",)
 
 
 class ReturnKind(Enum):
-    NONE = ("void", "direct")
-    NUMBER = ("int32_t", "num")
-    BOOLEAN = ("bool", "boolean")
-    SCALAR = ("rt_value", "scalar")
-    VALUE = ("rt_value", "value")
+    NONE = ("void", "direct", NIL)
+    NUMBER = ("int32_t", "num", NUM)
+    BOOLEAN = ("bool", "boolean", BOOL)
+    SCALAR = ("rt_value", "scalar", SCALAR)
+    VALUE = ("rt_value", "value", ANY)
+
+    @property
+    def type(self) -> int:
+        return self.value[2]
 
 
 class ArgumentLayout(Enum):
@@ -136,12 +139,6 @@ DIRECT_RESULTS = {"NONE": ReturnKind.NONE, "NUMBER": ReturnKind.NUMBER, "BOOLEAN
 def native_layout(info: FunctionInfo, params: tuple[int, ...], extra: tuple[str, ...]) -> ArgumentLayout:
     words = sum(1 if t == NUM else 2 for t in params) + bool(info.upvalues) + 2 * info.node.is_vararg + len(extra)
     return ArgumentLayout.PACKED if words > MAX_NATIVE_ARG_WORDS else ArgumentLayout.POSITIONAL
-
-
-def select_direct(calls: tuple[DirectCall, ...], flow: TypeFlow, arguments: ir.Arguments) -> Optional[DirectCall]:
-    """The first of a builtin's direct entries that a call to it fits, if any does."""
-    inputs = flow.arguments(arguments, max(len(c.entry.params) for c in calls))
-    return next((c for c in calls if c.fits(flow.argument_count(arguments), inputs)), None)
 
 
 def direct_calls(header: Path, macro: str) -> dict[str, tuple[DirectCall, ...]]:
@@ -219,7 +216,8 @@ class CartGen:
                 call_counts = {id(call): self.call_result_count(call) for _, body in self.function_bodies()
                                for call in own_calls(body)}
                 self.type_summaries = infer_summaries(res, self.lowered_functions, self.known_globals, self.is_builtin,
-                                                     escaping, call_counts, id(res.main), self.uses_env, defined.get("_init"))
+                                                     escaping, call_counts, id(res.main), self.uses_env, defined.get("_init"),
+                                                     self.direct)
                 counts = self.refine_builtin_counts()
                 if counts == self.builtin_counts:
                     break
@@ -299,8 +297,7 @@ class CartGen:
                     if not rnd_picks(argument_types(analysis, call, 1)[0]):
                         counts[id(call)] = 1
                 else:
-                    direct = select_direct(self.direct[call.func.name], analysis.flow,
-                                           analysis.flow.function.calls[id(call)].arguments)
+                    direct = analysis.flow.direct_entry(call.func.name, analysis.flow.function.calls[id(call)].arguments)
                     if direct is not None:
                         counts[id(call)] = int(direct.entry.result != ReturnKind.NONE)
         return counts

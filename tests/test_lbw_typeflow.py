@@ -1,11 +1,15 @@
+from dataclasses import replace
+
 import pytest
 
 from lbw import ir
 from lbw.resolve import LocalRef, Resolution, Var, FunctionInfo
-from lbw.types import ANY, NIL, NUM, STR, TypeAnalysis, TypeSummaries
+from lbw.codegen import direct_calls
+from lbw.types import ANY, BOOL, NIL, NUM, STR, TypeAnalysis, TypeSummaries
 from test_lbw_types import analysis_of_first, infer
 from test_lbw_narrowing import reads
 from test_lbw_cases import run_cart
+from test_lbw_top5 import CONSOLE
 
 
 def test_types_follow_ir_values_without_a_source_tree():
@@ -145,3 +149,17 @@ def test_nonreturning_chunk_keeps_initial_globals_numeric():
     goto frame
     ''')
     assert summaries.globals['counter'] == NUM
+
+
+def test_direct_builtin_calls_take_the_type_of_the_entry_they_reach():
+    _, res, found, known, _ = infer('''
+    function probe(...)
+        return btn(), btn(0), print("a"), print("a", 1, 2), btn(...)
+    end
+    ''')
+    summaries = replace(found, direct=direct_calls(CONSOLE[0], CONSOLE[3]))
+    func = res.main.children[0]
+    analysis = TypeAnalysis(res, lambda name: True, summaries, known).analyze(
+        ir.lower(res, [(func, func.node.body)], known, lambda name: True)[id(func)])
+    returned = func.node.body.stmts[-1].values
+    assert [analysis.type_of(value) for value in returned] == [NUM, BOOL, NIL, NUM, NIL | BOOL | NUM]

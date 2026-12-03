@@ -2,7 +2,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Optional
 
-from .lattice import ANY, FUN, NIL, NUM, TAB
+from .lattice import ANY, FUN, NUM, TAB
 
 UNKNOWN = -1
 
@@ -105,25 +105,20 @@ BUILTINS = {
     # rnd picks an element of a table argument
     "rnd": Builtin(reads=True, external=True),
     "costatus": _console(1),
-    "btn": _console(1),
-    "btnp": _console(1),
     "mget": _console(1, NUM),
     "pget": _console(1, NUM),
     "sget": _console(1, NUM),
     "fget": _console(1),
     "stat": _console(1),
-    "time": _console(1, NUM),
-    "t": _console(1, NUM),
     "dget": _console(1, NUM),
     "cartdata": _console(1),
     # peek with a count gives that many values
     "peek": _console(type=NUM),
     "peek2": _console(type=NUM),
     "peek4": _console(type=NUM),
-    "sfx": _console(0, NIL),
-    "spr": _console(0, NIL),
-    "pal": _console(0, NIL),
+    # the first seven's result counts and types come from their direct entries in the API header
     **{name: _console() for name in (
+        "time", "t", "sfx", "spr", "pal", "btn", "btnp",
         "srand", "__internal_debug_tables_used", "__internal_debug_str_used",
         "camera", "circ", "circfill", "clip", "cls", "color", "cstore", "cursor", "dset", "fillp", "fset",
         "line", "ls", "map", "memcpy", "memset", "mset", "music", "oval", "ovalfill", "palt", "poke", "poke2",

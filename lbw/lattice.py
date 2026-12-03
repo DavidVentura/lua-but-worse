@@ -110,6 +110,8 @@ class TypeSummaries:
     result_shapes: dict[int, Shapes] = field(default_factory=dict)
     # id(FunctionInfo) of the functions that can also be called through a value, with anything
     indirect: frozenset[int] = frozenset()
+    # builtin name -> the engine functions its calls can reach directly, from the API headers (codegen.DirectCall)
+    direct: dict[str, tuple] = field(default_factory=dict)
     # constructor site -> what its tables hold at keys other than constant strings: their elements
     elements: dict[int, Contents] = field(default_factory=dict)
     # what writes that could land in any table put there as elements

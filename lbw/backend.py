@@ -1500,7 +1500,7 @@ class FunctionEmitter:
     def native_call(self, op: ir.Call) -> Optional[Emitted]:
         """The call made through a native entry or straight to numeric code, if it has one: its single result
         (an empty item for calls that give none)."""
-        from .codegen import NATIVE_BUILTINS, ArgumentLayout, select_direct
+        from .codegen import NATIVE_BUILTINS, ArgumentLayout
         arguments = op.arguments
         numeric = self.numeric_call(op)
         if numeric is not None:
@@ -1518,7 +1518,7 @@ class FunctionEmitter:
                     name += "_local"
                 symbol = name + "_" + entry.result.value[1]
             case ir.Builtin(name) if name in self.cart.direct:
-                direct = select_direct(self.cart.direct[name], self.flow, arguments)
+                direct = self.flow.direct_entry(name, arguments)
                 if direct is None:
                     return None
                 symbol, entry = direct.symbol, direct.entry
