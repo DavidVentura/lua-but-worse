@@ -451,6 +451,8 @@ class Lowerer:
         self.calls: dict[int, Invocation] = {}
         self.constants: dict[Value, bytes | int | bool | None] = {}
         self.whole_results = False
+        # set for the call a statement makes, whose results nothing reads
+        self.discarded = False
 
     def value(self) -> Value:
         self.values += 1
@@ -659,6 +661,7 @@ class Lowerer:
 
     def call(self, e: ast.Call) -> Value:
         whole_results, self.whole_results = self.whole_results, False
+        discarded, self.discarded = self.discarded, False
         callee = direct_callee(self.res, e, self.known_globals)
         function = self.expr(e.func)
         args = self.arguments(e.args)
@@ -668,7 +671,9 @@ class Lowerer:
         if isinstance(e.func, ast.Name) and isinstance(self.res.binding(e.func), GlobalRef) and self.is_builtin(e.func.name):
             builtin = e.func.name
             action = BUILTIN_ACTIONS.get(builtin)
-            if action == BuiltinAction.RANDOM and whole_results:
+            # where every result counts, these give nothing back in cases an action's single result can't show:
+            # rnd({}) and add() with no table, which the builtins themselves handle
+            if action in (BuiltinAction.RANDOM, BuiltinAction.ADD) and whole_results:
                 action = None
         target = Direct(id(callee)) if callee is not None else Builtin(builtin) if builtin is not None else Indirect(function)
         self.calls[id(e)] = Invocation(result, target, args)
@@ -688,7 +693,18 @@ class Lowerer:
             owner, value = self.pick(args, 0), self.pick(args, 1)
             position = self.pick(args, 2) if len(args.prefix) >= 3 or args.tail is not None else None
             self.emit(Append(owner, value, position, args))
-            self.emit(Alias(result, value))
+            # the value added, or nil with no table to add it to: `owner and value`, since any other owner is an
+            # error in add itself; a statement's add needs no result, nor the branch that makes it
+            if discarded:
+                self.emit(Alias(result, value))
+                return result
+            before = self.current.index
+            present, merge = self.block(), self.block()
+            self.current.end = Branch(owner, present.index, merge.index)
+            self.current = present
+            self.jump(merge)
+            self.current = merge
+            self.emit(Phi(result, ((before, owner), (present.index, value))))
         elif action == BuiltinAction.SET_METATABLE:
             self.emit(SetMetatable(result, self.pick(args, 0), self.pick(args, 1)))
         else:
@@ -744,6 +760,8 @@ class Lowerer:
                     self.emit(Compute(result, Operator(op), (current, rhs), True))
                     self.store(prepared, result)
                 case ast.CallStmt(_, call):
+                    # only a plain call takes it, first thing, before its arguments could see it
+                    self.discarded = isinstance(call, ast.Call)
                     self.expr(call)
                 case ast.Return(_, values):
                     args = self.arguments(values)

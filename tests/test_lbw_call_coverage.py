@@ -27,10 +27,12 @@ def test_result_facts_propagate_through_cart_helpers():
     ''')
     res = resolve(tree)
     cart = CartGen(tree, res, builtins_from([CONSOLE]), [], 'cart.lua', False)
-    for name in ('randomize', 'append', 'label'):
+    for name in ('randomize', 'label'):
         info = cart.known_globals[name]
         assert cart.result_counts[id(info)] == 1
         assert cart.type_summaries.results[id(info)] == NUM
+    # add gives nothing back when there's no table, so a helper returning its results has no fixed count
+    assert cart.result_counts[id(cart.known_globals['append'])] == -1
     cursor = cart.known_globals['cursor_label']
     assert cart.result_counts[id(cursor)] == 0
     assert cart.type_summaries.results[id(cursor)] == NIL
@@ -142,11 +144,12 @@ def test_add_presence_mutation_and_borrowed_result(tmp_path):
         __internal_debug_assert_eq(add(a, 5, nil), 5)
         __internal_debug_assert_eq(a[1], 10)
         __internal_debug_assert_eq(a[4], 5)
-        -- nothing to add to gives nothing back through the builtin; a direct add() still gives its value, since
-        -- the compiler lowers add's result to its value operand
+        -- nothing to add to gives nothing back, directly or through the builtin
         __internal_debug_assert_eq(length(via(nil, g)), 0)
         __internal_debug_assert_eq(via(nil, g, {}), nil)
-        __internal_debug_assert_eq(add(nil, g, {}), g)
+        __internal_debug_assert_eq(add(nil, g, {}), nil)
+        __internal_debug_assert_eq(length(add(nil, g)), 0)
+        __internal_debug_assert_eq(length(add({}, g)), 1)
         local x = add(a, g)
         g = nil
         __internal_debug_assert_eq(x.value, 9)

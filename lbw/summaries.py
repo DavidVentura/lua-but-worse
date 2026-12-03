@@ -14,11 +14,12 @@ from .resolve import FunctionInfo, GlobalRef, Resolution
 UNKNOWN = -1
 
 # builtins (runtime or console) that always return exactly one value; peek, ord and the iterators can return
-# several, console functions like sfx return none, and rnd, tonum, del and deli return nothing in some cases
+# several, console functions like sfx return none, and rnd, tonum, del, deli and add (with no table) return
+# nothing in some cases
 SINGLE_RESULT_BUILTINS = {
     "flr", "ceil", "abs", "sgn", "min", "max", "mid", "sqrt", "sin", "cos", "atan2",
     "band", "bor", "bxor", "bnot", "shl", "shr", "lshr", "rotl", "rotr",
-    "tostr", "tostring", "type", "sub", "chr", "split", "count", "add", "all", "pack",
+    "tostr", "tostring", "type", "sub", "chr", "split", "count", "all", "pack",
     "setmetatable", "getmetatable", "rawget", "rawset", "rawequal", "rawlen", "cocreate", "costatus",
     "btn", "btnp", "mget", "pget", "sget", "fget", "stat", "time", "t", "dget", "cartdata",
 }
