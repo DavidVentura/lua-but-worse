@@ -13,7 +13,7 @@ from test_lbw_cases import run_cart
 @pytest.mark.parametrize('initial,expected', [
     ('1,2', ['2', '1']),
     ('true,false', ['false', 'true']),
-    ('nil,false', ['false', 'nil']),
+    ('nil,false', ['false', '[nil]']),
     ('1,false', ['false', '1']),
 ])
 def test_parallel_scalar_assignment_preserves_rhs_values(tmp_path, initial, expected):
@@ -43,7 +43,7 @@ def test_parallel_assignment_preserves_index_before_overwriting_its_binding(tmp_
     end
     ''', tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
-    assert run.stdout.splitlines() == ['2', '3', 'nil']
+    assert run.stdout.splitlines() == ['2', '3', '[nil]']
 
 
 def test_parallel_assignment_preserves_scalar_forwarded_by_add(tmp_path):

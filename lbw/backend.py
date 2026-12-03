@@ -572,14 +572,13 @@ class FunctionEmitter:
             return f"RT_BOOL_V({e.c})"
         return e.c
 
-    def number_c(self, value: ir.Value, op: str = "arith") -> str:
+    def number_c(self, value: ir.Value) -> str:
         e = self.values[value]
         if e.repr == Repr.NUMBER:
             return e.c
         if only(self.flow.get(value), NUM):
             return f"{e.c}.num.bits"
-        name = op.replace("\\", "\\\\")
-        return f'rt_tonumber_arith({self.value_c(value)}, "{name}").bits'
+        return f"rt_tonumber_arith({self.value_c(value)}).bits"
 
     def condition_c(self, value: ir.Value) -> str:
         e = self.values[value]
@@ -1224,7 +1223,7 @@ class FunctionEmitter:
             return
         if operator == "-" and len(inputs) == 1:
             if t == NUM:
-                self.define_number(result, f"rt_nneg({self.number_c(inputs[0], '-')})")
+                self.define_number(result, f"rt_nneg({self.number_c(inputs[0])})")
             else:
                 out = self.result_slot(result)
                 self.emit(f"rt_unm(&{out}, {self.value_c(inputs[0])});")
@@ -1241,7 +1240,7 @@ class FunctionEmitter:
             return
         a, b = inputs
         if t == NUM:
-            x, y = self.number_c(a, operator), self.number_c(b, operator)
+            x, y = self.number_c(a), self.number_c(b)
             if operator in ARITH_C:
                 self.define_number(result, f"rt_n{ARITH_C[operator]}({x}, {y})")
             else:
@@ -1317,10 +1316,10 @@ class FunctionEmitter:
 
     def numeric_state(self, state: ir.Value, start: ir.Value, stop: ir.Value, step: ir.Value):
         bounds = []
-        for value, name in ((start, "start"), (stop, "limit"), (step, "step")):
+        for value, name, what in ((start, "start", "initial value"), (stop, "limit", "limit"), (step, "step", "step")):
             label = self.new_label(name, persistent=True)
             self.declare(CType.NUMBER, label, self.number_c(value) if self.is_num(value)
-                         else f"""rt_tonumber_arith({self.value_c(value)}, "'for' {name}").bits""")
+                         else f'rt_for_number({self.value_c(value)}, "{what}").bits')
             bounds.append(label)
         counter = self.new_label("i", persistent=True)
         # 64-bit counter: stepping past a limit near the edge of the 16.16 range must not wrap around

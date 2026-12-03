@@ -43,7 +43,8 @@ void rt_builtins_reset(void) {
 }
 
 void rt_bi_printh(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
-    rt_print_value(rt_arg(args, nargs, 0));
+    // printh() prints nothing at all, printh(nil) the text of nil
+    if (nargs > 0) rt_print_value(args[0]);
     rt_return(out, nout, NULL, 0);
 }
 
@@ -62,21 +63,17 @@ void rt_bi_tostr(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nar
         ret1_owned(out, nout, rt_str_new((const uint8_t*)buf, strlen(buf)));
         return;
     }
-    const char* text = NULL;
-    switch (v.tag) {
-        case RT_NIL: text = "[nil]"; break;
-        case RT_LOCAL_TAB:
-        case RT_TAB: text = "[table]"; break;
-        case RT_FUN: text = "[function]"; break;
-        default: break;
-    }
-    if (text) {
-        ret1_owned(out, nout, rt_str_new((const uint8_t*)text, strlen(text)));
+    // tostr() is empty, while tostr(nil) is the text of nil
+    if (nargs == 0) {
+        ret1_owned(out, nout, rt_str_new((const uint8_t*)"", 0));
         return;
     }
-    rt_value s = RT_NIL_V;
-    rt_tostring(&s, v);
-    ret1_owned(out, nout, s);
+    if (v.tag == RT_STR) {
+        ret1(out, nout, v);
+        return;
+    }
+    rt_tostr_text(v, buf);
+    ret1_owned(out, nout, rt_str_new((const uint8_t*)buf, strlen(buf)));
 }
 
 // parses a pico-8 number literal (decimal, 0x hex, 0b binary, with optional fraction and sign)
@@ -185,20 +182,21 @@ void rt_bi_assert(rt_value* out, uint8_t nout, const rt_value* args, uint16_t na
 // ---- tables ----
 
 rt_value rt_std_add(rt_value t, rt_value v) {
-    // pico-8 quietly ignores add() on nil
-    if (t.tag == RT_NIL) return v;
+    // pico-8 quietly ignores add() on nil, and gives nothing back, which is nil where one value is wanted
+    if (t.tag == RT_NIL) return RT_NIL_V;
     t = arg_table(&t, 1, 0, "add");
     rt_rawset(t, RT_INT(rt_rawlen(t) + 1), v);
     return v;
 }
 
 rt_value rt_std_insert(rt_value t, rt_value v, rt_value position) {
-    if (t.tag == RT_NIL) return v;
+    if (t.tag == RT_NIL) return RT_NIL_V;
+    // a nil position is no position
+    if (position.tag == RT_NIL) return rt_std_add(t, v);
     t = arg_table(&t, 1, 0, "add");
     uint16_t len = rt_rawlen(t);
-    int16_t at = rt_num_value(position, 2, "add").i;
-    if (at < 1) at = 1;
-    if (at > len + 1) at = len + 1;
+    int16_t at = rt_num_value(position, __ZERO).i;
+    if (at < 1 || at > len + 1) rt_error("position out of bounds");
     for (int16_t i = len; i >= at; i--) {
         rt_value moved = get(t, i);
         rt_rawset(t, RT_INT(i + 1), moved);
@@ -214,7 +212,10 @@ rt_value rt_std_add_args(const rt_value* args, uint16_t nargs) {
 }
 
 void rt_bi_add(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
-    ret1(out, nout, rt_std_add_args(args, nargs));
+    rt_value added = rt_std_add_args(args, nargs);
+    // pico-8 gives nothing back when there's no table or no value to add
+    if (nargs < 2 || args[0].tag == RT_NIL) rt_return(out, nout, NULL, 0);
+    else ret1(out, nout, added);
 }
 
 static void remove_at(rt_value t, int16_t at, uint16_t len) {
@@ -378,8 +379,9 @@ void rt_bi_inext(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nar
     int16_t i = rt_arg_opt_int(args, nargs, 1, 0) + 1;
     rt_value kv[2] = {RT_INT(i), RT_NIL_V};
     rt_index(&kv[1], t, kv[0]);
+    // past the end it's one nil, as pico-8 gives, not nothing
     if (kv[1].tag == RT_NIL) {
-        rt_return(out, nout, NULL, 0);
+        ret1(out, nout, RT_NIL_V);
     } else {
         rt_return(out, nout, kv, 2);
     }
@@ -655,8 +657,8 @@ void rt_bi_mid(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs
 }
 
 int32_t rt_std_atan2(rt_value x, rt_value y) {
-    float dx = fix32_to_float(rt_num_value(x, 0, "atan2"));
-    float dy = fix32_to_float(rt_num_value(y, 1, "atan2"));
+    float dx = fix32_to_float(rt_num_value(x, __ZERO));
+    float dy = fix32_to_float(rt_num_value(y, __ZERO));
     // pico-8 angles are turns, counter-clockwise with y pointing down
     float a = 0.75f + atan2f(dx, dy) / 6.283185307179586f;
     if (a >= 1.0f) a -= 1.0f;
@@ -678,7 +680,7 @@ static uint32_t rng_next(void) {
 }
 
 void rt_bi_srand(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
-    rng_state = (uint32_t)rt_arg_opt_num(args, nargs, 0, __ZERO).bits;
+    rng_state = (uint32_t)rt_arg_num(args, nargs, 0, __ZERO).bits;
     if (rng_state == 0) rng_state = 0x2545F491;
     rt_return(out, nout, NULL, 0);
 }
@@ -689,7 +691,7 @@ int32_t rt_rnd_limit(int32_t limit) {
 }
 
 int32_t rt_std_rnd_number(rt_value a) {
-    return rt_rnd_limit(rt_opt_num_value(a, 0, __ONE).bits);
+    return rt_rnd_limit(rt_num_value(a, __ONE).bits);
 }
 
 rt_value rt_std_rnd(rt_value a) {
@@ -699,12 +701,8 @@ rt_value rt_std_rnd(rt_value a) {
 }
 
 void rt_bi_rnd(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
-    rt_value a = rt_arg(args, nargs, 0);
-    if (rt_is_table(a) && rt_rawlen(a) == 0) {
-        rt_return(out, nout, NULL, 0);
-        return;
-    }
-    ret1_owned(out, nout, rt_std_rnd(a));
+    // an empty table gives nil, as pico-8's does
+    ret1_owned(out, nout, rt_std_rnd(rt_arg(args, nargs, 0)));
 }
 
 void rt_bi_band(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {

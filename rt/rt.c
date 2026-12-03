@@ -288,8 +288,9 @@ static uint32_t* strings_owned;
 #define INTERN_EMPTY 0xFFFF
 #define INTERN_DEAD 0xFFFE
 static uint16_t* intern;
-static uint16_t intern_cap;      // power of two
-static uint16_t intern_filled;   // live + dead entries
+// a power of two; past 0x8000 it no longer fits the uint16_t the rest of the runtime counts in
+static uint32_t intern_cap;
+static uint32_t intern_filled;   // live + dead entries
 
 static uint32_t hash_bytes(const uint8_t* data, uint16_t len) {
     uint32_t h = 2166136261u;
@@ -300,8 +301,8 @@ static uint32_t hash_bytes(const uint8_t* data, uint16_t len) {
 }
 
 static void intern_insert(uint16_t id) {
-    uint16_t mask = intern_cap - 1;
-    uint16_t i = strs[id].hash & mask;
+    uint32_t mask = intern_cap - 1;
+    uint32_t i = strs[id].hash & mask;
     while (intern[i] != INTERN_EMPTY && intern[i] != INTERN_DEAD) {
         i = (i + 1) & mask;
     }
@@ -309,15 +310,21 @@ static void intern_insert(uint16_t id) {
     intern[i] = id;
 }
 
+// Rebuilt at the size the live strings need, so tombstones don't make it grow: string ids are 16 bits, so it
+// never needs more than 0x10000 slots.
 static void intern_grow(void) {
-    uint16_t old_cap = intern_cap;
+    uint32_t old_cap = intern_cap;
     uint16_t* old = intern;
-    intern_cap = old_cap == 0 ? 64 : old_cap * 2;
+    uint32_t live = 0;
+    for (uint32_t i = 0; i < old_cap; i++) live += old[i] != INTERN_EMPTY && old[i] != INTERN_DEAD;
+    intern_cap = 64;
+    while ((live + 1) * 4 > intern_cap * 3) intern_cap *= 2;
+    if (intern_cap > 0x10000) rt_error("too many strings");
     intern = hot_realloc(NULL, intern_cap * sizeof(uint16_t));
     if (!intern) rt_error("out of memory for string index");
     memset(intern, 0xFF, intern_cap * sizeof(uint16_t));
     intern_filled = 0;
-    for (uint16_t i = 0; i < old_cap; i++) {
+    for (uint32_t i = 0; i < old_cap; i++) {
         if (old[i] != INTERN_EMPTY && old[i] != INTERN_DEAD) intern_insert(old[i]);
     }
     free(old);
@@ -325,8 +332,8 @@ static void intern_grow(void) {
 
 static uint16_t intern_find(const uint8_t* data, uint16_t len, uint32_t hash) {
     if (intern_cap == 0) return INTERN_EMPTY;
-    uint16_t mask = intern_cap - 1;
-    for (uint16_t i = hash & mask;; i = (i + 1) & mask) {
+    uint32_t mask = intern_cap - 1;
+    for (uint32_t i = hash & mask;; i = (i + 1) & mask) {
         uint16_t id = intern[i];
         if (id == INTERN_EMPTY) return INTERN_EMPTY;
         if (id != INTERN_DEAD && strs[id].hash == hash && strs[id].len == len && (len == 0 || memcmp(strs[id].data, data, len) == 0)) {
@@ -336,8 +343,8 @@ static uint16_t intern_find(const uint8_t* data, uint16_t len, uint32_t hash) {
 }
 
 static void intern_remove(uint16_t id) {
-    uint16_t mask = intern_cap - 1;
-    for (uint16_t i = strs[id].hash & mask;; i = (i + 1) & mask) {
+    uint32_t mask = intern_cap - 1;
+    for (uint32_t i = strs[id].hash & mask;; i = (i + 1) & mask) {
         if (intern[i] == id) {
             intern[i] = INTERN_DEAD;
             return;
@@ -367,13 +374,14 @@ static uint16_t str_intern(const uint8_t* data, uint16_t len, string_mode mode) 
     if (id != INTERN_EMPTY) {
         if (mode != STRING_OWNED) {
             strs[id].refs = PINNED;
-        } else if (strs[id].refs != PINNED) {
-            strs[id].refs++;
+        } else {
+            // checked like every other reference: past the limit it would silently become PINNED and never be freed
+            rt_incref_obj(RT_STR_V(id));
         }
         return id;
     }
     // keep the table at most 3/4 full, counting tombstones
-    if ((uint32_t)(intern_filled + 1) * 4 > (uint32_t)intern_cap * 3) intern_grow();
+    if ((intern_filled + 1) * 4 > intern_cap * 3) intern_grow();
     id = str_alloc_slot();
     rt_str* s = &strs[id];
     if (mode == STRING_BORROWED) {
@@ -1115,6 +1123,7 @@ void rt_box_incref(rt_box* box) {
 }
 
 void rt_box_decref(rt_box* box) {
+    if (box->refs == 0) rt_error("box reference count underflow");
     if (--box->refs > 0) return;
     rt_value v = box->v;
     arena_free(&boxes, box->idx);
@@ -1235,6 +1244,8 @@ static uint16_t mm_call;
 // other call clears it, so a frame only learns it may suspend when nothing but resumable frames lie below
 static bool co_pending_resumable;
 
+static void call_mm(rt_value* out, uint8_t nout, rt_value handler, const rt_value* args, uint16_t nargs);
+
 void rt_call(rt_value* out, uint8_t nout, rt_value f, const rt_value* args, uint16_t nargs) {
     co_pending_resumable = false;
     if (f.tag == RT_FUN) {
@@ -1248,7 +1259,7 @@ void rt_call(rt_value* out, uint8_t nout, rt_value f, const rt_value* args, uint
     rt_value* with_self = rt_scratch(inline_buf, RT_EXPAND_INLINE + 1, (uint32_t)nargs + 1);
     with_self[0] = f;
     if (nargs) memcpy(with_self + 1, args, nargs * sizeof(rt_value));
-    rt_call(out, nout, handler, with_self, nargs + 1);
+    call_mm(out, nout, handler, with_self, nargs + 1);
     rt_scratch_free(with_self, inline_buf);
 }
 
@@ -1507,16 +1518,19 @@ void rt_bi_yield(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nar
 static uint16_t mm_index, mm_newindex, mm_add, mm_sub, mm_mul, mm_div, mm_mod, mm_pow, mm_idiv, mm_unm,
     mm_len, mm_concat, mm_eq, mm_lt, mm_le;
 
-static void call_binary_mm(rt_value* out, rt_value handler, rt_value a, rt_value b) {
-    // compiled code may pass borrowed operands; user code in the metamethod could otherwise free them mid-call
-    rt_incref(a);
-    rt_incref(b);
+// Calls a metamethod's handler. Compiled code may pass borrowed values, and user code in the handler could free
+// them, or the handler itself by dropping its metatable, mid-call; they're held until it returns.
+static void call_mm(rt_value* out, uint8_t nout, rt_value handler, const rt_value* args, uint16_t nargs) {
     rt_incref(handler);
-    rt_value args[2] = {a, b};
-    rt_call(out, 1, handler, args, 2);
+    for (uint16_t i = 0; i < nargs; i++) rt_incref(args[i]);
+    rt_call(out, nout, handler, args, nargs);
+    for (uint16_t i = 0; i < nargs; i++) rt_decref(args[i]);
     rt_decref(handler);
-    rt_decref(b);
-    rt_decref(a);
+}
+
+static void call_binary_mm(rt_value* out, rt_value handler, rt_value a, rt_value b) {
+    rt_value args[2] = {a, b};
+    call_mm(out, 1, handler, args, 2);
 }
 
 // results of function __index handlers read through rt_get have no other owner; they live here until
@@ -1556,7 +1570,7 @@ rt_value rt_get(rt_value obj, rt_value key) {
         }
         obj = handler;
     }
-    rt_error("'__index' chain too long; possible loop");
+    rt_error("loop in gettable");
 }
 
 void rt_index(rt_value* out, rt_value obj, rt_value key) {
@@ -1586,7 +1600,7 @@ void rt_index(rt_value* out, rt_value obj, rt_value key) {
         }
         rt_error("attempt to index a %s value", rt_typename(obj));
     }
-    rt_error("'__index' chain too long; possible loop");
+    rt_error("loop in gettable");
 }
 
 // the entry `key` lives in, if the site's cache still points at it
@@ -1709,20 +1723,22 @@ void rt_setindex_site(rt_value obj, uint16_t site, rt_value value) {
 }
 
 void rt_setindex(rt_value obj, rt_value key, rt_value value) {
-    if (!rt_is_table(obj)) rt_error("attempt to index a %s value", rt_typename(obj));
-    rt_value handler = metamethod(obj, "__newindex", &mm_newindex);
-    if (handler.tag == RT_NIL || rawget_borrowed(tab(obj), key).tag != RT_NIL) {
-        rt_rawset(obj, key, value);
-        return;
+    // bounded, so a metatable cycle errors instead of overflowing the stack
+    for (uint8_t depth = 0; depth < 100; depth++) {
+        if (!rt_is_table(obj)) rt_error("attempt to index a %s value", rt_typename(obj));
+        rt_value handler = metamethod(obj, "__newindex", &mm_newindex);
+        if (handler.tag == RT_NIL || rawget_borrowed(tab(obj), key).tag != RT_NIL) {
+            rt_rawset(obj, key, value);
+            return;
+        }
+        if (handler.tag == RT_FUN) {
+            rt_value args[3] = {obj, key, value};
+            call_mm(NULL, 0, handler, args, 3);
+            return;
+        }
+        obj = handler;
     }
-    if (handler.tag == RT_FUN) {
-        rt_value args[3] = {obj, key, value};
-        for (uint8_t i = 0; i < 3; i++) rt_incref(args[i]);
-        rt_call(NULL, 0, handler, args, 3);
-        for (uint8_t i = 0; i < 3; i++) rt_decref(args[i]);
-        return;
-    }
-    rt_setindex(handler, key, value);
+    rt_error("loop in settable");
 }
 
 // numbers, and strings that spell one: lua coerces those wherever it wants a number
@@ -1734,10 +1750,16 @@ static bool coerce_number(rt_value v, fix32_t* n) {
     return v.tag == RT_STR && rt_parse_number(rt_str_data(v), rt_str_len(v), n);
 }
 
-fix32_t rt_tonumber_arith_slow(rt_value v, const char* op) {
+fix32_t rt_tonumber_arith_slow(rt_value v) {
     fix32_t n;
     if (coerce_number(v, &n)) return n;
-    rt_error("attempt to perform arithmetic (%s) on a %s value", op, rt_typename(v));
+    rt_error("attempt to perform arithmetic on a %s value", rt_typename(v));
+}
+
+fix32_t rt_for_number_slow(rt_value v, const char* what) {
+    fix32_t n;
+    if (coerce_number(v, &n)) return n;
+    rt_error("'for' %s must be a number", what);
 }
 
 static fix32_t fix32_pico8_pow(fix32_t a, fix32_t b) {
@@ -1793,8 +1815,7 @@ void rt_arith(rt_value* out, char op, rt_value a, rt_value b) {
     rt_value handler = metamethod(a, name, cache);
     if (handler.tag == RT_NIL) handler = metamethod(b, name, cache);
     if (handler.tag == RT_NIL) {
-        char sym[2] = {op, 0};
-        rt_tonumber_arith(coerce_number(a, &x) ? b : a, sym);
+        rt_tonumber_arith(coerce_number(a, &x) ? b : a);
     }
     call_binary_mm(out, handler, a, b);
 }
@@ -1810,7 +1831,7 @@ void rt_unm_slow(rt_value* out, rt_value a) {
         return;
     }
     rt_value handler = metamethod(a, "__unm", &mm_unm);
-    if (handler.tag == RT_NIL) rt_tonumber_arith(a, "unary -");
+    if (handler.tag == RT_NIL) rt_tonumber_arith(a);
     call_binary_mm(out, handler, a, a);
 }
 
@@ -1836,7 +1857,7 @@ void rt_bitop(rt_value* out, char op, rt_value a, rt_value b) {
 }
 
 void rt_bnot(rt_value* out, rt_value a) {
-    rt_move(out, RT_NUM_V(fix32_bnot(rt_tonumber_arith(a, "bitwise"))));
+    rt_move(out, RT_NUM_V(fix32_bnot(rt_tonumber_arith(a))));
 }
 
 // appends the string form of a string or number, or returns false for other types
@@ -1964,22 +1985,23 @@ void rt_tostring(rt_value* out, rt_value v) {
             strcpy(buf, v.b ? "true" : "false");
             break;
         case RT_LOCAL_TAB:
-            snprintf(buf, sizeof(buf), "table: %p", (void*)v.local);
+            snprintf(buf, sizeof(buf), "table: 0x%08x", (unsigned)(uintptr_t)v.local);
             break;
         case RT_TAB:
-            snprintf(buf, sizeof(buf), "table: %u", (unsigned)v.idx);
+            snprintf(buf, sizeof(buf), "table: 0x%08x", (unsigned)v.idx);
             break;
         case RT_FUN:
-            snprintf(buf, sizeof(buf), "function: %u", (unsigned)v.idx);
+            snprintf(buf, sizeof(buf), "function: 0x%08x", (unsigned)v.idx);
             break;
-        default:
-            rt_error("tostring of an invalid value");
+        case RT_THREAD:
+            snprintf(buf, sizeof(buf), "thread: 0x%08x", (unsigned)v.idx);
+            break;
     }
     rt_move(out, rt_str_new((const uint8_t*)buf, strlen(buf)));
 }
 
 void rt_peek_op(rt_value* out, uint8_t size, rt_value addr) {
-    uint16_t a = (uint16_t)rt_tonumber_arith(addr, "peek").i;
+    uint16_t a = (uint16_t)rt_tonumber_arith(addr).i;
     uint32_t v = 0;
     for (uint8_t i = 0; i < size; i++) v |= (uint32_t)rt_peek(a + i) << (8 * i);
     if (size == 4) {
@@ -2029,28 +2051,10 @@ int16_t rt_arg_opt_int_slow(const rt_value* args, uint16_t nargs, uint16_t i, in
     return rt_opt_int_value(rt_arg(args, nargs, i), i, dflt);
 }
 
-fix32_t rt_num_value_slow(rt_value v, uint16_t i, const char* fname) {
-    if (v.tag == RT_NUM) return v.num;
-    if (v.tag == RT_NIL) return __ZERO;
-    fix32_t n;
-    if (!arg_number(v, &n)) rt_error("bad argument #%u to '%s' (number expected, got %s)", i + 1, fname, rt_typename(v));
-    return n;
-}
-
-fix32_t rt_opt_num_value_slow(rt_value v, uint16_t i, fix32_t dflt) {
-    if (v.tag == RT_NUM) return v.num;
+fix32_t rt_num_slow(rt_value v, fix32_t dflt) {
     if (v.tag == RT_NIL) return dflt;
     fix32_t n;
-    if (!arg_number(v, &n)) rt_error("bad argument #%u (number expected, got %s)", i + 1, rt_typename(v));
-    return n;
-}
-
-fix32_t rt_arg_num_slow(const rt_value* args, uint16_t nargs, uint16_t i, const char* fname) {
-    return rt_num_value(rt_arg(args, nargs, i), i, fname);
-}
-
-fix32_t rt_arg_opt_num_slow(const rt_value* args, uint16_t nargs, uint16_t i, fix32_t dflt) {
-    return rt_opt_num_value(rt_arg(args, nargs, i), i, dflt);
+    return coerce_number(v, &n) ? n : __ZERO;
 }
 
 bool rt_arg_opt_bool(const rt_value* args, uint16_t nargs, uint16_t i, bool dflt) {
@@ -2159,33 +2163,29 @@ static void print_p8scii(const uint8_t* s, uint16_t len) {
     }
 }
 
-void rt_print_value(rt_value v) {
-    char buf[32];
+void rt_tostr_text(rt_value v, char* buf) {
     switch (v.tag) {
-        case RT_NUM:
-            print_fix32(v.num, buf);
-            printf("%s\n", buf);
-            return;
-        case RT_STR:
-            print_p8scii(rt_str_data(v), rt_str_len(v));
-            putchar('\n');
-            return;
-        case RT_NIL:
-            printf("nil\n");
-            return;
-        case RT_BOOL:
-            printf("%s\n", v.b ? "true" : "false");
-            return;
+        case RT_NUM: print_fix32(v.num, buf); return;
+        case RT_NIL: strcpy(buf, "[nil]"); return;
+        case RT_BOOL: strcpy(buf, v.b ? "true" : "false"); return;
         case RT_LOCAL_TAB:
-            printf("table: %p\n", (void*)v.local);
-            return;
-        case RT_TAB:
-            printf("table: %u\n", (unsigned)v.idx);
-            return;
-        case RT_FUN:
-            printf("function: %u\n", (unsigned)v.idx);
-            return;
+        case RT_TAB: strcpy(buf, "[table]"); return;
+        case RT_FUN: strcpy(buf, "[function]"); return;
+        case RT_THREAD: strcpy(buf, "[thread]"); return;
+        case RT_STR: break;
     }
+    rt_error("no tostr text for a %s value", rt_typename(v));
+}
+
+void rt_print_value(rt_value v) {
+    if (v.tag == RT_STR) {
+        print_p8scii(rt_str_data(v), rt_str_len(v));
+        putchar('\n');
+        return;
+    }
+    char buf[32];
+    rt_tostr_text(v, buf);
+    printf("%s\n", buf);
 }
 
 // ======================================================================

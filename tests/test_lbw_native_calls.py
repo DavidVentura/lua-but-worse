@@ -318,31 +318,32 @@ def test_tagged_numeric_coercions_match_generic_calls(tmp_path):
     assert run.stdout.splitlines() == ["ok"]
 
 
+# pico-8's math builtins read anything that isn't a number as 0 (test_cases/pico8/coerce has its values), and the
+# direct entries must read them as the generic builtins do
 @pytest.mark.parametrize("name,args", [
     ("sin", "{}"), ("cos", "true"), ("abs", "false"), ("flr", "{}"),
     ("min", '"0", {}'), ("mid", '0, 1, {}'), ("atan2", '0, {}'),
     ("band", "nil, 1"), ("bnot", '"bad"'),
 ])
-def test_tagged_numeric_errors_match_generic_calls(tmp_path, name, args):
+def test_tagged_numeric_other_values_match_generic_calls(tmp_path, name, args):
     outputs = []
     for mode in ("direct", "generic"):
         directory = tmp_path / mode
         directory.mkdir()
         call = name if mode == "direct" else "via"
-        run = run_cart(f"via = {name} function main() {call}({args}) end", directory)
-        assert run.returncode != 0
+        run = run_cart(f"via = {name} function main() printh(tostr({call}({args}), true)) return 0 end", directory)
+        assert run.returncode == 0, run.stdout + run.stderr
         outputs.append(run.stdout)
     assert outputs[0] == outputs[1]
 
 
-def test_numeric_conversion_follows_argument_evaluation(tmp_path):
+def test_numeric_conversion_follows_operand_evaluation(tmp_path):
     run = run_cart("""
     function later() printh("later") return 0 end
-    function main() return sin({}, later()) end
+    function main() return {} + later() end
     """, tmp_path)
     assert run.returncode != 0
-    assert run.stdout.startswith("later\nruntime error:")
-    assert "to 'sin'" in run.stdout
+    assert run.stdout == "later\nruntime error: attempt to perform arithmetic on a table value\n"
 
 
 def test_packed_calls_expansions_and_result_ownership(tmp_path):
