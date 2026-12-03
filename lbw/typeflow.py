@@ -110,7 +110,7 @@ class TypeFlow:
     def shape(self, value) -> Shapes:
         return self.shapes.get(value, NO_SHAPES)
 
-    def operation_shapes(self, op) -> Shapes:
+    def operation_shapes(self, op, block: int) -> Shapes:
         match op:
             case ir.Allocate(_, source):
                 return Shapes(frozenset({source.expression}))
@@ -142,8 +142,10 @@ class TypeFlow:
                 return self.shape(bundle) if index == 0 else ANY_SHAPE
             case ir.Phi(_, incoming):
                 result = NO_SHAPES
-                for _, value in incoming:
-                    result |= self.shape(value)
+                for predecessor, value in incoming:
+                    # what can't be a table on this edge, like the falsy side of `c and t`, brings no shape
+                    if self.edge_type(predecessor, block, value) & TAB:
+                        result |= self.shape(value)
                 return result
             case ir.Alias(_, value) | ir.SetMetatable(_, value, _):
                 return self.shape(value)
@@ -457,7 +459,7 @@ class TypeFlow:
             for block in self.ordered_blocks:
                 for op in block.operations:
                     for value in ir.results(op):
-                        self.shapes[value] = self.shape(value) | self.operation_shapes(op)
+                        self.shapes[value] = self.shape(value) | self.operation_shapes(op, block.index)
                     result = self.operation_type(op, block=block.index)
                     if result is not None:
                         self.values[op.result] = self.get(op.result) | result

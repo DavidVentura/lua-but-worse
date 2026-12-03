@@ -356,3 +356,15 @@ def test_summaries_inferred_with_effects_keep_globals_across_calls_that_cant_wri
     # without effects, fmt could have changed col, which reads as nil before anything assigns it
     assert wide.parameters(show, Body.GENERIC).types[1] == NIL | NUM
     assert narrow.parameters(show, Body.GENERIC).types[1] == NUM
+
+
+
+def test_the_falsy_side_of_and_brings_no_shape():
+    func, analysis = analysis_of_first("""
+    function f(c)
+        local v = c and {x = 1} or {x = 2}
+        local n = v.x
+    end""")
+    owner = next(op.owner for op in analysis.flow.operations if isinstance(op, ir.LoadIndex))
+    shapes = analysis.flow.shape(owner)
+    assert not shapes.unknown and len(shapes.sites) == 2
