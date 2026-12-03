@@ -3,8 +3,8 @@
 Used for numeric literals and constant folding: any result must match what fix32.c computes for the
 same operation, otherwise compiling would change program behaviour.
 """
-import struct
 from dataclasses import dataclass
+import math
 from fractions import Fraction
 
 
@@ -37,23 +37,6 @@ class Fix32:
         return self.bits & 0xFFFF
 
 
-def _nearest_float32(exact: Fraction) -> Fraction:
-    """Round like a C compiler parsing a float literal: to the nearest float32, ties to even.
-
-    Going through a Python float first would round twice, which is wrong for some inputs,
-    so the neighbours of that first guess are compared against the exact value.
-    """
-    assert exact >= 0, "literals are never negative, unary minus is a separate operation"
-    guess = struct.unpack('<I', struct.pack('<f', float(exact)))[0]
-    candidates = [b for b in (guess - 1, guess, guess + 1) if 0 <= b < 0x7F800000]
-
-    def distance_then_odd(b: int) -> tuple[Fraction, int]:
-        return (abs(Fraction(struct.unpack('<f', struct.pack('<I', b))[0]) - exact), b & 1)
-
-    best = min(candidates, key=distance_then_odd)
-    return Fraction(struct.unpack('<f', struct.pack('<I', best))[0])
-
-
 def literal(text: str) -> Fix32:
     """The value of a numeric literal token, as the runtime would have produced it."""
     lowered = text.lower()
@@ -69,11 +52,8 @@ def literal(text: str) -> Fix32:
         # integer literals keep only their low 16 bits as the integer part, like TINT's int16_t cast
         return Fix32(_wrap(int(lowered, 10), 16) << 16)
 
-    # fix32_from_float(<literal>f) truncates float32(literal) * 65536 towards zero
-    scaled = _nearest_float32(Fraction(lowered)) * 65536
-    truncated = int(scaled)
-    assert truncated < (1 << 63), f"{text} overflows the int64_t conversion in fix32_from_float"
-    return Fix32.wrapping(truncated)
+    # pico-8 truncates the exact decimal to 16.16, as the runtime's rt_parse_number does
+    return Fix32.wrapping(math.floor(Fraction(lowered) * 65536))
 
 
 def _floor(a: Fix32) -> Fix32:

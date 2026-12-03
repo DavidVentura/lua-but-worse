@@ -183,3 +183,10 @@ def test_decimal_escapes_stop_at_glyphs_that_look_like_digits():
     # P8SCII writes control bytes as superscripts, which Python counts as digits
     strings = [t.value for t in tokenize('x="\\0¹\\12³"') if isinstance(t.value, bytes)]
     assert strings == [b"\x00\x01\x0c\x03"]
+
+
+# pico-8 has no exponent literals: `1e2` is the number 1 then the name `e2`, which can't follow it
+@pytest.mark.parametrize("source", ["x = 1e2", "x = 1.5e1", "x = 2e-1"])
+def test_exponent_literals_are_syntax_errors(source):
+    with pytest.raises(ParseError):
+        parse(source)

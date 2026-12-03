@@ -1,7 +1,6 @@
 #include "rt.h"
 #include "builtins.h"
 
-#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1764,7 +1763,7 @@ fix32_t rt_for_number_slow(rt_value v, const char* what) {
 
 static fix32_t fix32_pico8_pow(fix32_t a, fix32_t b) {
     if (b.f != 0) {
-        return fix32_from_float(powf(fix32_to_float(a), fix32_to_float(b)));
+        return fix32_pow_fraction(a, b);
     }
     // integer exponents multiply exactly in fixed point, by squaring
     fix32_t result = __ONE, base = a;

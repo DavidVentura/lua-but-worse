@@ -5,6 +5,15 @@
 #include <math.h>
 #define FIX32_DEC_AS_INT(x) (((uint64_t)x) * 100000) >> 16
 
+// the runtime has no floats; the test writes its expected values with them
+static fix32_t from_float(float f) {
+	return fix32_from_bits((int32_t)(int64_t)(f * 65536.0f));
+}
+
+static float to_float(fix32_t a) {
+	return (float)a.bits / 65536.0f;
+}
+
 const fix32_t MINUS_TWO 	= (fix32_t){.i=-2, .f=0};
 const fix32_t MINUS_ONE 	= (fix32_t){.i=-1, .f=0};
 
@@ -58,20 +67,20 @@ void assert_eq(fix32_t got, fix32_t expected) {
 }
 
 void test_invert_sign() {
-	assert_eq(fix32_invert_sign(fix32_from_float(0.25f)), fix32_from_float(-0.25f));
+	assert_eq(fix32_invert_sign(from_float(0.25f)), from_float(-0.25f));
 	assert_eq(fix32_invert_sign(MINUS_ONE), ONE);
 	assert_eq(fix32_invert_sign(ONE), MINUS_ONE);
-	assert_eq(fix32_invert_sign(fix32_from_float(1.5f)), (fix32_t){.i=-2, .f=0x8000});
+	assert_eq(fix32_invert_sign(from_float(1.5f)), (fix32_t){.i=-2, .f=0x8000});
 	printf("invert sign ok\n");
 }
 
 void test_abs() {
-	assert_eq(fix32_abs(fix32_sub(ZERO, TWO_EIGHTHS)), fix32_from_float(0.25f));
+	assert_eq(fix32_abs(fix32_sub(ZERO, TWO_EIGHTHS)), from_float(0.25f));
 	printf("ABS ok\n");
 }
 void test_sub() {
 	assert_eq(fix32_sub(ZERO, ONE), MINUS_ONE);
-	assert_eq(fix32_sub(ZERO, TWO_EIGHTHS), fix32_from_float(-0.25f));
+	assert_eq(fix32_sub(ZERO, TWO_EIGHTHS), from_float(-0.25f));
 	printf("SUB ok\n");
 }
 void test_mul() {
@@ -81,10 +90,10 @@ void test_mul() {
 
 	assert_eq(fix32_mul(MINUS_ONE, MINUS_ONE), ONE);
 
-	assert_eq(fix32_mul(fix32_from_float(-4.f), MINUS_ONE), FOUR);
-	assert_eq(fix32_mul(MINUS_ONE, fix32_from_float(-4.f)), FOUR);
+	assert_eq(fix32_mul(from_float(-4.f), MINUS_ONE), FOUR);
+	assert_eq(fix32_mul(MINUS_ONE, from_float(-4.f)), FOUR);
 
-	assert_eq(fix32_mul(fix32_invert_sign(TWO_EIGHTHS), fix32_from_float(-4.f)), ONE);
+	assert_eq(fix32_mul(fix32_invert_sign(TWO_EIGHTHS), from_float(-4.f)), ONE);
 	printf("MUL ok\n");
 }
 void test_sqrt() {
@@ -98,7 +107,7 @@ void test_cos_matches_fpcos() {
     int32_t max = 0, min = 0;
     for(uint16_t i = 0; i < UINT16_MAX; ++i) {
         int32_t fp_cos = lround(4096*cosf(2*M_PI * i / UINT16_MAX));
-        fix32_t _fixed_cos = fix32_cos(fix32_from_float(-1.f*i / UINT16_MAX));
+        fix32_t _fixed_cos = fix32_cos(from_float(-1.f*i / UINT16_MAX));
 		int16_t fixed_cos = fix32_to_int32(fix32_mul((fix32_t){.i=4096, .f=0}, _fixed_cos));
         int32_t err = fp_cos - fixed_cos;
         if(err > max)
@@ -168,11 +177,11 @@ void test_cmp() {
 
 void test_float() {
 	assert_very_close_fp(5.0f, 5.0f);
-	assert_very_close_fp(5.0f, fix32_to_float(fix32_from_float(5.0f)));
-	assert_very_close_fp(5.1f, fix32_to_float(fix32_from_float(5.1f)));
-	assert_very_close_fp(5.5f, fix32_to_float(fix32_from_float(5.5f)));
-	assert_very_close_fp(-2.0f, fix32_to_float(fix32_from_float(-2.0f)));
-	assert_very_close_fp(-2.3f, fix32_to_float(fix32_from_float(-2.3f)));
+	assert_very_close_fp(5.0f, to_float(from_float(5.0f)));
+	assert_very_close_fp(5.1f, to_float(from_float(5.1f)));
+	assert_very_close_fp(5.5f, to_float(from_float(5.5f)));
+	assert_very_close_fp(-2.0f, to_float(from_float(-2.0f)));
+	assert_very_close_fp(-2.3f, to_float(from_float(-2.3f)));
 	printf("FLOAT ok\n");
 }
 

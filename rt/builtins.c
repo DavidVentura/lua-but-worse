@@ -2,7 +2,6 @@
 // (drawing, input, sound, time) are implemented by the engine with the same calling convention.
 #include "builtins.h"
 
-#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -82,6 +81,22 @@ static bool number_space(uint8_t c) {
     return c == ' ' || c == '\t' || c == '\n' || c == '\v' || c == '\f' || c == '\r';
 }
 
+// The 16.16 bits of integer + digits/scale as pico-8 reads a decimal: the exact value truncated, keeping the low
+// 32 bits. The fraction's 16 bits come by long division, so nothing is rounded on the way.
+static int32_t decimal_bits(uint32_t integer, uint64_t digits, uint64_t scale) {
+    uint32_t fraction = 0;
+    uint64_t r = digits;
+    for (uint8_t bit = 0; bit < 16; bit++) {
+        r <<= 1;
+        fraction <<= 1;
+        if (r >= scale) {
+            r -= scale;
+            fraction |= 1;
+        }
+    }
+    return (int32_t)((integer << 16) | fraction);
+}
+
 bool rt_parse_number(const uint8_t* s, uint16_t len, fix32_t* result) {
     uint16_t i = 0;
     while (i < len && number_space(s[i])) i++;
@@ -131,15 +146,43 @@ bool rt_parse_number(const uint8_t* s, uint16_t len, fix32_t* result) {
         }
     }
 
+    // tonum takes an exponent on a decimal (source literals can't have one): the digits move between the integer
+    // and the fraction, which keeps the value exact
+    bool exponent = false;
+    if (any && base == 10 && i < len && (s[i] == 'e' || s[i] == 'E')) {
+        i++;
+        bool down = false;
+        if (i < len && (s[i] == '-' || s[i] == '+')) down = s[i++] == '-';
+        uint16_t e = 0;
+        bool digits = false;
+        for (; i < len && s[i] >= '0' && s[i] <= '9'; i++) {
+            digits = true;
+            // past any number's digits, more only wraps the same zeros through
+            if (e < 1000) e = e * 10 + (s[i] - '0');
+        }
+        if (!digits) return false;
+        exponent = true;
+        for (uint16_t k = 0; k < e && !down; k++) {
+            uint64_t shifted = dec_digits * 10;
+            integer = integer * 10 + (uint32_t)(shifted / dec_scale);
+            dec_digits = shifted % dec_scale;
+        }
+        for (uint16_t k = 0; k < e && down; k++) {
+            uint64_t carried = (integer % 10) * dec_scale + dec_digits;
+            integer /= 10;
+            // digits past 18 can't change a 16-bit fraction, so a full scale drops the last one instead of growing
+            if (dec_scale < 1000000000000000000ull) {
+                dec_scale *= 10;
+                dec_digits = carried;
+            } else {
+                dec_digits = carried / 10;
+            }
+        }
+    }
     while (i < len && number_space(s[i])) i++;
     if (!any || i != len) return false;
     int32_t bits = (int32_t)((integer << 16) | (uint32_t)(frac >> 16));
-    if (dec_scale > 1) {
-        // like a literal in source: the nearest float to the whole number, scaled and truncated, which is what
-        // pico-8 gives
-        float f = (float)((double)integer + (double)dec_digits / (double)dec_scale);
-        bits = (int32_t)(int64_t)(f * 65536.0f);
-    }
+    if (dec_scale > 1 || exponent) bits = decimal_bits(integer, dec_digits, dec_scale);
     // in unsigned arithmetic, since -0x8000 is a number and negating its bits as an int overflows
     result->bits = neg ? (int32_t)(0u - (uint32_t)bits) : bits;
     return true;
@@ -654,15 +697,6 @@ void rt_bi_max(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs
 
 void rt_bi_mid(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
     ret1(out, nout, RT_NUM_BITS(rt_std_mid(rt_arg(args, nargs, 0), rt_arg(args, nargs, 1), rt_arg(args, nargs, 2))));
-}
-
-int32_t rt_std_atan2(rt_value x, rt_value y) {
-    float dx = fix32_to_float(rt_num_value(x, __ZERO));
-    float dy = fix32_to_float(rt_num_value(y, __ZERO));
-    // pico-8 angles are turns, counter-clockwise with y pointing down
-    float a = 0.75f + atan2f(dx, dy) / 6.283185307179586f;
-    if (a >= 1.0f) a -= 1.0f;
-    return fix32_from_float(a).bits;
 }
 
 void rt_bi_atan2(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {

@@ -422,8 +422,9 @@ rt_value rt_std_rawequal(rt_value a, rt_value b);
 int32_t rt_std_rawlen(rt_value v);
 
 // The math builtins on values the compiler couldn't prove are numbers: the number case compiles into the cart and
-// is never exported, and only other values call into the runtime, which reads them as pico-8 does (rt_num_slow). atan2 needs the C library's atan2f, which carts
-// can't link, so it stays out of line.
+// is never exported, and only other values call into the runtime, which reads them as pico-8 does (rt_num_slow).
+// sqrt, sin, cos and atan2 then call the runtime's fix32 functions, which are too big, or have a table, to copy
+// into every cart.
 static inline int32_t rt_std_flr(rt_value a) {
     return fix32_flr(rt_num_value(a, __ZERO)).bits;
 }
@@ -462,7 +463,9 @@ static inline int32_t rt_std_mid(rt_value a, rt_value b, rt_value c) {
     int32_t x = a_bits, y = b_bits, z = c_bits;
     return (x > y) ? ((y > z) ? y : (x > z ? z : x)) : ((x > z) ? x : (y > z ? z : y));
 }
-int32_t rt_std_atan2(rt_value a0, rt_value a1);
+static inline int32_t rt_std_atan2(rt_value x, rt_value y) {
+    return fix32_atan2(rt_num_value(x, __ZERO), rt_num_value(y, __ZERO)).bits;
+}
 static inline int32_t rt_std_band(rt_value a, rt_value b) {
     return fix32_band(rt_num_value(a, __ZERO), rt_num_value(b, __ZERO)).bits;
 }
@@ -507,7 +510,7 @@ static inline int32_t rt_std_bnot(rt_value a) {
     X(rt_all_check) X(rt_all_next) X(rt_all_next_borrowed) X(rt_std_all) \
     X(rt_std_add) X(rt_std_insert) X(rt_std_add_args) X(rt_rnd_limit) X(rt_std_rnd_number) X(rt_std_rnd) \
     X(rt_std_pack) X(rt_std_setmetatable) X(rt_std_getmetatable) X(rt_std_rawget) X(rt_std_rawset) X(rt_std_rawequal) X(rt_std_rawlen) \
-    X(rt_num_slow) X(rt_std_atan2) \
+    X(rt_num_slow) X(fix32_atan2) \
     X(fix32_sqrt) X(fix32_sin) X(fix32_cos) \
     X(rt_table_from_shape_direct)
 

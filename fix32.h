@@ -30,9 +30,6 @@ int32_t fix32_to_int32(fix32_t f);
 fix32_t fix32_from_uint16(uint16_t i);
 void fix32_inc(fix32_t* f);
 fix32_t fix32_from_parts(int16_t i, uint16_t f);
-fix32_t fix32_from_float(float f);
-float fix32_to_float(fix32_t a);
-fix32_t fix32_pow(fix32_t a, fix32_t b);
 fix32_t fix32_mul(fix32_t a, fix32_t b);
 fix32_t fix32_div(fix32_t a, fix32_t b);
 bool fix32_equals(fix32_t a, fix32_t b);
@@ -49,6 +46,10 @@ fix32_t fix32_cos(fix32_t x);
 fix32_t fix32_sin(fix32_t n);
 fix32_t fix32_fdiv(fix32_t a, fix32_t b);
 void print_fix32(fix32_t num, char* buf);
+// pico-8's atan2(dx, dy): turns counter-clockwise from +x, with y pointing down, to its precision
+fix32_t fix32_atan2(fix32_t dx, fix32_t dy);
+// x^y for a y with a fraction, in integers: the exact value truncated to 16.16
+fix32_t fix32_pow_fraction(fix32_t x, fix32_t y);
 
 // The operations carts use most, defined here so they compile into each cart: a call into the firmware for a single
 // instruction like band would cost more than the instruction. None is exported (rt.h's RT_EXPORTS), so no cart can

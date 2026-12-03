@@ -198,13 +198,8 @@ class Lexer:
                 if self._peek() == "." and self._peek(1) == ".":
                     break
                 self.pos += 1
-            # an exponent needs its digits: carts write `x=10end` and `1else`, which pico-8 reads as a number and
-            # a keyword
-            sign = 1 if self._peek(1) in ("+", "-") else 0
-            if self._peek() in ("e", "E") and _is_digit(self._peek(1 + sign)):
-                self.pos += 1 + sign
-                while _is_digit(self._peek()):
-                    self.pos += 1
+            # no exponent: pico-8 reads `1e2` as the number 1 then the name `e2`, a syntax error, and `10end` and
+            # `1else` as a number then a keyword
         text = self.src[start:self.pos]
         if text.count(".") > 1:
             raise LexError(f"malformed number {text!r}", self.line)

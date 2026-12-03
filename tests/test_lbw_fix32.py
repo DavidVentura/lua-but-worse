@@ -25,9 +25,9 @@ def parts(value: Fix32) -> tuple[int, int]:
     (".5", (0, 0x8000)),
     ("1.5", (1, 0x8000)),
     ("32125.5", (32125, 0x8000)),
-    # float32(0.1) * 65536 = 6553.6000976..., truncated
+    # 0.1 * 65536 = 6553.6, truncated, as pico-8 reads it
     ("0.1", (0, 6553)),
-    # float32 rounds 1.0001 up to 1.00010001659393310546875
+    # 1.0001 * 65536 = 65542.5536, truncated
     ("1.0001", (1, 6)),
 ])
 def test_literal(text, expected):
