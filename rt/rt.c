@@ -2,6 +2,7 @@
 #include "builtins.h"
 
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -511,6 +512,34 @@ static rt_table_parts* table_write_parts(rt_table* t) {
     return t->shaped.extra;
 }
 
+static rt_table_storage* table_storage(rt_table* t) {
+    return (rt_table_storage*)((char*)t - offsetof(rt_table_storage, header));
+}
+
+// A local table whose elements live in its storage's buffer, about to take a heap buffer: the elements move to the
+// heap under a shaped table of no keys, whose parts are tracked like any local shaped table's, so an error unwinding
+// the frame still frees them.
+static const uint8_t no_keys_index[1];
+static const rt_layout no_keys = {.cap = 1, .index = no_keys_index};
+
+static rt_table_parts* table_heap_parts(rt_table* t) {
+    if (!t->storage_array) return table_write_parts(t);
+    rt_table_parts old = t->dictionary;
+    if (old.hash_cap) rt_error("local table's hash part outside the heap");
+    t->storage_array = false;
+    t->kind = TABLE_SHAPED;
+    t->shaped.layout = &no_keys;
+    t->shaped.local = table_storage(t);
+    t->shaped.extra = NULL;
+    t->shaped.release_slots = 0;
+    rt_table_parts* parts = table_write_parts(t);
+    parts->arr = pool_alloc(old.arr_cap * sizeof(rt_value));
+    parts->arr_cap = pool_size(old.arr_cap * sizeof(rt_value)) / sizeof(rt_value);
+    parts->arr_len = old.arr_len;
+    memcpy(parts->arr, old.arr, old.arr_len * sizeof(rt_value));
+    return parts;
+}
+
 static const rt_layout* table_layout(const rt_table* t) {
     return t->kind == TABLE_SHAPED ? t->shaped.layout : NULL;
 }
@@ -622,6 +651,33 @@ rt_value* rt_shape_begin(const rt_layout* layout, rt_table_storage* storage, rt_
     return fields;
 }
 
+rt_value* rt_array_begin(uint16_t n, rt_table_storage* storage, rt_value* table) {
+    if (storage == NULL) {
+        *table = table_new(n, 0, 0);
+        rt_table_parts* parts = &tab(*table)->dictionary;
+        parts->arr_len = n;
+        return parts->arr;
+    }
+    if (storage->table.tag != RT_NIL || storage->capacity < n) rt_error("invalid local table storage");
+    rt_table* t = &storage->header;
+    memset(t, 0, sizeof(*t));
+    t->kind = TABLE_DICTIONARY;
+    t->storage_array = true;
+    t->dictionary.arr = storage->fields;
+    t->dictionary.arr_cap = storage->capacity;
+    t->dictionary.arr_len = n;
+    storage->refs = 1;
+    storage->table = (rt_value){.tag = RT_LOCAL_TAB, .local = storage};
+    *table = storage->table;
+    return storage->fields;
+}
+
+void rt_array_trim(rt_value tv) {
+    rt_table_parts* parts = table_write_parts(tab(tv));
+    // a nil at the end shrinks the sequence, so # stays a border
+    while (parts->arr_len > 0 && parts->arr[parts->arr_len - 1].tag == RT_NIL) parts->arr_len--;
+}
+
 void rt_shape_refs(rt_value tv, const uint8_t* checked_slots, uint8_t nchecked) {
     rt_table* t = tab(tv);
     rt_value* fields = table_values(t);
@@ -706,6 +762,10 @@ static void table_destroy(rt_table* t) {
                 pool_release(t->shaped.extra, sizeof(rt_table_parts));
             }
         }
+    } else if (t->storage_array) {
+        // a hash part would have moved the elements to the heap first
+        for (uint16_t i = 0; i < t->dictionary.arr_len; i++) field_decref(t->dictionary.arr[i]);
+        table_storage(t)->table = RT_NIL_V;
     } else {
         table_parts_free(&t->dictionary);
     }
@@ -765,8 +825,9 @@ static void hash_grow(rt_table* t);
 
 // takes ownership of the references in key and value
 static void hash_insert_owned(rt_table* t, rt_value key, rt_value value) {
+    const rt_table_parts* read = table_read_parts(t);
+    if ((uint32_t)(read->hash_filled + 1) * 4 > (uint32_t)read->hash_cap * 3) hash_grow(t);
     rt_table_parts* parts = table_write_parts(t);
-    if ((uint32_t)(parts->hash_filled + 1) * 4 > (uint32_t)parts->hash_cap * 3) hash_grow(t);
     uint16_t mask = parts->hash_cap - 1;
     uint16_t i = hash_value(key) & mask;
     while (parts->hash[i].key.tag != RT_NIL && parts->hash[i].key.tag != RT_DEAD) i = (i + 1) & mask;
@@ -777,7 +838,7 @@ static void hash_insert_owned(rt_table* t, rt_value key, rt_value value) {
 }
 
 static void hash_grow(rt_table* t) {
-    rt_table_parts* parts = table_write_parts(t);
+    rt_table_parts* parts = table_heap_parts(t);
     uint16_t old_cap = parts->hash_cap;
     rt_entry* old = parts->hash;
     uint16_t live = 0;
@@ -804,7 +865,8 @@ static void hash_grow(rt_table* t) {
 }
 
 static void array_reserve(rt_table* t, uint16_t n) {
-    rt_table_parts* parts = table_write_parts(t);
+    if (n <= table_read_parts(t)->arr_cap) return;
+    rt_table_parts* parts = table_heap_parts(t);
     if (n <= parts->arr_cap) return;
     uint32_t cap = parts->arr_cap ? parts->arr_cap : 4;
     while (cap < n) cap *= 2;
@@ -818,12 +880,12 @@ static void array_reserve(rt_table* t, uint16_t n) {
 
 // after the array grew by one, keys that followed it in the hash part now continue the sequence
 static void array_absorb_from_hash(rt_table* t) {
-    rt_table_parts* parts = table_write_parts(t);
-    while (parts->hash_cap) {
-        rt_value next_key = RT_INT(parts->arr_len + 1);
+    while (table_read_parts(t)->hash_cap) {
+        rt_value next_key = RT_INT(table_read_parts(t)->arr_len + 1);
         rt_entry* e = hash_find(t, next_key);
         if (e == NULL || e->value.tag == RT_NIL) return;
-        array_reserve(t, parts->arr_len + 1);
+        array_reserve(t, table_read_parts(t)->arr_len + 1);
+        rt_table_parts* parts = table_write_parts(t);
         parts->arr[parts->arr_len++] = e->value;
         rt_decref(e->key);
         e->key.tag = RT_DEAD;
@@ -1594,6 +1656,15 @@ rt_value rt_get(rt_value obj, rt_value key) {
     rt_error("loop in gettable");
 }
 
+rt_value rt_get_int(rt_value obj, uint16_t k) {
+    if (rt_is_table(obj)) {
+        const rt_table_parts* parts = table_read_parts(tab(obj));
+        // a present element is found before any metatable would be asked
+        if (k <= parts->arr_len && parts->arr[k - 1].tag != RT_NIL) return parts->arr[k - 1];
+    }
+    return rt_get(obj, RT_INT(k));
+}
+
 void rt_index(rt_value* out, rt_value obj, rt_value key) {
     // bounded, so a metatable cycle errors instead of hanging
     for (uint8_t depth = 0; depth < 100; depth++) {
@@ -1628,7 +1699,9 @@ void rt_index(rt_value* out, rt_value obj, rt_value key) {
 static rt_value* icache_hit(rt_value obj, rt_value key, const rt_icache* ic) {
     if (obj.tag == RT_LOCAL_TAB) {
         rt_table* t = &obj.local->header;
-        if (ic->cap > 0x8000) return t->shaped.layout->id == ic->cap ? &obj.local->fields[ic->slot] : NULL;
+        if (ic->cap > 0x8000) {
+            return t->kind == TABLE_SHAPED && t->shaped.layout->id == ic->cap ? &obj.local->fields[ic->slot] : NULL;
+        }
         const rt_table_parts* parts = table_read_parts(t);
         if (ic->cap == 0 || parts->hash_cap != ic->cap) return NULL;
         rt_entry* e = &parts->hash[ic->slot];
@@ -1703,7 +1776,8 @@ rt_value rt_get_field(rt_value obj, const rt_layout* layout, uint8_t slot) {
     if (!rt_is_table(obj)) rt_error("field read from a non-table value");
     rt_value value;
     if (obj.tag == RT_LOCAL_TAB) {
-        if (obj.local->header.shaped.layout->id != layout->id) rt_error("field read from a table of another shape");
+        const rt_table* t = &obj.local->header;
+        if (t->kind != TABLE_SHAPED || t->shaped.layout->id != layout->id) rt_error("field read from a table of another shape");
         value = obj.local->fields[slot];
     } else {
         if (table_shape[obj.idx] != layout->id) rt_error("field read from a table of another shape");
@@ -1717,7 +1791,8 @@ void rt_set_field(rt_value obj, const rt_layout* layout, uint8_t slot, rt_value 
     if (!rt_is_table(obj)) rt_error("field write to a non-table value");
     rt_value* field;
     if (obj.tag == RT_LOCAL_TAB) {
-        if (obj.local->header.shaped.layout->id != layout->id) rt_error("field write to a table of another shape");
+        const rt_table* t = &obj.local->header;
+        if (t->kind != TABLE_SHAPED || t->shaped.layout->id != layout->id) rt_error("field write to a table of another shape");
         field = &obj.local->fields[slot];
     } else {
         if (table_shape[obj.idx] != layout->id) rt_error("field write to a table of another shape");

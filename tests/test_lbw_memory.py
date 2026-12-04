@@ -284,8 +284,58 @@ def test_reset_reclaims_local_sidecars_after_their_frame_is_abandoned(probes):
     probes.run('abandoned_sidecars')
 
 
+LOCAL_ARRAYS = '''
+static void local_arrays_frame(rt_value child, unsigned grow) {
+    rt_value elements[2];
+    rt_table_storage storage={.fields=elements,.capacity=2};
+    rt_value table=RT_NIL_V;
+    rt_value* slots=rt_array_begin(2,&storage,&table);
+    slots[0]=RT_INT(7);
+    slots[1]=child;
+    rt_incref(child);
+    assert(table.tag==RT_LOCAL_TAB && tab(table)->storage_array && rt_rawlen(table)==2);
+    assert(rt_get_int(table,2).idx==child.idx && rt_get_int(table,3).tag==RT_NIL);
+    if (grow) {
+        // past the storage's two elements, then into a hash part
+        rt_rawset(table,RT_INT(3),child);
+        assert(!tab(table)->storage_array && local_parts!=NULL && rt_rawlen(table)==3);
+        assert(rt_get_int(table,1).num.i==7 && rt_get_int(table,3).idx==child.idx);
+        rt_rawset(table,RT_STR_V(0),child);
+    }
+    if (grow==2) return;
+    rt_decref(table);
+    assert(storage.table.tag==RT_NIL && local_parts==NULL);
+}
+static int probe_local_arrays(int grow) {
+    static const rt_const_str strings[]={{"extra",5}};
+    uint16_t ids[1];
+    rt_register_cart_strs(strings,1,ids);
+    rt_value child=rt_table_new(0,0);
+    local_arrays_frame(child,grow);
+    if (grow==2) {
+        // the frame was abandoned the way an error unwinds one
+        rt_reset();
+        assert(local_parts==NULL && tables.slots.cap==0);
+        return 0;
+    }
+    assert(table_refs[child.idx]==1);
+    rt_decref(child);
+    assert(rt_debug_tables_used()==0);
+    rt_reset();
+    return 0;
+}
+'''
+
+
+@pytest.mark.xdist_group('runtime_probes')
+@pytest.mark.parametrize('grow', [0, 1, 2])
+def test_local_arrays_keep_their_elements_in_storage_until_they_outgrow_it(probes, grow):
+    probes.run('local_arrays', variant=grow)
+
+
 PROBES = {'handle_slots': HANDLE_SLOTS, 'constant_strings': CONSTANT_STRINGS, 'shaped_tables': SHAPED_TABLES,
-          'shaped_release': SHAPED_RELEASE, 'local_values': LOCAL_VALUES, 'abandoned_sidecars': ABANDONED_SIDECARS}
+          'shaped_release': SHAPED_RELEASE, 'local_values': LOCAL_VALUES, 'abandoned_sidecars': ABANDONED_SIDECARS,
+          'local_arrays': LOCAL_ARRAYS}
 
 
 def test_coroutine_scratch_preserves_parent_state_across_nested_suspensions(tmp_path, run_cart):
@@ -345,3 +395,24 @@ def test_sequential_coroutine_scratch_does_not_grow_with_statement_count(tmp_pat
     c.write_text(generated + '\n_Static_assert(sizeof(' + frame + ') < 256, "coroutine scratch grew with statements");\n')
     run = runtime.run(runtime.build([c, runtime.runner], tmp_path / 'cart'))
     assert run.returncode == 0, run.stdout + run.stderr
+
+
+def test_positional_tables_built_in_place_read_write_grow_and_trim(tmp_path, run_cart):
+    run = run_cart('''
+    function maybe(n) if n>1 then return n end end
+    function main()
+        local a={1,maybe(1),3}
+        local b={1,2,maybe(1)}
+        local c={10,20}
+        add(c,30) c.name="c" c[5]=50
+        local proxy=setmetatable({7},{__index=function(t,k) return k*100 end})
+        printh(#a.." "..#b.." "..#c.." "..c[3].." "..c[5].." "..c.name)
+        printh(proxy[1].." "..proxy[2])
+        local sum=0
+        for v in all(c) do sum+=v end
+        printh(sum)
+        return 0
+    end
+    ''', tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['3 2 3 30 50 c', '7 200', '60']

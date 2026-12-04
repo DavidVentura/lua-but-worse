@@ -235,8 +235,8 @@ class FunctionEmitter:
         pending: dict[ir.Value, int] = {}
         for block in self.function.blocks:
             for i, op in enumerate(block.operations):
-                if isinstance(op, ir.Allocate) and op.keys:
-                    pending[op.result] = len(op.keys)
+                if isinstance(op, ir.Allocate) and (op.keys or op.positional):
+                    pending[op.result] = len(op.keys) or op.fields
                 elif isinstance(op, ir.StoreIndex) and op.slot is not None:
                     found[id(op)] = (op.owner, op.slot)
                     if op.slot == pending[op.owner] - 1:
@@ -969,9 +969,9 @@ class FunctionEmitter:
                 self.store(binding, value, fresh)
             case ir.Variadic():
                 pass
-            case ir.Allocate(result, _, _, _, keys, array, hash, grown):
-                if keys:
-                    self.pending_constructors[result] = [None] * len(keys)
+            case ir.Allocate(result, _, fields, _, keys, array, hash, grown):
+                if keys or op.positional:
+                    self.pending_constructors[result] = [None] * (len(keys) or fields)
                 elif grown:
                     # only slots that start nil: nothing to wait for
                     self.pending_constructors[result] = []
@@ -1170,7 +1170,13 @@ class FunctionEmitter:
             self.define(result, Repr.VALUE, CExpression(f"rt_get_field({o}, &LAYOUT{n}, {shaped[1]})"), Validity.MUTABLE)
             return
         site = self.site(key)
-        read = f"rt_get_site({o}, {site})" if site is not None else f"rt_get({o}, {k})"
+        element = self.flow.constants.get(key)
+        if site is not None:
+            read = f"rt_get_site({o}, {site})"
+        elif type(element) is int and element & 0xFFFF == 0 and 0 < element >> 16 <= 0x7FFF:
+            read = f"rt_get_int({o}, {element >> 16})"
+        else:
+            read = f"rt_get({o}, {k})"
         self.define(result, Repr.VALUE, CExpression(read), Validity.MUTABLE)
 
     def set_index(self, owner: ir.Value, key: ir.Value, value: ir.Value):
@@ -1189,9 +1195,12 @@ class FunctionEmitter:
         from .codegen import CodegenError
         allocate = self.definitions_of(result)
         values = self.pending_constructors.pop(result)
-        n = self.cart.layout_number(list(allocate.keys + allocate.grown), 0)
         checked = [i for i, value in enumerate(values)
                    if self.ownership[value] not in (Ownership.SCALAR, Ownership.IMMORTAL_REFERENCE)]
+        if allocate.positional:
+            self.construct_array(result, allocate, values, checked)
+            return
+        n = self.cart.layout_number(list(allocate.keys + allocate.grown), 0)
         refs = "NULL"
         if checked:
             plan = tuple(checked)
@@ -1213,6 +1222,22 @@ class FunctionEmitter:
             self.emit(f"{fields}[{i}] = RT_NIL_V;")
         if checked:
             self.emit(f"rt_shape_refs({target}, {refs}, {len(checked)});")
+        self.values[result] = Emitted(Repr.VALUE, target, owned=slot)
+
+    def construct_array(self, result: ir.Value, allocate: ir.Allocate, values: list[ir.Value], checked: list[int]):
+        storage = self.storage_target(allocate.storage) or "NULL"
+        slot = self.slot()
+        target = self.slot_ref(slot)
+        self.expect_empty(target)
+        elements = self.new_label("f")
+        self.declare(CType.VALUES, elements, f"rt_array_begin({len(values)}, {storage}, &{target})")
+        for i, value in enumerate(values):
+            self.emit(f"{elements}[{i}] = {self.value_c(value)};")
+        for i in checked:
+            self.emit(f"rt_incref({elements}[{i}]);")
+        last = self.flow.get(values[-1])
+        if last == NONE or last & NIL:
+            self.emit(f"rt_array_trim({target});")
         self.values[result] = Emitted(Repr.VALUE, target, owned=slot)
 
     def res_function(self, function: int) -> FunctionInfo:

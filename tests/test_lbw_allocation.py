@@ -142,3 +142,21 @@ def test_zero_frame_budget_is_a_planner_decision():
                                            frozenset(compiler.storage_entries), FrameBudget(limit=0))
     main = next(info for info in compiler.res.functions.values() if info.node is not None and info.node.name == 'main')
     assert set(targets(compiler.allocations[id(main)].normal)) == {ir.HEAP_STORAGE}
+
+
+def test_positional_constructors_take_frame_and_caller_storage():
+    compiler = cart('''
+    function plus(a,b) return {a[1]+b[1],a[2]+b[2]} end
+    function main() local c=plus({1,2},{3,4}) printh(c[1]+c[2]) end
+    ''')
+    function = compiler.allocations[id(next(info for info in compiler.res.functions.values() if info.node.name == 'main'))].normal
+    assert targets(function)[:3] == [ir.FrameStorage(0, 2), ir.FrameStorage(1, 2), ir.FrameStorage(2, 2)]
+
+
+def test_a_constructor_expanding_its_last_call_keeps_no_element_slots():
+    compiler = cart('''
+    function two() return 1,2 end
+    function main() local c={0,two()} printh(#c) end
+    ''')
+    function = compiler.allocations[id(next(info for info in compiler.res.functions.values() if info.node.name == 'main'))].normal
+    assert targets(function)[0] == ir.HEAP_STORAGE

@@ -163,6 +163,11 @@ class Allocate:
     # that start nil, so those writes and the reads after them use the slot instead of a hash part
     grown: tuple[bytes, ...] = ()
 
+    @property
+    def positional(self) -> bool:
+        # a constructor of only positional values, whose stores name their element like a layout's name their slot
+        return not self.keys and self.array == self.fields > 0
+
 
 @dataclass(frozen=True)
 class LoadIndex:
@@ -178,7 +183,7 @@ class StoreIndex:
     key: Value
     value: Value
     mode: IndexMode
-    # a constructor's own store into the slot of this index among its keys; a later rawset on the table isn't one
+    # a constructor's own store into the slot of this index among its keys or elements; a later rawset isn't one
     slot: Optional[int] = None
 
 
@@ -607,10 +612,14 @@ class Lowerer:
                 keys = [f.key.value for f in fields if isinstance(f.key, ast.String)]
                 layout = keys and len(keys) == len(fields) and len(set(keys)) == len(keys) and len(keys) <= MAX_KEYS
                 positional = sum(1 for f in fields if f.key is None)
-                self.emit(Allocate(result, self.source(e), len(keys) if layout else 0, keys=tuple(keys) if layout else (),
+                # every element stored as it is, which a trailing call or ... expanding into several would not be
+                elements = 0 < positional == len(fields) <= MAX_KEYS \
+                    and not isinstance(fields[-1].value, (ast.Call, ast.MethodCall, ast.Vararg))
+                slotted = len(keys) if layout else positional if elements else 0
+                self.emit(Allocate(result, self.source(e), slotted, keys=tuple(keys) if layout else (),
                                    array=0 if layout else positional, hash=0 if layout else len(fields) - positional))
                 position = 1
-                slots = iter(range(len(keys))) if layout else None
+                slots = iter(range(slotted)) if slotted else None
                 for i, item in enumerate(fields):
                     key = self.expr(item.key) if item.key is not None else self.constant(position << 16)
                     expanded = item.key is None and i == len(fields) - 1 and isinstance(item.value, (ast.Call, ast.MethodCall, ast.Vararg))
@@ -620,7 +629,7 @@ class Lowerer:
                         if expanded:
                             self.emit(AppendResults(result, position - 1, value))
                             continue
-                    self.emit(StoreIndex(result, key, value, IndexMode.RAW, next(slots) if layout else None))
+                    self.emit(StoreIndex(result, key, value, IndexMode.RAW, next(slots) if slots else None))
                 return result
             case ast.Function():
                 captures = []
