@@ -67,3 +67,13 @@ def test_comparison_uses_signed_16_16_order():
     assert const_fold.COMPARISON["<"](minus_half, const_fold.literal("0"))
     assert const_fold.COMPARISON[">="](const_fold.literal("1.5"), const_fold.literal("1.5"))
     assert not const_fold.COMPARISON["~="](const_fold.literal("0x.8"), const_fold.literal(".5"))
+
+
+@pytest.mark.parametrize("text, expected", [
+    (b"1", True), (b"-1.5", True), (b"+2", True), (b"0x1f", True), (b"0b101", True), (b".5", True),
+    (b"\n 12 \t", True), (b"1e3", True), (b"1e-2", True), (b"0x1e", True),
+    (b"", False), (b" ", False), (b"-", False), (b"1e", False), (b"0b2", False), (b"a", False), (b"1 2", False),
+    (b"0x", False), (b"1.2.3", False),
+])
+def test_reads_as_number_agrees_with_rt_parse_number(text, expected):
+    assert const_fold.reads_as_number(text) == expected

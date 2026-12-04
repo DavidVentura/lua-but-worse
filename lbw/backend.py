@@ -561,7 +561,7 @@ class FunctionEmitter:
         snapshot = not pinned and validity != Validity.ALWAYS and self.needs_snapshot(value, validity, source)
         if snapshot and repr == Repr.VALUE:
             slot = self.slot()
-            self.emit(f"rt_store(&{self.slot_ref(slot)}, {c});")
+            self.fill_copy(self.slot_ref(slot), c)
             self.values[value] = Emitted(repr, self.slot_ref(slot), owned=slot)
             return
         if snapshot or isinstance(operand, CExpression):
@@ -574,6 +574,20 @@ class FunctionEmitter:
                 validity, source = Validity.ALWAYS, None
         self.values[value] = Emitted(repr, c, validity=validity, source=source, pinned=pinned)
 
+    def expect_empty(self, target: str):
+        if self.cart.kind_checks == KindChecks.CHECKED:
+            self.emit(f"rt_check_empty({target}, {self.where()});")
+
+    def fill(self, target: str, owned: str):
+        """Moves an owned reference into a slot that holds nothing: each slot is released where what it held dies,
+        so a fresh one, or a local's that nothing live is in, has no old value to release."""
+        self.expect_empty(target)
+        self.emit(f"{target} = {owned};")
+
+    def fill_copy(self, target: str, borrowed: str):
+        self.expect_empty(target)
+        self.emit(f"rt_init(&{target}, {borrowed});")
+
     def define_owned(self, value: ir.Value, call: str):
         if only(self.flow.get(value), SCALAR):
             name = self.new_label("v", value)
@@ -581,7 +595,7 @@ class FunctionEmitter:
             self.values[value] = Emitted(Repr.SCALAR, name)
             return
         slot = self.slot()
-        self.emit(f"rt_move(&{self.slot_ref(slot)}, {call});")
+        self.fill(self.slot_ref(slot), call)
         self.values[value] = Emitted(Repr.VALUE, self.slot_ref(slot), owned=slot)
 
     def result_slot(self, value: ir.Value) -> str:
@@ -623,25 +637,33 @@ class FunctionEmitter:
         e = self.values.get(value)
         if e is None or e.owned is None:
             return
-        self.emit(f"rt_release(&{self.slot_ref(e.owned)});")
+        self.emit(self.release_c(self.slot_ref(e.owned), self.flow.get(value)))
         # a slot another pass through a loop writes again stays this value's, and one still live on another path
         # through the function can't be handed out again here
         if e.owned not in self.permanent and self.block_local(value):
             self.free_slots.append(e.owned)
             e.owned = None
 
+    def release_c(self, target: str, t: int) -> str:
+        if t != NONE and not t & SCALAR:
+            return f"rt_release_ref(&{target});"
+        return f"rt_release(&{target});"
+
     def release_binding(self, binding):
         kind, name = self.bindings.get(binding, (None, None))
         if kind == "slot":
-            self.emit(f"rt_release(&{name});")
+            t = self.flow.var_types.get(id(binding.var), ANY) if isinstance(binding, LocalRef) else ANY
+            self.emit(self.release_c(name, t))
         elif kind == "box":
             self.emit(f"if ({name}) {{ rt_box_decref({name}); {name} = NULL; }}")
 
-    def block_liveness(self, block: ir.Block, uses_at: list[set]) -> list[set]:
+    def block_liveness(self, block: ir.Block, uses_at: list[set]) -> tuple[list[set], list[set]]:
+        """What is live after each operation, and before it."""
         count = len(block.operations)
         live = self.live_out[block.index] | self.phi_inputs(block)
         live |= self.with_sources(uses_at[count])
         after = [set() for _ in range(count)]
+        before = [set() for _ in range(count)]
         for i in range(count - 1, -1, -1):
             op = block.operations[i]
             after[i] = set(live)
@@ -649,7 +671,8 @@ class FunctionEmitter:
             live -= self.binding_definitions(op)
             live |= self.with_sources(uses_at[i])
             live |= self.binding_uses(op)
-        return after
+            before[i] = set(live)
+        return after, before
 
     def with_sources(self, items: set) -> set:
         # a borrowed value is only as alive as what it was read from
@@ -663,7 +686,11 @@ class FunctionEmitter:
         return result
 
     def release_after(self, op, live_after: set, used: set):
-        items = self.with_sources(set(ir.results(op)) | used | self.binding_uses(op) | self.binding_definitions(op))
+        defined = self.binding_definitions(op)
+        # what wasn't live before this operation holds nothing, unless the operation filled it: a local's slot
+        # isn't, since a store nothing reads is skipped
+        held = self.live_before | set(ir.results(op)) | {binding for binding in defined if self.kinds.get(binding) != "slot"}
+        items = self.with_sources(set(ir.results(op)) | used | self.binding_uses(op) | defined) & held
         self.release_set(items - live_after)
 
     def edge(self, source: ir.Block, target: int, dying: set) -> list[str]:
@@ -690,7 +717,7 @@ class FunctionEmitter:
                 self.emit(f"rt_release(&{self.slot_ref(item.owned)});")
         e = self.values.get(value)
         if e is not None and e.owned is not None:
-            self.emit(f"rt_release(&{self.slot_ref(e.owned)});")
+            self.emit(self.release_c(self.slot_ref(e.owned), self.flow.get(value)))
 
     @staticmethod
     def sort_key(item) -> tuple:
@@ -713,6 +740,9 @@ class FunctionEmitter:
         self.const_strs: dict[ir.Value, int] = {}
         self.dying_here: set = set()
         self.live_here: set = set()
+        self.live_before: set = set()
+        # what a return reads is all a slot can hold by then: everything else was released where it died
+        self.exit_slots: set[str] = set()
         self.bundle_items: dict[ir.Value, list[Emitted]] = {}
         self.tail_calls: set[ir.Value] = set()
         self.line = node.line if node is not None else 0
@@ -726,7 +756,7 @@ class FunctionEmitter:
         for block in self.function.blocks:
             self.label(f"B{block.index}")
             uses_at = self.block_uses(block)
-            live_after = self.block_liveness(block, uses_at)
+            live_after, live_before = self.block_liveness(block, uses_at)
             self.c_locals.begin_statement()
             for i, op in enumerate(block.operations):
                 if isinstance(op, ir.Line):
@@ -735,6 +765,7 @@ class FunctionEmitter:
                     self.line = op.number
                 self.dying_here = uses_at[i] - live_after[i]
                 self.live_here = live_after[i]
+                self.live_before = live_before[i]
                 self.operation(op)
                 if self.cart.kind_checks == KindChecks.CHECKED:
                     self.check_kinds(ir.results(op))
@@ -872,7 +903,24 @@ class FunctionEmitter:
                 self.emit(" ".join(no_lines + [f"goto B{no};"]))
             case ir.Return(values, _):
                 self.return_values(values)
+                self.exit_slots |= self.held_slots(self.with_sources(used))
                 self.emit("goto exit;")
+
+    def held_slots(self, items: set) -> set[str]:
+        """The slots what these items are can be in."""
+        slots = set()
+        for item in items:
+            if not isinstance(item, ir.Value):
+                kind, name = self.bindings.get(item, (None, None))
+                if kind == "slot":
+                    slots.add(name)
+                continue
+            slots |= {self.slot_ref(slot) for slot in self.iterator_slots(item)}
+            slots |= {self.slot_ref(e.owned) for e in self.bundle_items.get(item, []) if e.owned is not None}
+            e = self.values.get(item)
+            if e is not None and e.owned is not None:
+                slots.add(self.slot_ref(e.owned))
+        return slots
 
     def phi_inputs(self, block: ir.Block) -> set:
         inputs = set()
@@ -1045,7 +1093,9 @@ class FunctionEmitter:
             elif kind == "param":
                 raise AssertionError("a parameter that is never reassigned was stored to")
             else:
-                self.store_slot(name, value)
+                # a local nothing live is in was released where it died; a parameter's slot it shares may still
+                # hold the parameter
+                self.store_slot(name, value, binding not in self.live_before and name not in self.parameter_names)
             return
         match binding:
             case UpvalueRef(var, index):
@@ -1061,14 +1111,21 @@ class FunctionEmitter:
             case _:
                 raise AssertionError(f"unhandled store {binding!r}")
 
-    def store_slot(self, target: str, value: ir.Value):
+    def store_slot(self, target: str, value: ir.Value, empty: bool = False):
         e = self.values[value]
         if e.owned is not None and e.owned not in self.permanent and value in self.dying_here \
                 and self.block_local(value):
             # the value dies here, so its reference moves instead of being copied
-            self.emit(f"rt_move(&{target}, {e.c}); {e.c} = RT_NIL_V;")
+            if empty:
+                self.fill(target, e.c)
+                self.emit(f"{e.c} = RT_NIL_V;")
+            else:
+                self.emit(f"rt_move(&{target}, {e.c}); {e.c} = RT_NIL_V;")
             self.free_slots.append(e.owned)
             e.owned = None
+            return
+        if empty:
+            self.fill_copy(target, self.value_c(value))
             return
         self.emit(f"rt_store(&{target}, {self.value_c(value)});")
 
@@ -1127,7 +1184,7 @@ class FunctionEmitter:
         construct = (f"rt_table_from_shape_direct(&LAYOUT{n}, {array}, {refs}, {len(checked)}, {storage})" if storage
                      else f"rt_table_from_shape_refs(&LAYOUT{n}, {array}, {refs}, {len(checked)})")
         slot = self.slot()
-        self.emit(f"rt_move(&{self.slot_ref(slot)}, {construct});")
+        self.fill(self.slot_ref(slot), construct)
         self.values[result] = Emitted(Repr.VALUE, self.slot_ref(slot), owned=slot)
 
     def counted(self, value: ir.Value) -> bool:
@@ -1268,8 +1325,10 @@ class FunctionEmitter:
         if function in self.cart.unreached:
             from .codegen import UNREACHABLE
             # each evaluation of a closure that captures makes a new function, which equality tells apart
-            self.emit(f"rt_closure_static(&{target}, {UNREACHABLE}, &{c_name}_cache);" if not info.upvalues
-                      else f"rt_move(&{target}, rt_closure_new({UNREACHABLE}, 0, 0));")
+            if info.upvalues:
+                self.fill(target, f"rt_closure_new({UNREACHABLE}, 0, 0)")
+            else:
+                self.emit(f"rt_closure_static(&{target}, {UNREACHABLE}, &{c_name}_cache);")
             return
         if not info.upvalues:
             self.emit(f"rt_closure_static(&{target}, {c_name}, &{c_name}_cache);")
@@ -1277,7 +1336,7 @@ class FunctionEmitter:
         if len(info.upvalues) > 32:
             raise CodegenError("a closure captures more than 32 variables", info.node.line)
         boxed_mask = sum(1 << i for i, v in enumerate(info.upvalues) if v.boxed)
-        self.emit(f"rt_move(&{target}, rt_closure_new({c_name}, {len(info.upvalues)}, 0x{boxed_mask:x}u));")
+        self.fill(target, f"rt_closure_new({c_name}, {len(info.upvalues)}, 0x{boxed_mask:x}u)")
         c = self.new_label("cl")
         self.declare(CType.CLOSURE, c, f"rt_closure_get({target})")
         for i, capture in enumerate(captures):
@@ -1648,7 +1707,7 @@ class FunctionEmitter:
             self.declare(CType.VALUE, name, call)
             return Emitted(Repr.SCALAR, name)
         slot = self.slot()
-        self.emit(f"rt_move(&{self.slot_ref(slot)}, {call});")
+        self.fill(self.slot_ref(slot), call)
         return Emitted(Repr.VALUE, self.slot_ref(slot), owned=slot)
 
     def numeric_call(self, op: ir.Call) -> Optional[Emitted]:
@@ -1702,7 +1761,7 @@ class FunctionEmitter:
         if op.kind == ir.IteratorKind.ALL:
             table = self.slot()
             self.permanent.add(table)
-            self.emit(f"rt_store(&{self.slot_ref(table)}, {self.value_c(op.table)});")
+            self.fill_copy(self.slot_ref(table), self.value_c(op.table))
             self.emit(f"rt_all_check({self.slot_ref(table)});")
             cursor = self.new_label("cursor", persistent=True)
             self.declare(CType.NUMBER, cursor, "1")
@@ -1710,7 +1769,7 @@ class FunctionEmitter:
             if not state["borrowed"]:
                 last = self.slot()
                 self.permanent.add(last)
-                self.emit(f"rt_release(&{self.slot_ref(last)});")
+                self.expect_empty(self.slot_ref(last))
                 state["last"] = last
         else:
             base = self.nslots
@@ -1734,7 +1793,7 @@ class FunctionEmitter:
                 self.bundle_items[op.result] = [Emitted(Repr.VALUE, element)]
                 return
             slot = self.slot()
-            self.emit(f"rt_move(&{self.slot_ref(slot)}, rt_all_next({table}, &{state['cursor']}, &{self.slot_ref(state['last'])}));")
+            self.fill(self.slot_ref(slot), f"rt_all_next({table}, &{state['cursor']}, &{self.slot_ref(state['last'])})")
             self.bundle_items[op.result] = [Emitted(Repr.VALUE, self.slot_ref(slot), owned=slot)]
             return
         base = state["triple"]
@@ -1800,7 +1859,13 @@ class FunctionEmitter:
         lines = self.lines
         self.lines = []
         self.emit("exit:;")
-        self.emit(f"for (uint16_t i = 0; i < {max(self.nslots, 1)}; i++) rt_release(&{self.owned}[i]);")
+        if self.resumable:
+            self.emit(f"for (uint16_t i = 0; i < {max(self.nslots, 1)}; i++) rt_release(&{self.owned}[i]);")
+        else:
+            for slot in sorted(self.exit_slots):
+                self.emit(f"rt_release(&{slot});")
+            if self.cart.kind_checks == KindChecks.CHECKED:
+                self.emit(f"for (uint16_t i = 0; i < {max(self.nslots, 1)}; i++) rt_check_empty({self.owned}[i], {self.where()});")
         for box in self.boxes:
             self.emit(f"if ({box}) rt_box_decref({box});")
         assert set(self.local_tables) == set(self.function.frame_storage)

@@ -16,6 +16,7 @@ from enum import Enum
 from typing import Callable, Iterable, Optional
 
 from . import ir, p8scii
+from .fix32 import reads_as_number
 from .builtin_facts import NUMERIC, UNKNOWN, Builtin
 from .lattice import ANY, ANY_SHAPE, ARITHMETIC, BITWISE, BOOL, COMPARISON, FALSE, FUN, METAMETHODS, NIL, NO_SHAPES, NONE, \
     NUM, STR, TAB, THREAD, TRUE, Contents, Entries, Shapes, TypeSummaries
@@ -122,6 +123,39 @@ def primitives(t: int) -> frozenset:
     """The abstract values of the scalar and string kinds in t."""
     assert t & (TAB | FUN | THREAD) == 0, t
     found = {primitive for primitive, bit in _KIND.items() if t & bit}
+    return frozenset(found)
+
+
+def _split_pieces(text: AbstractValue, separator: AbstractValue) -> Optional[list[bytes]]:
+    """The pieces split makes of a constant string, or None when what it splits or splits by isn't known."""
+    if not isinstance(text, Str):
+        return None
+    match separator:
+        case Str(b""):
+            return [bytes([c]) for c in text.value]
+        case Str(value):
+            return text.value.split(value[:1])
+        case Primitive.NUMBER | Primitive.STRING:
+            return None
+    # pico-8 splits at commas by anything that is neither text nor a number
+    return text.value.split(b",")
+
+
+def split_elements(texts: frozenset, separators: frozenset, conversions: frozenset) -> frozenset:
+    """What the elements of split(text, separator, convert) can be."""
+    converts = {value != Primitive.FALSE for value in conversions}
+    found = set()
+    for text in texts:
+        # pico-8 gives nil for anything but text or a number, so no table at all
+        if text not in (Primitive.NUMBER, Primitive.STRING) and not isinstance(text, Str):
+            continue
+        for separator in separators:
+            pieces = _split_pieces(text, separator)
+            for convert in converts:
+                if pieces is None:
+                    found |= NUMBER | STRING if convert else STRING
+                    continue
+                found |= {Primitive.NUMBER if convert and reads_as_number(piece) else Primitive.STRING for piece in pieces}
     return frozenset(found)
 
 
@@ -863,6 +897,12 @@ class _Solver:
 
     # ---- builtins ----
 
+    def split_arguments(self, site: int, args: list[int]):
+        def react(_new):
+            self.add(self.elements(site), split_elements(*(self.held(node) for node in args)))
+        for node in args:
+            self.watch(node, react)
+
     def builtin(self, name: str, args: list[int], result: tuple, key: tuple, arity: int = UNKNOWN):
         out = self.positions(result)
         # a call in the cart is a site of its own; a builtin the cart's values make run elsewhere (as __index, from
@@ -929,7 +969,8 @@ class _Solver:
                 nil_after(1)
             case "split":
                 self.constructed.setdefault(site, set())
-                self.add(self.elements(site), NUMBER | STRING)
+                # each of its arguments gaining a value can change what the pieces are, so all three are watched
+                self.split_arguments(site, args[:3])
                 self.add(self.table_keys(site), NUMBER)
                 self.add(out[0], {Table(site)})
                 nil_after(1)

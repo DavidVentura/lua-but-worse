@@ -156,7 +156,7 @@ def test_callback_builtins_keep_arguments_owned():
     end
     """, test_hooks=True)
     assert "rt_bi_del(NULL, 0," in generated
-    assert "rt_store(&r[" in generated
+    assert "rt_init(&r[" in generated
 
 
 def test_table_mutations_preserve_scalar_binding_facts():

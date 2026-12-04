@@ -112,3 +112,43 @@ COMPARISON = {
 
 def negate(a: Fix32) -> Fix32:
     return Fix32.wrapping(-a.bits)
+
+
+NUMBER_SPACE = b" \t\n\v\f\r"
+
+
+def _digit(c: int, base: int) -> bool:
+    text = chr(c).lower()
+    return text in "0123456789abcdef" and int(text, 16) < base
+
+
+def reads_as_number(text: bytes) -> bool:
+    """Whether the runtime's rt_parse_number takes this text for a number (split and tonum)."""
+    i, end = 0, len(text)
+    while i < end and text[i] in NUMBER_SPACE:
+        i += 1
+    if i < end and text[i] in b"+-":
+        i += 1
+    base = 10
+    if i + 1 < end and text[i] == ord("0") and text[i + 1] in b"xXbB":
+        base = 16 if text[i + 1] in b"xX" else 2
+        i += 2
+    any_digit = False
+    while i < end and _digit(text[i], base):
+        any_digit, i = True, i + 1
+    if i < end and text[i] == ord("."):
+        i += 1
+        while i < end and _digit(text[i], base):
+            any_digit, i = True, i + 1
+    if any_digit and base == 10 and i < end and text[i] in b"eE":
+        i += 1
+        if i < end and text[i] in b"+-":
+            i += 1
+        exponent = i
+        while i < end and text[i] in b"0123456789":
+            i += 1
+        if i == exponent:
+            return False
+    while i < end and text[i] in NUMBER_SPACE:
+        i += 1
+    return any_digit and i == end

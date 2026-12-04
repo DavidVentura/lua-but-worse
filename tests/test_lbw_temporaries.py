@@ -167,7 +167,7 @@ def test_reference_and_multiple_results_still_use_owned_slots():
         return a, b, c
     end
     """, test_hooks=True)
-    assert re.search(r"rt_move\(&r\[\d+\], f\d+_object_value\(", generated)
+    assert re.search(r"r\[\d+\] = f\d+_object_value\(", generated)
     assert re.search(r"f\d+_pair\(NULL, &r\[\d+\], 2,", generated)
 
 

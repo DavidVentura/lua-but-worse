@@ -134,6 +134,17 @@ static inline void rt_release(rt_value* slot) {
     *slot = RT_NIL_V;
     rt_decref(old);
 }
+// the compiler proved the slot holds nothing, so there is no old value to release
+static inline void rt_init(rt_value* empty, rt_value src) {
+    rt_incref(src);
+    *empty = src;
+}
+// the compiler proved the slot holds a string, table, function or coroutine, so its tag needn't be tested
+static inline void rt_release_ref(rt_value* slot) {
+    rt_value old = *slot;
+    *slot = RT_NIL_V;
+    rt_decref_obj(old);
+}
 
 static inline __attribute__((always_inline)) int32_t rt_nadd(int32_t a, int32_t b) { return (int32_t)((uint32_t)a + (uint32_t)b); }
 static inline __attribute__((always_inline)) int32_t rt_nsub(int32_t a, int32_t b) { return (int32_t)((uint32_t)a - (uint32_t)b); }
@@ -160,6 +171,7 @@ enum {
 };
 // where names the value in the cart's source, for the error
 void rt_check_kind(rt_value v, uint8_t kinds, const char* where);
+void rt_check_empty(rt_value v, const char* where);
 
 // ---- strings ----
 typedef struct {
@@ -513,7 +525,7 @@ static inline int32_t rt_std_bnot(rt_value a) {
 // so a function added above but missing here fails to load instead of linking against garbage.
 // The static inline helpers compile into each cart, the small fix32 operations (fix32.h) among them.
 #define RT_EXPORTS(X) \
-    X(rt_incref_obj) X(rt_decref_obj) X(rt_box_new) X(rt_box_incref) X(rt_box_decref) X(rt_error) X(rt_typename) X(rt_check_kind) \
+    X(rt_incref_obj) X(rt_decref_obj) X(rt_box_new) X(rt_box_incref) X(rt_box_decref) X(rt_error) X(rt_typename) X(rt_check_kind) X(rt_check_empty) \
     X(rt_register_const_strs) X(rt_register_cart_strs) X(rt_str_new) X(rt_str_data) X(rt_str_len) \
     X(rt_table_new) X(rt_table_from_shape_refs) X(rt_table_from_shape_local) X(rt_get_field) X(rt_set_field) X(rt_rawget) X(rt_rawset) X(rt_rawlen) X(rt_next) X(rt_setmetatable) X(rt_getmetatable) \
     X(rt_table_setlist) X(rt_closure_new) X(rt_closure_get) X(rt_closure_static) X(rt_call) X(rt_method_call) \

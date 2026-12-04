@@ -2,7 +2,7 @@
 from lbw import valueflow
 from lbw.codegen import CartGen, ENTRY_POINTS
 from lbw.compile import builtins_from
-from lbw.lattice import FUN, NIL, NUM, TAB
+from lbw.lattice import FUN, NIL, NUM, STR, TAB
 from lbw.parser import parse
 from lbw.resolve import resolve
 from lbw.valueflow import Primitive, Str, Table
@@ -177,3 +177,29 @@ def test_builtins_handed_around_are_called_like_builtins():
     ''')
     assert flow.variable(variable(infos, "main", "n")) == {Primitive.NUMBER}
     assert valueflow.kinds(flow.variable(variable(infos, "main", "f"))) == FUN
+
+
+def test_split_of_a_constant_string_knows_its_pieces():
+    flow, infos = solved('''
+    function main()
+      local numbers, mixed, kept, chars = split("1,2,0x3"), split("1;a", ";"), split("1,2", ",", false), split("ab", "")
+      local n, m, k, c = numbers[1], mixed[1], kept[1], chars[1]
+      return 0
+    end
+    ''')
+    def kinds(name):
+        return valueflow.kinds(flow.variable(variable(infos, "main", name))) & ~NIL
+    assert kinds("n") == NUM
+    assert kinds("m") == NUM | STR
+    assert kinds("k") == STR
+    assert kinds("c") == STR
+
+
+def test_split_of_an_unknown_string_can_give_either():
+    flow, infos = solved('''
+    function main()
+      local n = split(sub("1,a", 1))[1]
+      return 0
+    end
+    ''')
+    assert valueflow.kinds(flow.variable(variable(infos, "main", "n"))) & ~NIL == NUM | STR

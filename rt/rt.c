@@ -281,6 +281,10 @@ void rt_check_kind(rt_value v, uint8_t kinds, const char* where) {
     if (!(kind & kinds)) rt_error("%s: a %s, which the compiler proved it can't be (kinds 0x%02x)", where, rt_typename(v), kinds);
 }
 
+void rt_check_empty(rt_value v, const char* where) {
+    if (v.tag != RT_NIL) rt_error("%s: a slot holds a %s, which the compiler proved it can't hold anything yet", where, rt_typename(v));
+}
+
 // ======================================================================
 // strings: interned, so equal contents share one id
 // ======================================================================

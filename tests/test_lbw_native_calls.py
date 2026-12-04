@@ -110,7 +110,7 @@ def test_normal_calls_cover_values_void_captures_and_varargs():
     assert re.search(r"static rt_value f\d+_object_value\(rt_closure\* self, rt_value a0\)", generated)
     assert re.search(r"static void f\d+_consume_direct\(rt_closure\* self, int32_t a0, const rt_value\* varargs, uint16_t nvarargs\)", generated)
     assert re.search(r"static rt_value f\d+_first_value\(int32_t a0, const rt_value\* varargs, uint16_t nvarargs\)", generated)
-    assert re.search(r"rt_move\(&r\[\d+\], f\d+_object_value\(", generated)
+    assert re.search(r"r\[\d+\] = f\d+_object_value\(", generated)
 
 
 def test_normal_and_generic_calls_preserve_lua_semantics(tmp_path):
