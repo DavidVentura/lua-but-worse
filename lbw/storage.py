@@ -169,7 +169,7 @@ class _Function:
         for owner in owners:
             fields = self.result.contents.get(owner, {})
             if key is None:
-                values |= frozenset(v for items in fields.values() for v in items)
+                values = values.union(*fields.values())
             else:
                 values |= fields.get(key, EMPTY) | fields.get(None, EMPTY)
             if not isinstance(owner, Allocation):
@@ -202,11 +202,16 @@ class _Function:
     def write(self, owners: Origins, key, values: Origins):
         for owner in owners:
             fields = self.result.contents.setdefault(owner, {})
-            fields[key] = fields.get(key, EMPTY) | values
+            held = fields.get(key, EMPTY)
+            # what the field already held was retained or not when it arrived, by regions that don't change
+            new = values - held
+            if not new:
+                continue
+            fields[key] = held | new
             if owner == EXTERNAL:
-                self.retain(values)
+                self.retain(new)
             parent_region = self.result.objects[owner].region if isinstance(owner, Allocation) else ()
-            for value in values:
+            for value in new:
                 if isinstance(value, Allocation):
                     region = self.result.objects[value].region
                     if region and parent_region[:len(region)] != region:
@@ -363,12 +368,17 @@ class _Function:
                 return self.read(substitute(origin.owner), origin.key)
             return FOREIGN
 
+        # a summary's fields often hold the very same sets, which are substituted once
+        @cache
+        def substitute_all(origins: Origins) -> Origins:
+            return EMPTY.union(*map(substitute, origins))
+
         for owner in visible:
             for key, values in summary.contents.get(owner, {}).items():
-                self.write(substitute(owner), key, frozenset(v for value in values for v in substitute(value)))
+                self.write(substitute(owner), key, substitute_all(values))
         for origin in summary.retained:
             self.retain(substitute(origin))
-        result = frozenset(v for origin in summary.results for v in substitute(origin))
+        result = substitute_all(summary.results)
         if op.source.repeated:
             self.retain(result)
         self.put(op.result, result)
