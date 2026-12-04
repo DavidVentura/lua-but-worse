@@ -178,6 +178,19 @@ def test_all_equality_callbacks_keep_collection_alive(tmp_path, run_cart):
     assert run.stdout.splitlines() == ['ok']
 
 
+def test_an_all_loop_over_a_table_that_stays_empty_compiles_without_its_body(tmp_path, run_cart):
+    run = run_cart('''
+    pending={}
+    function main()
+        for p in all(pending) do printh(p.name) end
+        printh("done")
+        return 0
+    end
+    ''', tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['done']
+
+
 def test_all_loop_survives_coroutine_suspension(tmp_path, run_cart):
     run = run_cart('''
     function worker()

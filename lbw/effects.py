@@ -201,10 +201,20 @@ def infer_effects(lowered: dict[int, ir.Function], analyses: FunctionAnalyses) -
         current = found
 
 
-def _loop_body(function: ir.Function, header: ir.Block) -> list[ir.Block]:
+def _loop_body(function: ir.Function, header: ir.Block, loop: ir.IteratorNext) -> list[ir.Block]:
     blocks = {block.index: block for block in function.blocks}
-    assert isinstance(header.end, ir.Branch)
-    seen, pending = {header.index, header.end.no}, [header.end.yes]
+    # pruning leaves a jump when the loop never exits or never runs its body, and nothing when no step returns;
+    # the body is told apart by its first operations picking the step's values
+    match header.end:
+        case ir.Branch(_, yes, no, _):
+            seen, pending = {header.index, no}, [yes]
+        case ir.Jump(target) if any(isinstance(op, ir.IterationPick) and op.bundle == loop.result
+                                    for op in blocks[target].operations):
+            seen, pending = {header.index}, [target]
+        case ir.Jump(_) | ir.Unreachable():
+            return []
+        case end:
+            raise AssertionError(f"loop header ending in {end}")
     body = []
     while pending:
         index = pending.pop()
@@ -231,7 +241,7 @@ def borrowed_loops(writes: "TableWrites", function: ir.Function) -> frozenset[in
         if not table:
             continue
         written = Writes()
-        for block in _loop_body(function, header):
+        for block in _loop_body(function, header, loops[0]):
             for op in block.operations:
                 written = written.join(writes.of(function.index, op))
         # a table the callee builds itself is new, so it isn't the one being walked
