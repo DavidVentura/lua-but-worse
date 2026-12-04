@@ -1,22 +1,22 @@
 """Field forwarding: a read of a table's field that the same function already knows the value of becomes that value.
 
 What a function knows maps a table value and a constant key to the value its field holds: the last read of that
-field gave it, or the last write stored it. It also knows which value each of its plain locals holds, so that reading
-a local again gives the same table rather than a new value. A read or write only counts on tables nothing can give a metatable, so
-that neither runs code nor ends up somewhere else, and so that neither can fail. Knowing is lost to anything that
-may write tables: a write by one constant key to the same table, any write to a table the function didn't build
-itself, anything that may run the cart's code. Tables a call builds are new to it, so the call's writes to them
-can't touch what the caller already holds. Paths that meet keep what every one of them knows, which makes the value
-defined on all of them, so it dominates the read it replaces.
+field gave it, or the last write stored it. It also knows which value each of its plain locals holds, so that
+reading a local again gives the same table rather than a new value. A read or write only counts on tables nothing
+can give a metatable, so that neither runs code nor ends up somewhere else; whatever else the value can be fails to
+index, so a read that an earlier access of the same value went through can't fail either. Knowing a field is lost
+to a write that may reach it: one by a key that can be its key, to a table built where its table may have been
+(table_writes.py), and to anything that may run code that isn't followed. Tables a call builds are new to it, so the
+call's writes to them can't touch what the caller already holds. Paths that meet keep what every one of them knows,
+which makes the value defined on all of them, so it dominates the read it replaces.
 """
 from dataclasses import replace
 from typing import Optional
 
 from . import ir
-from .effect_facts import Effects, FreshTable, Origins, UNKNOWN_TABLE
-from .effects import EffectSummaries
 from .resolve import LocalRef
-from .valueflow import Table, ValueFlow
+from .table_writes import TableWrites, Writes, touches
+from .valueflow import Primitive, Str, Table, ValueFlow
 
 Fields = dict[tuple[ir.Value, bytes | int], ir.Value]
 Locals = dict[object, ir.Value]
@@ -24,9 +24,8 @@ Known = tuple[Fields, Locals]
 
 
 class _Forwarding:
-    def __init__(self, fid: int, function: ir.Function, effects: EffectSummaries, flow: ValueFlow):
-        self.fid, self.function, self.flow = fid, function, flow
-        self.scan, self.summaries = effects.scans[fid], effects.functions
+    def __init__(self, fid: int, function: ir.Function, writes: TableWrites, flow: ValueFlow):
+        self.fid, self.function, self.flow, self.writes = fid, function, flow, writes
         self.constants = {op.result: op.value for block in function.blocks for op in block.operations
                           if isinstance(op, ir.Constant) and isinstance(op.value, (bytes, int))
                           and not isinstance(op.value, bool)}
@@ -43,11 +42,14 @@ class _Forwarding:
         return isinstance(binding, ir.Cell) or isinstance(binding, LocalRef) and not binding.var.boxed
 
     def plain(self, owner: ir.Value) -> bool:
-        """Whether the value is only ever tables no metatable is given."""
+        """Whether every table the value can be is one no metatable is given, and it's never a string. Anything
+        else it can be fails to index, so once a read or write of it went through, it was one of those tables."""
         if owner not in self.plain_owners:
             values = self.flow.value(self.fid, owner)
-            self.plain_owners[owner] = bool(values) and all(
-                isinstance(value, Table) and not self.flow.metatable(value.site) for value in values)
+            # a string's field is a piece of it, which the runtime lends from a ring that later reads overwrite
+            self.plain_owners[owner] = all(
+                not self.flow.metatable(value.site) if isinstance(value, Table)
+                else not isinstance(value, Str) and value != Primitive.STRING for value in values)
         return self.plain_owners[owner]
 
     def field(self, owner: ir.Value, key: ir.Value) -> Optional[tuple[ir.Value, bytes | int]]:
@@ -56,22 +58,13 @@ class _Forwarding:
             return None
         return self.canonical(owner), constant
 
-    def effect(self, op) -> Effects:
-        effect = self.scan.effect(op)
-        if isinstance(op, ir.Call) and isinstance(op.target, ir.Direct):
-            callee = self.summaries[op.target.function]
-            # the tables a call builds didn't exist before it, so nothing known can be one of them
-            built = frozenset(origin for origin in callee.table_writes if isinstance(origin, FreshTable))
-            effect = effect.join(self.scan.instantiate(replace(callee, table_writes=callee.table_writes - built),
-                                                       op.arguments))
-        return effect
-
-    def kept(self, fields: Fields, writes: Origins) -> Fields:
-        # only tables this function built itself are told apart; any other may be any table it holds
-        if any(not isinstance(origin, FreshTable) for origin in writes):
-            return {}
+    def kept(self, fields: Fields, writes: Writes) -> Fields:
+        written = {site: keys for site, keys in writes.sites().items() if keys}
+        if not written:
+            return fields
         return {field: value for field, value in fields.items()
-                if not self.scan.get(field[0]) & (writes | {UNKNOWN_TABLE})}
+                if not any(touches(written.get(site, frozenset()), field[1])
+                           for site in self.writes.sites(self.fid, field[0]))}
 
     def step(self, op, known: Known) -> tuple[Optional[ir.Alias], Known]:
         fields, locals_ = known
@@ -98,16 +91,14 @@ class _Forwarding:
                     return ir.Alias(result, fields[field]), (fields, locals_)
                 return None, ({**fields, field: result}, locals_)
             case ir.StoreIndex(owner, key, value, _) if (field := self.field(owner, key)) is not None:
-                # a write by one key changes no other key, of this table or any other
-                others = {item: known for item, known in fields.items() if item[1] != field[1]}
-                same_key = {item: known for item, known in fields.items() if item[1] == field[1]}
-                return None, ({**others, **self.kept(same_key, self.scan.get(owner)), field: value}, locals_)
-        effect = self.effect(op)
-        if effect.callbacks or effect.unknown or effect.suspends:
+                # a write by one key changes no other key, of this table or any other; the owner has no
+                # metatable, so whatever may define __newindex can't run here
+                writes = replace(self.writes.of(self.fid, op), anything=False)
+                return None, ({**self.kept(fields, writes), field: value}, locals_)
+        writes = self.writes.of(self.fid, op)
+        if writes.anything:
             return None, ({}, locals_)
-        if effect.table_writes:
-            return None, (self.kept(fields, effect.table_writes), locals_)
-        return None, (fields, locals_)
+        return None, (self.kept(fields, writes), locals_)
 
     def run(self) -> ir.Function:
         blocks = {block.index: block for block in self.function.blocks}
@@ -123,6 +114,8 @@ class _Forwarding:
             changed = False
             for block in self.function.blocks:
                 known = self.entering(block.index, entry, predecessors, outs)
+                if known is None:
+                    continue
                 # what a block knows on entry only ever shrinks: a read of what isn't known yet makes something
                 # known, so knowing less can make a path know more, and the passes could otherwise go round forever
                 if block.index in ins:
@@ -149,15 +142,18 @@ class _Forwarding:
         return tuple({item: value for item, value in first.items() if all(other.get(item) == value for other in rest)}
                      for first, *rest in zip(*states))
 
-    def entering(self, index: int, entry: int, predecessors: dict[int, list[int]], outs: dict[int, Known]) -> Known:
+    def entering(self, index: int, entry: int, predecessors: dict[int, list[int]],
+                 outs: dict[int, Known]) -> Optional[Known]:
+        """What a block knows on entry, or None while none of its predecessors has been reached."""
         if index == entry:
             return {}, {}
         # a predecessor not yet reached hasn't said what it knows; the passes go on until it has
         reached = [outs[p] for p in predecessors[index] if p in outs]
         if not reached:
-            return {}, {}
+            # knowing nothing here would stick, as what a block knows on entry only shrinks
+            return None
         return self.meet(reached)
 
 
-def forward_fields(functions: dict[int, ir.Function], effects: EffectSummaries, flow: ValueFlow) -> dict[int, ir.Function]:
-    return {fid: _Forwarding(fid, function, effects, flow).run() for fid, function in functions.items()}
+def forward_fields(functions: dict[int, ir.Function], writes: TableWrites, flow: ValueFlow) -> dict[int, ir.Function]:
+    return {fid: _Forwarding(fid, function, writes, flow).run() for fid, function in functions.items()}

@@ -1,6 +1,6 @@
 from lbw.codegen import CartGen
 from lbw.compile import builtins_from, compile_source
-from lbw.effect_facts import CapturedTable, GlobalTable, Parameter
+from lbw.effect_facts import CapturedTable, GlobalTable, Parameter, Reached, UNKNOWN_TABLE
 from lbw.parser import parse
 from lbw.resolve import GlobalRef, resolve
 from lbw.types import TypeAnalysis
@@ -210,3 +210,15 @@ def test_either_side_of_or_can_be_written():
     function main() write({}, {}) end
     """)
     assert found["write"].table_writes == frozenset({Parameter(0), Parameter(1)})
+
+
+def test_a_table_reached_through_a_field_of_one_built_by_the_caller_may_be_older_than_it():
+    found, _, _ = summaries("""
+    function leaf(t) t.child.x = 1 end
+    function own(t) t.x = 1 end
+    function wrap(old) local t = {child = old} leaf(t) own(t) end
+    function main() wrap({}) end
+    """)
+    assert found["leaf"].table_writes == frozenset({Reached(0)})
+    assert UNKNOWN_TABLE in found["wrap"].table_writes
+    assert not found["wrap"].preserves_values

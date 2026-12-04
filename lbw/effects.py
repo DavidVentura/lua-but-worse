@@ -3,7 +3,7 @@ from typing import Callable, Optional
 
 from . import ir
 from .resolve import FunctionInfo, GlobalRef, LocalRef, Resolution, UpvalueRef
-from .effect_facts import CapturedTable, Effects, FreshTable, GlobalTable, Origins, Parameter, TableOrigin, UNKNOWN_TABLE, builtin_effects, runs_code
+from .effect_facts import CapturedTable, Effects, FreshTable, GlobalTable, Origins, Parameter, Reached, TableOrigin, UNKNOWN_TABLE, builtin_effects, runs_code
 from .storage import Allocation, FunctionStorage
 from .lattice import Body
 from .types import TypeAnalysis
@@ -17,6 +17,16 @@ ITERATOR_BUILTINS = {kind: name for name, kind in ir.ITERATORS.items()}
 class EffectSummaries:
     functions: dict[int, Effects]
     scans: dict[int, "_FunctionEffects"] = field(default_factory=dict)
+
+
+def _reached(origin: TableOrigin) -> TableOrigin:
+    """Where a table found in a field of one from origin comes from."""
+    match origin:
+        case FreshTable():
+            return UNKNOWN_TABLE
+        case Parameter(index):
+            return Reached(index)
+    return origin
 
 
 class _FunctionEffects:
@@ -61,8 +71,7 @@ class _FunctionEffects:
                 self.put(result, frozenset({FreshTable(source.expression)}))
             case ir.LoadIndex(result, owner, _, _):
                 # a field of a table is put down to the table itself; a field of a fresh one could be anything
-                self.put(result, frozenset(UNKNOWN_TABLE if isinstance(origin, FreshTable) else origin
-                                           for origin in self.get(owner)))
+                self.put(result, frozenset(_reached(origin) for origin in self.get(owner)))
             case ir.Phi(result, incoming):
                 self.put(result, frozenset(o for _, value in incoming for o in self.get(value)))
             case ir.Alias(result, value) | ir.SetMetatable(result, value, _) | ir.IteratorState(result, _, value):
@@ -75,12 +84,16 @@ class _FunctionEffects:
         def roots(origins: Origins) -> Origins:
             result: set[TableOrigin] = set()
             for origin in origins:
-                if not isinstance(origin, Parameter):
+                if not isinstance(origin, (Parameter, Reached)):
                     result.add(origin)
-                elif origin.index < len(arguments.prefix):
+                elif origin.index >= len(arguments.prefix):
+                    if arguments.tail is not None:
+                        result.add(UNKNOWN_TABLE)
+                elif isinstance(origin, Parameter):
                     result.update(self.get(arguments.prefix[origin.index]))
-                elif arguments.tail is not None:
-                    result.add(UNKNOWN_TABLE)
+                else:
+                    # what the caller built holds tables older than it, so through its fields it is no longer fresh
+                    result.update(_reached(argument) for argument in self.get(arguments.prefix[origin.index]))
             return frozenset(result)
 
         return replace(effects, table_reads=roots(effects.table_reads), table_writes=roots(effects.table_writes),

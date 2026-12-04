@@ -13,6 +13,12 @@ class Parameter:
 
 
 @dataclass(frozen=True)
+class Reached:
+    """A table reached through the fields of the one passed as parameter index."""
+    index: int
+
+
+@dataclass(frozen=True)
 class GlobalTable:
     binding: GlobalRef
 
@@ -32,7 +38,7 @@ class UnknownTable:
     pass
 
 
-TableOrigin = Parameter | GlobalTable | CapturedTable | FreshTable | UnknownTable
+TableOrigin = Parameter | Reached | GlobalTable | CapturedTable | FreshTable | UnknownTable
 Origins = frozenset[TableOrigin]
 UNKNOWN_TABLE = UnknownTable()
 

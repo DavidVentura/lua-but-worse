@@ -218,6 +218,10 @@ class ValueFlow:
     def field(self, site: int, name: bytes) -> frozenset:
         return self._get(("field", site, name))
 
+    def method(self, function: int, call: ir.Value) -> frozenset:
+        """What a method call can find to call."""
+        return self._get(("method", function, call))
+
     def elements(self, site: int) -> frozenset:
         return self._get(("elem", site))
 
