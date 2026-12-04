@@ -3,10 +3,11 @@ from typing import AbstractSet, Iterable, Optional
 
 from . import ir, valueflow
 from .invocation import Invocations
+from .flow_facts import FlowQueries
 from .resolve import Binding, GlobalRef, LocalRef, Resolution, UpvalueRef, is_constant_glyph
 from .effect_facts import builtin_effects
 from .builtin_facts import NUMERIC, fixed_results, rnd_picks
-from .results import Position, ResultCount, VARYING, project
+from .results import ResultCount, VARYING
 from .lattice import (ANY, ARITHMETIC, BITWISE, BOOL, COMPARISON, FALSE,
                     FALSY, FUN, NIL, NONE, NUM, STR, TAB, THREAD, TRUE,
                     ANY_SHAPE, NO_SHAPES, ANY_CONTENTS, NO_CONTENTS, ANY_ENTRIES, Contents, Parameters, Shapes, TypeSummaries, constant_type, only)
@@ -51,7 +52,7 @@ class Facts:
         return Facts(dict(self.types), dict(self.versions), self.loads, self.killed)
 
 
-class TypeFlow:
+class TypeFlow(FlowQueries):
     def __init__(self, function: ir.Function, resolution: Resolution, summaries: TypeSummaries,
                  parameters: Optional[Parameters]):
         self.function, self.res, self.summaries = function, resolution, summaries
@@ -73,6 +74,13 @@ class TypeFlow:
         self.definitions = {value: op for op in self.operations for value in ir.results(op)}
         self.constants = function.constants
         self.calls = {call.result: (source, call) for source, call in function.calls.items()}
+        record = summaries.functions.get(function.index)
+        counts = dict(record.counts) if record is not None else {}
+        self.counts = {value: counts.get(self.calls[value][0], VARYING) if value in self.calls else
+                       fixed_results(op.target.name, summaries.facts) if isinstance(op, ir.Call) and isinstance(op.target, ir.Builtin) else
+                       VARYING if isinstance(op, (ir.Call, ir.Variadic, ir.IteratorNext)) else ResultCount(1)
+                       for value, op in self.definitions.items()}
+        self.direct, self.shape_keys = summaries.direct, summaries.shape_keys
         self.bindings = {op.binding for op in self.operations if isinstance(op, (ir.Store, ir.Load))}
         self.bindings.update(function.params)
         self.var_types = {id(b.var): ANY if b.var.boxed else NONE for b in self.bindings if isinstance(b, LocalRef)}
@@ -111,12 +119,6 @@ class TypeFlow:
             return self.summaries.captured.get(id(binding.var), ANY)
         return ANY
 
-    def get(self, value):
-        return self.values.get(value, NONE)
-
-    def shape(self, value) -> Shapes:
-        return self.shapes.get(value, NO_SHAPES)
-
     def operation_shapes(self, op, block: int) -> Shapes:
         match op:
             case ir.Allocate(_, source):
@@ -134,7 +136,8 @@ class TypeFlow:
             case ir.Random(_, owner):
                 return self.random_pick(owner).shapes
             case ir.Call(_, ir.Direct(function), _, _):
-                return self.summaries.result_shapes.get(function, ANY_SHAPE)
+                record = self.summaries.functions.get(function)
+                return record.result.shapes if record is not None else ANY_SHAPE
             case ir.Pick(_, bundle, index):
                 count = self.count(bundle)
                 if count.value is not None and index >= count.value:
@@ -157,10 +160,6 @@ class TypeFlow:
     def element_key(self, key) -> bool:
         # values only grow while the flow runs, so nothing seen yet has to count as a number for this to only widen
         return not isinstance(self.constants.get(key), bytes) and self.get(key) & ~NUM == 0
-
-    def may_be_element_key(self, key) -> bool:
-        # a key with no type seen yet is in code the flow hasn't reached, which can still turn out to write one
-        return not isinstance(self.constants.get(key), bytes) and bool(self.get(key) & NUM or self.get(key) == NONE)
 
     def element(self, owner, mode: ir.IndexMode) -> Contents:
         # a missing element asks __index, which can answer with anything
@@ -234,57 +233,6 @@ class TypeFlow:
         return Contents(found.types & ~NIL, found.shapes) if isinstance(pick, ir.IterationPick) \
             else Contents(found.types | NIL, found.shapes)
 
-    def shaped_field(self, owner, key) -> Optional[tuple[int, int]]:
-        name = self.constants.get(key)
-        site = self.shape(owner).single()
-        # indexing nil is an error, which the shaped access raises as well
-        if not isinstance(name, bytes) or site is None or not only(self.get(owner), TAB | NIL) or not self.get(owner) & TAB:
-            return None
-        keys = self.summaries.shape_keys.get(site, ())
-        return (site, keys.index(name)) if name in keys else None
-
-    def count(self, value):
-        call = self.calls.get(value)
-        if call is not None:
-            return self.summaries.call_counts.get(call[0], VARYING)
-        operation = self.definitions.get(value)
-        if isinstance(operation, ir.Call) and isinstance(operation.target, ir.Builtin):
-            return fixed_results(operation.target.name, self.summaries.facts)
-        if isinstance(operation, (ir.Call, ir.Variadic, ir.IteratorNext)):
-            return VARYING
-        return ResultCount(1)
-
-    def argument_count(self, args):
-        tail = self.count(args.tail) if args.tail is not None else ResultCount(0)
-        return args.count(tail)
-
-    def direct_entry(self, name: str, args):
-        """The first of a builtin's direct entries that a call to it fits, if any does."""
-        calls = self.summaries.direct[name]
-        inputs = self.arguments(args, max(len(c.entry.params) for c in calls))
-        return next((c for c in calls if c.fits(self.argument_count(args), inputs)), None)
-
-    def spread(self, args, count, read, unknown, missing):
-        result = []
-        tail_count = self.count(args.tail) if args.tail is not None else ResultCount(0)
-        for i in range(count):
-            match project(len(args.prefix), tail_count, i):
-                case Position.PREFIX:
-                    result.append(read(args.prefix[i]))
-                case Position.MISSING:
-                    result.append(missing)
-                case Position.LATER_TAIL:
-                    result.append(unknown)
-                case Position.FIRST_TAIL_OR_MISSING:
-                    # the tail's own value is its first result, which a tail giving nothing doesn't pass
-                    result.append(read(args.tail) | missing)
-                case Position.FIRST_TAIL:
-                    result.append(read(args.tail))
-        return result
-
-    def arguments(self, args, count):
-        return self.spread(args, count, self.get, ANY, NIL)
-
     def compute(self, op):
         operator = op.operator.value
         if operator in ARITHMETIC:
@@ -304,7 +252,8 @@ class TypeFlow:
 
     def call_type(self, op):
         if isinstance(op.target, ir.Direct):
-            return self.summaries.results.get(op.target.function, ANY)
+            record = self.summaries.functions.get(op.target.function)
+            return record.result.types if record is not None else ANY
         if isinstance(op.target, (ir.Indirect, ir.Method)):
             return ANY
         name = op.target.name
@@ -409,9 +358,9 @@ class TypeFlow:
             self.invalidate(facts, op)
         if not isinstance(op, ir.Call):
             return
-        effects = self.summaries.effects
+        effects = self.summaries.effect_scans
         if effects is not None:
-            effect = effects.call(self.function.index, op)
+            effect = effects.call(self.function.index, op, self.summaries.functions)
         else:
             if not isinstance(op.target, ir.Builtin) or op.target.name not in NUMERIC:
                 self.invalidate(facts, op)

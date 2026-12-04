@@ -7,7 +7,6 @@ from lbw.lattice import NUM
 from lbw.parser import parse
 from lbw.resolve import resolve
 from lbw.table_writes import ANY_KEY, NUMBER_KEYS, KeyClass, overlaps
-from lbw.types import TypeAnalysis
 
 
 @pytest.mark.parametrize('left,right,expected', [
@@ -39,9 +38,9 @@ def test_resolved_indirect_calls_share_effects_and_preserve_narrowing(tmp_path, 
     cart = CartGen(tree, resolve(tree), builtins_from([]), [], 'mutation.lua', True)
     probe = cart.known_globals['probe']
     function = cart.lowered_functions[id(probe)]
-    effects = cart.effects.functions[id(probe)]
+    effects = cart.type_summaries.functions[id(probe)].effect
     assert not effects.unknown
-    analysis = TypeAnalysis(cart.res, cart.is_builtin, cart.type_summaries, cart.known_globals).analyze(function)
+    analysis = cart.analyses.analyze(function, None)
     assert analysis.type_of(probe.node.body.stmts[-1].values[0].left) == NUM
     call = next(op for block in function.blocks for op in block.operations if isinstance(op, ir.Call))
     assert not cart.table_writes.of(id(probe), call).anything

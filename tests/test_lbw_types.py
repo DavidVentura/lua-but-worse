@@ -2,7 +2,7 @@ from dataclasses import replace
 from enum import Enum, auto
 
 from lbw import ir
-from lbw.types import TypeAnalysis
+from lbw.types import FunctionAnalyses
 from lbw.parser import parse
 from lbw.resolve import resolve
 
@@ -25,12 +25,18 @@ class Callers(Enum):
     SOLVED = auto()
 
 
+def analyze_function(res, is_builtin, summaries, known, function, parameters=None):
+    analyses = FunctionAnalyses(res)
+    analyses.update(object(), summaries)
+    return analyses.analyze(function, parameters)
+
+
 def analysis_of_first(src: str, callers: Callers = Callers.ANYTHING) -> tuple:
     """The analysis of src's first function."""
     _, res, found, known, _ = infer(src)
     func = res.main.children[0]
     summaries = replace(found, flow=None) if callers == Callers.ANYTHING else found
-    analysis = TypeAnalysis(res, lambda name: True, summaries, known).analyze(
+    analysis = analyze_function(res, lambda name: True, summaries, known,
         ir.lower(res, [(func, func.node.body)], known, lambda name: True)[id(func)])
     return func, analysis
 
@@ -145,9 +151,9 @@ def test_scalar_locals_hold_no_references():
 def summaries(src: str):
     _, res, found, known, escaping = infer(src)
     from lbw.lattice import Body
-    generic = {n: found.parameters(id(i), Body.GENERIC) for n, i in known.items()}
+    generic = {n: found.functions[id(i)].parameters(Body.GENERIC) for n, i in known.items()}
     return {n: None if p is None else list(p.types) for n, p in generic.items()}, \
-        {n: found.results[id(i)] for n, i in known.items()}, escaping
+        {n: found.functions[id(i)].result.types for n, i in known.items()}, escaping
 
 
 def test_parameters_take_what_every_call_passes():
@@ -332,7 +338,7 @@ def test_summaries_inferred_with_effects_keep_globals_across_calls_that_cant_wri
         show(fmt(1), col)
     end""")
     # without effects, fmt could have changed col, which reads as nil before anything assigns it
-    assert found.parameters(id(known["show"]), Body.GENERIC).types[1] == NUM
+    assert found.functions[id(known["show"])].parameters(Body.GENERIC).types[1] == NUM
 
 
 def test_the_falsy_side_of_and_brings_no_shape():
@@ -341,8 +347,8 @@ def test_the_falsy_side_of_and_brings_no_shape():
         local v = c and {x = 1} or {x = 2}
         local n = v.x
     end""")
-    owner = next(op.owner for op in analysis.flow.operations if isinstance(op, ir.LoadIndex))
-    shapes = analysis.flow.shape(owner)
+    owner = next(op.owner for op in analysis.operations if isinstance(op, ir.LoadIndex))
+    shapes = analysis.shape(owner)
     assert not shapes.unknown and len(shapes.sites) == 2
 
 

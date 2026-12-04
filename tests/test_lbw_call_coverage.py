@@ -28,15 +28,15 @@ def test_result_facts_propagate_through_cart_helpers():
     res = resolve(tree)
     cart = CartGen(tree, res, builtins_from([CONSOLE]), [], 'cart.lua', False)
     randomize = cart.known_globals['randomize']
-    assert cart.result_counts[id(randomize)] == ResultCount(1)
-    assert cart.type_summaries.results[id(randomize)] == NUM
+    assert cart.type_summaries.functions[id(randomize)].result_count == ResultCount(1)
+    assert cart.type_summaries.functions[id(randomize)].result.types == NUM
     # print gives where its text ended, right edge and the line below, with coordinates or at the cursor
     for name in ('label', 'cursor_label'):
         info = cart.known_globals[name]
-        assert cart.result_counts[id(info)] == ResultCount(2)
-        assert cart.type_summaries.results[id(info)] == NUM
+        assert cart.type_summaries.functions[id(info)].result_count == ResultCount(2)
+        assert cart.type_summaries.functions[id(info)].result.types == NUM
     # add gives nothing back when there's no table, so a helper returning its results has no fixed count
-    assert cart.result_counts[id(cart.known_globals['append'])] == VARYING
+    assert cart.type_summaries.functions[id(cart.known_globals['append'])].result_count == VARYING
 
 
 def test_rnd_table_results_keep_unknown_count():
@@ -47,8 +47,8 @@ def test_rnd_table_results_keep_unknown_count():
     res = resolve(tree)
     cart = CartGen(tree, res, builtins_from([]), [], 'cart.lua', False)
     info = cart.known_globals['pick']
-    assert cart.type_summaries.params[id(info)] == [TAB]
-    assert cart.result_counts[id(info)] == VARYING
+    assert cart.type_summaries.functions[id(info)].direct.types == (TAB,)
+    assert cart.type_summaries.functions[id(info)].result_count == VARYING
     generated = compile_source('''
     function sample(t) local v = rnd(t) return v end
     function tail(t) return rnd(t) end

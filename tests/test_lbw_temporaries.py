@@ -6,7 +6,6 @@ from lbw.codegen import CartGen
 from lbw.compile import builtins_from, compile_source
 from lbw.parser import parse
 from lbw.resolve import resolve
-from lbw.types import TypeAnalysis
 
 
 @pytest.mark.parametrize('initial,expected', [

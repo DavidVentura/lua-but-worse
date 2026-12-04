@@ -5,9 +5,9 @@ from . import ir
 from .calls import resolve as resolve_callees
 from .resolve import GlobalRef, LocalRef, UpvalueRef
 from .effect_facts import CapturedTable, Effects, FreshTable, GlobalTable, Origins, Parameter, Reached, TableOrigin, UNKNOWN_TABLE, builtin_effects
-from .lattice import Body
-from .types import AnalysisCache, TypeAnalysis
-from .table_facts import Access
+from .lattice import Body, FunctionRecord
+from .types import FunctionAnalyses
+from .flow_facts import FunctionFacts, operation_key
 
 
 if TYPE_CHECKING:
@@ -19,11 +19,10 @@ ITERATOR_BUILTINS = {kind: name for name, kind in ir.ITERATORS.items()}
 
 @dataclass(frozen=True)
 class EffectSummaries:
-    functions: dict[int, Effects]
     scans: dict[int, "_FunctionEffects"] = field(default_factory=dict)
 
-    def call(self, function: int, op: ir.Call) -> Effects:
-        return self.scans[function].call_effect(op, self.functions)
+    def call(self, function: int, op: ir.Call, records: dict[int, FunctionRecord]) -> Effects:
+        return self.scans[function].call_effect(op, records)
 
 
 def _reached(origin: TableOrigin) -> TableOrigin:
@@ -37,9 +36,8 @@ def _reached(origin: TableOrigin) -> TableOrigin:
 
 
 class _FunctionEffects:
-    def __init__(self, function: ir.Function, analysis: TypeAnalysis):
-        self.flow = analysis.flow
-        self.summaries = analysis.summaries
+    def __init__(self, function: ir.Function, analysis: FunctionFacts, summaries):
+        self.flow = analysis
         self.origins: dict[ir.Value, Origins] = {}
         self.aliases: dict[LocalRef | ir.Cell, Origins] = {
             binding: frozenset({Parameter(i)}) for i, binding in enumerate(function.params)}
@@ -50,9 +48,12 @@ class _FunctionEffects:
                 self.follow(op)
             if before == (self.origins, self.aliases):
                 break
-        assert self.summaries.flow is not None
-        self.callees = {op.result: resolve_callees(function.index, op, self.summaries.flow)
+        assert summaries.flow is not None
+        self.callees = {op.result: resolve_callees(function.index, op, summaries.flow)
                         for op in operations if isinstance(op, ir.Call)}
+        names = {'add', 'rnd', 'setmetatable'} | set(ITERATOR_BUILTINS.values())
+        names.update(name for callees in self.callees.values() for name in callees.builtins)
+        self.builtins = {name: builtin_effects(name, summaries) for name in names}
         self.calls = [op for op in operations if isinstance(op, ir.Call)]
         self.local = Effects()
         for op in operations:
@@ -110,24 +111,26 @@ class _FunctionEffects:
                        array_writes=roots(effects.array_writes))
 
     def runs_code(self, op) -> bool:
-        return self.flow.invocations.runs_code(op)
+        return self.flow.operation_facts[operation_key(op)].invokes
 
     def builtin(self, name: str, *arguments: ir.Value) -> Effects:
-        return self.instantiate(builtin_effects(name, self.summaries), ir.Arguments(arguments))
+        return self.instantiate(self.builtins[name], ir.Arguments(arguments))
 
-    def call_effect(self, op: ir.Call, functions: dict[int, Effects]) -> Effects:
+    def call_effect(self, op: ir.Call, functions: dict[int, FunctionRecord]) -> Effects:
         callees = self.callees[op.result]
         result = self.call_local(op)
         for function in callees.functions:
-            result = result.join(self.instantiate(functions[function], op.arguments))
+            effect = functions[function].effect
+            assert effect is not None
+            result = result.join(self.instantiate(effect, op.arguments))
         return result
 
     def call_local(self, op: ir.Call) -> Effects:
         callees = self.callees[op.result]
         result = Effects(unknown=callees.unknown, may_error=True,
-                         callbacks=self.flow.invocations.lookup(op))
+                         callbacks=self.flow.operation_facts[operation_key(op)].lookup)
         for name in callees.builtins:
-            result = result.join(self.instantiate(builtin_effects(name, self.summaries), op.arguments))
+            result = result.join(self.instantiate(self.builtins[name], op.arguments))
         return result
 
     def effect(self, op: ir.Operation) -> Effects:
@@ -145,8 +148,8 @@ class _FunctionEffects:
             case ir.LoadIndex(_, owner, _, _):
                 return Effects(table_reads=self.get(owner), may_error=True, callbacks=self.runs_code(op))
             case ir.StoreIndex(owner, key, _, mode):
-                access = self.flow.invocations.tables.indexing(self.flow.shape(owner), mode,
-                                                               self.flow.constants.get(key), Access.WRITE)
+                access = self.flow.operation_facts[operation_key(op)].local_access
+                assert access is not None
                 origins = self.get(owner)
                 if access.redirected.sites or access.redirected.unknown:
                     origins |= frozenset({UNKNOWN_TABLE})
@@ -179,22 +182,24 @@ class _FunctionEffects:
         return Effects()
 
 
-def infer_effects(lowered: dict[int, ir.Function], analyses: AnalysisCache) -> EffectSummaries:
+def infer_effects(lowered: dict[int, ir.Function], analyses: FunctionAnalyses) -> tuple[dict[int, FunctionRecord], EffectSummaries]:
     types = analyses.summaries
-    assert types.effects is None
-    scans = {fid: _FunctionEffects(function, analyses.analyze(function, types.parameters(fid, Body.GENERIC)))
+    assert types.effect_scans is None
+    scans = {fid: _FunctionEffects(function, analyses.analyze(function, types.functions[fid].parameters(Body.GENERIC)), types)
              for fid, function in lowered.items()}
-    current = EffectSummaries({fid: Effects() for fid in lowered}, scans)
+    current = {fid: replace(record, effect=Effects()) for fid, record in types.functions.items()}
     while True:
         found = {}
         for fid, scan in scans.items():
             effect = scan.local
             for call in scan.calls:
-                effect = effect.join(scan.call_effect(call, current.functions))
-            found[fid] = effect
-        if found == current.functions:
-            return current
-        current = EffectSummaries(found, scans)
+                effect = effect.join(scan.call_effect(call, current))
+            found[fid] = replace(current[fid], effect=effect)
+        for fid in current.keys() - found.keys():
+            found[fid] = current[fid]
+        if found == current:
+            return current, EffectSummaries(scans)
+        current = found
 
 
 def _loop_body(function: ir.Function, header: ir.Block) -> list[ir.Block]:

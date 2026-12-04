@@ -2,10 +2,11 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Optional
 
-from .results import ResultCount
+from .results import ResultCount, VARYING
 
 if TYPE_CHECKING:
     from .effects import EffectSummaries
+    from .effect_facts import Effects
     from .valueflow import ValueFlow
 
 NIL, FALSE, TRUE, NUM, STR, TAB, FUN, THREAD = (1 << i for i in range(8))
@@ -101,13 +102,30 @@ class Parameters:
         return any(t != ANY for t in self.types) or any(not s.unknown for s in self.shapes)
 
 
+@dataclass(frozen=True)
+class FunctionRecord:
+    # parameters over calls that name the function, including the constructors their tables come from
+    direct: Optional[Parameters] = None
+    # parameters over every call, through values too
+    generic: Optional[Parameters] = None
+    # the function can also be called through a value
+    indirect: bool = False
+    # the type and constructors of its first result
+    result: Contents = ANY_CONTENTS
+    effect: Optional['Effects'] = None
+    result_count: ResultCount = VARYING
+    counts: tuple[tuple[int, ResultCount], ...] = ()
+
+    def parameters(self, body: Body) -> Optional[Parameters]:
+        # a generic body is reached by calls through values too, so only a direct one can rely on what callers
+        # that name it pass
+        return self.generic if body == Body.GENERIC and self.indirect else self.direct
+
+
 @dataclass
 class TypeSummaries:
     """What calls to the cart's directly called functions pass and get back (valueflow.type_summaries, then types.narrowed)."""
-    # id(FunctionInfo) -> each parameter's type, over the calls that name the function
-    params: dict[int, list[int]] = field(default_factory=dict)
-    # id(FunctionInfo) -> the type of its first result
-    results: dict[int, int] = field(default_factory=dict)
+    functions: dict[int, FunctionRecord] = field(default_factory=dict)
     # global name -> what it can hold, for the cart's own globals (not its functions); others are ANY
     globals: dict[str, int] = field(default_factory=dict)
     # field name -> what reading it can give, whatever the table; None when something could write any field
@@ -117,18 +135,11 @@ class TypeSummaries:
     any_field: int = NONE
     # the metamethods the cart can define; without them operators can't run its code
     metamethods: frozenset = frozenset()
-    effects: Optional["EffectSummaries"] = None
-    call_counts: dict[int, ResultCount] = field(default_factory=dict)
+    effect_scans: Optional["EffectSummaries"] = None
     # constructor site -> its keys in slot order, for constructors of only constant string keys
     shape_keys: dict[int, tuple[bytes, ...]] = field(default_factory=dict)
     # constructor site -> field name -> what the constructor, and writes to the very table it built, store
     shape_fields: dict[int, dict[bytes, int]] = field(default_factory=dict)
-    # id(FunctionInfo) -> the constructors each parameter's tables come from, over the calls that name the function
-    param_shapes: dict[int, list[Shapes]] = field(default_factory=dict)
-    # id(FunctionInfo) -> the constructors its first result's tables come from
-    result_shapes: dict[int, Shapes] = field(default_factory=dict)
-    # id(FunctionInfo) of the functions that can also be called through a value, with anything
-    indirect: frozenset[int] = frozenset()
     # builtin name -> the engine functions its calls can reach directly, from the API headers (codegen.DirectCall)
     direct: dict[str, tuple] = field(default_factory=dict)
     # builtin name -> what calling it does and gives (builtin_facts.Builtin), engine APIs' as their headers say
@@ -149,10 +160,6 @@ class TypeSummaries:
     any_field_shapes: Shapes = NO_SHAPES
     # whether some metatable's __index is a function, which then runs for a field a table lacks
     index_functions: bool = False
-    # id(FunctionInfo) -> each parameter's type and constructors over every call, through values too, which a
-    # generic body of a function in indirect is reached by
-    all_params: dict[int, list[int]] = field(default_factory=dict)
-    all_param_shapes: dict[int, list[Shapes]] = field(default_factory=dict)
     # the whole cart's value flow, which bounds what each value of each function can hold
     flow: Optional["ValueFlow"] = None
 
@@ -176,17 +183,6 @@ class TypeSummaries:
         for site in shapes.sites:
             result |= self.entries.get(site, NO_ENTRIES)
         return result
-
-    def parameters(self, function: int, body: Body) -> Optional[Parameters]:
-        # a generic body is reached by calls through values too, so only a direct one can rely on what callers
-        # that name it pass
-        if body == Body.GENERIC and function in self.indirect:
-            if function not in self.all_params:
-                return None
-            return Parameters(tuple(self.all_params[function]), tuple(self.all_param_shapes[function]))
-        if function not in self.params:
-            return None
-        return Parameters(tuple(self.params[function]), tuple(self.param_shapes[function]))
 
     def field_type(self, name: str) -> int:
         return ANY if self.fields is None else self.fields.get(name, NIL) | self.any_field

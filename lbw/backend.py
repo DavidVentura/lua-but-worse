@@ -15,6 +15,7 @@ from .resolve import Binding, FunctionInfo, GlobalRef, LocalRef, UpvalueRef, Var
 from .builtin_facts import NUMERIC, rnd_picks
 from .results import ResultCount
 from .ownership import Lifetime, Ownership, classify, lifetime_of
+from .flow_facts import operation_key
 from .valueflow import kind as value_kind
 
 if TYPE_CHECKING:
@@ -183,9 +184,8 @@ class FunctionEmitter:
     # ---- analysis ----
 
     def analyze(self):
-        self.types = self.cart.analyses.analyze(
-            self.cart.lowered_functions[id(self.info)], self.cart.type_summaries.parameters(id(self.info), self.body))
-        self.flow = self.types.flow
+        self.flow = self.cart.analyses.analyze(
+            self.cart.lowered_functions[id(self.info)], self.cart.type_summaries.functions[id(self.info)].parameters(self.body), self.body)
         self.blocks = {block.index: block for block in self.function.blocks}
         self.order = [block.index for block in self.function.blocks]
         self.definitions: dict[ir.Value, tuple[int, int, object]] = {}
@@ -486,13 +486,13 @@ class FunctionEmitter:
     # ---- what operations can do to borrowed values ----
 
     def call_effect(self, op: ir.Call) -> Effects:
-        return self.cart.effects.call(self.function.index, op)
+        return self.cart.effects.call(self.function.index, op, self.cart.type_summaries.functions)
 
     def runs_code(self, op) -> bool:
         # running cart code can reassign globals and boxes or free any table
         if isinstance(op, ir.Call):
             return not self.call_effect(op).preserves_values
-        return self.flow.invocations.runs_code(op)
+        return self.flow.operation_facts[operation_key(op)].invokes
 
     def frees(self, op) -> bool:
         if self.runs_code(op):
@@ -1253,7 +1253,7 @@ class FunctionEmitter:
             self.define_number(result, f"rt_std_bnot({self.value_c(inputs[0])})")
             return
         # a metamethod can give a number too, so only operands that can't run one take the numeric path
-        numeric = t == NUM and not self.flow.invokes(op)
+        numeric = t == NUM and not self.flow.operation_facts[operation_key(op)].invokes
         if operator == "-" and len(inputs) == 1:
             if numeric:
                 self.define_number(result, f"rt_nneg({self.number_c(inputs[0])})")

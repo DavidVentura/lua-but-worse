@@ -15,11 +15,10 @@ from enum import Enum
 from typing import Iterable, Mapping, Optional
 
 from . import ir
+from .flow_facts import operation_key
 from .calls import Callees, resolve as resolve_callees
-from .effect_facts import FreshTable, Parameter, builtin_effects
+from .effect_facts import FreshTable, Parameter
 from .effects import EffectSummaries
-from .table_facts import Access
-from .lattice import Shapes
 from .valueflow import Primitive, Str, Table, ValueFlow
 
 
@@ -157,8 +156,8 @@ class TableWrites:
         scan = self.scans[fid]
         match op:
             case ir.StoreIndex(owner, key, _, mode):
-                access = scan.flow.invocations.tables.indexing(Shapes(self.sites(fid, owner)), mode,
-                                                               self.functions[fid].constants.get(key), Access.WRITE)
+                access = scan.flow.operation_facts[operation_key(op)].sites_access
+                assert access is not None
                 keys = self.keys(fid, key)
                 redirected = Write(None, {site: keys for site in access.redirected.sites})
                 return Writes(anything=access.invokes or access.redirected.unknown,
@@ -167,7 +166,7 @@ class TableWrites:
                 return Writes(writes=(self.written(fid, owner, NUMBER_KEYS),))
             case ir.Call(_, _, arguments, _):
                 callees = resolve_callees(fid, op, self.flow)
-                return Writes(anything=scan.flow.invocations.lookup(op)).join(self.through(fid, callees, arguments))
+                return Writes(anything=scan.flow.operation_facts[operation_key(op)].lookup).join(self.through(fid, callees, arguments))
         # setmetatable changes no field, and tables that ever get a metatable aren't ones fields are known of
         return Writes(anything=scan.runs_code(op))
 
@@ -180,7 +179,7 @@ class TableWrites:
         return found
 
     def builtin(self, fid: int, name: str, arguments: ir.Arguments) -> Writes:
-        effects = builtin_effects(name, self.scans[fid].summaries)
+        effects = self.scans[fid].builtins[name]
         found = Writes(anything=effects.invalidates_all_bindings)
         for origin in effects.table_writes:
             assert isinstance(origin, Parameter), origin

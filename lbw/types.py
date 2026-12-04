@@ -10,84 +10,95 @@ C variables.
 Expressions whose type isn't known here are ANY: parameters, upvalues, globals, table fields and the results
 of calls into Lua code.
 """
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from collections import Counter
 from typing import Callable, Optional
 
 from . import ast, ir
 from .resolve import FunctionInfo, GlobalRef, Resolution
 from .effect_facts import builtin_effects
 from .invocation import Invocations
-from .lattice import ANY, NIL, NONE, NUM, SCALAR, TypeSummaries, constant_type, only, ANY_SHAPE, NO_SHAPES, Body, Parameters
+from .lattice import ANY, NIL, NONE, TypeSummaries, ANY_SHAPE, NO_SHAPES, ANY_CONTENTS, Contents, Body, Parameters
 from .typeflow import TypeFlow
+from .flow_facts import FunctionFacts, freeze
+from .results import ResultCount, VARYING
+from .calls import Callees, resolve as resolve_callees
 
 
-class TypeAnalysis:
-    def __init__(self, res: Resolution, is_builtin: Callable[[str], bool],
-                 summaries: TypeSummaries, known_globals: dict[str, FunctionInfo]):
+@dataclass(frozen=True)
+class AnalysisInputs:
+    generation: object
+    revision: int
+    parameters: Optional[Parameters]
+    counts: tuple[tuple[int, ResultCount], ...]
+    targets: Optional[tuple[tuple[ir.Value, Callees], ...]]
+    results: tuple[tuple[int, Contents], ...]
+    effects: Optional[tuple[tuple[bool, frozenset[GlobalRef]], ...]]
+
+
+class FunctionAnalyses:
+    def __init__(self, res: Resolution):
         self.res = res
-        self.is_builtin = is_builtin
-        self.summaries = summaries
-        self.known_globals = known_globals
-        self.var_types: dict[int, int] = {}
-        self.read_types: dict[int, int] = {}
+        self.cache: dict[int, dict[AnalysisInputs, FunctionFacts]] = {}
+        self.roles: dict[tuple[int, Body], list[AnalysisInputs]] = {}
+        self.evicted: dict[tuple[int, Body], AnalysisInputs] = {}
+        self.misses: Counter[str] = Counter()
 
-    def analyze(self, function: ir.Function, parameters: Optional[Parameters] = None) -> "TypeAnalysis":
-        self.flow = TypeFlow(function, self.res, self.summaries, parameters).analyze()
-        self.var_types = self.flow.var_types
-        self.expression_types = {source: self.flow.get(value) for source, value in function.expressions.items()}
-        self.read_types = {source: self.flow.get(value) for source, value in function.expressions.items()
-                           if isinstance(self.flow.definitions.get(value), ir.Load)}
-        return self
+    def update(self, generation: object, summaries: TypeSummaries):
+        self.generation, self.summaries = generation, summaries
 
-    def numeric_vars(self) -> set[int]:
-        """ids of the locals that only ever hold numbers."""
-        return {vid for vid, t in self.var_types.items() if t == NUM}
-
-    def scalar_vars(self) -> set[int]:
-        """ids of the other locals that never hold a reference: booleans, nil, and numbers mixed with those."""
-        return {vid for vid, t in self.var_types.items() if only(t, SCALAR) and t != NUM}
-
-    def type_of(self, e: ast.Expr) -> int:
-        if isinstance(e, (ast.Nil, ast.Bool, ast.Number, ast.String)):
-            return constant_type(None if isinstance(e, ast.Nil) else e.bits if isinstance(e, ast.Number) else e.value)
-        return self.expression_types[id(e)]
-
-
-class AnalysisCache:
-    def __init__(self, res: Resolution, is_builtin: Callable[[str], bool], summaries: TypeSummaries,
-                 known_globals: dict[str, FunctionInfo]):
-        self.res = res
-        self.is_builtin = is_builtin
-        self.summaries = summaries
-        self.known_globals = known_globals
-        self.analyses: dict[int, tuple[ir.Function, dict[Optional[Parameters], TypeAnalysis]]] = {}
-
-    def analyze(self, function: ir.Function, parameters: Optional[Parameters]) -> TypeAnalysis:
-        key = id(function)
-        if key not in self.analyses:
-            self.analyses[key] = (function, {})
-        original, analyses = self.analyses[key]
-        assert original is function
-        if parameters not in analyses:
-            analyses[parameters] = TypeAnalysis(self.res, self.is_builtin, self.summaries, self.known_globals).analyze(
-                function, parameters)
-        return analyses[parameters]
-
-
-class Analyses:
-    def __init__(self, res: Resolution, is_builtin: Callable[[str], bool], known_globals: dict[str, FunctionInfo]):
-        self.res = res
-        self.is_builtin = is_builtin
-        self.known_globals = known_globals
-        self.owners: list[AnalysisCache] = []
-
-    def for_summaries(self, summaries: TypeSummaries) -> AnalysisCache:
-        for owner in self.owners:
-            if owner.summaries == summaries:
-                return owner
-        owner = AnalysisCache(self.res, self.is_builtin, summaries, self.known_globals)
-        self.owners.append(owner)
-        return owner
+    def analyze(self, function: ir.Function, parameters: Optional[Parameters], role: Body = Body.GENERIC) -> FunctionFacts:
+        if parameters is not None and len(parameters.types) == len(parameters.shapes) == len(function.params) \
+                and all(t == ANY and shapes == ANY_SHAPE for t, shapes in zip(parameters.types, parameters.shapes)):
+            parameters = None
+        summaries = self.summaries
+        operations = [op for block in function.blocks for op in block.operations if isinstance(op, ir.Call)]
+        direct = {op.target.function for block in function.blocks + function.unreachable for op in block.operations
+                  if isinstance(op, ir.Call) and isinstance(op.target, ir.Direct)}
+        targets = None if summaries.flow is None else tuple(
+            (op.result, resolve_callees(function.index, op, summaries.flow)) for op in operations)
+        if targets is not None:
+            direct.update(fid for _, callees in targets for fid in callees.functions)
+        record = summaries.functions.get(function.index)
+        own_counts = dict(record.counts) if record is not None else {}
+        counts = tuple((source, own_counts.get(source, VARYING)) for source in sorted(function.calls))
+        results = tuple((fid, summaries.functions[fid].result if fid in summaries.functions else ANY_CONTENTS)
+                        for fid in sorted(direct))
+        bindings = frozenset(op.binding for block in function.blocks for op in block.operations
+                             if isinstance(op, (ir.Load, ir.Store)) and isinstance(op.binding, GlobalRef))
+        if not operations:
+            effects = ()
+        elif summaries.effect_scans is None:
+            effects = None
+        else:
+            effects = tuple((effect.invalidates_all_bindings,
+                             frozenset() if effect.invalidates_all_bindings else effect.global_writes & bindings)
+                            for effect in (summaries.effect_scans.call(function.index, op, summaries.functions)
+                                           for op in operations))
+        key = AnalysisInputs(self.generation, id(function), parameters, counts, targets, results, effects)
+        cache = self.cache.setdefault(function.index, {})
+        history = self.roles.setdefault((function.index, role), [])
+        if key not in cache:
+            if self.evicted.get((function.index, role)) == key:
+                self.misses['eviction_miss'] += 1
+            if history:
+                previous = history[-1]
+                for name in ('generation', 'revision', 'parameters', 'counts', 'targets', 'results', 'effects'):
+                    if getattr(previous, name) != getattr(key, name):
+                        self.misses[name] += 1
+            else:
+                self.misses['initial'] += 1
+            cache[key] = freeze(TypeFlow(function, self.res, summaries, parameters).analyze())
+        if key in history:
+            history.remove(key)
+        history.append(key)
+        if len(history) > 2:
+            evicted = history.pop(0)
+            if not any(evicted in keys for (fid, _), keys in self.roles.items() if fid == function.index):
+                del cache[evicted]
+                self.evicted[function.index, role] = evicted
+                self.misses['eviction'] += 1
+        return cache[key]
 
 
 def own_calls(body: ast.Block) -> list[ast.Call | ast.MethodCall]:
@@ -221,8 +232,8 @@ def escaping_functions(res: Resolution, chunk: ast.Block, known_globals: dict[st
     return escaping
 
 
-def argument_types(analysis: TypeAnalysis, call: ast.Call, nparams: int) -> list[int]:
-    return analysis.flow.arguments(analysis.flow.function.calls[id(call)].arguments, nparams)
+def argument_types(analysis: FunctionFacts, call: ast.Call, nparams: int) -> list[int]:
+    return analysis.arguments(analysis.function.calls[id(call)].arguments, nparams)
 
 
 def constructor_keys(functions: dict[int, ir.Function]) -> dict[int, tuple[bytes, ...]]:
@@ -232,18 +243,18 @@ def constructor_keys(functions: dict[int, ir.Function]) -> dict[int, tuple[bytes
             if isinstance(op, ir.Allocate) and (op.keys or op.array == op.hash == 0)}
 
 
-def grown_keys(functions: dict[int, ir.Function], analyses: AnalysisCache) -> dict[int, set[bytes]]:
+def grown_keys(functions: dict[int, ir.Function], analyses: FunctionAnalyses) -> dict[int, set[bytes]]:
     summaries = analyses.summaries
     found: dict[int, set[bytes]] = {}
     for fid, function in functions.items():
-        direct = summaries.parameters(fid, Body.DIRECT)
+        direct = summaries.functions[fid].parameters(Body.DIRECT)
         # calls naming a function also called through values pass what its direct parameters say, which can
         # show the shapes its writes land on
-        bodies = [summaries.parameters(fid, Body.GENERIC)]
-        if fid in summaries.indirect and direct is not None and direct.precise():
+        bodies = [summaries.functions[fid].parameters(Body.GENERIC)]
+        if summaries.functions[fid].indirect and direct is not None and direct.precise():
             bodies.append(direct)
-        for parameters in bodies:
-            flow = analyses.analyze(function, parameters).flow
+        for index, parameters in enumerate(bodies):
+            flow = analyses.analyze(function, parameters, Body.GENERIC if index == 0 else Body.DIRECT)
             for op in flow.operations:
                 if not isinstance(op, ir.StoreIndex):
                     continue
@@ -257,7 +268,7 @@ def grown_keys(functions: dict[int, ir.Function], analyses: AnalysisCache) -> di
     return found
 
 
-def narrowed(functions: dict[int, ir.Function], analyses: AnalysisCache) -> TypeSummaries:
+def narrowed(functions: dict[int, ir.Function], analyses: FunctionAnalyses) -> TypeSummaries:
     """The summaries after one pass of every function's flow under them: what calls naming a function pass, and
     what its returns give, narrowed along the paths to them (a test like `if x then f(x)`), which the cart-wide
     sets can't tell apart. Each flow holds under the summaries it ran with, so what it finds holds too.
@@ -267,13 +278,14 @@ def narrowed(functions: dict[int, ir.Function], analyses: AnalysisCache) -> Type
     summaries = analyses.summaries
     flow = summaries.flow
     assert flow is not None
-    params = {fid: [NONE] * len(types) for fid, types in summaries.params.items()}
-    param_shapes = {fid: [NO_SHAPES] * len(shapes) for fid, shapes in summaries.param_shapes.items()}
-    results = {fid: NONE for fid in summaries.results}
-    result_shapes = {fid: NO_SHAPES for fid in summaries.result_shapes}
+    params = {fid: [NONE] * len(record.direct.types) for fid, record in summaries.functions.items()
+              if record.direct is not None}
+    param_shapes = {fid: [NO_SHAPES] * len(record.direct.shapes) for fid, record in summaries.functions.items()
+                    if record.direct is not None}
+    results = {fid: NONE for fid in summaries.functions}
+    result_shapes = {fid: NO_SHAPES for fid in summaries.functions}
     for fid, function in functions.items():
-        analysis = analyses.analyze(function, summaries.parameters(fid, Body.GENERIC))
-        current = analysis.flow
+        current = analyses.analyze(function, summaries.functions[fid].parameters(Body.GENERIC))
         for call in function.calls.values():
             if not isinstance(call.target, ir.Direct) or call.target.function not in params:
                 continue
@@ -289,9 +301,10 @@ def narrowed(functions: dict[int, ir.Function], analyses: AnalysisCache) -> Type
                 results[fid] |= NIL if first is None else current.get(first)
                 result_shapes[fid] |= NO_SHAPES if first is None else current.shape(first)
     # nothing seen means never called or never returning: nothing to rely on
-    return replace(summaries,
-                   params={fid: [t or ANY for t in types] for fid, types in params.items()},
-                   param_shapes={fid: [s if t else ANY_SHAPE for t, s in zip(params[fid], shapes)]
-                                 for fid, shapes in param_shapes.items()},
-                   results={fid: t or ANY for fid, t in results.items()},
-                   result_shapes={fid: s if results[fid] else ANY_SHAPE for fid, s in result_shapes.items()})
+    records = {fid: replace(record,
+                            direct=Parameters(tuple(t or ANY for t in params[fid]),
+                                              tuple(s if t else ANY_SHAPE for t, s in zip(params[fid], param_shapes[fid])))
+                            if fid in params else None,
+                            result=Contents(results[fid] or ANY, result_shapes[fid] if results[fid] else ANY_SHAPE))
+               for fid, record in summaries.functions.items()}
+    return replace(summaries, functions=records)

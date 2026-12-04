@@ -11,7 +11,7 @@ The solve is flow-insensitive: a variable holds whatever any of its stores can p
 `if x then` rules out on one path is left to the per-function flow (typeflow.py), which narrows these sets.
 """
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Callable, Iterable, Optional
 
@@ -20,7 +20,7 @@ from .fix32 import reads_as_number
 from .builtin_facts import NUMERIC, Builtin
 from .results import ResultCount, VARYING
 from .lattice import ANY, ANY_SHAPE, ARITHMETIC, BITWISE, BOOL, COMPARISON, FALSE, FUN, METAMETHODS, NIL, NO_SHAPES, NONE, \
-    NUM, STR, TAB, THREAD, TRUE, Contents, Entries, Shapes, TypeSummaries, operator_metamethods
+    NUM, STR, TAB, THREAD, TRUE, Contents, Entries, FunctionRecord, Parameters, Shapes, TypeSummaries, operator_metamethods
 from .resolve import EnvRef, FunctionInfo, GlobalRef, LocalRef, Resolution, UpvalueRef, Var
 
 
@@ -1203,7 +1203,7 @@ def _contents(values: frozenset) -> Contents:
 
 
 def type_summaries(flow: ValueFlow, res: Resolution, functions: dict[int, ir.Function], call_counts: dict[int, ResultCount],
-                   direct: dict, facts: dict[str, Builtin]) -> TypeSummaries:
+                   direct: dict, facts: dict[str, Builtin], previous: dict[int, FunctionRecord]) -> TypeSummaries:
     """The solved sets in the form the per-function flow and the backend read. They are coarser than the sets
     themselves, which the flow narrows each value to (TypeSummaries.flow)."""
     from .types import constructor_keys
@@ -1265,12 +1265,16 @@ def type_summaries(flow: ValueFlow, res: Resolution, functions: dict[int, ir.Fun
         global_shapes[name] = _contents(values).shapes
     captured = {var: kinds(held("var", var)) or ANY for (var,) in by_kind["var"]}
     captured_shapes = {var: _contents(held("var", var)).shapes for (var,) in by_kind["var"]}
+    records = {}
+    for fid in infos:
+        entry = Parameters(tuple(params[fid]), tuple(param_shapes[fid]))
+        counts = tuple((source, call_counts[source]) for source in sorted(functions[fid].calls) if source in call_counts) \
+            if fid in functions else ()
+        records[fid] = replace(previous[fid], direct=entry, generic=entry, indirect=fid in flow.through_values,
+                               result=Contents(results[fid], result_shapes[fid]), effect=None, counts=counts)
     return TypeSummaries(
-        params=params, results=results, globals=globals_, fields=fields, any_field=any_field, metamethods=metamethods,
-        call_counts=call_counts, shape_keys=constructor_keys(functions), shape_fields=shape_fields,
-        param_shapes=param_shapes, result_shapes=result_shapes, direct=dict(direct), facts=facts,
-        indirect=frozenset(fid for fid in flow.through_values if fid in params),
-        all_params=params, all_param_shapes=param_shapes,
+        functions=records, globals=globals_, fields=fields, any_field=any_field, metamethods=metamethods,
+        shape_keys=constructor_keys(functions), shape_fields=shape_fields, direct=dict(direct), facts=facts,
         elements={site: _contents(held("elem", site)) for site in sites}, entries=entries,
         global_shapes=global_shapes, captured=captured, captured_shapes=captured_shapes, field_shapes=field_shapes,
         any_field_shapes=any_field_shapes, index_functions=index_functions, flow=flow)

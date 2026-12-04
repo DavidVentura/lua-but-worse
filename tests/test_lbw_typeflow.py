@@ -5,9 +5,8 @@ import pytest
 from lbw import ir
 from lbw.resolve import LocalRef, Resolution, Var, FunctionInfo
 from lbw.codegen import direct_calls
-from lbw.types import TypeAnalysis
 from lbw.lattice import ANY, BOOL, NIL, NUM, STR, TypeSummaries
-from test_lbw_types import analysis_of_first, infer
+from test_lbw_types import analysis_of_first, analyze_function, infer
 from test_lbw_narrowing import reads
 from test_lbw_top5 import CONSOLE
 
@@ -22,10 +21,10 @@ def test_types_follow_ir_values_without_a_source_tree():
                      ir.Constant(text, b'later'), ir.Store(binding, text), ir.Load(second, binding)),
                  ir.Return(ir.Arguments((first, second)))),), {binding: ()}, False)
     resolution = Resolution(info, {}, {}, {}, set(), {})
-    analysis = TypeAnalysis(resolution, lambda name: False, TypeSummaries(), {}).analyze(function)
+    analysis = analyze_function(resolution, lambda name: False, TypeSummaries(), {}, function)
     assert analysis.var_types[id(var)] == NUM | STR
-    assert analysis.flow.get(first) == NUM
-    assert analysis.flow.get(second) == STR
+    assert analysis.get(first) == NUM
+    assert analysis.get(second) == STR
 
 
 def test_reassigned_bindings_do_not_change_saved_values():
@@ -69,7 +68,7 @@ def test_complete_return_branches_do_not_add_a_nil_result():
     end
     function _update() choose(true) end
     ''')
-    assert summaries.results[id(known['choose'])] == NUM
+    assert summaries.functions[id(known['choose'])].result.types == NUM
 
 
 def test_global_initialization_merges_all_paths():
@@ -160,7 +159,7 @@ def test_direct_builtin_calls_take_the_type_of_the_entry_they_reach():
     ''')
     summaries = replace(found, direct=direct_calls(CONSOLE[0], CONSOLE[3]))
     func = res.main.children[0]
-    analysis = TypeAnalysis(res, lambda name: True, summaries, known).analyze(
+    analysis = analyze_function(res, lambda name: True, summaries, known,
         ir.lower(res, [(func, func.node.body)], known, lambda name: True)[id(func)])
     returned = func.node.body.stmts[-1].values
     assert [analysis.type_of(value) for value in returned] == [NUM, BOOL, NUM, NUM, NIL | BOOL | NUM]

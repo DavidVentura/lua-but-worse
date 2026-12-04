@@ -22,8 +22,8 @@ from .builtin_facts import BUILTINS, NUMERIC, Builtin, rnd_picks
 from .c import KindChecks, closure_signature
 from .api import Identifier, Invocation, Number, ParseError, flags, identifier, natural, read_macro
 from .summaries import direct_callee, result_counts, fixed_builtin_results
-from .lattice import ANY, BOOL, NIL, NONE, NUM, SCALAR, STR, TAB, Body, only
-from .types import Analyses, argument_types, escaping_functions, grown_keys, narrowed, own_calls
+from .lattice import ANY, BOOL, NIL, NONE, NUM, SCALAR, STR, TAB, Body, FunctionRecord, TypeSummaries, only
+from .types import FunctionAnalyses, argument_types, escaping_functions, grown_keys, narrowed, own_calls
 from .fields import forward_fields
 from .table_writes import TableWrites
 from .effects import borrowed_loops, infer_effects
@@ -241,13 +241,14 @@ class CartGen:
         self.functions_out: list[list[str]] = []
         defined = self.defined_once()
         self.known_globals = self.find_known_globals(defined)
-        self.analysis_registry = Analyses(res, self.is_builtin, self.known_globals)
+        self.analysis_registry = FunctionAnalyses(res)
         # the global _ENV is a table only for carts that name it
         self.uses_env = any(isinstance(b, GlobalRef) and b.name == "_ENV" for b in res.bindings.values())
         self.constant_functions = {} if self.uses_env else defined
         self.resumable = resumable_functions(res, self.function_bodies(), self.known_globals, self.is_builtin)
-        self.builtin_counts: dict[int, ResultCount] = {}
-        self.result_counts = result_counts(res, self.function_bodies(), self.known_globals, self.is_builtin, builtins.facts)
+        builtin_counts: dict[int, ResultCount] = {}
+        self.type_summaries = TypeSummaries(functions={fid: FunctionRecord(result_count=count) for fid, count in
+                                           result_counts(res, self.function_bodies(), self.known_globals, self.is_builtin, builtins.facts).items()})
         # tests call main() by name, so with test hooks it's one more way in from outside
         entry_points = ENTRY_POINTS + ("main",) if test_hooks else ENTRY_POINTS
         escaping = escaping_functions(res, chunk, self.known_globals, entry_points, self.uses_env)
@@ -266,20 +267,29 @@ class CartGen:
                 self.lowered_functions[fid] = original
             flow = valueflow.solve(res, self.lowered_functions, self.is_builtin, self.direct, self.facts, entry_points,
                                    defined.get("_init"))
+            generation = object()
             while True:
-                call_counts = {id(call): self.call_result_count(call) for _, body in self.function_bodies()
+                call_counts = {id(call): self.call_result_count(call, id(info)) for info, body in self.function_bodies()
                                for call in own_calls(body)}
-                base = valueflow.type_summaries(flow, res, self.lowered_functions, call_counts, self.direct, self.facts)
-                self.type_summaries = narrowed(self.lowered_functions, self.analysis_registry.for_summaries(base))
-                self.analyses = self.analysis_registry.for_summaries(self.type_summaries)
+                base = valueflow.type_summaries(flow, res, self.lowered_functions, call_counts, self.direct, self.facts,
+                                                self.type_summaries.functions)
+                self.analysis_registry.update(generation, base)
+                self.type_summaries = narrowed(self.lowered_functions, self.analysis_registry)
+                self.analysis_registry.update(generation, self.type_summaries)
+                self.analyses = self.analysis_registry
                 counts = self.refine_builtin_counts()
-                if counts == self.builtin_counts:
+                if counts == builtin_counts:
                     break
                 # knowing more counts only narrows types, which only adds counts: a growing set of calls ends
-                assert self.builtin_counts.items() <= counts.items()
-                self.builtin_counts = counts
-                self.result_counts = result_counts(res, self.function_bodies(), self.known_globals, self.is_builtin,
-                                                   builtins.facts, counts)
+                assert builtin_counts.items() <= counts.items()
+                builtin_counts = counts
+                results = result_counts(res, self.function_bodies(), self.known_globals, self.is_builtin,
+                                        builtins.facts, counts)
+                records = {fid: replace(record, result_count=results[fid],
+                                        counts=tuple((source, counts.get(source, count))
+                                                     for source, count in record.counts))
+                           for fid, record in self.type_summaries.functions.items()}
+                self.type_summaries = replace(self.type_summaries, functions=records)
             # a constructor that gains keys is lowered again with them; its keys only grow, so this ends
             more = grown_keys(self.lowered_functions, self.analyses)
             if not more:
@@ -287,14 +297,16 @@ class CartGen:
             grown = {site: tuple(sorted(set(grown.get(site, ())) | more.get(site, set()))) for site in grown.keys() | more.keys()}
         # functions no call reaches keep only their closures, which can still be stored, compared and printed
         self.unreached = frozenset(fid for fid in self.lowered_functions if fid != id(res.main) and fid not in flow.invoked)
-        self.effects = infer_effects(self.lowered_functions, self.analyses)
+        records, self.effects = infer_effects(self.lowered_functions, self.analyses)
         # what a call can't write stays as it was across it, which narrows what later calls pass
-        with_effects = replace(self.type_summaries, effects=self.effects)
-        self.type_summaries = narrowed(self.lowered_functions, self.analysis_registry.for_summaries(with_effects))
-        self.analyses = self.analysis_registry.for_summaries(self.type_summaries)
+        with_effects = replace(self.type_summaries, functions=records, effect_scans=self.effects)
+        self.analysis_registry.update(generation, with_effects)
+        self.type_summaries = narrowed(self.lowered_functions, self.analysis_registry)
+        self.analysis_registry.update(generation, self.type_summaries)
+        self.analyses = self.analysis_registry
         # the result counts came from flows that didn't know the effects yet; a call that knowing them narrowed
         # onto another direct entry would give a count the code above didn't plan for
-        assert self.refine_builtin_counts() == self.builtin_counts
+        assert self.refine_builtin_counts() == builtin_counts
         self.table_writes = TableWrites(self.lowered_functions, self.effects, flow)
         if not self.uses_env:
             self.lowered_functions = forward_fields(self.lowered_functions, self.table_writes, flow)
@@ -303,17 +315,18 @@ class CartGen:
         # get a second body for those calls, typed by what they pass
         self.specialized: set[int] = set()
         for info, _ in self.function_bodies():
-            count = self.result_counts[id(info)].value
+            record = self.type_summaries.functions[id(info)]
+            count = record.result_count.value
             if info.node is None or id(info) in self.resumable or count not in (0, 1):
                 continue
-            direct = self.type_summaries.parameters(id(info), Body.DIRECT)
-            specialize = id(info) in self.type_summaries.indirect and direct is not None and direct.precise()
+            direct = record.parameters(Body.DIRECT)
+            specialize = record.indirect and direct is not None and direct.precise()
             params = self.entry_params(info, Body.DIRECT if specialize else Body.GENERIC)
             argument_layout = native_layout(info, params, ())
             result = ReturnKind.NONE if count == 0 else ReturnKind.VALUE
-            if count == 1 and self.type_summaries.results.get(id(info)) == NUM:
+            if count == 1 and record.result.types == NUM:
                 result = ReturnKind.NUMBER
-            elif count == 1 and only(self.type_summaries.results.get(id(info), ANY), SCALAR):
+            elif count == 1 and only(record.result.types, SCALAR):
                 result = ReturnKind.SCALAR
             if argument_layout == ArgumentLayout.PACKED and result == ReturnKind.VALUE:
                 continue
@@ -321,7 +334,7 @@ class CartGen:
             if specialize:
                 self.specialized.add(id(info))
         invocations = {fid: self.analyses.analyze(
-            function, self.type_summaries.parameters(fid, Body.GENERIC)).flow.invocations
+            function, self.type_summaries.functions[fid].parameters(Body.GENERIC))
             for fid, function in self.lowered_functions.items()}
         self.storage = StorageAnalysis(self.lowered_functions, self.resumable, invocations,
                                        {fid: scan.callees for fid, scan in self.effects.scans.items()})
@@ -332,7 +345,7 @@ class CartGen:
         self.used_storage_entries: set[int] = set()
         for info, _ in self.function_bodies():
             summary = self.storage.function_id(id(info))
-            if info.node is None or not summary.result_fields or self.result_counts[id(info)] != ResultCount(1):
+            if info.node is None or not summary.result_fields or self.type_summaries.functions[id(info)].result_count != ResultCount(1):
                 continue
             params = self.entry_params(info, self.direct_body(id(info)))
             layout = native_layout(info, params, STORAGE_PARAMETER)
@@ -344,7 +357,7 @@ class CartGen:
         self.function_globals = {id(info): name for name, info in self.known_globals.items()}
 
     def entry_params(self, info: FunctionInfo, body: Body) -> tuple[int, ...]:
-        parameters = self.type_summaries.parameters(id(info), body)
+        parameters = self.type_summaries.functions[id(info)].parameters(body)
         return parameters.types if parameters is not None else (ANY,) * len(info.params)
 
     def direct_body(self, function: int) -> Body:
@@ -363,13 +376,13 @@ class CartGen:
                 continue
             # call counts hold for both bodies, so they come from the generic one
             analysis = self.analyses.analyze(
-                self.lowered_functions[id(info)], self.type_summaries.parameters(id(info), Body.GENERIC))
+                self.lowered_functions[id(info)], self.type_summaries.functions[id(info)].parameters(Body.GENERIC))
             for call in relevant:
                 if call.func.name == "rnd":
                     if not rnd_picks(argument_types(analysis, call, 1)[0]):
                         counts[id(call)] = ResultCount(1)
                 else:
-                    direct = analysis.flow.direct_entry(call.func.name, analysis.flow.function.calls[id(call)].arguments)
+                    direct = analysis.direct_entry(call.func.name, analysis.function.calls[id(call)].arguments)
                     if direct is not None:
                         counts[id(call)] = ResultCount(int(direct.entry.result != ReturnKind.NONE))
         return counts
@@ -434,13 +447,14 @@ class CartGen:
             self.globals[name] = len(self.globals)
         return self.globals[name]
 
-    def call_result_count(self, e: ast.Expr) -> ResultCount:
+    def call_result_count(self, e: ast.Expr, function: int) -> ResultCount:
         """How many values a call always gives, or a varying count."""
-        if id(e) in self.builtin_counts:
-            return self.builtin_counts[id(e)]
         callee = direct_callee(self.res, e, self.known_globals)
         if callee is not None:
-            return self.result_counts[id(callee)]
+            return self.type_summaries.functions[id(callee)].result_count
+        counts = dict(self.type_summaries.functions[function].counts)
+        if id(e) in counts:
+            return counts[id(e)]
         return fixed_builtin_results(self.res, e, self.is_builtin, self.facts)
 
     def is_builtin(self, name: str) -> bool:

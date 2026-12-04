@@ -3,7 +3,6 @@ from lbw.compile import builtins_from, compile_source
 from lbw.effect_facts import CapturedTable, GlobalTable, Parameter, Reached, UNKNOWN_TABLE
 from lbw.parser import parse
 from lbw.resolve import GlobalRef, resolve
-from lbw.types import TypeAnalysis
 from lbw.lattice import NUM
 
 
@@ -12,7 +11,7 @@ def summaries(source: str):
     res = resolve(tree)
     cart = CartGen(tree, res, builtins_from([]), [], "test.lua", False)
     functions = {info.node.name: info for info, _ in cart.function_bodies() if info.node is not None}
-    effects = {name: cart.type_summaries.effects.functions[id(info)] for name, info in functions.items()}
+    effects = {name: cart.type_summaries.functions[id(info)].effect for name, info in functions.items()}
     return effects, cart, functions
 
 
@@ -141,8 +140,7 @@ def test_narrowing_survives_harmless_calls_and_unrelated_global_writes():
     function main() probe() end
     """)
     info = functions["probe"]
-    analysis = TypeAnalysis(cart.res, cart.is_builtin, cart.type_summaries, cart.known_globals).analyze(
-        cart.lowered_functions[id(info)])
+    analysis = cart.analyses.analyze(cart.lowered_functions[id(info)], None)
     returned = info.node.body.stmts[-1].values[0].left
     assert analysis.type_of(returned) == NUM
 
@@ -173,8 +171,7 @@ def test_table_mutations_preserve_scalar_binding_facts():
     function main() probe() end
     """)
     info = functions["probe"]
-    analysis = TypeAnalysis(cart.res, cart.is_builtin, cart.type_summaries, cart.known_globals).analyze(
-        cart.lowered_functions[id(info)])
+    analysis = cart.analyses.analyze(cart.lowered_functions[id(info)], None)
     assert analysis.type_of(info.node.body.stmts[-1].values[0].left) == NUM
 
 
@@ -190,8 +187,7 @@ def test_effectful_arguments_are_not_hidden_by_a_harmless_callee():
     function main() probe() end
     """)
     info = functions["probe"]
-    analysis = TypeAnalysis(cart.res, cart.is_builtin, cart.type_summaries, cart.known_globals).analyze(
-        cart.lowered_functions[id(info)])
+    analysis = cart.analyses.analyze(cart.lowered_functions[id(info)], None)
     assert analysis.type_of(info.node.body.stmts[-1].values[0]) != NUM
 
 
