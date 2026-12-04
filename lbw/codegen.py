@@ -244,7 +244,6 @@ class CartGen:
         # the global _ENV is a table only for carts that name it
         self.uses_env = any(isinstance(b, GlobalRef) and b.name == "_ENV" for b in res.bindings.values())
         self.constant_functions = {} if self.uses_env else defined
-        self.resumable = resumable_functions(res, self.function_bodies(), self.known_globals, self.is_builtin)
         # tests call main() by name, so with test hooks it's one more way in from outside
         entry_points = ENTRY_POINTS + ("main",) if test_hooks else ENTRY_POINTS
         escaping = escaping_functions(res, chunk, self.known_globals, entry_points, self.uses_env)
@@ -267,6 +266,7 @@ class CartGen:
         # functions no call reaches keep only their closures, which can still be stored, compared and printed
         self.unreached = frozenset(fid for fid in self.lowered_functions if fid != id(res.main) and fid not in flow.invoked)
         records, self.effects = infer_effects(self.lowered_functions, self.analyses)
+        self.resumable = resumable_functions({fid: scan.callees for fid, scan in self.effects.scans.items()}, flow)
         self.type_summaries = replace(self.type_summaries, functions=records)
         self.table_writes = TableWrites(self.lowered_functions, self.effects, flow)
         if not self.uses_env:

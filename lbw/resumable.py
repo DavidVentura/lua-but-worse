@@ -1,50 +1,32 @@
 """Finds the functions that may yield, which are compiled to resume where they suspended.
 
-A function may yield when its own body calls `yield`, or calls a known global function that may yield. A
-function handed straight to `cocreate` is resumable too, since it is a coroutine body: its calls through
-values the compiler can't resolve can then suspend. Those calls aren't followed otherwise, and a yield that
-reaches its coroutine through a function compiled without that support is a runtime error.
+A function may yield when its own body calls `yield`, or calls a function that may yield, by name or through a
+value: the value flow resolves both. A function cocreate can be given is resumable too, since it is a
+coroutine body.
 """
-from typing import Callable
+from collections import defaultdict
+from typing import Mapping
 
-from . import ast
-from .resolve import FunctionInfo, GlobalRef, Resolution
-
-
-def _calls(body: ast.Block) -> list[ast.Call]:
-    """Calls made by this function's own body; nested functions make theirs."""
-    return [node for node in ast.own_nodes(body.stmts) if isinstance(node, ast.Call)]
+from . import ir
+from .calls import Callees
+from .valueflow import ValueFlow
 
 
-def resumable_functions(res: Resolution, functions: list[tuple[FunctionInfo, ast.Block]],
-                        known_globals: dict[str, FunctionInfo], is_builtin: Callable[[str], bool]) -> set[int]:
-    """ids of the FunctionInfos that may yield, given every function with its body."""
-    yields: set[int] = set()
-    callees: dict[int, list[FunctionInfo]] = {}
-    for info, body in functions:
-        callees[id(info)] = []
-        for call in _calls(body):
-            if not isinstance(call.func, ast.Name) or not isinstance(res.binding(call.func), GlobalRef):
-                continue
-            builtin = res.builtin_name(call.func, is_builtin)
-            if builtin == "yield":
-                yields.add(id(info))
-            elif builtin == "cocreate" and call.args:
-                body_fn = call.args[0]
-                if isinstance(body_fn, ast.Function):
-                    yields.add(id(res.function(body_fn)))
-                elif isinstance(body_fn, ast.Name) and isinstance(res.binding(body_fn), GlobalRef) \
-                        and body_fn.name in known_globals:
-                    yields.add(id(known_globals[body_fn.name]))
-            elif call.func.name in known_globals:
-                callees[id(info)].append(known_globals[call.func.name])
-    changed = True
-    while changed:
-        changed = False
-        for info, _ in functions:
-            if id(info) in yields:
-                continue
-            if any(id(callee) in yields for callee in callees.get(id(info), [])):
-                yields.add(id(info))
-                changed = True
-    return yields
+def resumable_functions(callees: Mapping[int, Mapping[ir.Value, Callees]], flow: ValueFlow) -> frozenset[int]:
+    """ids of the FunctionInfos that may yield, given each reached function's calls with what they can call."""
+    callers: dict[int, set[int]] = defaultdict(set)
+    pending = set(flow.coroutine_bodies())
+    for fid, calls in callees.items():
+        for found in calls.values():
+            if "yield" in found.builtins:
+                pending.add(fid)
+            for callee in found.functions:
+                callers[callee].add(fid)
+    resumable: set[int] = set()
+    while pending:
+        fid = pending.pop()
+        if fid in resumable:
+            continue
+        resumable.add(fid)
+        pending |= callers[fid] - resumable
+    return frozenset(resumable)

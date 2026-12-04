@@ -344,6 +344,10 @@ class ValueFlow:
     def elements(self, site: int) -> frozenset:
         return self._get(("elem", site))
 
+    def coroutine_bodies(self) -> frozenset[int]:
+        """id(FunctionInfo) of the functions a reached cocreate can be given."""
+        return frozenset(v.function for (site,) in self.keys("body") for v in self._get(("body", site)) if isinstance(v, Fn))
+
     def metatable(self, site: int) -> frozenset:
         return self._get(("meta", site))
 

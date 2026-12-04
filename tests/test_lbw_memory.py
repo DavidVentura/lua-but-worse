@@ -308,6 +308,27 @@ def test_coroutine_scratch_preserves_parent_state_across_nested_suspensions(tmp_
     assert run.stdout.splitlines() == ['1', '2', '3', '4', '50']
 
 
+def test_a_coroutine_suspends_through_functions_it_calls_by_value(tmp_path, run_cart):
+    run = run_cart('''
+    steps={wait=function(n) local added=yield(n) return n+added end}
+    function method_wait(self, n) return steps.wait(n) end
+    function worker()
+        local w=steps.wait
+        local o={wait=method_wait}
+        return w(1)+o:wait(2)
+    end
+    function main()
+        local co=cocreate(worker)
+        local ok,value=coresume(co)
+        printh(value)
+        for i=1,2 do ok,value=coresume(co,10) printh(value) end
+        return 0
+    end
+    ''', tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['1', '2', '23']
+
+
 def test_sequential_coroutine_scratch_does_not_grow_with_statement_count(tmp_path, runtime):
     source = 'function worker() local n=0\n' + '\n'.join('n=n+flr(n)' for _ in range(100)) + '''
         yield(n)
