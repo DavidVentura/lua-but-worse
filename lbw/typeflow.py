@@ -1,5 +1,5 @@
 from dataclasses import dataclass, field
-from typing import Iterable, Optional
+from typing import AbstractSet, Iterable, Optional
 
 from . import ir
 from .resolve import Binding, GlobalRef, LocalRef, Resolution, UpvalueRef, is_constant_glyph
@@ -42,8 +42,8 @@ INITIAL: frozenset[Version] = frozenset({Initial()})
 class Facts:
     types: dict[Binding | ir.Cell, int] = field(default_factory=dict)
     versions: dict[Binding | ir.Cell, frozenset[Version]] = field(default_factory=dict)
-    loads: frozenset[ir.Value] = frozenset()
-    killed: frozenset[ir.Value] = frozenset()
+    loads: AbstractSet[ir.Value] = frozenset()
+    killed: AbstractSet[ir.Value] = frozenset()
 
     def copy(self):
         return Facts(dict(self.types), dict(self.versions), self.loads, self.killed)
@@ -93,7 +93,11 @@ class TypeFlow:
         for op in self.operations:
             if isinstance(op, ir.Load):
                 self.loads_by_binding.setdefault(op.binding, set()).add(op.result)
-        self.operation_ids = {id(op): i for i, op in enumerate(self.operations)}
+        self.clobbers = {id(op): frozenset({Clobbered(i)}) for i, op in enumerate(self.operations)}
+        self.predecessors = {}
+        for block in self.reachable_blocks:
+            for successor in dict.fromkeys(ir.successors(block.end)):
+                self.predecessors.setdefault(successor, []).append(block.index)
 
     def baseline(self, binding):
         if isinstance(binding, LocalRef):
@@ -361,21 +365,29 @@ class TypeFlow:
             or isinstance(iterator, ir.Call) and isinstance(iterator.target, ir.Builtin) and iterator.target.name == 'next'
 
     def merge(self, paths):
-        assert paths
-        if len(paths) == 1:
-            return paths[0].copy()
-        keys = set().union(*(p.types for p in paths))
-        versions = set().union(*(p.versions for p in paths))
-        return Facts({b: union(p.types.get(b, self.baseline(b)) for p in paths) for b in keys},
-                     {b: frozenset().union(*(p.versions.get(b, INITIAL) for p in paths)) for b in versions},
-                     frozenset().union(*(p.loads for p in paths)), frozenset().union(*(p.killed for p in paths)))
+        first, *rest = paths
+        merged = first.copy()
+        # most paths agree with what is merged so far, and joining every binding of those anyway dominated analysis
+        for path in rest:
+            if path.types != merged.types:
+                for b in merged.types.keys() | path.types.keys():
+                    mine, theirs = merged.types.get(b), path.types.get(b)
+                    merged.types[b] = (self.baseline(b) if mine is None else mine) | (self.baseline(b) if theirs is None else theirs)
+            if path.versions != merged.versions:
+                for b in merged.versions.keys() | path.versions.keys():
+                    merged.versions[b] = merged.versions.get(b, INITIAL) | path.versions.get(b, INITIAL)
+            if not path.loads <= merged.loads:
+                merged.loads |= path.loads
+            if not path.killed <= merged.killed:
+                merged.killed |= path.killed
+        return merged
 
     def invalidate(self, facts, op, writes=None):
-        for binding in facts.types.keys() | facts.versions.keys():
-            if isinstance(binding, GlobalRef) and (writes is None or binding in writes):
+        for binding in facts.types.keys() | facts.versions.keys() if writes is None else writes:
+            if isinstance(binding, GlobalRef) and (binding in facts.types or binding in facts.versions):
                 facts.types.pop(binding, None)
                 facts.killed |= self.loads_by_binding.get(binding, set()) & facts.loads
-                facts.versions[binding] = frozenset({Clobbered(self.operation_ids[id(op)])})
+                facts.versions[binding] = self.clobbers[id(op)]
 
     def effects(self, op, facts):
         if runs_code(op, self.summaries, self.invokes):
@@ -483,19 +495,22 @@ class TypeFlow:
         while changed:
             previous = dict(self.values), dict(self.edges), dict(self.load_versions)
             for block in self.reachable_blocks:
-                paths = [facts for (pred, target), facts in self.edges.items() if target == block.index]
+                paths = [self.edges[pred, block.index] for pred in self.predecessors.get(block.index, ())
+                         if (pred, block.index) in self.edges]
                 if block.index == 0:
                     paths.append(Facts(dict(self.initial)))
                 if not paths:
                     continue
                 facts = self.merge(paths)
+                # a block adds a load per Load operation, and copying a frozen set for each made long blocks quadratic
+                facts.loads, facts.killed = set(facts.loads), set(facts.killed)
                 for op in block.operations:
                     result = self.operation_type(op, facts, block.index)
                     if result is not None:
                         self.values[op.result] = self.get(op.result) | result
                     if isinstance(op, ir.Load):
-                        facts.loads |= frozenset({op.result})
-                        facts.killed -= frozenset({op.result})
+                        facts.loads.add(op.result)
+                        facts.killed.discard(op.result)
                         versions = facts.versions.setdefault(op.binding, INITIAL)
                         self.load_versions[op.result] = self.load_versions.get(op.result, frozenset()) | versions
                     if isinstance(op, ir.NumericNext):
@@ -506,6 +521,7 @@ class TypeFlow:
                             facts.types[op.binding] = self.get(op.value)
                             facts.versions[op.binding] = frozenset({Stored(op.value)})
                     self.effects(op, facts)
+                facts.loads, facts.killed = frozenset(facts.loads), frozenset(facts.killed)
                 match block.end:
                     case ir.Jump(target):
                         self.edges[block.index, target] = facts
