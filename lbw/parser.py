@@ -11,7 +11,7 @@ BINARY_PRECEDENCE = [
     ({"and"}, False),
     ({"<", ">", "<=", ">=", "~=", "!=", "=="}, False),
     ({"|"}, False),
-    ({"^^"}, False),
+    ({"^^", "~"}, False),
     ({"&"}, False),
     ({"<<", ">>", ">>>", "<<>", ">><"}, False),
     ({".."}, True),
@@ -19,6 +19,8 @@ BINARY_PRECEDENCE = [
     ({"*", "/", "\\", "%"}, False),
 ]
 UNARY_OPS = {"not", "#", "-", "~", "@", "%", "$"}
+# pico-8 also takes Lua 5.3's binary ~ for its xor, ^^
+BINARY_ALIASES = {"~": "^^"}
 # binds tighter than unary operators on its left: -x^2 is -(x^2)
 POW_PRECEDENCE = len(BINARY_PRECEDENCE) + 1
 UNARY_PRECEDENCE = len(BINARY_PRECEDENCE)
@@ -314,7 +316,7 @@ class Parser:
                 return left
             line = self.advance().line
             right = self.expr(level if right_assoc else level + 1)
-            left = ast.BinOp(line, op, left, right)
+            left = ast.BinOp(line, BINARY_ALIASES.get(op, op), left, right)
 
     def _binary_op(self):
         t = self.tok
