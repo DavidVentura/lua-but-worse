@@ -13,7 +13,7 @@ Shared captures, globals and allocation-site heap values are joined across reach
 from __future__ import annotations
 
 from collections import defaultdict, deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Callable, Iterable, Optional
 
@@ -81,6 +81,15 @@ class Context:
     function: int
     site: tuple
     entry: EntryMode
+    # nearly every solver node is keyed by a context, and a dataclass would hash its fields, the call site's
+    # nested tuple and the enum included, on every lookup
+    hashed: int = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self):
+        object.__setattr__(self, "hashed", hash((self.function, self.site, self.entry)))
+
+    def __hash__(self) -> int:
+        return self.hashed
 
 
 @dataclass(frozen=True)
