@@ -689,7 +689,11 @@ class _Solver:
                 # writes through _ENV can set a global the cart never assigns by name, or one with a computed key
                 self.edge(self.field(GLOBALS, p8scii.encode(name)), result)
                 self.edge(self.strings(GLOBALS), result)
-                if name not in self.res.assigned_globals and self.is_builtin(name):
+                # a builtin's global starts as the builtin, even one the cart assigns: its top-level code runs before
+                # those assignments do, which is how a cart keeps the builtin before overriding it
+                # (`old_btn=btn function btn() ... end`)
+                if name in self.res.assigned_globals and name in self.facts and function == id(self.res.main) \
+                        or self.is_builtin(name):
                     self.add(result, {Native(name)})
                 elif name not in self.initialized:
                     self.add(result, NIL_VALUE)
@@ -1091,8 +1095,8 @@ class _Solver:
             if NUM not in params:
                 settled = True
                 break
+        builtin = self.facts[name]
         if not settled:
-            builtin = self.facts[name]
             t |= builtin.type
             count = builtin.results
         values = primitives(t & CONSOLE_KINDS) | NIL_VALUE if t & ~CONSOLE_KINDS else primitives(t)
@@ -1100,8 +1104,12 @@ class _Solver:
             for node in out:
                 self.add(node, values | NIL_VALUE)
             return
+        # an entry gives only the first of the results a builtin with a fixed count gives; its facts say the rest
+        later = primitives(builtin.type & CONSOLE_KINDS)
+        if settled and builtin.results != UNKNOWN:
+            count = builtin.results
         for j, node in enumerate(out):
-            self.add(node, values if j < count else NIL_VALUE)
+            self.add(node, NIL_VALUE if j >= count else values if j == 0 else later)
 
 
 def _infos(res: Resolution) -> dict[int, FunctionInfo]:

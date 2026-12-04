@@ -207,3 +207,12 @@ def test_split_of_an_unknown_string_can_give_either():
     end
     ''')
     assert valueflow.kinds(flow.variable(variable(infos, "main", "n"))) & ~NIL == NUM | STR
+
+
+def test_top_level_code_reads_a_builtin_before_the_cart_overrides_it():
+    flow, _ = solved('''
+    saved = tostr
+    function tostr(v) return saved(v) end
+    function main() printh(tostr(1)) return 0 end
+    ''')
+    assert valueflow.Native("tostr") in flow.global_("saved")

@@ -341,8 +341,11 @@ class CartGen:
         counts = {}
         for info, body in self.function_bodies():
             calls = own_calls(body)
+            # a builtin whose count varies gives what the direct entry a call takes gives; one with a fixed count gives
+            # it whatever entry it takes, as a direct entry only stands in for calls wanting at most its first result
+            varying = {name for name in self.direct if self.facts[name].results == UNKNOWN}
             relevant = [call for call in calls if isinstance(call, ast.Call)
-                        and self.res.builtin_name(call.func, self.is_builtin) in {"rnd", *self.direct}]
+                        and self.res.builtin_name(call.func, self.is_builtin) in {"rnd", *varying}]
             if not relevant:
                 continue
             # call counts hold for both bodies, so they come from the generic one

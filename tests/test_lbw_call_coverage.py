@@ -5,7 +5,7 @@ from lbw.compile import builtins_from, compile_source
 from lbw.parser import parse
 from lbw.resolve import resolve
 from lbw.summaries import UNKNOWN
-from lbw.lattice import NIL, NUM, TAB
+from lbw.lattice import NUM, TAB
 from test_lbw_cases import ROOT
 
 
@@ -27,15 +27,16 @@ def test_result_facts_propagate_through_cart_helpers():
     ''')
     res = resolve(tree)
     cart = CartGen(tree, res, builtins_from([CONSOLE]), [], 'cart.lua', False)
-    for name in ('randomize', 'label'):
+    randomize = cart.known_globals['randomize']
+    assert cart.result_counts[id(randomize)] == 1
+    assert cart.type_summaries.results[id(randomize)] == NUM
+    # print gives where its text ended, right edge and the line below, with coordinates or at the cursor
+    for name in ('label', 'cursor_label'):
         info = cart.known_globals[name]
-        assert cart.result_counts[id(info)] == 1
+        assert cart.result_counts[id(info)] == 2
         assert cart.type_summaries.results[id(info)] == NUM
     # add gives nothing back when there's no table, so a helper returning its results has no fixed count
     assert cart.result_counts[id(cart.known_globals['append'])] == -1
-    cursor = cart.known_globals['cursor_label']
-    assert cart.result_counts[id(cursor)] == 0
-    assert cart.type_summaries.results[id(cursor)] == NIL
 
 
 def test_rnd_table_results_keep_unknown_count():

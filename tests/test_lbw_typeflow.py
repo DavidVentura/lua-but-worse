@@ -163,4 +163,4 @@ def test_direct_builtin_calls_take_the_type_of_the_entry_they_reach():
     analysis = TypeAnalysis(res, lambda name: True, summaries, known).analyze(
         ir.lower(res, [(func, func.node.body)], known, lambda name: True)[id(func)])
     returned = func.node.body.stmts[-1].values
-    assert [analysis.type_of(value) for value in returned] == [NUM, BOOL, NIL, NUM, NIL | BOOL | NUM]
+    assert [analysis.type_of(value) for value in returned] == [NUM, BOOL, NUM, NUM, NIL | BOOL | NUM]
