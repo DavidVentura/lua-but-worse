@@ -14,8 +14,7 @@ from .liveness import color_locals, solve
 from .resolve import Binding, FunctionInfo, GlobalRef, LocalRef, UpvalueRef, Var, binding_order
 from .builtin_facts import NUMERIC, rnd_picks
 from .results import ResultCount
-from .summaries import UNKNOWN
-from .ownership import Lifetime, Ownership, Release, Retain, classify, lifetime_of
+from .ownership import Lifetime, Ownership, classify, lifetime_of
 from .valueflow import kind as value_kind
 
 if TYPE_CHECKING:
@@ -588,10 +587,10 @@ class FunctionEmitter:
 
     def fill_copy(self, target: str, borrowed: str, ownership: Ownership):
         self.expect_empty(target)
-        if ownership.retain == Retain.NONE:
+        if ownership in (Ownership.SCALAR, Ownership.IMMORTAL_REFERENCE):
             self.emit(f"{target} = {borrowed};")
             return
-        helper = "rt_init_ref" if ownership.retain == Retain.REFERENCE else "rt_init"
+        helper = "rt_init_ref" if ownership == Ownership.COUNTED_REFERENCE else "rt_init"
         self.emit(f"{helper}(&{target}, {borrowed});")
 
     def define_owned(self, value: ir.Value, call: str):
@@ -651,9 +650,9 @@ class FunctionEmitter:
             e.owned = None
 
     def release_c(self, target: str, ownership: Ownership) -> str:
-        if ownership.release == Release.CLEAR:
+        if ownership in (Ownership.SCALAR, Ownership.IMMORTAL_REFERENCE):
             return f"{target} = RT_NIL_V;"
-        if ownership.release == Release.REFERENCE:
+        if ownership == Ownership.COUNTED_REFERENCE:
             return f"rt_release_ref(&{target});"
         return f"rt_release(&{target});"
 
@@ -1140,8 +1139,9 @@ class FunctionEmitter:
         if empty:
             self.fill_copy(target, self.value_c(value), self.ownership[value])
             return
-        retain = self.ownership[value].retain
-        helper = {Retain.NONE: "rt_move", Retain.REFERENCE: "rt_store_ref", Retain.CHECKED: "rt_store"}[retain]
+        ownership = self.ownership[value]
+        helper = "rt_move" if ownership in (Ownership.SCALAR, Ownership.IMMORTAL_REFERENCE) else \
+            "rt_store_ref" if ownership == Ownership.COUNTED_REFERENCE else "rt_store"
         self.emit(f"{helper}(&{target}, {self.value_c(value)});")
 
     def site(self, key: ir.Value) -> Optional[int]:
@@ -1184,7 +1184,8 @@ class FunctionEmitter:
         allocate = self.definitions_of(result)
         values = self.pending_constructors.pop(result)
         n = self.cart.layout_number(list(allocate.keys), 0)
-        checked = [i for i, value in enumerate(values) if self.ownership[value].retain != Retain.NONE]
+        checked = [i for i, value in enumerate(values)
+                   if self.ownership[value] not in (Ownership.SCALAR, Ownership.IMMORTAL_REFERENCE)]
         refs = "NULL"
         if checked:
             plan = tuple(checked)
@@ -1291,12 +1292,12 @@ class FunctionEmitter:
 
     def append(self, op: ir.Append):
         # add() picks its form by how many arguments it really gets, which a trailing call decides
-        count = self.argument_count(op.arguments) if op.arguments is not None else 2 + (op.position is not None)
-        if count == UNKNOWN:
+        count = self.argument_count(op.arguments) if op.arguments is not None else ResultCount(2 + (op.position is not None))
+        if count.value is None:
             array = self.arguments_array(op.arguments)
             self.emit(f"(void)rt_std_add_args({array}, {self.arguments_count(op.arguments)});")
             self.finish_tail(op, op.arguments)
-        elif count >= 3:
+        elif count.value >= 3:
             self.emit(f"(void)rt_std_insert({self.value_c(op.owner)}, {self.value_c(op.value)}, {self.value_c(op.position)});")
         else:
             self.emit(f"(void)rt_std_add({self.value_c(op.owner)}, {self.value_c(op.value)});")
@@ -1346,9 +1347,9 @@ class FunctionEmitter:
             if isinstance(capture, ir.CaptureValue):
                 value = self.value_c(capture.value)
                 self.emit(f"{c}->up[{i}].v = {value};")
-                retain = self.ownership[capture.value].retain
-                if retain != Retain.NONE:
-                    helper = "rt_incref_obj" if retain == Retain.REFERENCE else "rt_incref"
+                ownership = self.ownership[capture.value]
+                if ownership not in (Ownership.SCALAR, Ownership.IMMORTAL_REFERENCE):
+                    helper = "rt_incref_obj" if ownership == Ownership.COUNTED_REFERENCE else "rt_incref"
                     self.emit(f"{helper}({c}->up[{i}].v);")
             elif isinstance(capture.binding, LocalRef):
                 box = self.binding_c(capture.binding)[1]
@@ -1371,12 +1372,11 @@ class FunctionEmitter:
 
     # ---- results of calls and varargs ----
 
-    def wanted(self, op) -> int:
+    def wanted(self, op) -> ResultCount:
         bundle = self.bundles[op.result]
         if bundle.consumer is not None:
-            count = self.flow.count(op.result)
-            return count if count != UNKNOWN else UNKNOWN
-        return bundle.picks
+            return self.flow.count(op.result)
+        return ResultCount(bundle.picks)
 
     def items(self, bundle: ir.Value) -> list[Emitted]:
         if bundle not in self.bundles:
@@ -1495,9 +1495,9 @@ class FunctionEmitter:
     # ---- calls ----
 
     def call(self, op: ir.Call):
-        wanted = self.wanted(op)
+        wanted = self.wanted(op).value
         bundle = self.bundles[op.result]
-        if wanted == UNKNOWN:
+        if wanted is None:
             consumer = bundle.consumer
             if isinstance(consumer, ir.Return) and not consumer.values.prefix and self.native_entry is None:
                 # a tail call writes straight into our caller's result slots
@@ -1612,14 +1612,14 @@ class FunctionEmitter:
         tail = arguments.tail
         tail_source = self.definitions_of(tail) if tail is not None else None
         forward_varargs = entry.vararg and isinstance(tail_source, ir.Variadic) and len(arguments.prefix) == len(entry.params)
-        count = 1 if tail is None else self.flow.count(tail)
+        count = ResultCount(0) if tail is None else self.flow.count(tail)
         input_types = self.flow.arguments(arguments, max(len(entry.params), len(arguments.prefix)))
-        known = len(arguments.prefix) + (count if tail is not None and count != UNKNOWN else 0)
+        known = len(arguments.prefix) + (count.value if count.value is not None else 0)
         if entry.layout == ArgumentLayout.POSITIONAL:
             for i, t in enumerate(entry.params):
                 if t != NUM:
                     continue
-                if i >= known and count != UNKNOWN or i >= len(arguments.prefix) and count == UNKNOWN:
+                if i >= known and count.value is not None or i >= len(arguments.prefix) and count.value is None:
                     if i < len(entry.params) - len(entry.defaults):
                         assert storage is None, "planned storage call has a missing numeric argument"
                         return None
@@ -1629,8 +1629,8 @@ class FunctionEmitter:
         args = [storage] if storage else []
         if entry.captures:
             args.append(f"rt_closure_get(G[{self.cart.global_index(self.cart.function_globals[op.target.function])}])")
-        if entry.layout == ArgumentLayout.PACKED or (count == UNKNOWN and not forward_varargs):
-            if tail is not None and count == UNKNOWN and tail not in self.expanded:
+        if entry.layout == ArgumentLayout.PACKED or (count.value is None and not forward_varargs):
+            if tail is not None and count.value is None and tail not in self.expanded:
                 if isinstance(tail_source, ir.Variadic):
                     self.prepare_tail(arguments)
             array, size = self.arguments_array(arguments), self.arguments_count(arguments)
@@ -1678,11 +1678,8 @@ class FunctionEmitter:
         self.finish_tail(op, arguments)
         return result
 
-    def argument_count(self, arguments: ir.Arguments) -> int:
-        count = arguments.count(ResultCount.from_legacy(self.flow.count(arguments.tail))
-                                if arguments.tail is not None else ResultCount(0)).to_legacy()
-        assert count is not None
-        return count
+    def argument_count(self, arguments: ir.Arguments) -> ResultCount:
+        return arguments.count(self.flow.count(arguments.tail) if arguments.tail is not None else ResultCount(0))
 
     def native_result(self, kind, call: str, value: ir.Value) -> Emitted:
         from .codegen import ReturnKind

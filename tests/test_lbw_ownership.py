@@ -1,7 +1,7 @@
 import pytest
 
 from lbw.lattice import ANY, BOOL, FUN, NIL, NONE, NUM, STR, TAB, THREAD
-from lbw.ownership import Lifetime, Ownership, Release, Retain, classify
+from lbw.ownership import Lifetime, Ownership, classify
 
 
 @pytest.mark.parametrize("types", [NIL, BOOL, NUM, NIL | BOOL | NUM])
@@ -9,32 +9,24 @@ def test_scalar_needs_neither_retain_nor_decref(types):
     for lifetime in Lifetime:
         result = classify(types, lifetime)
         assert result == Ownership.SCALAR
-        assert result.retain == Retain.NONE
-        assert result.release == Release.CLEAR
 
 
 @pytest.mark.parametrize("types", [STR, FUN, STR | FUN])
 def test_immortal_references_need_neither_retain_nor_decref(types):
     result = classify(types, Lifetime.IMMORTAL)
     assert result == Ownership.IMMORTAL_REFERENCE
-    assert result.retain == Retain.NONE
-    assert result.release == Release.CLEAR
 
 
 @pytest.mark.parametrize("types", [STR, FUN, TAB, THREAD, STR | TAB | FUN | THREAD])
 def test_definite_reference_can_skip_tag_checks(types):
     result = classify(types, Lifetime.MAY_BE_COUNTED)
     assert result == Ownership.COUNTED_REFERENCE
-    assert result.retain == Retain.REFERENCE
-    assert result.release == Release.REFERENCE
 
 
 @pytest.mark.parametrize("types", [NONE, ANY, NIL | TAB, NUM | STR])
 def test_unknown_or_mixed_values_require_checked_counting(types):
     result = classify(types, Lifetime.MAY_BE_COUNTED)
     assert result == Ownership.MAYBE_COUNTED
-    assert result.retain == Retain.CHECKED
-    assert result.release == Release.CHECKED
 
 
 def test_scalar_and_immortal_are_distinct():

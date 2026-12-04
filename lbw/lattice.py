@@ -2,6 +2,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Optional
 
+from .results import ResultCount
+
 if TYPE_CHECKING:
     from .effects import EffectSummaries
     from .valueflow import ValueFlow
@@ -116,7 +118,7 @@ class TypeSummaries:
     # the metamethods the cart can define; without them operators can't run its code
     metamethods: frozenset = frozenset()
     effects: Optional["EffectSummaries"] = None
-    call_counts: dict[int, int] = field(default_factory=dict)
+    call_counts: dict[int, ResultCount] = field(default_factory=dict)
     # constructor site -> its keys in slot order, for constructors of only constant string keys
     shape_keys: dict[int, tuple[bytes, ...]] = field(default_factory=dict)
     # constructor site -> field name -> what the constructor, and writes to the very table it built, store

@@ -3,7 +3,7 @@ from decimal import Decimal
 import pytest
 
 from lbw.api import Identifier, Invocation, Number, ParseError, read_macro
-from lbw.builtin_facts import UNKNOWN
+from lbw.results import ResultCount, VARYING
 from lbw.codegen import api_functions, builtin_names, direct_calls
 from lbw.lattice import BOOL, NIL, NONE, NUM
 from lbw.fix32 import literal
@@ -58,10 +58,10 @@ def test_api_functions_declare_what_they_give(tmp_path):
     path = tmp_path / 'api.h'
     path.write_text('#define API(X) X(foo, 1, NUMBER|BOOLEAN) X(bar, 0, NONE) X(baz, VARIES, NUMBER)\n')
     found = api_functions(path, 'API')
-    assert (found['foo'].results, found['foo'].type) == (1, NUM | BOOL)
-    assert (found['bar'].results, found['bar'].type) == (0, NONE)
+    assert (found['foo'].results, found['foo'].type) == (ResultCount(1), NUM | BOOL)
+    assert (found['bar'].results, found['bar'].type) == (ResultCount(0), NONE)
     # past the values a call gives is nil
-    assert (found['baz'].results, found['baz'].type) == (UNKNOWN, NUM | NIL)
+    assert (found['baz'].results, found['baz'].type) == (VARYING, NUM | NIL)
 
 
 @pytest.mark.parametrize('entry', ['foo', 'foo, 1', 'foo, 1, NONE', 'foo, 0, THING', 'foo, 1, NUMBER|'])

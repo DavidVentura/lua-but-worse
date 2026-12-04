@@ -1,7 +1,6 @@
 from typing import Callable
 
 from . import ir
-from .effect_facts import runs_code
 from .lattice import TAB, Shapes, TypeSummaries, operator_metamethods
 from .table_facts import Access, TableFacts
 from .valueflow import _callable
@@ -24,6 +23,7 @@ class Invocations:
         return any(_callable(handler) for handler in handlers)
 
     def operator(self, op: ir.Compute) -> bool:
+        """Whether an operator may call a metamethod; bitwise ones never do in pico-8."""
         names = operator_metamethods(op.operator.value, len(op.inputs))
         return any(self.handles(value, names) for value in op.inputs)
 
@@ -44,7 +44,10 @@ class Invocations:
         return self.custom(kind, definition.table)
 
     def runs_code(self, op: ir.Operation) -> bool:
+        """Whether an operation other than a call may run the cart's own code."""
         match op:
+            case ir.Compute():
+                return self.operator(op)
             case ir.LoadIndex(_, owner, key, mode):
                 return bool(self.types(owner) & TAB) and self.tables.index_invokes(
                     self.shapes(owner), mode, self.constants.get(key))
@@ -64,4 +67,4 @@ class Invocations:
                     return False
                 handlers = self.tables.handlers(contents.shapes, ('__eq',))
                 return self.summaries.may_define('__eq') if handlers is None else any(_callable(h) for h in handlers)
-        return runs_code(op, self.summaries, self.operator)
+        return False

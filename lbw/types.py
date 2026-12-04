@@ -15,7 +15,8 @@ from typing import Callable, Optional
 
 from . import ast, ir
 from .resolve import FunctionInfo, GlobalRef, Resolution
-from .effect_facts import builtin_effects, operator_may_invoke, runs_code
+from .effect_facts import builtin_effects
+from .invocation import Invocations
 from .lattice import ANY, NIL, NONE, NUM, SCALAR, TypeSummaries, constant_type, only, ANY_SHAPE, NO_SHAPES, Body, Parameters
 from .typeflow import TypeFlow
 
@@ -99,6 +100,10 @@ def own_calls(body: ast.Block) -> list[ast.Call | ast.MethodCall]:
 class _StartOrder:
     def __init__(self, functions: dict[int, ir.Function], summaries: TypeSummaries, tracked: set[str]):
         self.functions, self.summaries, self.tracked = functions, summaries, tracked
+        self.invocations = {fid: Invocations(summaries, lambda _: ANY, lambda _: ANY_SHAPE,
+                                            {value: op for block in function.blocks for op in block.operations
+                                             for value in ir.results(op)}, function.constants)
+                            for fid, function in functions.items()}
         self.read: set[str] = set()
         self.active: set[int] = set()
         self.local_reads = {}
@@ -106,7 +111,7 @@ class _StartOrder:
         self.written: set[str] = set()
         self.nonreturning: set[int] = set()
 
-    def unknown(self, op):
+    def unknown(self, fid, op):
         if isinstance(op, ir.Call):
             if isinstance(op.target, (ir.Indirect, ir.Method)):
                 return True
@@ -116,7 +121,7 @@ class _StartOrder:
         if isinstance(op, ir.Load) and isinstance(op.binding, GlobalRef) and op.binding.name == '_ENV':
             return True
         # without the operand types the flow would give, any operator that can call a metamethod might
-        return runs_code(op, self.summaries, lambda compute: operator_may_invoke(compute, self.summaries))
+        return self.invocations[fid].runs_code(op)
 
     def reads_of(self, fid):
         if fid not in self.local_reads:
@@ -128,7 +133,7 @@ class _StartOrder:
                 seen.add(current)
                 for block in self.functions[current].blocks:
                     for op in block.operations:
-                        if self.unknown(op):
+                        if self.unknown(current, op):
                             reads |= self.tracked
                         if isinstance(op, ir.Load) and isinstance(op.binding, GlobalRef):
                             reads.add(op.binding.name)
@@ -160,7 +165,7 @@ class _StartOrder:
                     continue
                 done = set.intersection(*(set(p) for p in paths))
                 for op in block.operations:
-                    if self.unknown(op):
+                    if self.unknown(fid, op):
                         self.read |= self.tracked - done
                     if isinstance(op, ir.Load) and isinstance(op.binding, GlobalRef) and op.binding.name not in done:
                         self.read.add(op.binding.name)

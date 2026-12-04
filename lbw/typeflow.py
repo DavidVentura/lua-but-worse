@@ -5,8 +5,8 @@ from . import ir, valueflow
 from .invocation import Invocations
 from .resolve import Binding, GlobalRef, LocalRef, Resolution, UpvalueRef, is_constant_glyph
 from .effect_facts import builtin_effects
-from .builtin_facts import NUMERIC, UNKNOWN, fixed_results, rnd_picks
-from .results import Position, ResultCount, project
+from .builtin_facts import NUMERIC, fixed_results, rnd_picks
+from .results import Position, ResultCount, VARYING, project
 from .lattice import (ANY, ARITHMETIC, BITWISE, BOOL, COMPARISON, FALSE,
                     FALSY, FUN, NIL, NONE, NUM, STR, TAB, THREAD, TRUE,
                     ANY_SHAPE, NO_SHAPES, ANY_CONTENTS, NO_CONTENTS, ANY_ENTRIES, Contents, Parameters, Shapes, TypeSummaries, constant_type, only)
@@ -137,7 +137,7 @@ class TypeFlow:
                 return self.summaries.result_shapes.get(function, ANY_SHAPE)
             case ir.Pick(_, bundle, index):
                 count = self.count(bundle)
-                if count != UNKNOWN and index >= count:
+                if count.value is not None and index >= count.value:
                     return NO_SHAPES
                 iterated = self.iterated(op)
                 if iterated is not None:
@@ -246,19 +246,17 @@ class TypeFlow:
     def count(self, value):
         call = self.calls.get(value)
         if call is not None:
-            return self.summaries.call_counts.get(call[0], UNKNOWN)
+            return self.summaries.call_counts.get(call[0], VARYING)
         operation = self.definitions.get(value)
         if isinstance(operation, ir.Call) and isinstance(operation.target, ir.Builtin):
             return fixed_results(operation.target.name, self.summaries.facts)
         if isinstance(operation, (ir.Call, ir.Variadic, ir.IteratorNext)):
-            return UNKNOWN
-        return 1
+            return VARYING
+        return ResultCount(1)
 
     def argument_count(self, args):
-        tail = self.count(args.tail) if args.tail is not None else 0
-        count = args.count(ResultCount.from_legacy(tail)).to_legacy()
-        assert count is not None
-        return count
+        tail = self.count(args.tail) if args.tail is not None else ResultCount(0)
+        return args.count(tail)
 
     def direct_entry(self, name: str, args):
         """The first of a builtin's direct entries that a call to it fits, if any does."""
@@ -268,7 +266,7 @@ class TypeFlow:
 
     def spread(self, args, count, read, unknown, missing):
         result = []
-        tail_count = ResultCount.from_legacy(self.count(args.tail) if args.tail is not None else 0)
+        tail_count = self.count(args.tail) if args.tail is not None else ResultCount(0)
         for i in range(count):
             match project(len(args.prefix), tail_count, i):
                 case Position.PREFIX:
@@ -348,7 +346,7 @@ class TypeFlow:
                 return self.random_pick(owner).types
             case ir.Pick(_, bundle, index):
                 count = self.count(bundle)
-                if count != UNKNOWN and index >= count:
+                if count.value is not None and index >= count.value:
                     return NIL
                 iterated = self.iterated(op)
                 if iterated is not None:
@@ -475,7 +473,7 @@ class TypeFlow:
                     selected = picked.bundle
                 call = self.definitions.get(selected)
                 if isinstance(call, ir.Call) and isinstance(call.target, ir.Builtin) and call.target.name == 'type' \
-                        and self.argument_count(call.arguments) == 1:
+                        and self.argument_count(call.arguments) == ResultCount(1):
                     tag = {b'nil': NIL, b'boolean': BOOL, b'number': NUM, b'string': STR,
                            b'table': TAB, b'function': FUN, b'thread': THREAD}.get(constant)
                     if tag is not None:

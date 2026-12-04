@@ -1,9 +1,7 @@
 from dataclasses import dataclass
-from typing import Callable
-
 from . import ir
 from .builtin_facts import BUILTINS, Calls
-from .lattice import TypeSummaries, operator_metamethods
+from .lattice import TypeSummaries
 from .resolve import GlobalRef, Var
 
 
@@ -85,29 +83,6 @@ def custom_iteration(kind: ir.IteratorKind, summaries: TypeSummaries) -> bool:
     """Whether a pairs or ipairs loop may iterate with what the table's __pairs or __ipairs gave instead."""
     return kind == ir.IteratorKind.PAIRS and summaries.may_define("__pairs") \
         or kind == ir.IteratorKind.IPAIRS and summaries.may_define("__ipairs")
-
-
-def operator_may_invoke(op: ir.Compute, summaries: TypeSummaries) -> bool:
-    """Whether an operator may call a metamethod, whatever its operands; bitwise ones never do in pico-8."""
-    names = operator_metamethods(op.operator.value, len(op.inputs))
-    return bool(names) and summaries.may_define(*names)
-
-
-def runs_code(op, summaries: TypeSummaries, invokes: Callable[[ir.Compute], bool]) -> bool:
-    """Whether an operation other than a call may run the cart's own code; `invokes` answers for operators, as
-    precisely as its caller knows the operand types."""
-    match op:
-        case ir.Compute():
-            return invokes(op)
-        case ir.LoadIndex(_, _, _, mode):
-            return mode == ir.IndexMode.LUA and summaries.may_call_index()
-        case ir.StoreIndex(_, _, _, mode):
-            return mode == ir.IndexMode.LUA and summaries.may_define("__newindex")
-        case ir.IteratorState(_, kind, _):
-            return custom_iteration(kind, summaries)
-        case ir.IteratorNext(_, kind, _, _, invokes_equality, _):
-            return custom_iteration(kind, summaries) or invokes_equality and summaries.may_define("__eq")
-    return False
 
 
 def builtin_effects(name: str, summaries: TypeSummaries) -> Effects:

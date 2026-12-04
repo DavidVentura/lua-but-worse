@@ -9,36 +9,11 @@ class Lifetime(Enum):
     MAY_BE_COUNTED = auto()
 
 
-class Retain(Enum):
-    NONE = auto()
-    REFERENCE = auto()
-    CHECKED = auto()
-
-
-class Release(Enum):
-    CLEAR = auto()
-    REFERENCE = auto()
-    CHECKED = auto()
-
-
 class Ownership(Enum):
     SCALAR = auto()
     IMMORTAL_REFERENCE = auto()
     COUNTED_REFERENCE = auto()
     MAYBE_COUNTED = auto()
-
-    @property
-    def retain(self) -> Retain:
-        if self in (Ownership.SCALAR, Ownership.IMMORTAL_REFERENCE):
-            return Retain.NONE
-        return Retain.REFERENCE if self == Ownership.COUNTED_REFERENCE else Retain.CHECKED
-
-    @property
-    def release(self) -> Release:
-        if self in (Ownership.SCALAR, Ownership.IMMORTAL_REFERENCE):
-            return Release.CLEAR
-        return Release.REFERENCE if self == Ownership.COUNTED_REFERENCE else Release.CHECKED
-
 
 def lifetime_of(values: frozenset[AbstractValue], captured_functions: frozenset[int]) -> Lifetime:
     if not values:

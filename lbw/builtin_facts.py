@@ -3,8 +3,7 @@ from enum import Enum
 from typing import Optional
 
 from .lattice import ANY, FUN, NUM, TAB
-
-UNKNOWN = -1
+from .results import ResultCount, VARYING
 
 
 class Calls(Enum):
@@ -18,7 +17,7 @@ class Calls(Enum):
 
 @dataclass(frozen=True)
 class Builtin:
-    results: int = UNKNOWN
+    results: ResultCount = VARYING
     # what its results can hold whatever the arguments
     type: int = ANY
     # false for builtins that neither keep their arguments nor hand back anything reachable from them
@@ -35,10 +34,10 @@ class Builtin:
 
 
 def _math(arity: int, fix32: Optional[str] = None) -> Builtin:
-    return Builtin(results=1, type=NUM, retains=False, arity=arity, fix32=fix32)
+    return Builtin(results=ResultCount(1), type=NUM, retains=False, arity=arity, fix32=fix32)
 
 
-def _console(results: int = UNKNOWN, type: int = ANY) -> Builtin:
+def _console(results: ResultCount = VARYING, type: int = ANY) -> Builtin:
     return Builtin(results=results, type=type, external=True)
 
 
@@ -57,27 +56,27 @@ BUILTINS = {
 
     # tonum gives nothing for what it can't convert
     "tonum": Builtin(retains=False),
-    "type": Builtin(results=1, retains=False),
-    "rawequal": Builtin(results=1, retains=False),
+    "type": Builtin(results=ResultCount(1), retains=False),
+    "rawequal": Builtin(results=ResultCount(1), retains=False),
     "assert": Builtin(),
     "select": Builtin(),
     "__internal_debug_assert_eq": Builtin(),
 
-    "count": Builtin(results=1, type=NUM, reads=True, calls=Calls.EQUALITY),
-    "rawlen": Builtin(results=1, retains=False, reads=True),
-    "rawget": Builtin(results=1, reads=True),
-    "getmetatable": Builtin(results=1, reads=True),
+    "count": Builtin(results=ResultCount(1), type=NUM, reads=True, calls=Calls.EQUALITY),
+    "rawlen": Builtin(results=ResultCount(1), retains=False, reads=True),
+    "rawget": Builtin(results=ResultCount(1), reads=True),
+    "getmetatable": Builtin(results=ResultCount(1), reads=True),
     "next": _READS,
     "unpack": _READS,
     "inext": _READS,
 
-    "tostr": Builtin(results=1, retains=False, reads=True, allocates=True),
-    "tostring": Builtin(results=1, reads=True, allocates=True),
-    "chr": Builtin(results=1, reads=True, allocates=True),
-    "split": Builtin(results=1, reads=True, allocates=True),
-    "pack": Builtin(results=1, reads=True, allocates=True),
-    "cocreate": Builtin(results=1, reads=True, allocates=True),
-    "all": Builtin(results=1, type=FUN, reads=True, allocates=True, calls=Calls.ITERATION),
+    "tostr": Builtin(results=ResultCount(1), retains=False, reads=True, allocates=True),
+    "tostring": Builtin(results=ResultCount(1), reads=True, allocates=True),
+    "chr": Builtin(results=ResultCount(1), reads=True, allocates=True),
+    "split": Builtin(results=ResultCount(1), reads=True, allocates=True),
+    "pack": Builtin(results=ResultCount(1), reads=True, allocates=True),
+    "cocreate": Builtin(results=ResultCount(1), reads=True, allocates=True),
+    "all": Builtin(results=ResultCount(1), type=FUN, reads=True, allocates=True, calls=Calls.ITERATION),
     "pairs": Builtin(reads=True, allocates=True, calls=Calls.ITERATION),
     "ipairs": Builtin(reads=True, allocates=True, calls=Calls.ITERATION),
     # sub of something that is neither a string nor a number gives nothing, and ord gives one result per char
@@ -88,8 +87,8 @@ BUILTINS = {
     "add": _WRITES,
     "deli": _WRITES,
     "del": Builtin(reads=True, writes=True, array_writes=True, calls=Calls.EQUALITY),
-    "rawset": Builtin(results=1, reads=True, writes=True, array_writes=True),
-    "setmetatable": Builtin(results=1, reads=True, writes=True),
+    "rawset": Builtin(results=ResultCount(1), reads=True, writes=True, array_writes=True),
+    "setmetatable": Builtin(results=ResultCount(1), reads=True, writes=True),
 
     "yield": Builtin(suspends=True),
     "foreach": _CALLS,
@@ -104,7 +103,7 @@ BUILTINS = {
     "printh": Builtin(retains=False, external=True),
     # rnd picks an element of a table argument
     "rnd": Builtin(reads=True, external=True),
-    "costatus": _console(1),
+    "costatus": _console(ResultCount(1)),
     # an engine API's header gives its functions' result counts and types (codegen.api_functions)
     **{name: _console() for name in (
         "mget", "pget", "sget", "fget", "stat", "dget", "cartdata", "peek", "peek2", "peek4",
@@ -124,6 +123,6 @@ def rnd_picks(argument: int) -> bool:
 NUMERIC = {name: builtin for name, builtin in BUILTINS.items() if builtin.arity is not None}
 
 
-def fixed_results(name: str, facts: dict[str, Builtin]) -> int:
+def fixed_results(name: str, facts: dict[str, Builtin]) -> ResultCount:
     builtin = facts.get(name)
-    return UNKNOWN if builtin is None else builtin.results
+    return VARYING if builtin is None else builtin.results

@@ -17,7 +17,8 @@ from typing import Callable, Iterable, Optional
 
 from . import ir, p8scii
 from .fix32 import reads_as_number
-from .builtin_facts import NUMERIC, UNKNOWN, Builtin
+from .builtin_facts import NUMERIC, Builtin
+from .results import ResultCount, VARYING
 from .lattice import ANY, ANY_SHAPE, ARITHMETIC, BITWISE, BOOL, COMPARISON, FALSE, FUN, METAMETHODS, NIL, NO_SHAPES, NONE, \
     NUM, STR, TAB, THREAD, TRUE, Contents, Entries, Shapes, TypeSummaries, operator_metamethods
 from .resolve import EnvRef, FunctionInfo, GlobalRef, LocalRef, Resolution, UpvalueRef, Var
@@ -758,7 +759,7 @@ class _Solver:
                           ir.IndexMode.LUA)
                 self.invoke_each(key, method, args, result)
             case ir.Builtin(name):
-                arity = len(op.arguments.prefix) if op.arguments.tail is None else UNKNOWN
+                arity = ResultCount(len(op.arguments.prefix)) if op.arguments.tail is None else VARYING
                 self.builtin(name, args, result, key, arity)
 
     def compute(self, function: int, op: ir.Compute):
@@ -951,7 +952,7 @@ class _Solver:
         for node in args:
             self.watch(node, react)
 
-    def builtin(self, name: str, args: list[int], result: tuple, key: tuple, arity: int = UNKNOWN):
+    def builtin(self, name: str, args: list[int], result: tuple, key: tuple, arity: ResultCount = VARYING):
         out = self.positions(result)
         # a call in the cart is a site of its own; a builtin the cart's values make run elsewhere (as __index, from
         # foreach) shares one per builtin, so the tables it makes can't make it run somewhere new forever
@@ -1121,19 +1122,19 @@ class _Solver:
             case _:
                 self.console(name, out, arity)
 
-    def console(self, name: str, out: list[int], arity: int):
+    def console(self, name: str, out: list[int], arity: ResultCount):
         """A builtin that only talks to the console: what its direct entries or facts say it gives, from the entries
         a call passing arity arguments can reach when that's known; a call no entry takes goes through the builtin's
         generic entry, which its facts describe."""
         # a call takes the first entry, in order of preference, that fits it (DirectCall.fits); one that needs
         # number arguments may be passed over for a later one, or for the generic entry, but one that takes
         # whatever is passed is always taken
-        t, count, settled = NONE, 1, False
+        t, count, settled = NONE, ResultCount(1), False
         for entry in self.direct.get(name, ()):
-            params = entry.entry.params if arity == UNKNOWN else entry.entry.params[:arity]
-            if arity == UNKNOWN and not (entry.fewest == 0 and entry.most is None and NUM not in params):
+            params = entry.entry.params if arity.value is None else entry.entry.params[:arity.value]
+            if arity.value is None and not (entry.fewest == 0 and entry.most is None and NUM not in params):
                 continue
-            if arity != UNKNOWN and (arity < entry.fewest or entry.most is not None and arity > entry.most):
+            if arity.value is not None and not arity.fits(entry.fewest, entry.most):
                 continue
             t |= entry.entry.result.type
             if NUM not in params:
@@ -1144,16 +1145,16 @@ class _Solver:
             t |= builtin.type
             count = builtin.results
         values = primitives(t & CONSOLE_KINDS) | NIL_VALUE if t & ~CONSOLE_KINDS else primitives(t)
-        if count == UNKNOWN:
+        if count.value is None:
             for node in out:
                 self.add(node, values | NIL_VALUE)
             return
         # an entry gives only the first of the results a builtin with a fixed count gives; its facts say the rest
         later = primitives(builtin.type & CONSOLE_KINDS)
-        if settled and builtin.results != UNKNOWN:
+        if settled and builtin.results != VARYING:
             count = builtin.results
         for j, node in enumerate(out):
-            self.add(node, NIL_VALUE if j >= count else values if j == 0 else later)
+            self.add(node, NIL_VALUE if j >= count.value else values if j == 0 else later)
 
 
 def _infos(res: Resolution) -> dict[int, FunctionInfo]:
@@ -1201,7 +1202,7 @@ def _contents(values: frozenset) -> Contents:
     return Contents(kinds(values), Shapes(frozenset(v.site for v in values if isinstance(v, Table))))
 
 
-def type_summaries(flow: ValueFlow, res: Resolution, functions: dict[int, ir.Function], call_counts: dict[int, int],
+def type_summaries(flow: ValueFlow, res: Resolution, functions: dict[int, ir.Function], call_counts: dict[int, ResultCount],
                    direct: dict, facts: dict[str, Builtin]) -> TypeSummaries:
     """The solved sets in the form the per-function flow and the backend read. They are coarser than the sets
     themselves, which the flow narrows each value to (TypeSummaries.flow)."""

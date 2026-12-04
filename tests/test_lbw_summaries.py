@@ -1,11 +1,12 @@
 from lbw.parser import parse
 from lbw.resolve import GlobalRef, resolve
 from lbw.builtin_facts import BUILTINS
-from lbw.summaries import UNKNOWN, result_counts
+from lbw.summaries import result_counts
+from lbw.results import ResultCount, VARYING
 from lbw import ast
 
 
-def counts(src: str) -> dict[str, int]:
+def counts(src: str) -> dict[str, ResultCount]:
     tree = parse(src)
     res = resolve(tree)
     functions, known = [], {}
@@ -30,12 +31,12 @@ def test_returns_counted():
     function unknown(t) return t:m() end
     function builtin(v) return flr(v / 8) end
     function spread(t) return unpack(t) end
-    """) == {"one": 1, "two": 2, "none": 0, "mixed": UNKNOWN, "falls": UNKNOWN, "forwards": 1, "adds": 3,
-             "unknown": UNKNOWN, "builtin": 1, "spread": UNKNOWN}
+    """) == {"one": ResultCount(1), "two": ResultCount(2), "none": ResultCount(0), "mixed": VARYING, "falls": VARYING, "forwards": ResultCount(1), "adds": ResultCount(3),
+             "unknown": VARYING, "builtin": ResultCount(1), "spread": VARYING}
 
 
 def test_recursion_takes_its_base_case():
     assert counts("""
     function fact(n) if n < 2 then return 1 end return n * fact(n - 1) end
     function loop(n) return loop(n) end
-    """) == {"fact": 1, "loop": UNKNOWN}
+    """) == {"fact": ResultCount(1), "loop": VARYING}

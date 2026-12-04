@@ -4,7 +4,7 @@ from lbw import ir
 from lbw.codegen import CartGen
 from lbw.compile import builtins_from
 from lbw.invocation import Invocations
-from lbw.lattice import ANY_SHAPE, TAB
+from lbw.lattice import ANY_SHAPE, NIL, NUM, TAB
 from lbw.parser import parse
 from lbw.resolve import resolve
 
@@ -12,6 +12,24 @@ from lbw.resolve import resolve
 def cart_for(source):
     tree = parse(source)
     return CartGen(tree, resolve(tree), builtins_from([]), [], 'invocation.lua', True)
+
+
+@pytest.mark.parametrize('operation', [
+    'local ignored=t+1',
+    'local ignored=t.x',
+    't.x=1',
+    'for k,v in pairs(t) do break end',
+])
+def test_startup_keeps_later_global_maybe_uninitialized(operation):
+    source = '''
+    function _init()
+        local callback=function() printh(later) return 0 end
+        local t=setmetatable({}, {__add=callback, __index=callback, __newindex=callback, __pairs=callback})
+        ''' + operation + '''
+        later=1
+    end
+    '''
+    assert cart_for(source).type_summaries.globals['later'] == NIL | NUM
 
 
 @pytest.mark.parametrize('expression', ['#t', 't == t', 't ~= t'])

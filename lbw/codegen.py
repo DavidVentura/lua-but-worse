@@ -21,7 +21,7 @@ from .fix32 import decimal_bits
 from .builtin_facts import BUILTINS, NUMERIC, Builtin, rnd_picks
 from .c import KindChecks, closure_signature
 from .api import Identifier, Invocation, Number, ParseError, flags, identifier, natural, read_macro
-from .summaries import UNKNOWN, direct_callee, result_counts, fixed_builtin_results
+from .summaries import direct_callee, result_counts, fixed_builtin_results
 from .lattice import ANY, BOOL, NIL, NONE, NUM, SCALAR, STR, TAB, Body, only
 from .types import Analyses, argument_types, escaping_functions, grown_keys, narrowed, own_calls
 from .fields import forward_fields
@@ -33,7 +33,7 @@ from . import valueflow
 from .backend import FunctionEmitter
 from .layout import layout
 from .resumable import resumable_functions
-from .results import ResultCount
+from .results import ResultCount, VARYING
 from .resolve import FunctionInfo, GlobalRef, Resolution
 
 
@@ -68,10 +68,10 @@ def api_functions(header: Path, macro: str) -> dict[str, Builtin]:
             raise ParseError(f"{header}: {macro} entries are X(name, results, kinds)")
         name_arg, results_arg, kinds_arg = entry.arguments
         name = identifier(name_arg)
-        results = UNKNOWN if results_arg == Identifier("VARIES") else natural(results_arg)
+        results = VARYING if results_arg == Identifier("VARIES") else ResultCount(natural(results_arg))
         kinds = flags(kinds_arg)
         if kinds == ("NONE",):
-            if results != 0:
+            if results != ResultCount(0):
                 raise ParseError(f"{header}: {name} gives values of no kind")
             t = NONE
         elif any(kind not in API_KINDS for kind in kinds):
@@ -84,10 +84,10 @@ def api_functions(header: Path, macro: str) -> dict[str, Builtin]:
             raise ParseError(f"{header}: {macro} lists {name} twice")
         known = BUILTINS.get(name, Builtin(external=True))
         # the header alone says what an engine function gives
-        if known.results != UNKNOWN or known.type != ANY:
+        if known.results != VARYING or known.type != ANY:
             raise ValueError(f"builtin_facts also describes the results of {name}")
         # a value past those a call gives is nil, so a count that varies can mean nil
-        found[name] = replace(known, results=results, type=t | NIL if results == UNKNOWN else t)
+        found[name] = replace(known, results=results, type=t | NIL if results == VARYING else t)
     return found
 
 
@@ -157,13 +157,13 @@ class DirectCall:
     most: Optional[int]     # None: any number of arguments
     entry: NativeEntry
 
-    def fits(self, arity: int, types: list[int]) -> bool:
-        """Whether a call passing `arity` arguments (or UNKNOWN), of these types, can call it."""
-        if not ResultCount.from_legacy(arity).fits(self.fewest, self.most):
+    def fits(self, arity: ResultCount, types: list[int]) -> bool:
+        """Whether a call passing `arity` arguments, of these types, can call it."""
+        if not arity.fits(self.fewest, self.most):
             return False
-        if arity == UNKNOWN:
+        if arity.value is None:
             return NUM not in self.entry.params
-        return all(types[i] == NUM for i, t in enumerate(self.entry.params[:arity]) if t == NUM)
+        return all(types[i] == NUM for i, t in enumerate(self.entry.params[:arity.value]) if t == NUM)
 
 
 @dataclass(frozen=True)
@@ -246,7 +246,7 @@ class CartGen:
         self.uses_env = any(isinstance(b, GlobalRef) and b.name == "_ENV" for b in res.bindings.values())
         self.constant_functions = {} if self.uses_env else defined
         self.resumable = resumable_functions(res, self.function_bodies(), self.known_globals, self.is_builtin)
-        self.builtin_counts: dict[int, int] = {}
+        self.builtin_counts: dict[int, ResultCount] = {}
         self.result_counts = result_counts(res, self.function_bodies(), self.known_globals, self.is_builtin, builtins.facts)
         # tests call main() by name, so with test hooks it's one more way in from outside
         entry_points = ENTRY_POINTS + ("main",) if test_hooks else ENTRY_POINTS
@@ -303,7 +303,7 @@ class CartGen:
         # get a second body for those calls, typed by what they pass
         self.specialized: set[int] = set()
         for info, _ in self.function_bodies():
-            count = self.result_counts[id(info)]
+            count = self.result_counts[id(info)].value
             if info.node is None or id(info) in self.resumable or count not in (0, 1):
                 continue
             direct = self.type_summaries.parameters(id(info), Body.DIRECT)
@@ -332,7 +332,7 @@ class CartGen:
         self.used_storage_entries: set[int] = set()
         for info, _ in self.function_bodies():
             summary = self.storage.function_id(id(info))
-            if info.node is None or not summary.result_fields or self.result_counts[id(info)] != 1:
+            if info.node is None or not summary.result_fields or self.result_counts[id(info)] != ResultCount(1):
                 continue
             params = self.entry_params(info, self.direct_body(id(info)))
             layout = native_layout(info, params, STORAGE_PARAMETER)
@@ -350,13 +350,13 @@ class CartGen:
     def direct_body(self, function: int) -> Body:
         return Body.DIRECT if function in self.specialized else Body.GENERIC
 
-    def refine_builtin_counts(self) -> dict[int, int]:
+    def refine_builtin_counts(self) -> dict[int, ResultCount]:
         counts = {}
         for info, body in self.function_bodies():
             calls = own_calls(body)
             # a builtin whose count varies gives what the direct entry a call takes gives; one with a fixed count gives
             # it whatever entry it takes, as a direct entry only stands in for calls wanting at most its first result
-            varying = {name for name in self.direct if self.facts[name].results == UNKNOWN}
+            varying = {name for name in self.direct if self.facts[name].results == VARYING}
             relevant = [call for call in calls if isinstance(call, ast.Call)
                         and self.res.builtin_name(call.func, self.is_builtin) in {"rnd", *varying}]
             if not relevant:
@@ -367,11 +367,11 @@ class CartGen:
             for call in relevant:
                 if call.func.name == "rnd":
                     if not rnd_picks(argument_types(analysis, call, 1)[0]):
-                        counts[id(call)] = 1
+                        counts[id(call)] = ResultCount(1)
                 else:
                     direct = analysis.flow.direct_entry(call.func.name, analysis.flow.function.calls[id(call)].arguments)
                     if direct is not None:
-                        counts[id(call)] = int(direct.entry.result != ReturnKind.NONE)
+                        counts[id(call)] = ResultCount(int(direct.entry.result != ReturnKind.NONE))
         return counts
 
     def defined_once(self) -> dict[str, FunctionInfo]:
@@ -434,8 +434,8 @@ class CartGen:
             self.globals[name] = len(self.globals)
         return self.globals[name]
 
-    def call_result_count(self, e: ast.Expr) -> int:
-        """How many values a call always gives, or UNKNOWN (summaries.UNKNOWN)."""
+    def call_result_count(self, e: ast.Expr) -> ResultCount:
+        """How many values a call always gives, or a varying count."""
         if id(e) in self.builtin_counts:
             return self.builtin_counts[id(e)]
         callee = direct_callee(self.res, e, self.known_globals)
