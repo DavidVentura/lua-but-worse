@@ -10,6 +10,7 @@ C variables.
 Expressions whose type isn't known here are ANY: parameters, upvalues, globals, table fields and the results
 of calls into Lua code.
 """
+from dataclasses import replace
 from typing import Optional
 
 from . import ast, ir
@@ -18,6 +19,7 @@ from .effect_facts import builtin_effects
 from .invocation import Invocations
 from .lattice import ANY, TypeSummaries, ANY_SHAPE, Body
 from .flow_facts import FunctionFacts, project_body
+from .layout import MAX_KEYS
 
 
 class FunctionAnalyses:
@@ -181,7 +183,7 @@ def escaping_functions(res: Resolution, chunk: ast.Block, known_globals: dict[st
 
 def constructor_keys(functions: dict[int, ir.Function]) -> dict[int, tuple[bytes, ...]]:
     # an empty constructor is a shape with no keys yet, which writes after it can grow
-    return {op.source.expression: op.keys for function in functions.values()
+    return {op.source.expression: op.keys + op.grown for function in functions.values()
             for block in function.blocks + function.unreachable for op in block.operations
             if isinstance(op, ir.Allocate) and (op.keys or op.array == op.hash == 0)}
 
@@ -203,3 +205,26 @@ def grown_keys(functions: dict[int, ir.Function], analyses: FunctionAnalyses) ->
                 if keys is not None and key not in keys:
                     found.setdefault(site, set()).add(key)
     return found
+
+
+def grow_constructors(functions: dict[int, ir.Function], grown: dict[int, set[bytes]]) -> dict[int, ir.Function]:
+    """The functions with each constructor given slots for the keys written after it. Only the allocations
+    change, so every value and program point keeps its identity, and what the value flow found still holds."""
+    def grow(op):
+        if not isinstance(op, ir.Allocate) or op.source.expression not in grown:
+            return op
+        keys = op.keys + tuple(sorted(grown[op.source.expression]))
+        if len(keys) > MAX_KEYS:
+            return op
+        return replace(op, fields=len(keys), grown=keys[len(op.keys):])
+
+    def block(b: ir.Block) -> ir.Block:
+        operations = tuple(grow(op) for op in b.operations)
+        return b if operations == b.operations else replace(b, operations=operations)
+
+    result = {}
+    for fid, function in functions.items():
+        blocks, unreachable = tuple(map(block, function.blocks)), tuple(map(block, function.unreachable))
+        changed = blocks != function.blocks or unreachable != function.unreachable
+        result[fid] = replace(function, blocks=blocks, unreachable=unreachable) if changed else function
+    return result

@@ -969,9 +969,13 @@ class FunctionEmitter:
                 self.store(binding, value, fresh)
             case ir.Variadic():
                 pass
-            case ir.Allocate(result, _, _, storage, keys, array, hash):
+            case ir.Allocate(result, _, _, _, keys, array, hash, grown):
                 if keys:
                     self.pending_constructors[result] = [None] * len(keys)
+                elif grown:
+                    # only slots that start nil: nothing to wait for
+                    self.pending_constructors[result] = []
+                    self.construct(result)
                 else:
                     self.define_owned(result, f"rt_table_new({array}, {hash})")
             case ir.LoadIndex(result, owner, key, mode):
@@ -1185,7 +1189,7 @@ class FunctionEmitter:
         from .codegen import CodegenError
         allocate = self.definitions_of(result)
         values = self.pending_constructors.pop(result)
-        n = self.cart.layout_number(list(allocate.keys), 0)
+        n = self.cart.layout_number(list(allocate.keys + allocate.grown), 0)
         checked = [i for i, value in enumerate(values)
                    if self.ownership[value] not in (Ownership.SCALAR, Ownership.IMMORTAL_REFERENCE)]
         refs = "NULL"
@@ -1205,6 +1209,8 @@ class FunctionEmitter:
         self.declare(CType.VALUES, fields, f"rt_shape_begin(&LAYOUT{n}, {storage}, &{target})")
         for i, value in enumerate(values):
             self.emit(f"{fields}[{i}] = {self.value_c(value)};")
+        for i in range(len(values), len(values) + len(allocate.grown)):
+            self.emit(f"{fields}[{i}] = RT_NIL_V;")
         if checked:
             self.emit(f"rt_shape_refs({target}, {refs}, {len(checked)});")
         self.values[result] = Emitted(Repr.VALUE, target, owned=slot)

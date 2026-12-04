@@ -22,7 +22,7 @@ from .builtin_facts import BUILTINS, NUMERIC, Builtin
 from .c import KindChecks, closure_signature
 from .api import Identifier, Invocation, Number, ParseError, flags, identifier, natural, read_macro
 from .lattice import ANY, BOOL, NIL, NONE, NUM, SCALAR, STR, TAB, Body, only
-from .types import FunctionAnalyses, escaping_functions, grown_keys
+from .types import FunctionAnalyses, constructor_keys, escaping_functions, grow_constructors, grown_keys
 from .fields import forward_fields
 from .controlflow import executable, forwarding
 from .table_writes import TableWrites
@@ -248,21 +248,19 @@ class CartGen:
         entry_points = ENTRY_POINTS + ("main",) if test_hooks else ENTRY_POINTS
         escaping = escaping_functions(res, chunk, self.known_globals, entry_points, self.uses_env)
         self.escaping = escaping
-        grown: dict[int, tuple[bytes, ...]] = {}
-        while True:
-            self.lowered_functions = lower_functions(
-                self.res, self.function_bodies(), self.known_globals, self.is_builtin, grown=grown)
-            flow = valueflow.solve(res, self.lowered_functions, self.is_builtin, self.direct, self.facts, entry_points,
-                                   defined.get("_init"))
-            self.lowered_functions = {fid: executable(function, flow) for fid, function in self.lowered_functions.items()}
-            self.type_summaries = valueflow.type_summaries(
-                flow, res, self.lowered_functions, self.direct, self.facts)
+        self.lowered_functions = lower_functions(self.res, self.function_bodies(), self.known_globals, self.is_builtin)
+        flow = valueflow.solve(res, self.lowered_functions, self.is_builtin, self.direct, self.facts, entry_points,
+                               defined.get("_init"))
+        self.lowered_functions = {fid: executable(function, flow) for fid, function in self.lowered_functions.items()}
+        self.type_summaries = valueflow.type_summaries(flow, res, self.lowered_functions, self.direct, self.facts)
+        self.analyses = FunctionAnalyses(res, self.lowered_functions, self.type_summaries)
+        # a grown key starts nil, as an absent one reads, so growing changes no value the flow found and growing
+        # again would find nothing more
+        grown = grown_keys(self.lowered_functions, self.analyses)
+        if grown:
+            self.lowered_functions = grow_constructors(self.lowered_functions, grown)
+            self.type_summaries = replace(self.type_summaries, shape_keys=constructor_keys(self.lowered_functions))
             self.analyses = FunctionAnalyses(res, self.lowered_functions, self.type_summaries)
-            # a constructor that gains keys is lowered again with them; its keys only grow, so this ends
-            more = grown_keys(self.lowered_functions, self.analyses)
-            if not more:
-                break
-            grown = {site: tuple(sorted(set(grown.get(site, ())) | more.get(site, set()))) for site in grown.keys() | more.keys()}
         # functions no call reaches keep only their closures, which can still be stored, compared and printed
         self.unreached = frozenset(fid for fid in self.lowered_functions if fid != id(res.main) and fid not in flow.invoked)
         records, self.effects = infer_effects(self.lowered_functions, self.analyses)

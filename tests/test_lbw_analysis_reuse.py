@@ -118,3 +118,24 @@ def test_bundle_arguments_use_each_cfe_result_position():
     analyses.rewrite({id(main): replace(caller), id(callee): target})
     assert analyses.body(id(main)) is not facts
     assert analyses.body(id(callee)) is unchanged
+
+
+def test_constructor_growth_keeps_the_one_value_flow(monkeypatch):
+    from lbw import valueflow
+    from lbw.compile import compile_source
+
+    solves = []
+    original = valueflow.solve
+    monkeypatch.setattr(valueflow, 'solve', lambda *args, **kwargs: solves.append(1) or original(*args, **kwargs))
+    c = compile_source('''
+    function _update()
+        local p = {x = 1}
+        p.y = 2
+        local q = {}
+        q.z = 3
+        printh(p.x + p.y + q.z)
+    end
+    ''')
+    assert len(solves) == 1
+    # both constructors take slots for the keys written after them
+    assert c.count('rt_shape_begin') == 2
