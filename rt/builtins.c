@@ -209,8 +209,7 @@ void rt_bi_tonum(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nar
 }
 
 void rt_bi_type(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
-    const char* name = rt_typename(rt_arg(args, nargs, 0));
-    ret1_owned(out, nout, rt_str_new((const uint8_t*)name, strlen(name)));
+    ret1(out, nout, rt_type_name(rt_arg(args, nargs, 0)));
 }
 
 void rt_bi_assert(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {

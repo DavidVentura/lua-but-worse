@@ -158,13 +158,15 @@ static void* xcalloc(size_t n, size_t size) {
 
 #define POOL_CLASSES 17     // 16, 24, 32, 48 .. 3072, 4096 bytes; larger buffers always come from the heap
 #define POOL_LARGEST 4096
-// Each class keeps as many freed blocks as were taken from it during the last frame (rt_frame_end trims the
-// rest), so a cart that rebuilds hundreds of objects every frame never goes back to the heap, while one that
-// stops doing so hands the memory back a frame later.
+// Each class keeps as many freed blocks as recent frames took from it (rt_frame_end trims the rest), so a cart that
+// rebuilds hundreds of objects every frame never goes back to the heap. Recent rather than last: the console skips
+// a draw when the frame ran long, and the frame without one takes far fewer, which would hand back the blocks the
+// next frame takes again. A cart that stops needing them hands them back over a few frames.
 
 static void* pool_free_list[POOL_CLASSES];
 static uint32_t pool_count[POOL_CLASSES];
 static uint32_t pool_taken[POOL_CLASSES];
+static uint32_t pool_keep[POOL_CLASSES];
 
 // Classes step by about 1.5 rather than 2: a table is one block of header and fields, and powers of two alone
 // would round a 14-field table up to nearly twice its size. Class 2k is 16 << k, class 2k + 1 is 24 << k.
@@ -226,7 +228,10 @@ static void pool_release(void* p, size_t bytes) {
 
 void rt_frame_end(void) {
     for (uint8_t k = 0; k < POOL_CLASSES; k++) {
-        while (pool_count[k] > pool_taken[k]) {
+        // the most a recent frame took, falling by an eighth a frame
+        uint32_t decayed = pool_keep[k] - (pool_keep[k] + 7) / 8;
+        pool_keep[k] = pool_taken[k] > decayed ? pool_taken[k] : decayed;
+        while (pool_count[k] > pool_keep[k]) {
             void* p = pool_free_list[k];
             POOL_UNPOISON(p, pool_class_size(k));
             pool_free_list[k] = *(void**)p;
@@ -1013,6 +1018,14 @@ rt_value rt_getmetatable(rt_value tv) {
 static rt_value metaname(const char* name, uint16_t* cache) {
     if (*cache == 0) *cache = str_intern((const uint8_t*)name, strlen(name), STRING_BORROWED) + 1;
     return RT_STR_V(*cache - 1u);
+}
+
+// type()'s answers, by tag, interned and pinned like the metamethod names, so asking allocates nothing
+static uint16_t type_names[8];
+
+rt_value rt_type_name(rt_value v) {
+    _Static_assert(RT_LOCAL_TAB < 8, "a tag indexes type_names");
+    return metaname(rt_typename(v), &type_names[v.tag]);
 }
 
 static rt_value metamethod(rt_value v, const char* name, uint16_t* cache) {
@@ -2287,7 +2300,7 @@ void rt_reset(void) {
             pool_free_list[k] = *(void**)p;
             free(p);
         }
-        pool_count[k] = pool_taken[k] = 0;
+        pool_count[k] = pool_taken[k] = pool_keep[k] = 0;
     }
     // what these held pointed into the objects just freed
     rt_mret_n = 0;
@@ -2299,5 +2312,6 @@ void rt_reset(void) {
     // the metamethod names were interned strings
     mm_index = mm_newindex = mm_add = mm_sub = mm_mul = mm_div = mm_mod = mm_pow = mm_idiv = mm_unm = 0;
     mm_len = mm_concat = mm_eq = mm_lt = mm_le = mm_call = mm_pairs = mm_ipairs = 0;
+    memset(type_names, 0, sizeof(type_names));
     rt_builtins_reset();
 }

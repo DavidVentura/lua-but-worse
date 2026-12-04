@@ -169,6 +169,8 @@ void rt_box_decref(rt_box* box);
 // ---- errors ----
 _Noreturn void rt_error(const char* fmt, ...);
 const char* rt_typename(rt_value v);
+// the same name as a pinned string, which type() gives
+rt_value rt_type_name(rt_value v);
 // What a value can be, as the compiler proves it: a set of these. Carts compiled with checked kinds test every
 // proof they rely on, so an unsound analysis stops at the first value that breaks it instead of misreading memory.
 enum {
