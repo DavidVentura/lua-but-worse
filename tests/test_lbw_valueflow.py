@@ -530,3 +530,80 @@ def test_invalid_metatable_assignment_does_not_continue():
     end
     ''')
     assert flow.global_("reached") == frozenset()
+
+
+def test_direct_entry_parameters_exclude_indirect_callers():
+    flow, infos = solved('''
+    function id(x) return x end
+    keep=id
+    function main()
+      id(1)
+      keep("x")
+    end
+    ''')
+    fid = id(function(infos, "id"))
+    direct = flow.body_contexts(fid, valueflow.Body.DIRECT)
+    generic = flow.body_contexts(fid, valueflow.Body.GENERIC)
+    assert frozenset(value for context in direct for value in flow.context_parameter(context, 0)) == {Primitive.NUMBER}
+    assert frozenset(value for context in generic for value in flow.context_parameter(context, 0)) == {
+        Primitive.NUMBER, Str(b"x")}
+
+
+def test_context_bundle_exposes_each_variadic_position_and_padding():
+    flow, infos = solved('''
+    function identity(...) return ... end
+    function main() identity(1,"x") end
+    ''')
+    fid = id(function(infos, "identity"))
+    context, = flow.body_contexts(fid, valueflow.Body.DIRECT)
+    bundle, = (value for owner, value in flow.bundles if owner == context)
+    assert flow.context_bundle(context, bundle, 0) == {Primitive.NUMBER}
+    assert flow.context_bundle(context, bundle, 1) == {Str(b"x")}
+    assert flow.context_bundle(context, bundle, 2) == valueflow.NIL_VALUE
+
+
+def test_ipairs_body_filters_native_nil_but_keeps_custom_iterator_nil():
+    flow, infos = solved('''
+    function main()
+      for i,v in ipairs({"x"}) do local native=v break end
+      local t=setmetatable({"x"}, {__ipairs=function()
+        return function() return 1,nil end
+      end})
+      for i,v in ipairs(t) do local custom=v break end
+    end
+    ''')
+    assert flow.variable(variable(infos, "main", "native")) == {Str(b"x")}
+    assert Primitive.NIL in flow.variable(variable(infos, "main", "custom"))
+
+
+def test_pairs_body_filters_native_nil_but_keeps_custom_iterator_nil():
+    flow, infos = solved('''
+    function main()
+      for k,v in pairs({x="x"}) do local native=v break end
+      local t=setmetatable({x="x"}, {__pairs=function()
+        return function() return 1,nil end
+      end})
+      for k,v in pairs(t) do local custom=v break end
+    end
+    ''')
+    assert flow.variable(variable(infos, "main", "native")) == {Str(b"x")}
+    assert Primitive.NIL in flow.variable(variable(infos, "main", "custom"))
+
+
+def test_global_guard_survives_pure_operations_and_respects_later_writes():
+    flow, infos = solved('''
+    function change() shared="changed" end
+    function probe()
+      if type(shared)=="number" then
+        local before=shared
+        change()
+        local after=shared
+      end
+    end
+    function main()
+      shared=1
+      probe()
+    end
+    ''')
+    assert flow.variable(variable(infos, "probe", "before")) == {Primitive.NUMBER}
+    assert Str(b"changed") in flow.variable(variable(infos, "probe", "after"))

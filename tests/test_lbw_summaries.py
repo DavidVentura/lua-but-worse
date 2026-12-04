@@ -1,22 +1,16 @@
+from lbw.codegen import CartGen
+from lbw.compile import builtins_from
 from lbw.parser import parse
-from lbw.resolve import GlobalRef, resolve
-from lbw.builtin_facts import BUILTINS
-from lbw.summaries import result_counts
+from lbw.resolve import resolve
 from lbw.results import ResultCount, VARYING
-from lbw import ast
 
 
-def counts(src: str) -> dict[str, ResultCount]:
+def counts(src: str) -> dict[str, ResultCount | None]:
     tree = parse(src)
     res = resolve(tree)
-    functions, known = [], {}
-    for stmt in tree.stmts:
-        if isinstance(stmt, ast.Assign) and isinstance(stmt.values[0], ast.Function):
-            info = res.function(stmt.values[0])
-            functions.append((info, stmt.values[0].body))
-            known[stmt.targets[0].name] = info
-    found = result_counts(res, functions, known, is_builtin=lambda name: True, facts=BUILTINS)
-    return {name: found[id(info)] for name, info in known.items()}
+    cart = CartGen(tree, res, builtins_from([]), [], 'counts.lua', True)
+    return {name: cart.type_summaries.functions[id(info)].result_count
+            for name, info in cart.known_globals.items() if name != 'main'}
 
 
 def test_returns_counted():
@@ -31,12 +25,18 @@ def test_returns_counted():
     function unknown(t) return t:m() end
     function builtin(v) return flr(v / 8) end
     function spread(t) return unpack(t) end
+    function main()
+        one(1) two() none() mixed(true) mixed(false) falls(true) falls(false)
+        forwards(1) adds() builtin(8) spread({1})
+        unknown({m=function() return 1, 2 end})
+    end
     """) == {"one": ResultCount(1), "two": ResultCount(2), "none": ResultCount(0), "mixed": VARYING, "falls": VARYING, "forwards": ResultCount(1), "adds": ResultCount(3),
-             "unknown": VARYING, "builtin": ResultCount(1), "spread": VARYING}
+             "unknown": ResultCount(2), "builtin": ResultCount(1), "spread": VARYING}
 
 
 def test_recursion_takes_its_base_case():
     assert counts("""
     function fact(n) if n < 2 then return 1 end return n * fact(n - 1) end
     function loop(n) return loop(n) end
-    """) == {"fact": ResultCount(1), "loop": VARYING}
+    function main() fact(5) loop(1) end
+    """) == {"fact": ResultCount(1), "loop": None}

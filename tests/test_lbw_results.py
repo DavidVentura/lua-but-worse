@@ -1,11 +1,10 @@
 import pytest
 
-from lbw import ast
-from lbw.builtin_facts import BUILTINS
 from lbw.parser import parse
 from lbw.resolve import resolve
 from lbw.results import Position, ResultCount, VARYING, project
-from lbw.summaries import argument_count, result_counts
+from lbw.codegen import CartGen
+from lbw.compile import builtins_from
 
 
 @pytest.mark.parametrize("tail,prefix,expected", [
@@ -39,23 +38,16 @@ def test_positional_projection(tail, expected):
     assert [project(2, count, i) for i in range(5)] == expected
 
 
-def test_argument_count_preserves_zero_and_unknown_tails():
-    tree = parse('return 1, f()')
-    values = tree.stmts[0].values
-    assert argument_count(values, lambda _: ResultCount(0)) == ResultCount(1)
-    assert argument_count(values, lambda _: VARYING) == VARYING
-
-
-def test_summary_preserves_unknown_builtin_count_with_prefix():
-    tree = parse('function f() return 1, unpack({}) end')
-    res = resolve(tree)
-    function = tree.stmts[0].values[0]
-    assert isinstance(function, ast.Function)
-    call = function.body.stmts[0].values[-1]
-    info = res.function(function)
-    counts = result_counts(res, [(info, function.body)], {'f': info}, lambda _: True, BUILTINS,
-                           {id(call): VARYING})
-    assert counts[id(info)] == VARYING
+def test_reachable_ir_preserves_zero_and_unknown_tails():
+    tree = parse('''function empty() end
+    function prefix() return 1, empty() end
+    function spread() return 1, unpack({}) end
+    function main() prefix() spread() end''')
+    cart = CartGen(tree, resolve(tree), builtins_from([]), [], 'counts.lua', True)
+    counts = {name: cart.type_summaries.functions[id(info)].result_count
+              for name, info in cart.known_globals.items()}
+    assert counts['prefix'] == ResultCount(1)
+    assert counts['spread'] == VARYING
 
 
 def test_zero_nil_and_expanded_tails_remain_distinct(tmp_path, run_cart):

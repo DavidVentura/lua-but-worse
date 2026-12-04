@@ -378,7 +378,7 @@ def test_packed_calls_expansions_and_result_ownership(tmp_path, run_cart):
 
 def test_dynamic_expansion_uses_direct_scalar_return():
     generated = compile_source("""
-    function unknown(...) return ... end
+    function unknown(...) if rnd(2)>1 then return ... end end
     function main() return sin(unknown("0.25")) end
     """, test_hooks=True)
     assert "rt_expand_results(" in generated

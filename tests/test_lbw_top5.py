@@ -31,7 +31,7 @@ def test_console_calls_use_raw_defaults_and_boolean_results():
 
 def test_mixed_arguments_keep_ordinary_entries_and_expansion():
     generated = compile_source('''
-    function unknown(...) return ... end
+    function unknown(...) if rnd(2)>1 then return ... end end
     function mixed(x)
         sfx(x)
         spr(1,2,3,1,1,false,true)

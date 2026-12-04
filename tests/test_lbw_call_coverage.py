@@ -79,7 +79,7 @@ def test_rnd_numeric_and_add_calls_skip_output_protocol():
     assert 'rt_value q[' not in generated
 
 
-def test_print_arity_selects_ordinary_entry():
+def test_print_arity_uses_matched_variadic_return_count():
     generated = compile_source('''
     function unknown(...) return ... end
     function main()
@@ -90,7 +90,7 @@ def test_print_arity_selects_ordinary_entry():
     ''', [CONSOLE], test_hooks=True)
     assert 'p8_print_cursor(' in generated
     assert 'p8_print_at(' in generated
-    assert 'p8_print(NULL, 0,' in generated
+    assert generated.count('p8_print_at(') == 2
 
 
 def test_random_state_and_empty_result_semantics(tmp_path, run_cart):
@@ -205,5 +205,34 @@ def test_dead_direct_call_compiles_without_activating_callee(tmp_path, run_cart)
     run = run_cart('''
     function dead() end
     function main() if false then dead() end return 0 end
+    ''', tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+
+
+def test_matched_variadic_result_count_at_runtime(tmp_path, run_cart):
+    run = run_cart('''
+    function identity(...) return ... end
+    function main()
+        local a,b,c=identity("x",1,2)
+        __internal_debug_assert_eq(a,"x")
+        __internal_debug_assert_eq(b,1)
+        __internal_debug_assert_eq(c,2)
+        return 0
+    end
+    ''', tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+
+
+def test_native_variadic_returns_read_positional_and_packed_arguments(tmp_path, run_cart):
+    run = run_cart('''
+    function positional(head,...) return ... end
+    function packed(a,b,c,d,...) return ... end
+    function main()
+        local t=positional(0,{x=9})
+        local n=packed(1,2,3,4,7)
+        __internal_debug_assert_eq(t.x,9)
+        __internal_debug_assert_eq(n,7)
+        return 0
+    end
     ''', tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr

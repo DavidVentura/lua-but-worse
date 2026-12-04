@@ -191,3 +191,28 @@ def test_a_method_call_writes_what_its_methods_may():
     function f(p) local a = p.x p:move() printh(a + p.x) end
     function main() f({x=1, move = function(self) self.x += 1 end}) return 0 end
     ''') == 2
+
+
+def test_local_reassigned_on_one_branch_does_not_forward_its_old_table():
+    assert field_reads('''
+    function f(p, q, c)
+        local a = p.x
+        if c then p = q end
+        printh(a + p.x)
+    end
+    function main() f({x=1}, {x=2}, true) f({x=3}, {x=4}, false) return 0 end
+    ''') == 2
+
+
+def test_loop_reassignment_does_not_forward_an_earlier_iteration(tmp_path, run_cart):
+    run = run_cart('''
+    function f(p, q, n)
+        for i=1,n do
+            printh(p.x)
+            p = q
+        end
+    end
+    function main() f({x=1}, {x=2}, 3) return 0 end
+    ''', tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['1', '2', '2']

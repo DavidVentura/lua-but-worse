@@ -9,7 +9,6 @@ from .fix32 import ARITHMETIC, COMPARISON, Fix32, negate
 from .layout import MAX_KEYS
 from .lexer import GLYPH_GLOBALS
 from .resolve import Binding, EnvRef, GlobalRef, LocalRef, Resolution, UpvalueRef, is_constant_glyph
-from .summaries import direct_callee
 from .results import ResultCount
 
 
@@ -708,7 +707,8 @@ class Lowerer:
     def call(self, e: ast.Call) -> Value:
         whole_results, self.whole_results = self.whole_results, False
         discarded, self.discarded = self.discarded, False
-        callee = direct_callee(self.res, e, self.known_globals)
+        callee = self.known_globals.get(e.func.name) \
+            if isinstance(e.func, ast.Name) and isinstance(self.res.binding(e.func), GlobalRef) else None
         function = self.expr(e.func)
         args = self.arguments(e.args)
         result = self.value()

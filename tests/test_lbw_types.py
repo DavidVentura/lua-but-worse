@@ -5,6 +5,8 @@ from lbw import ir
 from lbw.types import FunctionAnalyses
 from lbw.parser import parse
 from lbw.resolve import resolve
+from lbw.results import ResultCount
+from lbw.valueflow import EntryMode, ExplicitRoot, solve_roots
 
 
 def infer(src: str):
@@ -19,25 +21,51 @@ def infer(src: str):
 
 
 class Callers(Enum):
-    # anything could call the function with anything, as if the cart's flow weren't known
-    ANYTHING = auto()
+    # explicit representative values reach the function independently of the cart's calls
+    REPRESENTATIVE = auto()
     # only what the cart's calls pass, as the solved flow says
     SOLVED = auto()
 
 
 def analyze_function(res, is_builtin, summaries, known, function, parameters=None):
-    analyses = FunctionAnalyses(res)
-    analyses.update(object(), replace(summaries, effect_scans=None))
-    return analyses.analyze(function, parameters)
+    if summaries.flow is None:
+        if function.params:
+            raise ValueError('standalone parameters require explicit abstract root values')
+        root = ExplicitRoot(function.index, (), EntryMode.DIRECT, ResultCount(0))
+        flow = solve_roots(res, {function.index: function}, is_builtin, summaries.direct, summaries.facts,
+                           (root,), frozenset())
+        summaries = replace(summaries, flow=flow)
+    analyses = FunctionAnalyses(res, {function.index: function}, replace(summaries, effect_scans=None))
+    return analyses.body(function.index)
 
 
-def analysis_of_first(src: str, callers: Callers = Callers.ANYTHING) -> tuple:
+def analysis_of_first(src: str, callers: Callers = Callers.REPRESENTATIVE) -> tuple:
     """The analysis of src's first function."""
-    _, res, found, known, _ = infer(src)
+    if callers == Callers.REPRESENTATIVE:
+        initial = resolve(parse(src)).main.children[0]
+        arguments = ','.join('__cfe_choice(rnd())' for _ in initial.params)
+        src += '''
+        function __cfe_closure() return 0 end
+        function __cfe_choice(n)
+            if n==0 then return nil end
+            if n==1 then return false end
+            if n==2 then return true end
+            if n==3 then return 7 end
+            if n==4 then return "text" end
+            if n==5 then return {false,true,7,"text",{},__cfe_closure,cocreate(__cfe_closure)} end
+            if n==6 then return __cfe_closure end
+            return cocreate(__cfe_closure)
+        end
+        ''' + initial.node.name + '(' + arguments + ')'
+    tree, res, found, known, _ = infer(src)
     func = res.main.children[0]
-    summaries = replace(found, flow=None) if callers == Callers.ANYTHING else found
-    analysis = analyze_function(res, lambda name: True, summaries, known,
-        ir.lower(res, [(func, func.node.body)], known, lambda name: True)[id(func)])
+    is_builtin = lambda name: name in found.facts and name not in res.assigned_globals
+    bodies = [(res.main, tree)] + [(info, info.node.body) for info in res.functions.values()]
+    functions = ir.lower(res, bodies, known, is_builtin)
+    roots = (ExplicitRoot(id(res.main), (), EntryMode.DIRECT, ResultCount(0)),)
+    flow = solve_roots(res, functions, is_builtin, found.direct, found.facts, roots, frozenset())
+    summaries = replace(found, flow=flow, effect_scans=None)
+    analysis = analyze_function(res, is_builtin, summaries, known, functions[id(func)])
     return func, analysis
 
 
@@ -66,7 +94,7 @@ def test_arithmetic_metamethods_keep_tables_unknown():
         local e = p + 1
     end
     mt = {__add = function(a, b) return a end}
-    setmetatable({}, mt)""") == {"d"}
+    f(setmetatable({}, mt))""") == {"d"}
 
 
 def test_any_non_numeric_assignment_disqualifies():
@@ -111,7 +139,7 @@ def test_parameters_hold_what_the_caller_passed():
     end""") == {"n"}
 
 
-def local_types(src: str, callers: Callers = Callers.ANYTHING) -> dict[str, int]:
+def local_types(src: str, callers: Callers = Callers.REPRESENTATIVE) -> dict[str, int]:
     func, analysis = analysis_of_first(src, callers)
     return {v.name: analysis.var_types[id(v)] for v in func.locals}
 

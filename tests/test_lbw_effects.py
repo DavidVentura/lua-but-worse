@@ -1,3 +1,5 @@
+import pytest
+
 from lbw.codegen import CartGen
 from lbw.compile import builtins_from, compile_source
 from lbw.effect_facts import CapturedTable, GlobalTable, Parameter, Reached, UNKNOWN_TABLE
@@ -140,7 +142,7 @@ def test_narrowing_survives_harmless_calls_and_unrelated_global_writes():
     function main() probe() end
     """)
     info = functions["probe"]
-    analysis = cart.analyses.analyze(cart.lowered_functions[id(info)], None)
+    analysis = cart.analyses.body(id(info))
     returned = info.node.body.stmts[-1].values[0].left
     assert analysis.type_of(returned) == NUM
 
@@ -172,7 +174,7 @@ def test_table_mutations_preserve_scalar_binding_facts():
     function main() probe() end
     """)
     info = functions["probe"]
-    analysis = cart.analyses.analyze(cart.lowered_functions[id(info)], None)
+    analysis = cart.analyses.body(id(info))
     assert analysis.type_of(info.node.body.stmts[-1].values[0].left) == NUM
 
 
@@ -188,7 +190,29 @@ def test_effectful_arguments_are_not_hidden_by_a_harmless_callee():
     function main() probe() end
     """)
     info = functions["probe"]
-    analysis = cart.analyses.analyze(cart.lowered_functions[id(info)], None)
+    analysis = cart.analyses.body(id(info))
+    assert analysis.type_of(info.node.body.stmts[-1].values[0]) != NUM
+
+
+@pytest.mark.parametrize("operation", [
+    'change()',
+    'rawset(_ENV, "shared", "changed")',
+    'rawset(_ENV, tostring(1), "changed")',
+    'local value = setmetatable({}, {__index=change}).x',
+    'local value = setmetatable({}, {__add=change}) + 1',
+])
+def test_global_narrowing_is_invalidated_by_reachable_writes(operation):
+    _, cart, functions = summaries(f'''
+    function change() shared = "changed" return 0 end
+    function probe()
+        shared = 1
+        {operation}
+        return shared
+    end
+    function main() probe() end
+    ''')
+    info = functions["probe"]
+    analysis = cart.analyses.body(id(info))
     assert analysis.type_of(info.node.body.stmts[-1].values[0]) != NUM
 
 

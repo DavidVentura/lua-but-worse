@@ -113,7 +113,7 @@ class FunctionRecord:
     # the type and constructors of its first result
     result: Contents = ANY_CONTENTS
     effect: Optional['Effects'] = None
-    result_count: ResultCount = VARYING
+    result_count: Optional[ResultCount] = None
     counts: tuple[tuple[int, ResultCount], ...] = ()
 
     def parameters(self, body: Body) -> Optional[Parameters]:
@@ -124,7 +124,7 @@ class FunctionRecord:
 
 @dataclass
 class TypeSummaries:
-    """What calls to the cart's directly called functions pass and get back (valueflow.type_summaries, then refinement.Refinement)."""
+    """What reachable calls pass and return, projected from the solved control-flow graph."""
     functions: dict[int, FunctionRecord] = field(default_factory=dict)
     # global name -> what it can hold, for the cart's own globals (not its functions); others are ANY
     globals: dict[str, int] = field(default_factory=dict)

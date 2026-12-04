@@ -40,7 +40,7 @@ def test_resolved_indirect_calls_share_effects_and_preserve_narrowing(tmp_path, 
     function = cart.lowered_functions[id(probe)]
     effects = cart.type_summaries.functions[id(probe)].effect
     assert not effects.unknown
-    analysis = cart.analyses.analyze(function, None)
+    analysis = cart.analyses.body(function.index)
     assert analysis.type_of(probe.node.body.stmts[-1].values[0].left) == NUM
     call = next(op for block in function.blocks for op in block.operations if isinstance(op, ir.Call))
     assert not cart.table_writes.of(id(probe), call).anything

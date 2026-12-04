@@ -16,6 +16,7 @@ from .builtin_facts import NUMERIC, rnd_picks
 from .results import ResultCount
 from .ownership import Lifetime, Ownership, classify, lifetime_of
 from .flow_facts import operation_key
+from .controlflow import executable
 from .valueflow import kind as value_kind
 
 if TYPE_CHECKING:
@@ -74,7 +75,7 @@ class FunctionEmitter:
         self.cart = cart
         self.info = info
         self.c_name = c_name
-        self.function = function
+        self.function = executable(function, cart.type_summaries.flow, body)
         self.res = cart.res
         self.resumable = id(info) in cart.resumable
         self.c_locals = CLocals("F" if self.resumable else None)
@@ -184,8 +185,7 @@ class FunctionEmitter:
     # ---- analysis ----
 
     def analyze(self):
-        self.flow = self.cart.analyses.analyze(
-            self.cart.lowered_functions[id(self.info)], self.cart.type_summaries.functions[id(self.info)].parameters(self.body), self.body)
+        self.flow = self.cart.analyses.body(id(self.info), self.body)
         self.blocks = {block.index: block for block in self.function.blocks}
         self.order = [block.index for block in self.function.blocks]
         self.definitions: dict[ir.Value, tuple[int, int, object]] = {}
@@ -1840,6 +1840,9 @@ class FunctionEmitter:
         if values.tail in self.expanded:
             array, count, fixed = self.expanded[values.tail]
             return Emitted(Repr.VALUE, f"rt_arg({array}, {count}, 0)")
+        if isinstance(self.definitions_of(values.tail), ir.Variadic):
+            expression = "(nvarargs > 0 ? varargs[0] : RT_NIL_V)" if self.positional_entry else argument_or_nil(len(self.info.params))
+            return Emitted(Repr.VALUE, expression)
         items = self.items(values.tail)
         return items[0] if items else Emitted(Repr.SCALAR, "RT_NIL_V")
 

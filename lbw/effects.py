@@ -184,7 +184,7 @@ class _FunctionEffects:
 
 def infer_effects(lowered: dict[int, ir.Function], analyses: FunctionAnalyses) -> tuple[dict[int, FunctionRecord], EffectSummaries]:
     types = analyses.summaries
-    scans = {fid: _FunctionEffects(function, analyses.analyze(function, types.functions[fid].parameters(Body.GENERIC)), types)
+    scans = {fid: _FunctionEffects(function, analyses.body(fid), types)
              for fid, function in lowered.items()}
     current = {fid: replace(record, effect=Effects()) for fid, record in types.functions.items()}
     while True:

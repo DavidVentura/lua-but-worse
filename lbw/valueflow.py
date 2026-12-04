@@ -10,8 +10,10 @@ are followed like any other field.
 The solve follows executable control-flow edges and keeps ordinary local assignments and call contexts distinct.
 Shared captures, globals and allocation-site heap values are joined across reached operations.
 """
+from __future__ import annotations
+
 from collections import deque
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from enum import Enum
 from typing import Callable, Iterable, Optional
 
@@ -19,7 +21,7 @@ from . import ir, p8scii
 from .fix32 import reads_as_number
 from .builtin_facts import NUMERIC, Builtin
 from .results import ResultCount, VARYING
-from .lattice import ANY, ANY_SHAPE, ARITHMETIC, BITWISE, BOOL, COMPARISON, FALSE, FUN, METAMETHODS, NIL, NO_SHAPES, NONE, \
+from .lattice import ARITHMETIC, BITWISE, BOOL, COMPARISON, FALSE, FUN, METAMETHODS, NIL, NO_SHAPES, NONE, \
     NUM, STR, TAB, THREAD, TRUE, Body, Contents, Entries, FunctionRecord, Parameters, Shapes, TypeSummaries, operator_metamethods
 from .resolve import EnvRef, FunctionInfo, GlobalRef, LocalRef, Resolution, UpvalueRef, Var
 
@@ -79,6 +81,22 @@ class Context:
     function: int
     site: tuple
     entry: EntryMode
+
+
+@dataclass(frozen=True)
+class ExplicitRoot:
+    function: int
+    arguments: tuple[frozenset[AbstractValue], ...]
+    mode: EntryMode
+    count: ResultCount
+
+    def __post_init__(self):
+        if any(not argument for argument in self.arguments):
+            raise ValueError("a root argument must have at least one possible value")
+        if self.count.value is None and len(self.arguments) != REST + 1:
+            raise ValueError("varying root arguments must describe every tracked position")
+        if self.count.value is not None and len(self.arguments) != self.count.value:
+            raise ValueError("root argument count does not match its values")
 
 
 AbstractValue = Primitive | Str | Table | Fn | Native | Iterator | Coroutine
@@ -215,6 +233,7 @@ class ValueFlow:
     executable_edges: frozenset[tuple[Context, int, int]]
     point_bindings: dict[tuple[Context, int, int], dict]
     counts: dict[tuple, ResultCount]
+    bundles: frozenset[tuple[Context, ir.Value]]
 
     def __post_init__(self):
         self.decoded: dict[tuple, frozenset] = {}
@@ -239,6 +258,18 @@ class ValueFlow:
 
     def context_value(self, context: Context, value: ir.Value) -> frozenset:
         return self._get(("v", context, value))
+
+    def context_bundle(self, context: Context, value: ir.Value, position: int) -> frozenset:
+        if position < 0:
+            raise ValueError("bundle position must be nonnegative")
+        if (context, value) in self.bundles:
+            return self._get((("b", context, value), min(position, REST)))
+        values = self.context_value(context, value)
+        return values if position == 0 else NIL_VALUE if values else frozenset()
+
+    def body_bundle(self, function: int, body: Body, value: ir.Value, position: int) -> frozenset:
+        return frozenset(found for context in self.body_contexts(function, body)
+                         for found in self.context_bundle(context, value, position))
 
     def body_contexts(self, function: int, body: Body) -> frozenset[Context]:
         return frozenset(context for context in self.contexts
@@ -343,6 +374,7 @@ class _Solver:
         self.builtin_sites: dict[tuple, object] = {}
         # (id(FunctionInfo), Value) of the values that are several values at once
         self.bundles: set[tuple[int, ir.Value]] = set()
+        self.iterations: dict[tuple[Context, ir.Value], ir.IteratorKind] = {}
         self.block_definitions: dict[tuple[Context, int], ir.Block] = {}
         self.block_bindings: dict[tuple[int, int], dict] = {}
         self.exit_bindings: dict[tuple[int, int], dict] = {}
@@ -351,6 +383,8 @@ class _Solver:
         self.counts: dict[tuple, ResultCount] = {}
         self.count_watchers: dict[tuple, list] = {}
         self.count_pending: deque[tuple] = deque()
+        self.operation_points: dict[tuple, tuple] = {}
+        self.global_previous: dict[int, tuple[int, int, GlobalRef]] = {}
 
     # ---- the graph ----
 
@@ -589,6 +623,25 @@ class _Solver:
                     return context
         return None
 
+    def write_point(self, key):
+        if isinstance(key, tuple):
+            for i, item in enumerate(key[:-1]):
+                if isinstance(item, Context):
+                    point = self.operation_points.get((item, key[i + 1]))
+                    if point is not None:
+                        return point
+            for item in key:
+                point = self.write_point(item)
+                if point is not None:
+                    return point
+        return None
+
+    def record_write(self, key, names):
+        point = self.write_point(key)
+        if point is not None:
+            self.add(self.node(("operation writes", *point)), names)
+            self.add(self.node(("global writes", point[0])), names)
+
     def invoke(self, key: tuple, callee: AbstractValue, args: list[int], result: tuple, through_value: bool = True):
         if key[0] == "call" and isinstance(key[1], Context):
             self.add(self.node(("targets", key[1], key[2])), {callee})
@@ -616,6 +669,10 @@ class _Solver:
                 caller = self.context_in(key)
                 if caller is not None:
                     self.edge(self.node(("coroutines", caller)), self.node(("coroutines", context)))
+                    self.edge(self.node(("global writes", context)), self.node(("global writes", caller)))
+                    point = self.write_point(key)
+                    if point is not None:
+                        self.edge(self.node(("global writes", context)), self.node(("operation writes", *point)))
                 if key[0] == "start":
                     self.add(self.node(("coroutines", context)), {Coroutine(key[1])})
                 self.function(context)
@@ -816,6 +873,8 @@ class _Solver:
     def store_site(self, key: tuple, site: int, k: AbstractValue, value: int, mode: ir.IndexMode):
         if k == Primitive.NIL:
             return
+        if site == GLOBALS and (isinstance(k, Str) or k == Primitive.STRING):
+            self.record_write(key, {k})
         self.add(self.node(("normal access", key)), {Primitive.TRUE})
         if not isinstance(k, Str) and k not in (Primitive.NUMBER, Primitive.STRING):
             self.add(self.node(("written keys", key, site)), {k})
@@ -859,6 +918,15 @@ class _Solver:
             case ir.Cell(index):
                 return self.node(("cell", function, index))
         return None
+
+    def global_input(self, function: Context, name: str, result: int):
+        self.edge(self.field(GLOBALS, p8scii.encode(name)), result)
+        self.edge(self.strings(GLOBALS), result)
+        if name in self.res.assigned_globals and name in self.facts and function.function == id(self.res.main) \
+                or self.is_builtin(name):
+            self.add(result, {Native(name)})
+        elif name not in self.initialized:
+            self.add(result, NIL_VALUE)
 
     def load(self, function: int, op: ir.Load):
         result = self.v(function, op.result)
@@ -1006,6 +1074,7 @@ class _Solver:
         for j in range(REST + 1):
             self.add(targets[j], NIL_VALUE)
         kind = op.kind
+        valid_second = self.node(("iteration value", function, op.result, 1))
         normal = self.node(("normal", bundle))
         def states(values):
             if any(isinstance(value, Table) or value == Primitive.NIL and kind in (ir.IteratorKind.ALL, ir.IteratorKind.IPAIRS)
@@ -1021,9 +1090,11 @@ class _Solver:
             elif kind == ir.IteratorKind.IPAIRS:
                 self.add(targets[0], NUMBER)
                 self.edge(self.elements(site), targets[1])
+                self.edge_without(self.elements(site), valid_second, NIL_VALUE)
             else:
                 self.edge(self.table_keys(site), targets[0])
                 self.edge(self.entries(site), targets[1])
+                self.edge_without(self.entries(site), valid_second, NIL_VALUE)
             if custom is not None:
                 # __pairs gives the triple the loop then calls, as a generic for-in would
                 key = ("custom", function, op.result, site)
@@ -1031,7 +1102,12 @@ class _Solver:
                 self.invoke_each(key, self.handlers(site, custom), self.values_bundle(key, [frozenset({Table(site)})]), triple,
                                  _callable)
                 step = self.values_bundle(("step",) + key, [self.pos(triple, 1), self.v(function, op.control)])
-                self.invoke_each(("next",) + key, self.pos(triple, 0), step, bundle)
+                custom_bundle = ("custom step",) + key
+                self.invoke_each(("next",) + key, self.pos(triple, 0), step, custom_bundle)
+                for index in range(REST + 1):
+                    self.edge(self.pos(custom_bundle, index), targets[index])
+                if kind in (ir.IteratorKind.IPAIRS, ir.IteratorKind.PAIRS):
+                    self.edge(self.pos(custom_bundle, 1), valid_second)
         self.each_table(self.v(function, op.state), tables)
 
     def operation(self, function: int, op):
@@ -1080,8 +1156,10 @@ class _Solver:
                         if isinstance(o, Table):
                             self.edge(self.elements(o.site), target)
                             self.add(target, NIL_VALUE)
+                            self.add_count(("b", function, result), VARYING)
                         else:
                             self.add(target, NUMBER)
+                            self.add_count(("b", function, result), ResultCount(1))
                 self.watch(self.v(function, owner), picks)
             case ir.SetMetatable(result, owner, metatable):
                 owners = self.v(function, owner)
@@ -1101,6 +1179,9 @@ class _Solver:
                 # the loop's body only runs once a step's first value isn't the nil that ends it; the step's other
                 # values can still be nil
                 self.edge_without(self.bundled(function, bundle, 0), self.v(function, result), NIL_VALUE)
+            case ir.IterationPick(result, bundle, 1) if self.iterations.get((function, bundle)) in (
+                    ir.IteratorKind.IPAIRS, ir.IteratorKind.PAIRS):
+                self.edge(self.node(("iteration value", function, bundle, 1)), self.v(function, result))
             case ir.Pick(result, bundle, index):
                 self.edge(self.bundled(function, bundle, index), self.v(function, result))
             case ir.Closure(result, captures, callee):
@@ -1119,7 +1200,7 @@ class _Solver:
             case ir.NumericNext(_, value, valid):
                 self.add(self.v(function, value), NUMBER)
                 self.add(self.v(function, valid), BOOLEAN)
-            case ir.NumericState() | ir.Line() | ir.Retain():
+            case ir.NumericState() | ir.Line():
                 pass
             case _:
                 raise AssertionError(op)
@@ -1130,12 +1211,21 @@ class _Solver:
         lowered = self.functions[function]
         self.bundles |= {(function, op.result) for block in lowered.blocks for op in block.operations
                          if isinstance(op, (ir.Call, ir.Variadic, ir.IteratorNext))}
+        self.iterations.update({(function, op.result): op.kind for block in lowered.blocks for op in block.operations
+                                if isinstance(op, ir.IteratorNext)})
+        for call in lowered.calls.values():
+            if isinstance(call.target, ir.Builtin) and (function, call.result) not in self.bundles:
+                count = self.facts[call.target.name].results
+                if count != VARYING:
+                    self.watch(self.v(function, call.result),
+                               lambda _new, result=call.result, known=count:
+                               self.add_count(("b", function, result), known))
         bindings = {binding for binding in lowered.params if not binding.var.boxed}
         for block in lowered.blocks:
             for op in block.operations:
                 if isinstance(op, (ir.Load, ir.Store)):
                     binding = op.binding
-                    if isinstance(binding, ir.Cell) or isinstance(binding, LocalRef) and not binding.var.boxed:
+                    if isinstance(binding, GlobalRef) and binding.name != "_ENV" or isinstance(binding, ir.Cell) or isinstance(binding, LocalRef) and not binding.var.boxed:
                         bindings.add(binding)
                     if isinstance(binding, EnvRef) and isinstance(binding.env, LocalRef) and not binding.env.var.boxed:
                         bindings.add(binding.env)
@@ -1147,6 +1237,8 @@ class _Solver:
         for binding in bindings:
             if binding in lowered.params:
                 self.edge(self.node(("param", function, lowered.params.index(binding))), entry[binding])
+            elif isinstance(binding, GlobalRef):
+                self.global_input(function, binding.name, entry[binding])
             else:
                 self.add(entry[binding], NIL_VALUE)
         self.activate(function, lowered.blocks[0].index)
@@ -1157,14 +1249,34 @@ class _Solver:
         block = self.block_definitions[function, target]
         previous = self.exit_bindings[function, predecessor]
         incoming = self.block_bindings[function, target]
-        restriction = self.branch_restriction(function, predecessor, target)
+        restrictions = self.branch_restriction(function, predecessor, target)
         for binding, source in previous.items():
-            if restriction is not None and restriction[0] == binding and restriction[1] == source:
-                allowed = restriction[2]
-                self.watch(source, lambda new, dest=incoming[binding], mask=allowed:
-                           self.add(dest, {value for value in new if kind(value) & mask}))
-            else:
+            restriction = restrictions.get(binding)
+            if restriction is None:
                 self.edge(source, incoming[binding])
+                continue
+            original, allowed = restriction
+            current = source
+            writes = []
+            while current != original and current in self.global_previous:
+                prior, changed, owner = self.global_previous[current]
+                if owner != binding:
+                    break
+                writes.append(changed)
+                current = prior
+            if current != original:
+                self.edge(source, incoming[binding])
+                continue
+            self.watch(original, lambda new, dest=incoming[binding], mask=allowed:
+                       self.add(dest, {value for value in new if kind(value) & mask}))
+            if isinstance(binding, GlobalRef):
+                name = Str(p8scii.encode(binding.name))
+                for changed in writes:
+                    self.watch(changed, lambda new, dest=incoming[binding], name=name:
+                               self.edge(self.field(GLOBALS, name.value), dest)
+                               if name in new or Primitive.STRING in new else None)
+                    self.watch(changed, lambda new, dest=incoming[binding]:
+                               self.edge(self.strings(GLOBALS), dest) if Primitive.STRING in new else None)
         for op in block.operations:
             if isinstance(op, ir.Phi):
                 for source, value in op.incoming:
@@ -1184,30 +1296,96 @@ class _Solver:
         lowered = self.functions[function]
         end = self.block_definitions[function, predecessor].end
         if not isinstance(end, ir.Branch) or end.yes == end.no:
-            return None
-        truth = end.yes == target
+            return {}
         definitions = {result: op for block in lowered.blocks for op in block.operations for result in ir.results(op)}
-        value = end.value
-        mask = ~(NIL if end.condition == ir.Condition.NON_NIL else NIL | FALSE) if truth else (
-            NIL if end.condition == ir.Condition.NON_NIL else NIL | FALSE)
-        op = definitions.get(value)
-        if isinstance(op, ir.Compute) and op.operator in (ir.Operator.EQUAL, ir.Operator.NOT_EQUAL):
-            equal = truth == (op.operator == ir.Operator.EQUAL)
-            tags = {b'nil': NIL, b'boolean': BOOL, b'number': NUM, b'string': STR,
-                    b'table': TAB, b'function': FUN, b'thread': THREAD}
-            for candidate, literal in (op.inputs, op.inputs[::-1]):
-                tag = tags.get(lowered.constants.get(literal))
-                picked = definitions.get(candidate)
-                if isinstance(picked, ir.Pick) and picked.index == 0:
-                    candidate = picked.bundle
-                call = definitions.get(candidate)
-                if tag is not None and isinstance(call, ir.Call) and isinstance(call.target, ir.Builtin) \
-                        and call.target.name == 'type' and len(call.arguments.prefix) == 1 and call.arguments.tail is None:
-                    value = call.arguments.prefix[0]
-                    mask = tag if equal else ~tag
-                    break
-        loaded = self.load_bindings.get((function, value))
-        return (*loaded, mask) if loaded is not None else None
+        origins = {result: block.index for block in lowered.blocks for op in block.operations for result in ir.results(op)}
+        predecessors = {block.index: [] for block in lowered.blocks}
+        for block in lowered.blocks:
+            for successor in ir.successors(block.end):
+                predecessors[successor].append(block.index)
+
+        def predicate(value, truth, condition=ir.Condition.TRUTHY):
+            mask = ~(NIL if condition == ir.Condition.NON_NIL else NIL | FALSE) if truth else (
+                NIL if condition == ir.Condition.NON_NIL else NIL | FALSE)
+            op = definitions.get(value)
+            if isinstance(op, ir.Compute) and op.operator in (ir.Operator.EQUAL, ir.Operator.NOT_EQUAL):
+                equal = truth == (op.operator == ir.Operator.EQUAL)
+                tags = {b'nil': NIL, b'boolean': BOOL, b'number': NUM, b'string': STR,
+                        b'table': TAB, b'function': FUN, b'thread': THREAD}
+                for candidate, literal in (op.inputs, op.inputs[::-1]):
+                    if literal not in lowered.constants:
+                        continue
+                    constant = lowered.constants[literal]
+                    tag = tags.get(constant) if isinstance(constant, bytes) else None
+                    picked = definitions.get(candidate)
+                    if isinstance(picked, ir.Pick) and picked.index == 0:
+                        candidate = picked.bundle
+                    call = definitions.get(candidate)
+                    if tag is not None and isinstance(call, ir.Call) and isinstance(call.target, ir.Builtin) \
+                            and call.target.name == 'type' and len(call.arguments.prefix) == 1 and call.arguments.tail is None:
+                        value = call.arguments.prefix[0]
+                        mask = tag if equal else ~tag
+                        break
+                    if constant is None or isinstance(constant, bool):
+                        value = candidate
+                        tag = NIL if constant is None else TRUE if constant else FALSE
+                        mask = tag if equal else ~tag
+                        break
+            loaded = self.load_bindings.get((function, value))
+            return (*loaded, mask, origins[value]) if loaded is not None else None
+
+        truth = end.yes == target
+        op = definitions.get(end.value)
+        if not isinstance(op, ir.Phi):
+            found = predicate(end.value, truth, end.condition)
+            if found is None:
+                return {}
+            binding, source, mask, _origin = found
+            return {binding: (source, mask)}
+
+        candidates = []
+        for source, value in op.incoming:
+            incoming_end = self.block_definitions[function, source].end
+            if isinstance(incoming_end, ir.Branch) and incoming_end.value == value and incoming_end.yes != incoming_end.no:
+                taken = incoming_end.yes == predecessor
+                known = taken if incoming_end.condition == end.condition else (
+                    False if incoming_end.condition == ir.Condition.NON_NIL and not taken else
+                    True if incoming_end.condition == ir.Condition.TRUTHY and taken else None)
+                if known is not None and known != truth:
+                    continue
+            candidates.append((source, value))
+        if len(candidates) != 1:
+            return {}
+        source, value = candidates[0]
+        path = [predecessor, source]
+        found = [predicate(value, truth, end.condition)]
+        seen = set(path)
+        while len(predecessors[source]) == 1:
+            prior = predecessors[source][0]
+            if prior in seen:
+                break
+            prior_end = self.block_definitions[function, prior].end
+            if isinstance(prior_end, ir.Branch) and prior_end.yes != prior_end.no:
+                found.append(predicate(prior_end.value, prior_end.yes == source, prior_end.condition))
+            path.append(prior)
+            seen.add(prior)
+            source = prior
+        path.reverse()
+        restrictions = {}
+        for constraint in found:
+            if constraint is None:
+                continue
+            binding, original, mask, origin = constraint
+            if origin not in path or self.exit_bindings.get((function, origin), {}).get(binding) != original:
+                continue
+            later = path[path.index(origin) + 1:]
+            if any(self.exit_bindings.get((function, block), {}).get(binding) !=
+                   self.block_bindings[function, block].get(binding) for block in later):
+                continue
+            current = self.exit_bindings[function, predecessor][binding]
+            previous = restrictions.get(binding)
+            restrictions[binding] = (current, mask if previous is None else previous[1] & mask)
+        return restrictions
 
     def activate(self, function: int, index: int):
         if not self.once(("block", function, index)):
@@ -1225,6 +1403,23 @@ class _Solver:
                 self.watch(signal, resume)
 
             self.point_bindings[function, index, offset] = {binding: self.keys[node] for binding, node in bindings.items()}
+            if isinstance(op, (ir.Call, ir.IteratorNext, ir.LoadIndex, ir.StoreIndex, ir.Compute, ir.Load, ir.Store)):
+                marker = id(op) if isinstance(op, (ir.StoreIndex, ir.Store)) else op.result
+                point = (function, index, offset)
+                self.operation_points[function, marker] = point
+                writes = self.node(("operation writes", *point))
+                for binding, source in list(bindings.items()):
+                    if not isinstance(binding, GlobalRef):
+                        continue
+                    target = self.node(("global after", *point, binding))
+                    self.global_previous[target] = (source, writes, binding)
+                    self.edge(source, target)
+                    name = Str(p8scii.encode(binding.name))
+                    self.watch(writes, lambda new, dest=target, name=name: self.edge(
+                        self.field(GLOBALS, name.value), dest) if name in new or Primitive.STRING in new else None)
+                    self.watch(writes, lambda new, dest=target: self.edge(self.strings(GLOBALS), dest)
+                               if Primitive.STRING in new else None)
+                    bindings[binding] = target
             if isinstance(op, ir.Load) and isinstance(op.binding, EnvRef) and op.binding.env in bindings:
                 self.read(("env", function, op.result), bindings[op.binding.env],
                           self.constant_node(frozenset({Str(p8scii.encode(op.binding.name))})),
@@ -1245,6 +1440,9 @@ class _Solver:
                 bindings[op.binding] = self.v(function, op.value)
                 if isinstance(op.binding, LocalRef):
                     self.edge(bindings[op.binding], self.var(op.binding.var))
+                elif isinstance(op.binding, GlobalRef):
+                    self.store(function, op)
+                    self.add(self.node(("global writes", function)), {Str(p8scii.encode(op.binding.name))})
                 continue
             if isinstance(op, ir.Allocate):
                 # what a constructor stores into the table it just built, before anything else sees it
@@ -1312,7 +1510,31 @@ class _Solver:
     def builtin(self, name: str, args: list[int], result: tuple, key: tuple, arity: ResultCount = VARYING):
         out = self.positions(result)
         normal = self.node(("normal", result))
-        self.watch(normal, lambda _new: self.add_count(result, self.facts[name].results))
+        builtin_count = self.facts[name].results
+        entries = self.direct.get(name, ())
+        needed = max((len(entry.entry.params) for entry in entries), default=0)
+        if name == "rnd":
+            needed = max(needed, 1)
+        tracked_args = [args[min(index, REST)] for index in range(needed)]
+        def publish_count(_new):
+            if not self.sets[normal]:
+                return
+            if builtin_count != VARYING:
+                self.add_count(result, builtin_count)
+                return
+            arity_found = self.counts.get(self.keys[args[0]][0])
+            if arity_found is None or any(not self.sets[node] for node in tracked_args):
+                return
+            types = [kinds(self.held(node)) for node in tracked_args]
+            if name == "rnd" and not types[0] & TAB:
+                self.add_count(result, ResultCount(1))
+                return
+            entry = next((entry for entry in entries if entry.fits(arity_found, types)), None)
+            self.add_count(result, VARYING if entry is None else ResultCount(int(entry.entry.result.name != "NONE")))
+        self.watch(normal, publish_count)
+        self.watch_count(self.keys[args[0]][0], publish_count)
+        for argument in set(tracked_args):
+            self.watch(argument, publish_count)
         if name not in ("assert", "coresume", "yield"):
             self.add(normal, {Primitive.TRUE})
         # a call in the cart is a site of its own; a builtin the cart's values make run elsewhere (as __index, from
@@ -1587,6 +1809,25 @@ def solve(res: Resolution, functions: dict[int, ir.Function], is_builtin: Callab
         solver.watch(solver.node(("normal", ("entry result", "_init"))), start_entries)
 
     solver.watch(solver.node(("normal", ("main result",))), start_engine)
+    return _finish(solver)
+
+
+def solve_roots(res: Resolution, functions: dict[int, ir.Function], is_builtin: Callable[[str], bool],
+                direct: dict, facts: dict[str, Builtin], roots: tuple[ExplicitRoot, ...],
+                initialized: frozenset[str]) -> ValueFlow:
+    infos = _infos(res)
+    solver = _Solver(res, functions, infos, is_builtin, direct, facts, set(initialized))
+    for index, root in enumerate(roots):
+        if root.function not in functions or root.function not in infos:
+            raise ValueError("root function is not in the supplied program")
+        args = solver.values_bundle(("explicit root", index), list(root.arguments))
+        solver.add_count(("vals", "explicit root", index), root.count)
+        solver.invoke(("explicit root", index), Fn(root.function), args, ("explicit root result", index),
+                      through_value=root.mode == EntryMode.GENERIC)
+    return _finish(solver)
+
+
+def _finish(solver: _Solver) -> ValueFlow:
     solver.run()
     bits = {key: solver.sets[index] for key, index in solver.ids.items() if solver.sets[index]}
     return ValueFlow(bits, solver.values, frozenset(solver.through_values),
@@ -1594,15 +1835,15 @@ def solve(res: Resolution, functions: dict[int, ir.Function], is_builtin: Callab
                      frozenset(solver.invoked), CartNames(frozenset(solver.cart_names), solver.cart_names_unknown),
                      frozenset(key[1] for key in solver.done if key[0] == "function"),
                      frozenset((key[1], key[2], key[3]) for key in solver.done if key[0] == "cfg edge"),
-                     solver.point_bindings, solver.counts)
+                     solver.point_bindings, solver.counts, frozenset(solver.bundles))
 
 
 def _contents(values: frozenset) -> Contents:
     return Contents(kinds(values), Shapes(frozenset(v.site for v in values if isinstance(v, Table))))
 
 
-def type_summaries(flow: ValueFlow, res: Resolution, functions: dict[int, ir.Function], call_counts: dict[int, ResultCount],
-                   direct: dict, facts: dict[str, Builtin], previous: dict[int, FunctionRecord]) -> TypeSummaries:
+def type_summaries(flow: ValueFlow, res: Resolution, functions: dict[int, ir.Function],
+                   direct: dict, facts: dict[str, Builtin]) -> TypeSummaries:
     """The solved sets in the form the per-function flow and the backend read. They are coarser than the sets
     themselves, which the flow narrows each value to (TypeSummaries.flow)."""
     from .types import constructor_keys
@@ -1648,29 +1889,39 @@ def type_summaries(flow: ValueFlow, res: Resolution, functions: dict[int, ir.Fun
                             if kinds(held("field", m, p8scii.encode(name)) | held("strings", m)) & (FUN | TAB))
     index_functions = any(kinds(held("field", m, b"__index") | held("strings", m)) & FUN for m in metatables)
 
-    def parameters(info: FunctionInfo) -> tuple[list[int], list[Shapes]]:
-        # a function nothing calls gets nothing, which can't type its body; anything does
-        sets = [flow.parameter(info, i) for i in range(len(info.params))]
-        return [kinds(s) or ANY for s in sets], [_contents(s).shapes if s else ANY_SHAPE for s in sets]
-    params, param_shapes = {}, {}
-    for fid, info in infos.items():
-        params[fid], param_shapes[fid] = parameters(info)
-    results = {fid: kinds(flow.result(fid, 0)) or ANY for fid in infos}
-    result_shapes = {fid: _contents(flow.result(fid, 0)).shapes for fid in infos}
+    def parameters(function: int, body: Body) -> Optional[Parameters]:
+        contexts = flow.body_contexts(function, body)
+        if not contexts:
+            return None
+        values = [frozenset(value for context in contexts for value in flow.context_parameter(context, index))
+                  for index in range(len(infos[function].params))]
+        return Parameters(tuple(kinds(value) for value in values), tuple(_contents(value).shapes for value in values))
+
+    def call_count(function: int, call: ir.Invocation) -> Optional[ResultCount]:
+        counts = [count for context in flow.body_contexts(function, Body.GENERIC)
+                  if (count := flow.call_count(context, call.result)) is not None]
+        if not counts:
+            return None
+        count = counts[0]
+        for other in counts[1:]:
+            count = count.join(other)
+        return count
+
     globals_, global_shapes = {}, {}
     for name in res.assigned_globals:
         values = flow.global_(name) | held("strings", GLOBALS)
-        globals_[name] = kinds(values) | (NONE if name in flow.initialized else NIL) or ANY
+        globals_[name] = kinds(values) | (NONE if name in flow.initialized else NIL)
         global_shapes[name] = _contents(values).shapes
-    captured = {var: kinds(held("var", var)) or ANY for (var,) in by_kind["var"]}
+    captured = {var: kinds(held("var", var)) for (var,) in by_kind["var"]}
     captured_shapes = {var: _contents(held("var", var)).shapes for (var,) in by_kind["var"]}
     records = {}
     for fid in infos:
-        entry = Parameters(tuple(params[fid]), tuple(param_shapes[fid]))
-        counts = tuple((source, call_counts[source]) for source in sorted(functions[fid].calls) if source in call_counts) \
-            if fid in functions else ()
-        records[fid] = replace(previous[fid], direct=entry, generic=entry, indirect=fid in flow.through_values,
-                               result=Contents(results[fid], result_shapes[fid]), effect=None, counts=counts)
+        counts = tuple((source, count) for source, call in sorted(functions[fid].calls.items())
+                       if (count := call_count(fid, call)) is not None) if fid in functions else ()
+        records[fid] = FunctionRecord(
+            direct=parameters(fid, Body.DIRECT), generic=parameters(fid, Body.GENERIC),
+            indirect=fid in flow.through_values, result=_contents(flow.result(fid, 0)),
+            result_count=flow.return_count(fid, Body.GENERIC), counts=counts)
     return TypeSummaries(
         functions=records, globals=globals_, fields=fields, any_field=any_field, metamethods=metamethods,
         shape_keys=constructor_keys(functions), shape_fields=shape_fields, direct=dict(direct), facts=facts,
