@@ -15,7 +15,7 @@ from typing import Optional
 
 from . import ir
 from .resolve import LocalRef
-from .table_writes import TableWrites, Writes, touches
+from .table_writes import TableWrites, Writes
 from .valueflow import Primitive, Str, Table, ValueFlow
 
 Fields = dict[tuple[ir.Value, bytes | int], ir.Value]
@@ -59,12 +59,8 @@ class _Forwarding:
         return self.canonical(owner), constant
 
     def kept(self, fields: Fields, writes: Writes) -> Fields:
-        written = {site: keys for site, keys in writes.sites().items() if keys}
-        if not written:
-            return fields
         return {field: value for field, value in fields.items()
-                if not any(touches(written.get(site, frozenset()), field[1])
-                           for site in self.writes.sites(self.fid, field[0]))}
+                if not writes.affects(self.writes.sites(self.fid, field[0]), frozenset({field[1]}))}
 
     def step(self, op, known: Known) -> tuple[Optional[ir.Alias], Known]:
         fields, locals_ = known

@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Optional
 from . import ir
 from .c import Declaration as CDeclaration, KindChecks, Locals as CLocals, Type as CType, argument_or_nil, arguments_from, \
     closure_signature, kinds, render_scratch
-from .effect_facts import Effects, builtin_effects
+from .effect_facts import Effects
 from .lattice import ANY, NIL, NONE, NUM, SCALAR, Body, only
 from .liveness import color_locals, solve
 from .resolve import Binding, FunctionInfo, GlobalRef, LocalRef, UpvalueRef, Var, binding_order
@@ -480,12 +480,7 @@ class FunctionEmitter:
     # ---- what operations can do to borrowed values ----
 
     def call_effect(self, op: ir.Call) -> Effects:
-        match op.target:
-            case ir.Direct(function):
-                return self.cart.effects.functions[function]
-            case ir.Builtin(name):
-                return builtin_effects(name, self.cart.type_summaries)
-        return Effects(unknown=True, may_error=True)
+        return self.cart.effects.call(self.function.index, op)
 
     def runs_code(self, op) -> bool:
         # running cart code can reassign globals and boxes or free any table

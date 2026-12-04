@@ -1,13 +1,17 @@
 from dataclasses import dataclass, field, replace
-from typing import Callable, Optional
+from typing import TYPE_CHECKING, Callable
 
 from . import ir
+from .calls import resolve as resolve_callees
 from .resolve import FunctionInfo, GlobalRef, LocalRef, Resolution, UpvalueRef
 from .effect_facts import CapturedTable, Effects, FreshTable, GlobalTable, Origins, Parameter, Reached, TableOrigin, UNKNOWN_TABLE, builtin_effects
-from .storage import Allocation, FunctionStorage
 from .lattice import Body
 from .types import TypeAnalysis
 from .lattice import TypeSummaries
+
+
+if TYPE_CHECKING:
+    from .table_writes import TableWrites
 
 
 ITERATOR_BUILTINS = {kind: name for name, kind in ir.ITERATORS.items()}
@@ -17,6 +21,9 @@ ITERATOR_BUILTINS = {kind: name for name, kind in ir.ITERATORS.items()}
 class EffectSummaries:
     functions: dict[int, Effects]
     scans: dict[int, "_FunctionEffects"] = field(default_factory=dict)
+
+    def call(self, function: int, op: ir.Call) -> Effects:
+        return self.scans[function].call_effect(op, self.functions)
 
 
 def _reached(origin: TableOrigin) -> TableOrigin:
@@ -43,7 +50,10 @@ class _FunctionEffects:
                 self.follow(op)
             if before == (self.origins, self.aliases):
                 break
-        self.calls = [op for op in operations if isinstance(op, ir.Call) and isinstance(op.target, ir.Direct)]
+        assert self.summaries.flow is not None
+        self.callees = {op.result: resolve_callees(function.index, op, self.summaries.flow)
+                        for op in operations if isinstance(op, ir.Call)}
+        self.calls = [op for op in operations if isinstance(op, ir.Call)]
         self.local = Effects()
         for op in operations:
             self.local = self.local.join(self.effect(op))
@@ -105,6 +115,21 @@ class _FunctionEffects:
     def builtin(self, name: str, *arguments: ir.Value) -> Effects:
         return self.instantiate(builtin_effects(name, self.summaries), ir.Arguments(arguments))
 
+    def call_effect(self, op: ir.Call, functions: dict[int, Effects]) -> Effects:
+        callees = self.callees[op.result]
+        result = self.call_local(op)
+        for function in callees.functions:
+            result = result.join(self.instantiate(functions[function], op.arguments))
+        return result
+
+    def call_local(self, op: ir.Call) -> Effects:
+        callees = self.callees[op.result]
+        result = Effects(unknown=callees.unknown, may_error=True,
+                         callbacks=callees.lookup and self.summaries.may_call_index())
+        for name in callees.builtins:
+            result = result.join(self.instantiate(builtin_effects(name, self.summaries), op.arguments))
+        return result
+
     def effect(self, op: ir.Operation) -> Effects:
         match op:
             case ir.Load(_, GlobalRef() as binding):
@@ -137,13 +162,9 @@ class _FunctionEffects:
                 return Effects(callbacks=self.runs_code(op), may_error=True)
             case ir.ReadMemory():
                 return Effects(external=True, may_error=True)
-            case ir.Call(_, ir.Direct(), _, _):
+            case ir.Call():
                 # the callee's own effects are added once the summaries settle
-                return Effects(may_error=True)
-            case ir.Call(_, ir.Builtin(name), arguments, _):
-                return self.instantiate(builtin_effects(name, self.summaries), arguments).join(Effects(may_error=True))
-            case ir.Call(_, ir.Indirect() | ir.Method(), _, _):
-                return Effects(unknown=True, may_error=True)
+                return self.call_local(op)
             case ir.IteratorState(_, kind, table):
                 return self.builtin(ITERATOR_BUILTINS[kind], table)
             case ir.IteratorNext(_, _, state, _, _, _):
@@ -164,7 +185,7 @@ def infer_effects(res: Resolution, lowered: dict[int, ir.Function], known_global
         for fid, scan in scans.items():
             effect = scan.local
             for call in scan.calls:
-                effect = effect.join(scan.instantiate(current.functions[call.target.function], call.arguments))
+                effect = effect.join(scan.call_effect(call, current.functions))
             found[fid] = effect
         if found == current.functions:
             return current
@@ -186,44 +207,26 @@ def _loop_body(function: ir.Function, header: ir.Block) -> list[ir.Block]:
     return body
 
 
-def borrowed_loops(effects: EffectSummaries, function: ir.Function, storage: FunctionStorage,
-                   summaries: TypeSummaries) -> frozenset[int]:
+def borrowed_loops(writes: "TableWrites", function: ir.Function) -> frozenset[int]:
     # an all() loop whose body can't write the walked table's integer keys keeps every element in that table, so
     # each one can be lent to the body without counting a reference
-    scan = effects.scans[function.index]
+    from .table_writes import NUMBER_KEYS, Writes
+
     states = {op.result: op for block in function.blocks for op in block.operations if isinstance(op, ir.IteratorState)}
     found = set()
     for header in function.blocks:
         loops = [op for op in header.operations if isinstance(op, ir.IteratorNext) and op.kind == ir.IteratorKind.ALL]
         if not loops:
             continue
-        table = storage.values.get(states[loops[0].state].table, frozenset())
-        effect = Effects()
-        written: list[Optional[ir.Value]] = []
+        table = writes.sites(function.index, states[loops[0].state].table)
+        if not table:
+            continue
+        written = Writes()
         for block in _loop_body(function, header):
             for op in block.operations:
-                effect = effect.join(scan.effect(op))
-                match op:
-                    case ir.StoreIndex(owner, key, _, _) if scan.flow.may_be_element_key(key):
-                        written.append(owner)
-                    case ir.Append(owner, _, _, _) | ir.AppendResults(owner, _, _):
-                        written.append(owner)
-                    case ir.Call(_, ir.Direct(callee) | ir.Builtin(callee) as target, arguments, _):
-                        own = effects.functions[callee] if isinstance(target, ir.Direct) \
-                            else builtin_effects(callee, summaries)
-                        effect = effect.join(scan.instantiate(own, arguments))
-                        for origin in own.array_writes:
-                            # a table the callee builds itself is new, so it isn't the one being walked
-                            if isinstance(origin, FreshTable):
-                                continue
-                            written.append(arguments.prefix[origin.index]
-                                           if isinstance(origin, Parameter) and origin.index < len(arguments.prefix)
-                                           else None)
-        if effect.invalidates_all_bindings:
-            continue
-        # each written table must be one this function built and kept to itself, and not the one being walked
-        if all(w is not None and storage.values.get(w) and all(
-                isinstance(o, Allocation) and o not in storage.retained and o not in table
-                for o in storage.values[w]) for w in written):
+                written = written.join(writes.of(function.index, op))
+        # a table the callee builds itself is new, so it isn't the one being walked
+        # each written table must be one whose keys cannot overlap those being walked
+        if not written.affects(table, NUMBER_KEYS):
             found.add(loops[0].loop)
     return frozenset(found)

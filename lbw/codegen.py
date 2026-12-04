@@ -286,9 +286,9 @@ class CartGen:
         # the result counts came from flows that didn't know the effects yet; a call that knowing them narrowed
         # onto another direct entry would give a count the code above didn't plan for
         assert self.refine_builtin_counts() == self.builtin_counts
+        self.table_writes = TableWrites(self.lowered_functions, self.effects, flow)
         if not self.uses_env:
-            self.lowered_functions = forward_fields(self.lowered_functions,
-                                                    TableWrites(self.lowered_functions, self.effects, flow), flow)
+            self.lowered_functions = forward_fields(self.lowered_functions, self.table_writes, flow)
         self.native_functions: dict[int, NativeEntry] = {}
         # functions that can also be called through a value, but whose direct calls pass more than anything: they
         # get a second body for those calls, typed by what they pass
@@ -314,10 +314,11 @@ class CartGen:
         invocations = {fid: TypeAnalysis(res, self.is_builtin, self.type_summaries, self.known_globals).analyze(
             function, self.type_summaries.parameters(fid, Body.GENERIC)).flow.invocations
             for fid, function in self.lowered_functions.items()}
-        self.storage = StorageAnalysis(self.lowered_functions, self.resumable, invocations, self.type_summaries.may_define("__eq"),
+        self.storage = StorageAnalysis(self.lowered_functions, self.resumable, invocations,
+                                       {fid: scan.callees for fid, scan in self.effects.scans.items()}, self.type_summaries.may_define("__eq"),
                                        frozenset(kind for kind in ir.IteratorKind if custom_iteration(kind, self.type_summaries)))
         self.borrowed_loops = frozenset().union(*(
-            borrowed_loops(self.effects, function, self.storage.function_id(fid), self.type_summaries)
+            borrowed_loops(self.table_writes, function)
             for fid, function in self.lowered_functions.items()))
         self.storage_entries: dict[int, NativeEntry] = {}
         self.used_storage_entries: set[int] = set()

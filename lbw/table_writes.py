@@ -15,15 +15,17 @@ from enum import Enum
 from typing import Iterable, Mapping, Optional
 
 from . import ir
+from .calls import Callees, resolve as resolve_callees
 from .effect_facts import FreshTable, Parameter, builtin_effects
 from .effects import EffectSummaries
-from .valueflow import Fn, Iterator, Native, Primitive, Str, Table, ValueFlow
+from .valueflow import Primitive, Str, Table, ValueFlow
 
 
 class KeyClass(Enum):
     # add, del and deli fill or shift a table's elements; the IR holds every number as an int (fix32), so any
     # number key is one of these
     NUMBERS = "number keys"
+    STRINGS = "string keys"
     ANY = "any key"
 
 
@@ -37,7 +39,20 @@ ANY_KEY: Keys = frozenset({KeyClass.ANY})
 
 
 def touches(keys: Keys, key: bytes | int) -> bool:
-    return key in keys or KeyClass.ANY in keys or isinstance(key, int) and KeyClass.NUMBERS in keys
+    return overlaps(keys, frozenset({key}))
+
+
+def overlaps(left: Keys, right: Keys) -> bool:
+    if not left or not right:
+        return False
+    if left & right or KeyClass.ANY in left or KeyClass.ANY in right:
+        return True
+    for classes, values in ((left, right), (right, left)):
+        if KeyClass.NUMBERS in classes and any(isinstance(key, int) for key in values):
+            return True
+        if KeyClass.STRINGS in classes and any(isinstance(key, bytes) for key in values):
+            return True
+    return False
 
 
 def _merged(sites: Iterable[SiteKeys]) -> dict[int, Keys]:
@@ -67,6 +82,12 @@ class Writes:
 
     def sites(self) -> dict[int, Keys]:
         return _merged(write.sites for write in self.writes)
+
+    def affects(self, sites: frozenset[int], keys: Keys) -> bool:
+        if self.anything:
+            return True
+        return any(site in sites and overlaps(written, keys)
+                   for write in self.writes for site, written in write.sites.items())
 
 
 @dataclass(frozen=True)
@@ -119,6 +140,8 @@ class TableWrites:
                 found.add(held.value)
             elif held == Primitive.NUMBER:
                 found.add(KeyClass.NUMBERS)
+            elif held == Primitive.STRING:
+                found.add(KeyClass.STRINGS)
             else:
                 # a computed string can equal any name, and other keys aren't told apart from each other
                 return ANY_KEY
@@ -135,31 +158,18 @@ class TableWrites:
                 return Writes(anything=scan.runs_code(op), writes=(self.written(fid, owner, self.keys(fid, key)),))
             case ir.Append(owner, _, _, _) | ir.AppendResults(owner, _, _):
                 return Writes(writes=(self.written(fid, owner, NUMBER_KEYS),))
-            case ir.Call(_, ir.Direct(callee), arguments, _):
-                return self.instantiate(fid, self.summaries[callee], arguments)
-            case ir.Call(_, ir.Builtin(name), arguments, _):
-                return self.builtin(fid, name, arguments)
-            case ir.Call(result, ir.Indirect(callee), arguments, _):
-                return self.through(fid, self.flow.value(fid, callee), arguments)
-            case ir.Call(result, ir.Method(), arguments, _):
-                # finding the method is a read, which an __index function can answer
-                return Writes(anything=scan.summaries.may_call_index()).join(
-                    self.through(fid, self.flow.method(fid, result), arguments))
+            case ir.Call(_, _, arguments, _):
+                callees = resolve_callees(fid, op, self.flow)
+                return self.through(fid, callees, arguments)
         # setmetatable changes no field, and tables that ever get a metatable aren't ones fields are known of
         return Writes(anything=scan.runs_code(op))
 
-    def through(self, fid: int, callees: frozenset, arguments: ir.Arguments) -> Writes:
-        found = Writes()
-        for callee in callees:
-            match callee:
-                case Fn(function):
-                    found = found.join(self.instantiate(fid, self.summaries[function], arguments))
-                case Native(name):
-                    found = found.join(self.builtin(fid, name, arguments))
-                case Table() | Iterator():
-                    # a table runs its __call, and an iterator compares elements, which can run __eq
-                    found = found.join(Writes(anything=True))
-            # calling anything else fails, and nothing runs after it
+    def through(self, fid: int, callees: Callees, arguments: ir.Arguments) -> Writes:
+        found = Writes(anything=callees.unknown or callees.lookup and self.scans[fid].summaries.may_call_index())
+        for function in callees.functions:
+            found = found.join(self.instantiate(fid, self.summaries[function], arguments))
+        for name in callees.builtins:
+            found = found.join(self.builtin(fid, name, arguments))
         return found
 
     def builtin(self, fid: int, name: str, arguments: ir.Arguments) -> Writes:

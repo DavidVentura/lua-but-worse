@@ -396,10 +396,8 @@ class TypeFlow:
         if not isinstance(op, ir.Call):
             return
         effects = self.summaries.effects
-        if isinstance(op.target, ir.Direct) and effects is not None:
-            effect = effects.functions[op.target.function]
-        elif isinstance(op.target, ir.Builtin) and effects is not None:
-            effect = builtin_effects(op.target.name, self.summaries)
+        if effects is not None:
+            effect = effects.call(self.function.index, op)
         else:
             if not isinstance(op.target, ir.Builtin) or op.target.name not in NUMERIC:
                 self.invalidate(facts, op)

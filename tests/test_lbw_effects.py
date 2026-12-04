@@ -85,7 +85,8 @@ def test_callbacks_suspension_and_unknown_targets_propagate():
     function wrapper() wait() end
     function main() invoke(unknown) visit({}, unknown) wrapper() end
     """)
-    assert found["invoke"].unknown
+    assert not found["invoke"].unknown
+    assert found["invoke"].may_error
     assert found["visit"].callbacks
     assert found["wrapper"].suspends
     assert not found["wrapper"].preserves_values

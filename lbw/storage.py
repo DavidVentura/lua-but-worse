@@ -4,6 +4,7 @@ from typing import Optional
 
 from . import ir
 from .builtin_facts import BUILTINS
+from .calls import Callees
 from .invocation import Invocations
 from .resolve import LocalRef
 
@@ -76,11 +77,13 @@ class FunctionStorage:
 
 
 class StorageAnalysis:
-    def __init__(self, functions: dict[int, ir.Function], resumable: set[int], invocations: dict[int, Invocations], may_equal: bool = True,
+    def __init__(self, functions: dict[int, ir.Function], resumable: set[int], invocations: dict[int, Invocations],
+                 callees: dict[int, dict[ir.Value, Callees]], may_equal: bool = True,
                  custom_iterations: frozenset[ir.IteratorKind] = frozenset({ir.IteratorKind.PAIRS, ir.IteratorKind.IPAIRS})):
         self.functions = functions
         self.resumable = resumable
         self.invocations = invocations
+        self.callees = callees
         self.may_equal = may_equal
         # the loop kinds that may iterate with what __pairs or __ipairs gave: the cart's own code, handed the table
         self.custom_iterations = custom_iterations
@@ -314,10 +317,10 @@ class _Function:
                 raise AssertionError(f"unhandled storage operation {op!r}")
 
     def call(self, op: ir.Call):
-        if isinstance(op.target, ir.Builtin) and op.target.name in BUILTINS and not BUILTINS[op.target.name].retains:
-            self.put(op.result, EMPTY)
-            return
-        if isinstance(op.target, (ir.Indirect, ir.Method, ir.Builtin)):
+        callees = self.analysis.callees[self.function.index][op.result]
+        retaining = callees.unknown or callees.lookup and self.analysis.invocations[self.function.index].summaries.may_call_index() \
+            or any(name not in BUILTINS or BUILTINS[name].retains for name in callees.builtins)
+        if retaining:
             if isinstance(op.target, ir.Indirect):
                 self.retain(self.get(op.target.value))
             if isinstance(op.target, ir.Method):
@@ -326,9 +329,12 @@ class _Function:
             for value in op.arguments.values():
                 self.retain(self.get(value))
             self.put(op.result, FOREIGN)
-            return
-        callee = self.analysis.functions[op.target.function]
-        summary = self.analysis.function_id(op.target.function)
+        for function in callees.functions:
+            self.call_direct(op, function)
+
+    def call_direct(self, op: ir.Call, function: int):
+        callee = self.analysis.functions[function]
+        summary = self.analysis.function_id(function)
         visible = summary.reach(summary.results | frozenset(Parameter(i) for i in range(len(callee.params))))
         imported = {}
         for origin in visible:
@@ -336,7 +342,7 @@ class _Function:
                 new = Allocation(origin.site, (op.source.expression,) + origin.path)
                 imported[origin] = new
                 obj = summary.objects[origin]
-                expression = op.source.expression if origin in summary.results else None
+                expression = op.source.expression if isinstance(op.target, ir.Direct) and origin in summary.results else None
                 self.result.objects[new] = Object(expression, op.source.region, obj.fields)
 
         @cache
