@@ -2,10 +2,9 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Optional
 
-from .results import ResultCount, VARYING
+from .results import ResultCount
 
 if TYPE_CHECKING:
-    from .effects import EffectSummaries
     from .effect_facts import Effects
     from .valueflow import ValueFlow
 
@@ -74,20 +73,6 @@ NO_CONTENTS = Contents()
 ANY_CONTENTS = Contents(ANY, ANY_SHAPE)
 
 
-@dataclass(frozen=True)
-class Entries:
-    """The keys a table's writes use and the values they store, whatever the key."""
-    keys: Contents = NO_CONTENTS
-    values: Contents = NO_CONTENTS
-
-    def __or__(self, other: "Entries") -> "Entries":
-        return Entries(self.keys | other.keys, self.values | other.values)
-
-
-NO_ENTRIES = Entries()
-ANY_ENTRIES = Entries(ANY_CONTENTS, ANY_CONTENTS)
-
-
 class Body(Enum):
     GENERIC = "generic"
     DIRECT = "direct"
@@ -135,38 +120,18 @@ class TypeSummaries:
     any_field: int = NONE
     # the metamethods the cart can define; without them operators can't run its code
     metamethods: frozenset = frozenset()
-    effect_scans: Optional["EffectSummaries"] = None
     # constructor site -> its keys in slot order, for constructors of only constant string keys
     shape_keys: dict[int, tuple[bytes, ...]] = field(default_factory=dict)
-    # constructor site -> field name -> what the constructor, and writes to the very table it built, store
-    shape_fields: dict[int, dict[bytes, int]] = field(default_factory=dict)
     # builtin name -> the engine functions its calls can reach directly, from the API headers (codegen.DirectCall)
     direct: dict[str, tuple] = field(default_factory=dict)
     # builtin name -> what calling it does and gives (builtin_facts.Builtin), engine APIs' as their headers say
     facts: dict[str, object] = field(default_factory=dict)
     # constructor site -> what its tables hold at keys other than constant strings: their elements
     elements: dict[int, Contents] = field(default_factory=dict)
-    # constructor site -> every write to its tables, whatever the key, for what pairs can give
-    entries: dict[int, Entries] = field(default_factory=dict)
-    # global name -> the constructors its tables come from, for the cart's own globals
-    global_shapes: dict[str, Shapes] = field(default_factory=dict)
-    # id(Var) of a local that closures capture and nothing reassigns -> what its declaration stores, which is
-    # what every closure sees
-    captured: dict[int, int] = field(default_factory=dict)
-    captured_shapes: dict[int, Shapes] = field(default_factory=dict)
-    # field name -> the constructors of the tables any write with that name stores, whichever table it lands in
-    field_shapes: dict[str, Shapes] = field(default_factory=dict)
-    # what writes with a computed key that could be a string can put in any field
-    any_field_shapes: Shapes = NO_SHAPES
     # whether some metatable's __index is a function, which then runs for a field a table lacks
     index_functions: bool = False
     # the whole cart's value flow, which bounds what each value of each function can hold
     flow: Optional["ValueFlow"] = None
-
-    def field_shape(self, name: str) -> Shapes:
-        if self.fields is None:
-            return ANY_SHAPE
-        return self.field_shapes.get(name, NO_SHAPES) | self.any_field_shapes
 
     def contents(self, shapes: Shapes) -> Contents:
         if self.fields is None or shapes.unknown:
@@ -176,42 +141,8 @@ class TypeSummaries:
             result |= self.elements.get(site, NO_CONTENTS)
         return result
 
-    def entries_of(self, shapes: Shapes) -> Entries:
-        if self.fields is None or shapes.unknown:
-            return ANY_ENTRIES
-        result = NO_ENTRIES
-        for site in shapes.sites:
-            result |= self.entries.get(site, NO_ENTRIES)
-        return result
-
     def field_type(self, name: str) -> int:
         return ANY if self.fields is None else self.fields.get(name, NIL) | self.any_field
-
-    def any_field_type(self) -> int:
-        """What reading a string key that isn't known can give: any field, whatever its name."""
-        if self.fields is None:
-            return ANY
-        result = NIL | self.any_field
-        for t in self.fields.values():
-            result |= t
-        return result
-
-    def any_field_shape(self) -> Shapes:
-        if self.fields is None:
-            return ANY_SHAPE
-        result = self.any_field_shapes
-        for shapes in self.field_shapes.values():
-            result |= shapes
-        return result
-
-    def shape_field_type(self, site: int, name: bytes) -> int:
-        if self.fields is None:
-            return ANY
-        t = self.shape_fields.get(site, {}).get(name, NONE) | self.any_field
-        # a nil field asks __index, which can give whatever the same field of any table holds
-        if t & NIL:
-            t |= self.field_type(name.decode('latin1'))
-        return t
 
     def may_call_index(self) -> bool:
         # fields are dropped when an __index function may answer a read, or when the cart uses _ENV, whose fields

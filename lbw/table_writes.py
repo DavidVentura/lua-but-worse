@@ -39,10 +39,6 @@ NUMBER_KEYS: Keys = frozenset({KeyClass.NUMBERS})
 ANY_KEY: Keys = frozenset({KeyClass.ANY})
 
 
-def touches(keys: Keys, key: bytes | int) -> bool:
-    return overlaps(keys, frozenset({key}))
-
-
 def overlaps(left: Keys, right: Keys) -> bool:
     if not left or not right:
         return False
@@ -155,7 +151,7 @@ class TableWrites:
         """What an operation of the function may write, with the tables it passes to calls as its own values."""
         scan = self.scans[fid]
         match op:
-            case ir.StoreIndex(owner, key, _, mode):
+            case ir.StoreIndex(owner, key, _, _):
                 access = scan.flow.operation_facts[operation_key(op)].sites_access
                 assert access is not None
                 keys = self.keys(fid, key)

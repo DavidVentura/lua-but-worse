@@ -292,14 +292,14 @@ class _Function:
             case ir.Retain(values):
                 for value in values:
                     self.retain(self.get(value))
-            case ir.IteratorState(result, kind, table):
+            case ir.IteratorState(result, _, table):
                 # the loop kinds that may iterate with what __pairs or __ipairs gave: the cart's own code, handed the table
                 if self.analysis.invocations[self.function.index].operation_facts[operation_key(op)].custom_iteration:
                     self.retain(self.get(table))
                 self.put(result, self.get(table))
-            case ir.IteratorControl(result, kind, state):
+            case ir.IteratorControl(result, _, state):
                 self.put(result, FOREIGN if self.analysis.invocations[self.function.index].operation_facts[operation_key(op)].custom_iteration else EMPTY)
-            case ir.IteratorNext(result, kind, state, control, _, _) if self.analysis.invocations[self.function.index].operation_facts[operation_key(op)].custom_iteration:
+            case ir.IteratorNext(result, _, state, control, _, _) if self.analysis.invocations[self.function.index].operation_facts[operation_key(op)].custom_iteration:
                 self.retain(self.get(control))
                 self.put(result, FOREIGN)
             case ir.IteratorNext(result, _, state, _, invokes_equality, _):

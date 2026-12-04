@@ -5,7 +5,7 @@ from . import ir
 from .calls import resolve as resolve_callees
 from .resolve import GlobalRef, LocalRef, UpvalueRef
 from .effect_facts import CapturedTable, Effects, FreshTable, GlobalTable, Origins, Parameter, Reached, TableOrigin, UNKNOWN_TABLE, builtin_effects
-from .lattice import Body, FunctionRecord
+from .lattice import FunctionRecord
 from .types import FunctionAnalyses
 from .flow_facts import FunctionFacts, operation_key
 
@@ -147,7 +147,7 @@ class _FunctionEffects:
                 return Effects(captured_writes=frozenset({var}))
             case ir.LoadIndex(_, owner, _, _):
                 return Effects(table_reads=self.get(owner), may_error=True, callbacks=self.runs_code(op))
-            case ir.StoreIndex(owner, key, _, mode):
+            case ir.StoreIndex(owner, key, _, _):
                 access = self.flow.operation_facts[operation_key(op)].local_access
                 assert access is not None
                 origins = self.get(owner)

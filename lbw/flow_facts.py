@@ -150,7 +150,7 @@ def project_body(function: ir.Function, summaries: TypeSummaries, body: Body) ->
         for position, op in enumerate(block.operations):
             if (block.index, position) not in reached or not isinstance(op, (ir.Call, ir.IteratorNext, ir.Variadic)):
                 continue
-            observed = [count for context in contexts if (context, block.index, position) in flow.point_bindings
+            observed = [count for context in contexts if (context, block.index, position) in flow.points
                         if (count := flow.call_count(context, op.result)) is not None]
             count = observed[0] if observed else None
             for other in observed[1:]:

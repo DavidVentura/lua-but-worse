@@ -15,7 +15,7 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Optional
 
-from . import ast, ir
+from . import ast
 from .allocation import plan_allocations
 from .fix32 import decimal_bits
 from .builtin_facts import BUILTINS, NUMERIC, Builtin
@@ -267,7 +267,7 @@ class CartGen:
         # functions no call reaches keep only their closures, which can still be stored, compared and printed
         self.unreached = frozenset(fid for fid in self.lowered_functions if fid != id(res.main) and fid not in flow.invoked)
         records, self.effects = infer_effects(self.lowered_functions, self.analyses)
-        self.type_summaries = replace(self.type_summaries, functions=records, effect_scans=self.effects)
+        self.type_summaries = replace(self.type_summaries, functions=records)
         self.table_writes = TableWrites(self.lowered_functions, self.effects, flow)
         if not self.uses_env:
             self.lowered_functions = forward_fields(self.lowered_functions, forwarding(self.lowered_functions, self.table_writes, flow))

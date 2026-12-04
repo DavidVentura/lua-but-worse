@@ -21,8 +21,8 @@ from . import ir, p8scii
 from .fix32 import reads_as_number
 from .builtin_facts import NUMERIC, Builtin
 from .results import ResultCount, VARYING
-from .lattice import ARITHMETIC, BITWISE, BOOL, COMPARISON, FALSE, FUN, METAMETHODS, NIL, NO_SHAPES, NONE, \
-    NUM, STR, TAB, THREAD, TRUE, Body, Contents, Entries, FunctionRecord, Parameters, Shapes, TypeSummaries, operator_metamethods
+from .lattice import ARITHMETIC, BITWISE, BOOL, COMPARISON, FALSE, FUN, METAMETHODS, NIL, NONE, \
+    NUM, STR, TAB, THREAD, TRUE, Body, Contents, FunctionRecord, Parameters, Shapes, TypeSummaries, operator_metamethods
 from .resolve import EnvRef, FunctionInfo, GlobalRef, LocalRef, Resolution, UpvalueRef, Var
 
 
@@ -231,7 +231,7 @@ class ValueFlow:
     cart_names: "CartNames"
     contexts: frozenset[Context]
     executable_edges: frozenset[tuple[Context, int, int]]
-    point_bindings: dict[tuple[Context, int, int], dict]
+    points: frozenset[tuple[Context, int, int]]
     counts: dict[tuple, ResultCount]
     bundles: frozenset[tuple[Context, ir.Value]]
 
@@ -243,7 +243,7 @@ class ValueFlow:
             by_function[context.function].append(context)
         self.function_contexts = {function: tuple(contexts) for function, contexts in by_function.items()}
         points: dict[Context, list[tuple[int, int]]] = defaultdict(list)
-        for context, block, position in self.point_bindings:
+        for context, block, position in self.points:
             points[context].append((block, position))
         self.context_points = {context: frozenset(found) for context, found in points.items()}
         edges: dict[Context, list[tuple[int, int]]] = defaultdict(list)
@@ -299,9 +299,6 @@ class ValueFlow:
     def edges(self, function: int, body: Body) -> frozenset[tuple[int, int]]:
         return frozenset().union(*(self.context_edges.get(context, ()) for context in self.body_contexts(function, body)))
 
-    def call_targets(self, context: Context, value: ir.Value) -> frozenset:
-        return self._get(("targets", context, value))
-
     def context_parameter(self, context: Context, index: int) -> frozenset:
         return self._get(("param", context, index))
 
@@ -327,9 +324,6 @@ class ValueFlow:
 
     def context_result(self, context: Context, position: int) -> frozenset:
         return self._get((("ret", context), min(position, REST)))
-
-    def binding_at(self, context: Context, block: int, position: int, binding) -> frozenset:
-        return self._get(self.point_bindings[context, block, position][binding])
 
     def variable(self, var: Var) -> frozenset:
         return self._get(("var", id(var)))
@@ -395,7 +389,7 @@ class _Solver:
         self.block_bindings: dict[tuple[int, int], dict] = {}
         self.exit_bindings: dict[tuple[int, int], dict] = {}
         self.load_bindings: dict[tuple[Context, ir.Value], tuple] = {}
-        self.point_bindings: dict[tuple[Context, int, int], dict] = {}
+        self.points: set[tuple[Context, int, int]] = set()
         self.counts: dict[tuple, ResultCount] = {}
         self.count_watchers: dict[tuple, list] = {}
         self.count_pending: deque[tuple] = deque()
@@ -659,8 +653,6 @@ class _Solver:
             self.add(self.node(("global writes", point[0])), names)
 
     def invoke(self, key: tuple, callee: AbstractValue, args: list[int], result: tuple, through_value: bool = True):
-        if key[0] == "call" and isinstance(key[1], Context):
-            self.add(self.node(("targets", key[1], key[2])), {callee})
         shared_args = self.positions(("invoke args", key, callee))
         source_bundle = self.keys[args[0]][0]
         if self.once(("invoke count", key, callee, source_bundle)):
@@ -1005,7 +997,6 @@ class _Solver:
                           ir.IndexMode.LUA)
                 self.invoke_each(key, method, args, result)
             case ir.Builtin(name):
-                self.add(self.node(("targets", function, op.result)), {Native(name)})
                 arity = ResultCount(len(op.arguments.prefix)) if op.arguments.tail is None else VARYING
                 self.builtin(name, args, result, key, arity)
 
@@ -1418,7 +1409,7 @@ class _Solver:
                         self.continue_block(function, index, offset + 1, bindings)
                 self.watch(signal, resume)
 
-            self.point_bindings[function, index, offset] = {binding: self.keys[node] for binding, node in bindings.items()}
+            self.points.add((function, index, offset))
             if isinstance(op, (ir.Call, ir.IteratorNext, ir.LoadIndex, ir.StoreIndex, ir.Compute, ir.Load, ir.Store)):
                 marker = id(op) if isinstance(op, (ir.StoreIndex, ir.Store)) else op.result
                 point = (function, index, offset)
@@ -1489,8 +1480,7 @@ class _Solver:
                 self.watch(self.v(function, op.result), lambda _new: self.add(signal, {Primitive.TRUE}))
                 suspend(signal)
                 return
-        self.point_bindings[function, index, len(block.operations)] = {
-            binding: self.keys[node] for binding, node in bindings.items()}
+        self.points.add((function, index, len(block.operations)))
         self.exit_bindings[function, index] = bindings
         match block.end:
             case ir.Jump(target):
@@ -1851,7 +1841,7 @@ def _finish(solver: _Solver) -> ValueFlow:
                      frozenset(solver.invoked), CartNames(frozenset(solver.cart_names), solver.cart_names_unknown),
                      frozenset(key[1] for key in solver.done if key[0] == "function"),
                      frozenset((key[1], key[2], key[3]) for key in solver.done if key[0] == "cfg edge"),
-                     solver.point_bindings, solver.counts, frozenset(solver.bundles))
+                     frozenset(solver.points), solver.counts, frozenset(solver.bundles))
 
 
 def _contents(values: frozenset) -> Contents:
@@ -1874,32 +1864,17 @@ def type_summaries(flow: ValueFlow, res: Resolution, functions: dict[int, ir.Fun
         return flow._get((kind,) + key)
 
     sites = {key[0] for kind in ("field", "elem", "strings", "others", "keys") for key in by_kind.get(kind, {})}
-    names_by_site: dict[int, list[bytes]] = {}
-    for site, name in by_kind["field"]:
-        names_by_site.setdefault(site, []).append(name)
-    shape_fields: dict[int, dict[bytes, int]] = {}
     fields: dict[str, int] = {}
-    field_shapes: dict[str, Shapes] = {}
-    any_field, any_field_shapes = NONE, NO_SHAPES
+    any_field = NONE
     for site, name in by_kind["field"]:
         values = held("field", site, name)
         # what reading it gives, __index included, which a read of a field this table lacks asks
         read = values | held("strings", site) | (frozenset() if name in flow.constructed.get(site, ()) else NIL_VALUE) \
             | held("lookup", site, Str(name), ir.IndexMode.LUA)
-        shape_fields.setdefault(site, {})[name] = kinds(read)
         text = name.decode("latin1")
         fields[text] = fields.get(text, NIL) | kinds(read)
-        field_shapes[text] = field_shapes.get(text, NO_SHAPES) | _contents(values).shapes
     for site in sites:
-        written = held("strings", site)
-        any_field |= kinds(written)
-        any_field_shapes |= _contents(written).shapes
-    entries = {}
-    for site in sites:
-        values = held("strings", site) | held("elem", site) | held("others", site)
-        for name in names_by_site.get(site, ()):
-            values |= held("field", site, name)
-        entries[site] = Entries(_contents(held("keys", site)), _contents(values))
+        any_field |= kinds(held("strings", site))
     metatables = {m.site for (site,) in by_kind["meta"] for m in held("meta", site) if isinstance(m, Table)}
     metamethods = frozenset(name for name in METAMETHODS for m in metatables
                             if kinds(held("field", m, p8scii.encode(name)) | held("strings", m)) & (FUN | TAB))
@@ -1923,13 +1898,10 @@ def type_summaries(flow: ValueFlow, res: Resolution, functions: dict[int, ir.Fun
             count = count.join(other)
         return count
 
-    globals_, global_shapes = {}, {}
+    globals_ = {}
     for name in res.assigned_globals:
         values = flow.global_(name) | held("strings", GLOBALS)
         globals_[name] = kinds(values) | (NONE if name in flow.initialized else NIL)
-        global_shapes[name] = _contents(values).shapes
-    captured = {var: kinds(held("var", var)) for (var,) in by_kind["var"]}
-    captured_shapes = {var: _contents(held("var", var)).shapes for (var,) in by_kind["var"]}
     records = {}
     for fid in infos:
         counts = tuple((source, count) for source, call in sorted(functions[fid].calls.items())
@@ -1940,7 +1912,5 @@ def type_summaries(flow: ValueFlow, res: Resolution, functions: dict[int, ir.Fun
             result_count=flow.return_count(fid, Body.GENERIC), counts=counts)
     return TypeSummaries(
         functions=records, globals=globals_, fields=fields, any_field=any_field, metamethods=metamethods,
-        shape_keys=constructor_keys(functions), shape_fields=shape_fields, direct=dict(direct), facts=facts,
-        elements={site: _contents(held("elem", site)) for site in sites}, entries=entries,
-        global_shapes=global_shapes, captured=captured, captured_shapes=captured_shapes, field_shapes=field_shapes,
-        any_field_shapes=any_field_shapes, index_functions=index_functions, flow=flow)
+        shape_keys=constructor_keys(functions), direct=dict(direct), facts=facts,
+        elements={site: _contents(held("elem", site)) for site in sites}, index_functions=index_functions, flow=flow)

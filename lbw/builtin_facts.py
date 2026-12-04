@@ -123,6 +123,3 @@ def rnd_picks(argument: int) -> bool:
 NUMERIC = {name: builtin for name, builtin in BUILTINS.items() if builtin.arity is not None}
 
 
-def fixed_results(name: str, facts: dict[str, Builtin]) -> ResultCount:
-    builtin = facts.get(name)
-    return VARYING if builtin is None else builtin.results

@@ -35,7 +35,7 @@ def analyze_function(res, is_builtin, summaries, known, function, parameters=Non
         flow = solve_roots(res, {function.index: function}, is_builtin, summaries.direct, summaries.facts,
                            (root,), frozenset())
         summaries = replace(summaries, flow=flow)
-    analyses = FunctionAnalyses(res, {function.index: function}, replace(summaries, effect_scans=None))
+    analyses = FunctionAnalyses(res, {function.index: function}, summaries)
     return analyses.body(function.index)
 
 
@@ -52,7 +52,8 @@ def analysis_of_first(src: str, callers: Callers = Callers.REPRESENTATIVE) -> tu
             if n==2 then return true end
             if n==3 then return 7 end
             if n==4 then return "text" end
-            if n==5 then return {false,true,7,"text",{},__cfe_closure,cocreate(__cfe_closure)} end
+            if n==5 then return {false,true,7,"text",{},__cfe_closure,cocreate(__cfe_closure),
+                                 text=1,[false]=1,[true]=1,[{}]=1,[__cfe_closure]=1,[cocreate(__cfe_closure)]=1} end
             if n==6 then return __cfe_closure end
             return cocreate(__cfe_closure)
         end
@@ -64,7 +65,7 @@ def analysis_of_first(src: str, callers: Callers = Callers.REPRESENTATIVE) -> tu
     functions = ir.lower(res, bodies, known, is_builtin)
     roots = (ExplicitRoot(id(res.main), (), EntryMode.DIRECT, ResultCount(0)),)
     flow = solve_roots(res, functions, is_builtin, found.direct, found.facts, roots, frozenset())
-    summaries = replace(found, flow=flow, effect_scans=None)
+    summaries = replace(found, flow=flow)
     analysis = analyze_function(res, is_builtin, summaries, known, functions[id(func)])
     return func, analysis
 
