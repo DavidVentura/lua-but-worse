@@ -66,7 +66,7 @@ def test_distinct_summaries_require_distinct_owners(inputs):
 def test_registry_reuses_equal_snapshots_across_intermediate_summaries(inputs):
     from lbw.effects import EffectSummaries
     from lbw.types import Analyses
-    from lbw.valueflow import ValueFlow
+    from lbw.valueflow import CartNames, ValueFlow
 
     function, resolution, summaries, _, runs, _, global_value = inputs
     registry = Analyses(resolution, lambda _: False, {})
@@ -77,7 +77,7 @@ def test_registry_reuses_equal_snapshots_across_intermediate_summaries(inputs):
     assert registry.for_summaries(replace(summaries)) is first
     assert registry.for_summaries(replace(summaries)).analyze(function, None) is result
     assert registry.for_summaries(replace(summaries, effects=EffectSummaries({}, {}))) is not first
-    flow = ValueFlow({}, [], frozenset(), {}, frozenset(), frozenset())
+    flow = ValueFlow({}, [], frozenset(), {}, frozenset(), frozenset(), CartNames(frozenset(), False))
     assert registry.for_summaries(replace(summaries, flow=flow)) is not first
     assert len(runs) == 2
 

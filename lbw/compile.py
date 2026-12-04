@@ -4,13 +4,15 @@ usage: python -m lbw.compile cart.lua [--api header.h:MACRO:PREFIX:DIRECT]... > 
 """
 import argparse
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 from .c import KindChecks
 from .builtin_facts import BUILTINS
-from .codegen import RT_DIR, Builtins, api_functions, builtin_names, direct_calls, generate
+from .codegen import RT_DIR, Builtins, CartGen, api_functions, builtin_names, direct_calls
 from .parser import parse
 from .resolve import resolve
+from .valueflow import CartNames
 
 
 def builtins_from(apis: list[tuple[Path, str, str, str]]) -> Builtins:
@@ -30,13 +32,27 @@ def builtins_from(apis: list[tuple[Path, str, str, str]]) -> Builtins:
     return Builtins(symbols, direct, facts)
 
 
-def compile_source(src: str, apis: list[tuple[Path, str, str, str]] = (), entry: str = "cart_exports",
-                   source_name: str = "cart.lua", test_hooks: bool = False,
-                   kind_checks: KindChecks = KindChecks.TRUSTED) -> str:
+@dataclass(frozen=True)
+class CompiledCart:
+    c: str
+    # the carts its load() and reload() calls can name, which a game made of several carts installs beside it
+    cart_names: CartNames
+
+
+def compile_cart(src: str, apis: list[tuple[Path, str, str, str]] = (), entry: str = "cart_exports",
+                 source_name: str = "cart.lua", test_hooks: bool = False,
+                 kind_checks: KindChecks = KindChecks.TRUSTED) -> CompiledCart:
     tree = parse(src)
     res = resolve(tree)
     headers = [h.name for h, _, _, _ in apis]
-    return generate(tree, res, builtins_from(list(apis)), headers, entry, source_name, test_hooks, kind_checks)
+    cart = CartGen(tree, res, builtins_from(list(apis)), headers, source_name, test_hooks, kind_checks)
+    return CompiledCart(cart.generate(entry), cart.type_summaries.flow.cart_names)
+
+
+def compile_source(src: str, apis: list[tuple[Path, str, str, str]] = (), entry: str = "cart_exports",
+                   source_name: str = "cart.lua", test_hooks: bool = False,
+                   kind_checks: KindChecks = KindChecks.TRUSTED) -> str:
+    return compile_cart(src, apis, entry, source_name, test_hooks, kind_checks).c
 
 
 def main():

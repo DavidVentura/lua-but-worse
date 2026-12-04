@@ -6,12 +6,17 @@ from lbw.lattice import FUN, NIL, NUM, STR, TAB
 from lbw.parser import parse
 from lbw.resolve import resolve
 from lbw.valueflow import Primitive, Str, Table
+from test_lbw_cases import ROOT
 
 
-def solved(src: str):
+# the console's API, for the builtins carts call on it, as pico-8 has them (load, reload)
+CONSOLE = (ROOT.parent / "src" / "console_api.h", "CONSOLE_API", "p8_", "CONSOLE_DIRECT_API")
+
+
+def solved(src: str, apis: tuple = ()):
     tree = parse(src)
     res = resolve(tree)
-    cart = CartGen(tree, res, builtins_from([]), [], "cart.lua", True)
+    cart = CartGen(tree, res, builtins_from(list(apis)), [], "cart.lua", True)
     flow = valueflow.solve(res, cart.lowered_functions, cart.is_builtin, cart.direct, cart.facts, ENTRY_POINTS + ("main",),
                            cart.constant_functions.get("_init"))
     return flow, valueflow._infos(res)
@@ -216,3 +221,24 @@ def test_top_level_code_reads_a_builtin_before_the_cart_overrides_it():
     function main() printh(tostr(1)) return 0 end
     ''')
     assert valueflow.Native("tostr") in flow.global_("saved")
+
+
+def test_the_carts_load_and_reload_can_name_are_gathered():
+    flow, _ = solved('''
+    parts = {menu = "#game_menu", level = "level.p8"}
+    function main()
+        if btn(0) then load(parts.level) end
+        reload(0, 0, 0x1000, "#game_data")
+        reload(0, 0, 0x1000)
+        load(parts.menu, "back", 3)
+        return 0
+    end
+    ''', (CONSOLE,))
+    assert flow.cart_names == valueflow.CartNames(frozenset({b"#game_menu", b"level.p8", b"#game_data"}), False)
+
+
+def test_a_cart_name_made_at_run_time_is_unknown():
+    flow, _ = solved('''
+    function main() load("#level_"..flr(rnd(3))) return 0 end
+    ''', (CONSOLE,))
+    assert flow.cart_names.unknown

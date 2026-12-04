@@ -173,6 +173,14 @@ def constant(value: bytes | int | bool | None) -> AbstractValue:
     return Str(value)
 
 
+@dataclass(frozen=True)
+class CartNames:
+    """The cart names (as the cart writes them, "#name" or "name.p8") its load() and reload() calls can be given."""
+    names: frozenset[bytes]
+    # some call can be given a name that isn't one of the cart's constant strings
+    unknown: bool
+
+
 @dataclass
 class ValueFlow:
     """The solved sets, by what holds them."""
@@ -188,6 +196,8 @@ class ValueFlow:
     initialized: frozenset[str]
     # id(FunctionInfo) of the functions some call reaches, the main chunk aside
     invoked: frozenset[int]
+    # the carts load() and reload() can name: what a game made of several carts needs installed beside it
+    cart_names: "CartNames"
 
     def __post_init__(self):
         self.decoded: dict[tuple, frozenset] = {}
@@ -261,6 +271,8 @@ class _Solver:
         self.done: set = set()
         self.through_values: set[int] = set()
         self.invoked: set[int] = set()
+        self.cart_names: set[bytes] = set()
+        self.cart_names_unknown = False
         # constant string fields each constructor sets when it builds a table, which reading never finds absent
         self.constructed: dict[int, set[bytes]] = {GLOBALS: set()}
         # tables a builtin call makes are a site of their own, told apart by an object kept alive for its id
@@ -925,6 +937,14 @@ class _Solver:
 
     # ---- builtins ----
 
+    def cart_named(self, new: frozenset):
+        for value in new:
+            if isinstance(value, Str):
+                self.cart_names.add(value.value)
+            # reload() without a cart reads its own, and load() of nil fails without loading anything
+            elif value != Primitive.NIL:
+                self.cart_names_unknown = True
+
     def split_arguments(self, site: int, args: list[int]):
         def react(_new):
             self.add(self.elements(site), split_elements(*(self.held(node) for node in args)))
@@ -944,6 +964,10 @@ class _Solver:
         def nil_after(count):
             gives(NIL_VALUE, count)
 
+        # load() names the cart to start first, reload() the one to read from fourth
+        named = {"load": 0, "reload": 3}.get(name)
+        if named is not None:
+            self.watch(args[named], self.cart_named)
         match name:
             case "setmetatable":
                 self.each_table(args[0], lambda s: self.edge(args[1], self.metatable(s)))
@@ -1170,7 +1194,7 @@ def solve(res: Resolution, functions: dict[int, ir.Function], is_builtin: Callab
     bits = {key: solver.sets[index] for key, index in solver.ids.items() if solver.sets[index]}
     return ValueFlow(bits, solver.values, frozenset(solver.through_values),
                      {site: frozenset(names) for site, names in solver.constructed.items()}, frozenset(solver.initialized),
-                     frozenset(solver.invoked))
+                     frozenset(solver.invoked), CartNames(frozenset(solver.cart_names), solver.cart_names_unknown))
 
 
 def _contents(values: frozenset) -> Contents:
