@@ -2,8 +2,8 @@
 
 What a function knows maps a table value and a constant key to the value its field holds: the last read of that
 field gave it, or the last write stored it. It also knows which value each of its plain locals holds, so that
-reading a local again gives the same table rather than a new value. A read or write only counts on tables nothing
-can give a metatable, so that neither runs code nor ends up somewhere else; whatever else the value can be fails to
+reading a local again gives the same table rather than a new value. A read or write only counts when the table's
+metatables cannot redirect it; whatever else the value can be fails to
 index, so a read that an earlier access of the same value went through can't fail either. Knowing a field is lost
 to a write that may reach it: one by a key that can be its key, to a table built where its table may have been
 (table_writes.py), and to anything that may run code that isn't followed. Tables a call builds are new to it, so the
@@ -15,10 +15,11 @@ from typing import Optional
 
 from . import ir
 from .resolve import LocalRef
+from .table_facts import TableFacts
 from .table_writes import TableWrites, Writes
-from .valueflow import Primitive, Str, Table, ValueFlow
+from .valueflow import ValueFlow
 
-Fields = dict[tuple[ir.Value, bytes | int], ir.Value]
+Fields = dict[tuple[ir.Value, bytes | int, ir.IndexMode], ir.Value]
 Locals = dict[object, ir.Value]
 Known = tuple[Fields, Locals]
 
@@ -29,7 +30,8 @@ class _Forwarding:
         self.constants = {op.result: op.value for block in function.blocks for op in block.operations
                           if isinstance(op, ir.Constant) and isinstance(op.value, (bytes, int))
                           and not isinstance(op.value, bool)}
-        self.plain_owners: dict[ir.Value, bool] = {}
+        self.tables = TableFacts(flow)
+        self.plain_owners: dict[tuple[ir.Value, ir.IndexMode], bool] = {}
         # the value each value is known to be: a local's load gives what it was last given
         self.same: dict[ir.Value, ir.Value] = {}
 
@@ -41,22 +43,22 @@ class _Forwarding:
         # a closure sharing a boxed local can change it whenever code runs
         return isinstance(binding, ir.Cell) or isinstance(binding, LocalRef) and not binding.var.boxed
 
-    def plain(self, owner: ir.Value) -> bool:
-        """Whether every table the value can be is one no metatable is given, and it's never a string. Anything
+    def plain(self, owner: ir.Value, mode: ir.IndexMode) -> bool:
+        """Whether every table the value can be accesses its own fields, and it's never a string. Anything
         else it can be fails to index, so once a read or write of it went through, it was one of those tables."""
-        if owner not in self.plain_owners:
+        if (owner, mode) not in self.plain_owners:
             values = self.flow.value(self.fid, owner)
             # a string's field is a piece of it, which the runtime lends from a ring that later reads overwrite
-            self.plain_owners[owner] = all(
-                not self.flow.metatable(value.site) if isinstance(value, Table)
-                else not isinstance(value, Str) and value != Primitive.STRING for value in values)
-        return self.plain_owners[owner]
+            self.plain_owners[owner, mode] = self.tables.plain(values, mode)
+        return self.plain_owners[owner, mode]
 
-    def field(self, owner: ir.Value, key: ir.Value) -> Optional[tuple[ir.Value, bytes | int]]:
+    def field(self, owner: ir.Value, key: ir.Value, mode: ir.IndexMode) -> Optional[tuple[ir.Value, bytes | int, ir.IndexMode]]:
         constant = self.constants.get(key)
-        if constant is None or not self.plain(owner):
+        if constant is None or not self.plain(owner, mode):
             return None
-        return self.canonical(owner), constant
+        if mode == ir.IndexMode.RAW and self.plain(owner, ir.IndexMode.LUA):
+            mode = ir.IndexMode.LUA
+        return self.canonical(owner), constant, mode
 
     def kept(self, fields: Fields, writes: Writes) -> Fields:
         return {field: value for field, value in fields.items()
@@ -79,16 +81,16 @@ class _Forwarding:
                 return None, (fields, locals_)
             case ir.Store(binding, value, _) if self.tracked(binding):
                 return None, (fields, {**locals_, binding: self.canonical(value)})
-            case ir.Alias(result, value):
+            case ir.Alias(result, value) | ir.SetMetatable(result, value, _) | ir.Pick(result, value, 0):
                 self.same[result] = self.canonical(value)
                 return None, (fields, locals_)
-            case ir.LoadIndex(result, owner, key, _) if (field := self.field(owner, key)) is not None:
+            case ir.LoadIndex(result, owner, key, mode) if (field := self.field(owner, key, mode)) is not None:
                 if field in fields:
                     return ir.Alias(result, fields[field]), (fields, locals_)
                 return None, ({**fields, field: result}, locals_)
-            case ir.StoreIndex(owner, key, value, _) if (field := self.field(owner, key)) is not None:
-                # a write by one key changes no other key, of this table or any other; the owner has no
-                # metatable, so whatever may define __newindex can't run here
+            case ir.StoreIndex(owner, key, value, mode) if (field := self.field(owner, key, mode)) is not None:
+                # a write by one key changes no other key, of this table or any other; the owner's metatables
+                # cannot redirect this write, so __newindex can't run here
                 writes = replace(self.writes.of(self.fid, op), anything=False)
                 return None, ({**self.kept(fields, writes), field: value}, locals_)
         writes = self.writes.of(self.fid, op)

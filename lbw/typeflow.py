@@ -4,7 +4,7 @@ from typing import AbstractSet, Iterable, Optional
 from . import ir, valueflow
 from .invocation import Invocations
 from .resolve import Binding, GlobalRef, LocalRef, Resolution, UpvalueRef, is_constant_glyph
-from .effect_facts import builtin_effects, custom_iteration
+from .effect_facts import builtin_effects
 from .builtin_facts import NUMERIC, UNKNOWN, rnd_picks
 from .lattice import (ANY, ARITHMETIC, BITWISE, BOOL, COMPARISON, FALSE,
                     FALSY, FUN, NIL, NONE, NUM, STR, TAB, THREAD, TRUE,
@@ -84,7 +84,7 @@ class TypeFlow:
         for i, b in enumerate(function.params):
             self.var_shapes[id(b.var)] |= parameters.shapes[i] if parameters is not None and not b.var.boxed else ANY_SHAPE
         self.values = {}
-        self.invocations = Invocations(summaries, self.get, self.shape)
+        self.invocations = Invocations(summaries, self.get, self.shape, self.definitions, self.constants)
         self.load_versions = {}
         self.edges = {}
         self.stores = {}
@@ -126,12 +126,8 @@ class TypeFlow:
                 return self.summaries.global_shapes.get(name, ANY_SHAPE)
             case ir.Load(_, UpvalueRef(var)):
                 return self.summaries.captured_shapes.get(id(var), ANY_SHAPE)
-            case ir.LoadIndex(_, owner, key, mode) if self.element_key(key):
-                return self.element(owner, mode).shapes
-            case ir.LoadIndex(_, _, key, _) if isinstance(self.constants.get(key), bytes):
-                return self.summaries.field_shape(self.constants[key].decode('latin1'))
             case ir.LoadIndex(_, owner, key, mode):
-                return self.computed_read(owner, key, mode).shapes
+                return self.read_contents(owner, key, mode).shapes
             case ir.Constant() | ir.NumericNext():
                 return NO_SHAPES
             case ir.Random(_, owner):
@@ -167,9 +163,10 @@ class TypeFlow:
 
     def element(self, owner, mode: ir.IndexMode) -> Contents:
         # a missing element asks __index, which can answer with anything
-        if mode != ir.IndexMode.RAW and self.summaries.may_define('__index') or self.get(owner) & ~(TAB | NIL):
+        access = self.invocations.tables.indexing(self.shape(owner), mode)
+        if access.invokes or self.get(owner) & ~(TAB | NIL):
             return ANY_CONTENTS
-        return self.summaries.contents(self.shape(owner))
+        return self.summaries.contents(access.destinations)
 
     def computed_read(self, owner, key, mode: ir.IndexMode) -> Contents:
         """What a read with a key that isn't a constant string can give, by the kinds of key it can be."""
@@ -183,6 +180,27 @@ class TypeFlow:
         if key_type & STR:
             found |= Contents(self.summaries.any_field_type(), self.summaries.any_field_shape())
         return found
+
+    def read_contents(self, owner, key, mode: ir.IndexMode) -> Contents:
+        name = self.constants.get(key)
+        if self.element_key(key):
+            found = self.element(owner, mode)
+            return Contents(found.types | NIL, found.shapes)
+        if not isinstance(name, bytes):
+            return self.computed_read(owner, key, mode)
+        field = self.shaped_field(owner, key)
+        shapes = self.shape(owner)
+        if field is not None:
+            types = self.summaries.shape_field_type(field[0], name)
+        # tables of several shapes that all have the key hold in it what those shapes do
+        elif shapes.sites and not shapes.unknown and only(self.get(owner), TAB | NIL) \
+                and all(name in self.summaries.shape_keys.get(site, ()) for site in shapes.sites):
+            types = union(self.summaries.shape_field_type(site, name) for site in shapes.sites)
+        else:
+            types = self.summaries.field_type(name.decode('latin1'))
+        if mode == ir.IndexMode.RAW:
+            types |= NIL
+        return Contents(types, self.summaries.field_shape(name.decode('latin1')))
 
     def random_pick(self, owner) -> Contents:
         # rnd of a table reads one of its elements raw, and gives nil for an empty one; of anything else, a number
@@ -201,11 +219,11 @@ class TypeFlow:
         # all() and ipairs read elements raw, and stop before a nil; an __ipairs may give anything instead
         if step.kind == ir.IteratorKind.ALL and index == 0:
             found = self.element(table, ir.IndexMode.RAW)
-        elif step.kind == ir.IteratorKind.IPAIRS and index == 0 and not custom_iteration(step.kind, self.summaries):
+        elif step.kind == ir.IteratorKind.IPAIRS and index == 0 and not self.invocations.custom(step.kind, table):
             found = Contents(NUM)
-        elif step.kind == ir.IteratorKind.IPAIRS and index == 1 and not custom_iteration(step.kind, self.summaries):
+        elif step.kind == ir.IteratorKind.IPAIRS and index == 1 and not self.invocations.custom(step.kind, table):
             found = self.element(table, ir.IndexMode.RAW)
-        elif step.kind == ir.IteratorKind.PAIRS and index in (0, 1) and not custom_iteration(step.kind, self.summaries):
+        elif step.kind == ir.IteratorKind.PAIRS and index in (0, 1) and not self.invocations.custom(step.kind, table):
             # pairs walks the raw entries, every key the table was written with, and skips nil values
             entries = ANY_ENTRIES if self.get(table) & ~(TAB | NIL) else self.summaries.entries_of(self.shape(table))
             found = entries.keys if index == 0 else entries.values
@@ -308,20 +326,7 @@ class TypeFlow:
             case ir.Closure():
                 return FUN
             case ir.LoadIndex(_, owner, key, mode):
-                name = self.constants.get(key)
-                if self.element_key(key):
-                    return self.element(owner, mode).types | NIL
-                if not isinstance(name, bytes):
-                    return self.computed_read(owner, key, mode).types
-                field = self.shaped_field(owner, key)
-                if field is not None:
-                    return self.summaries.shape_field_type(field[0], name)
-                shapes = self.shape(owner)
-                # tables of several shapes that all have the key hold in it what those shapes do
-                if shapes.sites and not shapes.unknown and only(self.get(owner), TAB | NIL) \
-                        and all(name in self.summaries.shape_keys.get(site, ()) for site in shapes.sites):
-                    return union(self.summaries.shape_field_type(site, name) for site in shapes.sites)
-                return self.summaries.field_type(name.decode('latin1'))
+                return self.read_contents(owner, key, mode).types
             case ir.Compute():
                 return self.compute(op)
             case ir.ReadMemory():
@@ -362,7 +367,7 @@ class TypeFlow:
             return False
         iterator = self.definitions.get(key_pick.bundle)
         return isinstance(iterator, ir.IteratorNext) and iterator.kind in (ir.IteratorKind.PAIRS, ir.IteratorKind.IPAIRS) \
-            and not custom_iteration(iterator.kind, self.summaries) \
+            and not self.invocations.custom_state(iterator.kind, iterator.state) \
             or isinstance(iterator, ir.Call) and isinstance(iterator.target, ir.Builtin) and iterator.target.name == 'next'
 
     def merge(self, paths):

@@ -9,7 +9,6 @@ class Callees:
     functions: frozenset[int] = frozenset()
     builtins: frozenset[str] = frozenset()
     unknown: bool = False
-    lookup: bool = False
 
 
 def resolve(function: int, call: ir.Call, flow: ValueFlow) -> Callees:
@@ -26,5 +25,4 @@ def resolve(function: int, call: ir.Call, flow: ValueFlow) -> Callees:
             raise AssertionError(call.target)
     return Callees(frozenset(v.function for v in values if isinstance(v, Fn)),
                    frozenset(v.name for v in values if isinstance(v, Native)),
-                   not values or any(isinstance(v, (Table, Iterator)) for v in values),
-                   isinstance(call.target, ir.Method))
+                   not values or any(isinstance(v, (Table, Iterator)) for v in values))

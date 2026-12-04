@@ -6,6 +6,7 @@ from . import ir
 from .builtin_facts import BUILTINS
 from .calls import Callees
 from .invocation import Invocations
+from .table_facts import Access
 from .resolve import LocalRef
 
 
@@ -78,15 +79,11 @@ class FunctionStorage:
 
 class StorageAnalysis:
     def __init__(self, functions: dict[int, ir.Function], resumable: set[int], invocations: dict[int, Invocations],
-                 callees: dict[int, dict[ir.Value, Callees]], may_equal: bool = True,
-                 custom_iterations: frozenset[ir.IteratorKind] = frozenset({ir.IteratorKind.PAIRS, ir.IteratorKind.IPAIRS})):
+                 callees: dict[int, dict[ir.Value, Callees]]):
         self.functions = functions
         self.resumable = resumable
         self.invocations = invocations
         self.callees = callees
-        self.may_equal = may_equal
-        # the loop kinds that may iterate with what __pairs or __ipairs gave: the cart's own code, handed the table
-        self.custom_iterations = custom_iterations
         self.summaries: dict[int, FunctionStorage] = {}
         self.active: list[int] = []
         self.recursive: set[int] = set()
@@ -256,8 +253,13 @@ class _Function:
                 if mode == ir.IndexMode.LUA:
                     self.index_key(owners, self.get(key))
                 self.put(result, self.read(owners, self.constants.get(key)))
-            case ir.StoreIndex(owner, key, value, _):
+            case ir.StoreIndex(owner, key, value, mode):
                 owners = self.get(owner)
+                invocations = self.analysis.invocations[self.function.index]
+                access = invocations.tables.indexing(invocations.shapes(owner), mode,
+                                                     self.constants.get(key), Access.WRITE)
+                if access.invokes or access.redirected.sites or access.redirected.unknown:
+                    self.retain(owners | self.get(key) | self.get(value))
                 self.write(owners, self.constants.get(key), self.get(value))
                 self.write(owners, None, self.get(key))
             case ir.Append(owner, value, _, _):
@@ -293,17 +295,18 @@ class _Function:
                 for value in values:
                     self.retain(self.get(value))
             case ir.IteratorState(result, kind, table):
-                if kind in self.analysis.custom_iterations:
+                # the loop kinds that may iterate with what __pairs or __ipairs gave: the cart's own code, handed the table
+                if self.analysis.invocations[self.function.index].custom(kind, table):
                     self.retain(self.get(table))
                 self.put(result, self.get(table))
-            case ir.IteratorControl(result, kind, _):
-                self.put(result, FOREIGN if kind in self.analysis.custom_iterations else EMPTY)
-            case ir.IteratorNext(result, kind, _, control, _, _) if kind in self.analysis.custom_iterations:
+            case ir.IteratorControl(result, kind, state):
+                self.put(result, FOREIGN if self.analysis.invocations[self.function.index].custom_state(kind, state) else EMPTY)
+            case ir.IteratorNext(result, kind, state, control, _, _) if self.analysis.invocations[self.function.index].custom_state(kind, state):
                 self.retain(self.get(control))
                 self.put(result, FOREIGN)
             case ir.IteratorNext(result, _, state, _, invokes_equality, _):
                 values = self.read(self.get(state), None)
-                if invokes_equality and self.analysis.may_equal:
+                if self.analysis.invocations[self.function.index].runs_code(op):
                     self.retain(values)
                 self.put(result, values)
             case ir.NumericState(result, _, _, _):
@@ -318,7 +321,7 @@ class _Function:
 
     def call(self, op: ir.Call):
         callees = self.analysis.callees[self.function.index][op.result]
-        retaining = callees.unknown or callees.lookup and self.analysis.invocations[self.function.index].summaries.may_call_index() \
+        retaining = callees.unknown or self.analysis.invocations[self.function.index].lookup(op) \
             or any(name not in BUILTINS or BUILTINS[name].retains for name in callees.builtins)
         if retaining:
             if isinstance(op.target, ir.Indirect):

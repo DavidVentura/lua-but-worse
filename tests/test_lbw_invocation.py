@@ -105,7 +105,7 @@ def test_computed_metatable_key_invokes_handler(tmp_path, run_cart):
     cart = cart_for(source)
     main = next(info for info in cart.function_infos.values() if info.node is not None and info.node.name == 'main')
     assert cart.type_summaries.may_define('__len')
-    invocations = Invocations(cart.type_summaries, lambda _: TAB, lambda _: ANY_SHAPE)
+    invocations = Invocations(cart.type_summaries, lambda _: TAB, lambda _: ANY_SHAPE, {}, {})
     assert invocations.handles(ir.Value(0), ('__len',))
     assert cart.effects.functions[id(main)].callbacks
     run = run_cart(source, tmp_path)

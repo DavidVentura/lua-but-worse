@@ -3,28 +3,65 @@ from typing import Callable
 from . import ir
 from .effect_facts import runs_code
 from .lattice import TAB, Shapes, TypeSummaries, operator_metamethods
-from .valueflow import Table, _callable
+from .table_facts import Access, TableFacts
+from .valueflow import _callable
 
 
 class Invocations:
     def __init__(self, summaries: TypeSummaries, types: Callable[[ir.Value], int],
-                 shapes: Callable[[ir.Value], Shapes]):
+                 shapes: Callable[[ir.Value], Shapes], definitions: dict[ir.Value, ir.Operation],
+                 constants: dict[ir.Value, bytes | int | bool | None]):
         self.summaries, self.types, self.shapes = summaries, types, shapes
+        self.definitions, self.constants = definitions, constants
+        self.tables = TableFacts(summaries.flow, summaries)
 
     def handles(self, value: ir.Value, names: tuple[str, ...]) -> bool:
         if not names or not self.types(value) & TAB:
             return False
-        shapes, flow = self.shapes(value), self.summaries.flow
-        if flow is None or shapes.unknown or not shapes.sites:
+        handlers = self.tables.handlers(self.shapes(value), names)
+        if handlers is None:
             return self.summaries.may_define(*names)
-        return any(_callable(handler)
-                   for site in shapes.sites for meta in flow.metatable(site) if isinstance(meta, Table)
-                   for name in names for handler in flow.field(meta.site, name.encode("latin1"))
-                   | flow.string_writes(meta.site))
+        return any(_callable(handler) for handler in handlers)
 
     def operator(self, op: ir.Compute) -> bool:
         names = operator_metamethods(op.operator.value, len(op.inputs))
         return any(self.handles(value, names) for value in op.inputs)
 
+    def lookup(self, op: ir.Call) -> bool:
+        if not isinstance(op.target, ir.Method):
+            return False
+        owner = op.arguments.prefix[0]
+        return bool(self.types(owner) & TAB) and self.tables.index_invokes(
+            self.shapes(owner), ir.IndexMode.LUA, op.target.name)
+
+    def custom(self, kind: ir.IteratorKind, table: ir.Value) -> bool:
+        names = {ir.IteratorKind.PAIRS: ('__pairs',), ir.IteratorKind.IPAIRS: ('__ipairs',)}.get(kind, ())
+        return self.handles(table, names)
+
+    def custom_state(self, kind: ir.IteratorKind, state: ir.Value) -> bool:
+        definition = self.definitions[state]
+        assert isinstance(definition, ir.IteratorState)
+        return self.custom(kind, definition.table)
+
     def runs_code(self, op: ir.Operation) -> bool:
+        match op:
+            case ir.LoadIndex(_, owner, key, mode):
+                return bool(self.types(owner) & TAB) and self.tables.index_invokes(
+                    self.shapes(owner), mode, self.constants.get(key))
+            case ir.StoreIndex(owner, key, _, mode):
+                return bool(self.types(owner) & TAB) and self.tables.index_invokes(
+                    self.shapes(owner), mode, self.constants.get(key), Access.WRITE)
+            case ir.IteratorState(_, kind, table):
+                return self.custom(kind, table)
+            case ir.IteratorNext(_, kind, state, _, invokes_equality, _):
+                if self.custom_state(kind, state):
+                    return True
+                if not invokes_equality:
+                    return False
+                definition = self.definitions[state]
+                contents = self.summaries.contents(self.shapes(definition.table))
+                if not contents.types & TAB:
+                    return False
+                handlers = self.tables.handlers(contents.shapes, ('__eq',))
+                return self.summaries.may_define('__eq') if handlers is None else any(_callable(h) for h in handlers)
         return runs_code(op, self.summaries, self.operator)

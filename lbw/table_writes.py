@@ -18,6 +18,8 @@ from . import ir
 from .calls import Callees, resolve as resolve_callees
 from .effect_facts import FreshTable, Parameter, builtin_effects
 from .effects import EffectSummaries
+from .table_facts import Access
+from .lattice import Shapes
 from .valueflow import Primitive, Str, Table, ValueFlow
 
 
@@ -154,18 +156,23 @@ class TableWrites:
         """What an operation of the function may write, with the tables it passes to calls as its own values."""
         scan = self.scans[fid]
         match op:
-            case ir.StoreIndex(owner, key, _, _):
-                return Writes(anything=scan.runs_code(op), writes=(self.written(fid, owner, self.keys(fid, key)),))
+            case ir.StoreIndex(owner, key, _, mode):
+                access = scan.flow.invocations.tables.indexing(Shapes(self.sites(fid, owner)), mode,
+                                                               self.functions[fid].constants.get(key), Access.WRITE)
+                keys = self.keys(fid, key)
+                redirected = Write(None, {site: keys for site in access.redirected.sites})
+                return Writes(anything=access.invokes or access.redirected.unknown,
+                              writes=(self.written(fid, owner, keys), redirected))
             case ir.Append(owner, _, _, _) | ir.AppendResults(owner, _, _):
                 return Writes(writes=(self.written(fid, owner, NUMBER_KEYS),))
             case ir.Call(_, _, arguments, _):
                 callees = resolve_callees(fid, op, self.flow)
-                return self.through(fid, callees, arguments)
+                return Writes(anything=scan.flow.invocations.lookup(op)).join(self.through(fid, callees, arguments))
         # setmetatable changes no field, and tables that ever get a metatable aren't ones fields are known of
         return Writes(anything=scan.runs_code(op))
 
     def through(self, fid: int, callees: Callees, arguments: ir.Arguments) -> Writes:
-        found = Writes(anything=callees.unknown or callees.lookup and self.scans[fid].summaries.may_call_index())
+        found = Writes(anything=callees.unknown)
         for function in callees.functions:
             found = found.join(self.instantiate(fid, self.summaries[function], arguments))
         for name in callees.builtins:

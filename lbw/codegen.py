@@ -20,7 +20,6 @@ from .allocation import plan_allocations
 from .fix32 import decimal_bits
 from .builtin_facts import BUILTINS, NUMERIC, Builtin, rnd_picks
 from .c import KindChecks, closure_signature
-from .effect_facts import custom_iteration
 from .api import Identifier, Invocation, Number, ParseError, flags, identifier, natural, read_macro
 from .summaries import UNKNOWN, direct_callee, result_counts, fixed_builtin_results
 from .lattice import ANY, BOOL, NIL, NONE, NUM, SCALAR, STR, TAB, Body, only
@@ -315,8 +314,7 @@ class CartGen:
             function, self.type_summaries.parameters(fid, Body.GENERIC)).flow.invocations
             for fid, function in self.lowered_functions.items()}
         self.storage = StorageAnalysis(self.lowered_functions, self.resumable, invocations,
-                                       {fid: scan.callees for fid, scan in self.effects.scans.items()}, self.type_summaries.may_define("__eq"),
-                                       frozenset(kind for kind in ir.IteratorKind if custom_iteration(kind, self.type_summaries)))
+                                       {fid: scan.callees for fid, scan in self.effects.scans.items()})
         self.borrowed_loops = frozenset().union(*(
             borrowed_loops(self.table_writes, function)
             for fid, function in self.lowered_functions.items()))

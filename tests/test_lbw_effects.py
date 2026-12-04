@@ -199,7 +199,7 @@ def test_all_loops_can_call_eq_and_pairs_loops_can_call_pairs():
     setmetatable({}, meta)
     function scan(list) for v in all(list) do end end
     function walk(t) for k, v in pairs(t) do end end
-    function main() scan({}) walk({}) end
+    function main() scan({setmetatable({}, meta)}) walk(setmetatable({}, meta)) end
     """)
     assert found["scan"].callbacks
     assert found["walk"].callbacks

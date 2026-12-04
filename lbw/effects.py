@@ -8,6 +8,7 @@ from .effect_facts import CapturedTable, Effects, FreshTable, GlobalTable, Origi
 from .lattice import Body
 from .types import TypeAnalysis
 from .lattice import TypeSummaries
+from .table_facts import Access
 
 
 if TYPE_CHECKING:
@@ -84,7 +85,7 @@ class _FunctionEffects:
                 self.put(result, frozenset(_reached(origin) for origin in self.get(owner)))
             case ir.Phi(result, incoming):
                 self.put(result, frozenset(o for _, value in incoming for o in self.get(value)))
-            case ir.Alias(result, value) | ir.SetMetatable(result, value, _) | ir.IteratorState(result, _, value):
+            case ir.Alias(result, value) | ir.SetMetatable(result, value, _) | ir.IteratorState(result, _, value) | ir.Pick(result, value, 0):
                 self.put(result, self.get(value))
             case ir.Pick(result, _, _) | ir.Call(result, _, _, _) | ir.Variadic(result) | ir.Random(result, _) \
                     | ir.IteratorNext(result, _, _, _, _, _) | ir.IteratorControl(result, _, _) | ir.Compute(result, _, _):
@@ -125,7 +126,7 @@ class _FunctionEffects:
     def call_local(self, op: ir.Call) -> Effects:
         callees = self.callees[op.result]
         result = Effects(unknown=callees.unknown, may_error=True,
-                         callbacks=callees.lookup and self.summaries.may_call_index())
+                         callbacks=self.flow.invocations.lookup(op))
         for name in callees.builtins:
             result = result.join(self.instantiate(builtin_effects(name, self.summaries), op.arguments))
         return result
@@ -144,10 +145,15 @@ class _FunctionEffects:
                 return Effects(captured_writes=frozenset({var}))
             case ir.LoadIndex(_, owner, _, _):
                 return Effects(table_reads=self.get(owner), may_error=True, callbacks=self.runs_code(op))
-            case ir.StoreIndex(owner, key, _, _):
-                return Effects(table_writes=self.get(owner),
-                               array_writes=self.get(owner) if self.flow.may_be_element_key(key) else frozenset(),
-                               may_error=True, callbacks=self.runs_code(op))
+            case ir.StoreIndex(owner, key, _, mode):
+                access = self.flow.invocations.tables.indexing(self.flow.shape(owner), mode,
+                                                               self.flow.constants.get(key), Access.WRITE)
+                origins = self.get(owner)
+                if access.redirected.sites or access.redirected.unknown:
+                    origins |= frozenset({UNKNOWN_TABLE})
+                return Effects(table_writes=origins,
+                               array_writes=origins if self.flow.may_be_element_key(key) else frozenset(),
+                               may_error=True, callbacks=access.invokes)
             case ir.Allocate() | ir.Closure():
                 return Effects(allocates=True, may_error=True)
             case ir.Append(owner, _, _, _):
