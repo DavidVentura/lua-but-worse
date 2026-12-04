@@ -124,7 +124,7 @@ class FunctionRecord:
 
 @dataclass
 class TypeSummaries:
-    """What calls to the cart's directly called functions pass and get back (valueflow.type_summaries, then types.narrowed)."""
+    """What calls to the cart's directly called functions pass and get back (valueflow.type_summaries, then refinement.Refinement)."""
     functions: dict[int, FunctionRecord] = field(default_factory=dict)
     # global name -> what it can hold, for the cart's own globals (not its functions); others are ANY
     globals: dict[str, int] = field(default_factory=dict)

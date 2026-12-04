@@ -10,7 +10,7 @@ C variables.
 Expressions whose type isn't known here are ANY: parameters, upvalues, globals, table fields and the results
 of calls into Lua code.
 """
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from collections import Counter
 from typing import Callable, Optional
 
@@ -266,45 +266,3 @@ def grown_keys(functions: dict[int, ir.Function], analyses: FunctionAnalyses) ->
                     if keys is not None and key not in keys:
                         found.setdefault(site, set()).add(key)
     return found
-
-
-def narrowed(functions: dict[int, ir.Function], analyses: FunctionAnalyses) -> TypeSummaries:
-    """The summaries after one pass of every function's flow under them: what calls naming a function pass, and
-    what its returns give, narrowed along the paths to them (a test like `if x then f(x)`), which the cart-wide
-    sets can't tell apart. Each flow holds under the summaries it ran with, so what it finds holds too.
-
-    Calls through values aren't followed here, so these are what a direct body gets; a generic body of a function
-    reached through a value keeps what the cart-wide flow gives over every call (all_params)."""
-    summaries = analyses.summaries
-    flow = summaries.flow
-    assert flow is not None
-    params = {fid: [NONE] * len(record.direct.types) for fid, record in summaries.functions.items()
-              if record.direct is not None}
-    param_shapes = {fid: [NO_SHAPES] * len(record.direct.shapes) for fid, record in summaries.functions.items()
-                    if record.direct is not None}
-    results = {fid: NONE for fid in summaries.functions}
-    result_shapes = {fid: NO_SHAPES for fid in summaries.functions}
-    for fid, function in functions.items():
-        current = analyses.analyze(function, summaries.functions[fid].parameters(Body.GENERIC))
-        for call in function.calls.values():
-            if not isinstance(call.target, ir.Direct) or call.target.function not in params:
-                continue
-            callee = call.target.function
-            for i, t in enumerate(current.arguments(call.arguments, len(params[callee]))):
-                params[callee][i] |= t
-            for i, shapes in enumerate(current.spread(call.arguments, len(params[callee]), current.shape, ANY_SHAPE, NO_SHAPES)):
-                param_shapes[callee][i] |= shapes
-        for block in function.blocks:
-            if isinstance(block.end, ir.Return):
-                values = block.end.values
-                first = values.prefix[0] if values.prefix else values.tail
-                results[fid] |= NIL if first is None else current.get(first)
-                result_shapes[fid] |= NO_SHAPES if first is None else current.shape(first)
-    # nothing seen means never called or never returning: nothing to rely on
-    records = {fid: replace(record,
-                            direct=Parameters(tuple(t or ANY for t in params[fid]),
-                                              tuple(s if t else ANY_SHAPE for t, s in zip(params[fid], param_shapes[fid])))
-                            if fid in params else None,
-                            result=Contents(results[fid] or ANY, result_shapes[fid] if results[fid] else ANY_SHAPE))
-               for fid, record in summaries.functions.items()}
-    return replace(summaries, functions=records)

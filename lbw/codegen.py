@@ -23,8 +23,9 @@ from .c import KindChecks, closure_signature
 from .api import Identifier, Invocation, Number, ParseError, flags, identifier, natural, read_macro
 from .summaries import direct_callee, result_counts, fixed_builtin_results
 from .lattice import ANY, BOOL, NIL, NONE, NUM, SCALAR, STR, TAB, Body, FunctionRecord, TypeSummaries, only
-from .types import FunctionAnalyses, argument_types, escaping_functions, grown_keys, narrowed, own_calls
+from .types import FunctionAnalyses, argument_types, escaping_functions, grown_keys, own_calls
 from .fields import forward_fields
+from .refinement import Refinement
 from .table_writes import TableWrites
 from .effects import borrowed_loops, infer_effects
 from .storage import StorageAnalysis
@@ -268,15 +269,15 @@ class CartGen:
             flow = valueflow.solve(res, self.lowered_functions, self.is_builtin, self.direct, self.facts, entry_points,
                                    defined.get("_init"))
             generation = object()
+            call_counts = {id(call): self.call_result_count(call, id(info)) for info, body in self.function_bodies()
+                           for call in own_calls(body)}
+            self.type_summaries = valueflow.type_summaries(flow, res, self.lowered_functions, call_counts,
+                                                          self.direct, self.facts, self.type_summaries.functions)
+            self.analysis_registry.update(generation, self.type_summaries)
+            self.analyses = self.analysis_registry
+            refinement = Refinement(self.lowered_functions, self.analyses)
             while True:
-                call_counts = {id(call): self.call_result_count(call, id(info)) for info, body in self.function_bodies()
-                               for call in own_calls(body)}
-                base = valueflow.type_summaries(flow, res, self.lowered_functions, call_counts, self.direct, self.facts,
-                                                self.type_summaries.functions)
-                self.analysis_registry.update(generation, base)
-                self.type_summaries = narrowed(self.lowered_functions, self.analysis_registry)
-                self.analysis_registry.update(generation, self.type_summaries)
-                self.analyses = self.analysis_registry
+                self.type_summaries = refinement.run()
                 counts = self.refine_builtin_counts()
                 if counts == builtin_counts:
                     break
@@ -290,6 +291,15 @@ class CartGen:
                                                      for source, count in record.counts))
                            for fid, record in self.type_summaries.functions.items()}
                 self.type_summaries = replace(self.type_summaries, functions=records)
+                updated = {id(call): self.call_result_count(call, id(info)) for info, body in self.function_bodies()
+                           for call in own_calls(body)}
+                records = {fid: replace(record, counts=tuple((source, updated[source]) for source in self.lowered_functions[fid].calls))
+                           for fid, record in records.items()}
+                changed = {refinement.sources[source] for source, count in updated.items() if call_counts.get(source) != count}
+                call_counts = updated
+                self.type_summaries = replace(self.type_summaries, functions=records)
+                self.analyses.update(generation, self.type_summaries)
+                refinement.enqueue(changed)
             # a constructor that gains keys is lowered again with them; its keys only grow, so this ends
             more = grown_keys(self.lowered_functions, self.analyses)
             if not more:
@@ -297,13 +307,17 @@ class CartGen:
             grown = {site: tuple(sorted(set(grown.get(site, ())) | more.get(site, set()))) for site in grown.keys() | more.keys()}
         # functions no call reaches keep only their closures, which can still be stored, compared and printed
         self.unreached = frozenset(fid for fid in self.lowered_functions if fid != id(res.main) and fid not in flow.invoked)
-        records, self.effects = infer_effects(self.lowered_functions, self.analyses)
-        # what a call can't write stays as it was across it, which narrows what later calls pass
-        with_effects = replace(self.type_summaries, functions=records, effect_scans=self.effects)
-        self.analysis_registry.update(generation, with_effects)
-        self.type_summaries = narrowed(self.lowered_functions, self.analysis_registry)
-        self.analysis_registry.update(generation, self.type_summaries)
-        self.analyses = self.analysis_registry
+        while True:
+            previous = self.type_summaries.functions
+            records, self.effects = infer_effects(self.lowered_functions, self.analyses)
+            # what a call can't write stays as it was across it, which narrows what later calls pass
+            self.type_summaries = replace(self.type_summaries, functions=records, effect_scans=self.effects)
+            self.analyses.update(generation, self.type_summaries)
+            refinement.enqueue(caller for fid, record in records.items() if record.effect != previous[fid].effect
+                               for caller in refinement.callers[fid])
+            self.type_summaries = refinement.run()
+            if self.type_summaries.functions == previous:
+                break
         # the result counts came from flows that didn't know the effects yet; a call that knowing them narrowed
         # onto another direct entry would give a count the code above didn't plan for
         assert self.refine_builtin_counts() == builtin_counts
