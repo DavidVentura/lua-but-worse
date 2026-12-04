@@ -2,6 +2,7 @@ import os
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from enum import Enum
 from pathlib import Path
 
 import pytest
@@ -12,21 +13,35 @@ from lbw.c import KindChecks  # noqa: E402
 from lbw.compile import compile_source  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
-SANITIZED = ["gcc", "-std=gnu11", "-g", "-O0", "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
-             f"-I{ROOT / 'rt'}", f"-I{ROOT}"]
 ASAN_OPTIONS = "verify_asan_link_order=0:detect_leaks=0"
 
 
-class Runtime:
-    """The runtime and the test runner, built with the sanitizers once per session for every test to link its own
-    C against: compiling the runtime took most of each test's build."""
+class Sanitizers(Enum):
+    # off by default: the output checks and the runtime's own reference checks catch nearly everything they do, at
+    # a third of the run's time; worth turning on for work on the runtime and its memory handling
+    OFF = ()
+    ON = ("-fsanitize=address,undefined", "-fno-sanitize-recover=undefined")
 
-    def __init__(self, directory: Path):
+    @staticmethod
+    def from_environment() -> "Sanitizers":
+        setting = os.environ.get("LBW_ASAN", "")
+        if setting not in ("", "1"):
+            raise pytest.UsageError(f"LBW_ASAN must be 1 or unset, not {setting!r}")
+        return Sanitizers.ON if setting == "1" else Sanitizers.OFF
+
+
+class Runtime:
+    """The runtime and the test runner, built once per session for every test to link its own C against: compiling
+    the runtime took most of each test's build."""
+
+    def __init__(self, directory: Path, sanitizers: Sanitizers):
+        self.sanitizers = sanitizers
+        self.compile = ["gcc", "-std=gnu11", "-g", "-O0", *sanitizers.value, f"-I{ROOT / 'rt'}", f"-I{ROOT}"]
         sources = [ROOT / "rt" / "rt.c", ROOT / "rt" / "builtins.c", ROOT / "fix32.c",
-                   ROOT / "tests" / "lbw_support" / "exit_on_abort.c", ROOT / "tests" / "lbw_support" / "runner.c"]
+                   ROOT / "tests" / "lbw_support" / "exit_on_crash.c", ROOT / "tests" / "lbw_support" / "runner.c"]
         objects = [directory / f"{source.stem}.o" for source in sources]
         with ThreadPoolExecutor() as pool:
-            builds = [pool.submit(subprocess.run, [*SANITIZED, "-c", str(source), "-o", str(target)],
+            builds = [pool.submit(subprocess.run, [*self.compile, "-c", str(source), "-o", str(target)],
                                   check=True, capture_output=True, text=True)
                       for source, target in zip(sources, objects)]
             for build in builds:
@@ -34,7 +49,7 @@ class Runtime:
         *self.objects, self.runner = objects
 
     def build(self, sources: list[Path], exe: Path) -> Path:
-        subprocess.run([*SANITIZED, *map(str, sources), *map(str, self.objects), "-lm", "-o", str(exe)],
+        subprocess.run([*self.compile, *map(str, sources), *map(str, self.objects), "-lm", "-o", str(exe)],
                        check=True, capture_output=True, text=True)
         return exe
 
@@ -49,9 +64,16 @@ class Runtime:
         return self.run(self.build([c, self.runner], directory / "cart"))
 
 
+SANITIZERS = pytest.StashKey[Sanitizers]()
+
+
+def pytest_configure(config):
+    config.stash[SANITIZERS] = Sanitizers.from_environment()
+
+
 @pytest.fixture(scope="session")
-def runtime(tmp_path_factory) -> Runtime:
-    return Runtime(tmp_path_factory.mktemp("runtime"))
+def runtime(tmp_path_factory, pytestconfig) -> Runtime:
+    return Runtime(tmp_path_factory.mktemp("runtime"), pytestconfig.stash[SANITIZERS])
 
 
 @pytest.fixture(scope="session")

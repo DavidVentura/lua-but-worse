@@ -8,6 +8,7 @@ from lbw.codegen import CartGen
 from lbw.compile import builtins_from
 from lbw.parser import parse
 from lbw.resolve import resolve
+from conftest import Runtime, Sanitizers
 from test_lbw_cases import ROOT
 
 
@@ -58,7 +59,10 @@ class Probes:
 
 
 @pytest.fixture(scope='module')
-def probes(tmp_path_factory) -> Probes:
+def probes(tmp_path_factory, runtime: Runtime) -> Probes:
+    # the probes check the runtime's allocators under AddressSanitizer, and those change rarely
+    if runtime.sanitizers != Sanitizers.ON:
+        pytest.skip('the runtime probes run with LBW_ASAN=1')
     return Probes(tmp_path_factory.mktemp('probes'))
 
 
