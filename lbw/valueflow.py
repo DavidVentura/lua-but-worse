@@ -12,7 +12,7 @@ Shared captures, globals and allocation-site heap values are joined across reach
 """
 from __future__ import annotations
 
-from collections import deque
+from collections import defaultdict, deque
 from dataclasses import dataclass
 from enum import Enum
 from typing import Callable, Iterable, Optional
@@ -237,6 +237,20 @@ class ValueFlow:
 
     def __post_init__(self):
         self.decoded: dict[tuple, frozenset] = {}
+        # several passes ask the per-function queries for every function, so they must not scan the whole cart
+        by_function: dict[int, list[Context]] = defaultdict(list)
+        for context in self.contexts:
+            by_function[context.function].append(context)
+        self.function_contexts = {function: tuple(contexts) for function, contexts in by_function.items()}
+        points: dict[Context, list[tuple[int, int]]] = defaultdict(list)
+        for context, block, position in self.point_bindings:
+            points[context].append((block, position))
+        self.context_points = {context: frozenset(found) for context, found in points.items()}
+        edges: dict[Context, list[tuple[int, int]]] = defaultdict(list)
+        for context, source, target in self.executable_edges:
+            edges[context].append((source, target))
+        self.context_edges = {context: frozenset(found) for context, found in edges.items()}
+        self.bodies: dict[tuple[int, Body], frozenset[Context]] = {}
 
     def _get(self, key) -> frozenset:
         found = self.decoded.get(key)
@@ -272,16 +286,18 @@ class ValueFlow:
                          for found in self.context_bundle(context, value, position))
 
     def body_contexts(self, function: int, body: Body) -> frozenset[Context]:
-        return frozenset(context for context in self.contexts
-                         if context.function == function and (body == Body.GENERIC or context.entry == EntryMode.DIRECT))
+        found = self.bodies.get((function, body))
+        if found is None:
+            found = self.bodies[function, body] = frozenset(
+                context for context in self.function_contexts.get(function, ())
+                if body == Body.GENERIC or context.entry == EntryMode.DIRECT)
+        return found
 
     def reached(self, function: int, body: Body) -> frozenset[tuple[int, int]]:
-        contexts = self.body_contexts(function, body)
-        return frozenset((block, position) for context, block, position in self.point_bindings if context in contexts)
+        return frozenset().union(*(self.context_points.get(context, ()) for context in self.body_contexts(function, body)))
 
     def edges(self, function: int, body: Body) -> frozenset[tuple[int, int]]:
-        contexts = self.body_contexts(function, body)
-        return frozenset((source, target) for context, source, target in self.executable_edges if context in contexts)
+        return frozenset().union(*(self.context_edges.get(context, ()) for context in self.body_contexts(function, body)))
 
     def call_targets(self, context: Context, value: ir.Value) -> frozenset:
         return self._get(("targets", context, value))
