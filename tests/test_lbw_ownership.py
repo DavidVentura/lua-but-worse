@@ -101,3 +101,39 @@ def test_static_and_captured_closures_keep_distinct_lifetimes(tmp_path, run_cart
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['4', '9']
+
+
+def test_captured_dynamic_values_survive_suspension_and_loop_reuse(tmp_path, run_cart):
+    source = '''
+    function worker()
+        for i=1,3 do
+            local text=sub("dynamic!",1,7)
+            local t={n=i,text=text}
+            local read=function() return t.n,t.text end
+            yield(read)
+            local n,s=read()
+            local copied={n=n,text=s}
+            text=nil
+            t=nil
+            yield(copied)
+        end
+    end
+    function main()
+        local co=cocreate(worker)
+        for i=1,3 do
+            local ok,read=coresume(co)
+            local n,s=read()
+            printh(n)
+            printh(s)
+            local good,copied=coresume(co)
+            printh(copied.n)
+            printh(copied.text)
+        end
+        return 0
+    end
+    '''
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['1', 'dynamic', '1', 'dynamic',
+                                       '2', 'dynamic', '2', 'dynamic',
+                                       '3', 'dynamic', '3', 'dynamic']

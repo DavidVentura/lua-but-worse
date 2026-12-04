@@ -1,13 +1,12 @@
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING
 
 from . import ir
 from .calls import resolve as resolve_callees
-from .resolve import FunctionInfo, GlobalRef, LocalRef, Resolution, UpvalueRef
+from .resolve import GlobalRef, LocalRef, UpvalueRef
 from .effect_facts import CapturedTable, Effects, FreshTable, GlobalTable, Origins, Parameter, Reached, TableOrigin, UNKNOWN_TABLE, builtin_effects
 from .lattice import Body
-from .types import TypeAnalysis
-from .lattice import TypeSummaries
+from .types import AnalysisCache, TypeAnalysis
 from .table_facts import Access
 
 
@@ -180,11 +179,11 @@ class _FunctionEffects:
         return Effects()
 
 
-def infer_effects(res: Resolution, lowered: dict[int, ir.Function], known_globals: dict[str, FunctionInfo],
-                  is_builtin: Callable[[str], bool], types: TypeSummaries) -> EffectSummaries:
-    types = replace(types, effects=None)
-    scans = {fid: _FunctionEffects(function, TypeAnalysis(res, is_builtin, types, known_globals).analyze(
-        function, types.parameters(fid, Body.GENERIC))) for fid, function in lowered.items()}
+def infer_effects(lowered: dict[int, ir.Function], analyses: AnalysisCache) -> EffectSummaries:
+    types = analyses.summaries
+    assert types.effects is None
+    scans = {fid: _FunctionEffects(function, analyses.analyze(function, types.parameters(fid, Body.GENERIC)))
+             for fid, function in lowered.items()}
     current = EffectSummaries({fid: Effects() for fid in lowered}, scans)
     while True:
         found = {}

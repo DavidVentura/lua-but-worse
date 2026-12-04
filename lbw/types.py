@@ -52,6 +52,43 @@ class TypeAnalysis:
         return self.expression_types[id(e)]
 
 
+class AnalysisCache:
+    def __init__(self, res: Resolution, is_builtin: Callable[[str], bool], summaries: TypeSummaries,
+                 known_globals: dict[str, FunctionInfo]):
+        self.res = res
+        self.is_builtin = is_builtin
+        self.summaries = summaries
+        self.known_globals = known_globals
+        self.analyses: dict[int, tuple[ir.Function, dict[Optional[Parameters], TypeAnalysis]]] = {}
+
+    def analyze(self, function: ir.Function, parameters: Optional[Parameters]) -> TypeAnalysis:
+        key = id(function)
+        if key not in self.analyses:
+            self.analyses[key] = (function, {})
+        original, analyses = self.analyses[key]
+        assert original is function
+        if parameters not in analyses:
+            analyses[parameters] = TypeAnalysis(self.res, self.is_builtin, self.summaries, self.known_globals).analyze(
+                function, parameters)
+        return analyses[parameters]
+
+
+class Analyses:
+    def __init__(self, res: Resolution, is_builtin: Callable[[str], bool], known_globals: dict[str, FunctionInfo]):
+        self.res = res
+        self.is_builtin = is_builtin
+        self.known_globals = known_globals
+        self.owners: list[AnalysisCache] = []
+
+    def for_summaries(self, summaries: TypeSummaries) -> AnalysisCache:
+        for owner in self.owners:
+            if owner.summaries == summaries:
+                return owner
+        owner = AnalysisCache(self.res, self.is_builtin, summaries, self.known_globals)
+        self.owners.append(owner)
+        return owner
+
+
 def own_calls(body: ast.Block) -> list[ast.Call | ast.MethodCall]:
     """The calls of this function's own body; nested functions have theirs."""
     return [node for node in ast.own_nodes(body.stmts) if isinstance(node, (ast.Call, ast.MethodCall))]
@@ -190,8 +227,8 @@ def constructor_keys(functions: dict[int, ir.Function]) -> dict[int, tuple[bytes
             if isinstance(op, ir.Allocate) and (op.keys or op.array == op.hash == 0)}
 
 
-def grown_keys(res: Resolution, functions: dict[int, ir.Function], known_globals: dict[str, FunctionInfo],
-               is_builtin: Callable[[str], bool], summaries: TypeSummaries) -> dict[int, set[bytes]]:
+def grown_keys(functions: dict[int, ir.Function], analyses: AnalysisCache) -> dict[int, set[bytes]]:
+    summaries = analyses.summaries
     found: dict[int, set[bytes]] = {}
     for fid, function in functions.items():
         direct = summaries.parameters(fid, Body.DIRECT)
@@ -201,7 +238,7 @@ def grown_keys(res: Resolution, functions: dict[int, ir.Function], known_globals
         if fid in summaries.indirect and direct is not None and direct.precise():
             bodies.append(direct)
         for parameters in bodies:
-            flow = TypeAnalysis(res, is_builtin, summaries, known_globals).analyze(function, parameters).flow
+            flow = analyses.analyze(function, parameters).flow
             for op in flow.operations:
                 if not isinstance(op, ir.StoreIndex):
                     continue
@@ -215,14 +252,14 @@ def grown_keys(res: Resolution, functions: dict[int, ir.Function], known_globals
     return found
 
 
-def narrowed(res: Resolution, functions: dict[int, ir.Function], known_globals: dict[str, FunctionInfo],
-             is_builtin: Callable[[str], bool], summaries: TypeSummaries) -> TypeSummaries:
+def narrowed(functions: dict[int, ir.Function], analyses: AnalysisCache) -> TypeSummaries:
     """The summaries after one pass of every function's flow under them: what calls naming a function pass, and
     what its returns give, narrowed along the paths to them (a test like `if x then f(x)`), which the cart-wide
     sets can't tell apart. Each flow holds under the summaries it ran with, so what it finds holds too.
 
     Calls through values aren't followed here, so these are what a direct body gets; a generic body of a function
     reached through a value keeps what the cart-wide flow gives over every call (all_params)."""
+    summaries = analyses.summaries
     flow = summaries.flow
     assert flow is not None
     params = {fid: [NONE] * len(types) for fid, types in summaries.params.items()}
@@ -230,7 +267,7 @@ def narrowed(res: Resolution, functions: dict[int, ir.Function], known_globals: 
     results = {fid: NONE for fid in summaries.results}
     result_shapes = {fid: NO_SHAPES for fid in summaries.result_shapes}
     for fid, function in functions.items():
-        analysis = TypeAnalysis(res, is_builtin, summaries, known_globals).analyze(function, summaries.parameters(fid, Body.GENERIC))
+        analysis = analyses.analyze(function, summaries.parameters(fid, Body.GENERIC))
         current = analysis.flow
         for call in function.calls.values():
             if not isinstance(call.target, ir.Direct) or call.target.function not in params:

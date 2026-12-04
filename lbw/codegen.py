@@ -23,7 +23,7 @@ from .c import KindChecks, closure_signature
 from .api import Identifier, Invocation, Number, ParseError, flags, identifier, natural, read_macro
 from .summaries import UNKNOWN, direct_callee, result_counts, fixed_builtin_results
 from .lattice import ANY, BOOL, NIL, NONE, NUM, SCALAR, STR, TAB, Body, only
-from .types import TypeAnalysis, argument_types, escaping_functions, grown_keys, narrowed, own_calls
+from .types import Analyses, argument_types, escaping_functions, grown_keys, narrowed, own_calls
 from .fields import forward_fields
 from .table_writes import TableWrites
 from .effects import borrowed_loops, infer_effects
@@ -241,6 +241,7 @@ class CartGen:
         self.functions_out: list[list[str]] = []
         defined = self.defined_once()
         self.known_globals = self.find_known_globals(defined)
+        self.analysis_registry = Analyses(res, self.is_builtin, self.known_globals)
         # the global _ENV is a table only for carts that name it
         self.uses_env = any(isinstance(b, GlobalRef) and b.name == "_ENV" for b in res.bindings.values())
         self.constant_functions = {} if self.uses_env else defined
@@ -252,17 +253,25 @@ class CartGen:
         escaping = escaping_functions(res, chunk, self.known_globals, entry_points, self.uses_env)
         self.escaping = escaping
         grown: dict[int, tuple[bytes, ...]] = {}
+        lowered_versions: dict[int, list[ir.Function]] = {}
         while True:
-            self.lowered_functions = lower_functions(self.res, self.function_bodies(), self.known_globals,
-                                                     self.is_builtin, grown=grown)
+            lowered = lower_functions(self.res, self.function_bodies(), self.known_globals, self.is_builtin, grown=grown)
+            self.lowered_functions = {}
+            for fid, function in lowered.items():
+                versions = lowered_versions.setdefault(fid, [])
+                original = next((previous for previous in versions if previous == function), None)
+                if original is None:
+                    versions.append(function)
+                    original = function
+                self.lowered_functions[fid] = original
             flow = valueflow.solve(res, self.lowered_functions, self.is_builtin, self.direct, self.facts, entry_points,
                                    defined.get("_init"))
             while True:
                 call_counts = {id(call): self.call_result_count(call) for _, body in self.function_bodies()
                                for call in own_calls(body)}
-                self.type_summaries = narrowed(res, self.lowered_functions, self.known_globals, self.is_builtin,
-                                              valueflow.type_summaries(flow, res, self.lowered_functions, call_counts, self.direct,
-                                                                       self.facts))
+                base = valueflow.type_summaries(flow, res, self.lowered_functions, call_counts, self.direct, self.facts)
+                self.type_summaries = narrowed(self.lowered_functions, self.analysis_registry.for_summaries(base))
+                self.analyses = self.analysis_registry.for_summaries(self.type_summaries)
                 counts = self.refine_builtin_counts()
                 if counts == self.builtin_counts:
                     break
@@ -272,17 +281,17 @@ class CartGen:
                 self.result_counts = result_counts(res, self.function_bodies(), self.known_globals, self.is_builtin,
                                                    builtins.facts, counts)
             # a constructor that gains keys is lowered again with them; its keys only grow, so this ends
-            more = grown_keys(res, self.lowered_functions, self.known_globals, self.is_builtin, self.type_summaries)
+            more = grown_keys(self.lowered_functions, self.analyses)
             if not more:
                 break
             grown = {site: tuple(sorted(set(grown.get(site, ())) | more.get(site, set()))) for site in grown.keys() | more.keys()}
         # functions no call reaches keep only their closures, which can still be stored, compared and printed
         self.unreached = frozenset(fid for fid in self.lowered_functions if fid != id(res.main) and fid not in flow.invoked)
-        self.effects = infer_effects(res, self.lowered_functions, self.known_globals, self.is_builtin,
-                                     self.type_summaries)
+        self.effects = infer_effects(self.lowered_functions, self.analyses)
         # what a call can't write stays as it was across it, which narrows what later calls pass
-        self.type_summaries = narrowed(res, self.lowered_functions, self.known_globals, self.is_builtin,
-                                      replace(self.type_summaries, effects=self.effects))
+        with_effects = replace(self.type_summaries, effects=self.effects)
+        self.type_summaries = narrowed(self.lowered_functions, self.analysis_registry.for_summaries(with_effects))
+        self.analyses = self.analysis_registry.for_summaries(self.type_summaries)
         # the result counts came from flows that didn't know the effects yet; a call that knowing them narrowed
         # onto another direct entry would give a count the code above didn't plan for
         assert self.refine_builtin_counts() == self.builtin_counts
@@ -311,7 +320,7 @@ class CartGen:
             self.native_functions[id(info)] = NativeEntry(result, params, bool(info.upvalues), info.node.is_vararg, argument_layout)
             if specialize:
                 self.specialized.add(id(info))
-        invocations = {fid: TypeAnalysis(res, self.is_builtin, self.type_summaries, self.known_globals).analyze(
+        invocations = {fid: self.analyses.analyze(
             function, self.type_summaries.parameters(fid, Body.GENERIC)).flow.invocations
             for fid, function in self.lowered_functions.items()}
         self.storage = StorageAnalysis(self.lowered_functions, self.resumable, invocations,
@@ -353,7 +362,7 @@ class CartGen:
             if not relevant:
                 continue
             # call counts hold for both bodies, so they come from the generic one
-            analysis = TypeAnalysis(self.res, self.is_builtin, self.type_summaries, self.known_globals).analyze(
+            analysis = self.analyses.analyze(
                 self.lowered_functions[id(info)], self.type_summaries.parameters(id(info), Body.GENERIC))
             for call in relevant:
                 if call.func.name == "rnd":

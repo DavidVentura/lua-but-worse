@@ -40,3 +40,20 @@ Each stage includes focused regression tests and relevant integration checks bef
 ## Deferred analysis
 
 After these stages, assess whole-program propagation at control-flow edges, especially call arguments, results and invalidation. Compare one joint solver against cooperating analyses on precision, recursion, convergence, context sensitivity and cost. Call instructions have program points; normal control-flow edges, call-entry edges and return edges must be distinguished explicitly. Make no solver redesign during the reuse stages.
+
+## Implemented stages
+
+- Invocation: operator metadata has one owner, and analyzed invocation facts are shared by type inference, effects, storage and emission; lowering no longer guesses whether Compute invokes Lua. Callable metamethod tables, computed handler keys and concatenation intermediates follow runtime semantics.
+- Mutation: effects, table writes and storage share resolved callees. Field forwarding and borrowed loops consume the same key-sensitive write footprints. Writes to fresh objects remain distinct from writes to older objects.
+- Table access: shared facts describe callbacks and table redirection separately, including same-site redirected destinations. Nil and empty metatables can permit forwarding. Raw and Lua access facts remain separate where needed, and indexed type/shape inference shares one contents calculation.
+- Ownership: one classification combines scalar kinds with proven immortal sources. Constructors, captures, copies and release selection share it. Releasing a reusable slot still clears it, and checked versus proven-reference runtime helpers evaluate their inputs once.
+- Results: a shared count and projection model owns unknown-count composition, first-tail projection and missing-value padding. Backend result-count queries consume analyzed facts instead of repeating call classification. Runtime result cardinality still distinguishes zero results from a returned nil.
+- Analysis reuse: compilation-local owners retain complete TypeAnalysis results for each IR identity and parameter tuple under a complete summaries snapshot. Equal snapshots reuse their owner, including after an intermediate snapshot. Whole-program flow and effects participate in snapshot equality. Rewritten IR and changed parameters receive new results; structurally unchanged lowering and forwarding preserve identity. Narrowing, builtin-count refinement, constructor-key growth, effects, storage and generic/direct/caller-storage emission share these owners.
+
+Snapshots are registered after construction and are not semantically mutated afterward; compiler updates build replacement summaries. The registry and retained analyses live for one compilation. Reusing analyses under merely similar summaries would require tracking their actual dependencies and is outside this change.
+
+## Validation
+
+Focused tests cover callback retention, callable metamethods, redirection into older tables, forwarding, mutation during iteration, scalar and immortal references, closure captures, coroutine suspension, result expansion and analysis reuse. Behavioral cases compile generated C with runtime kind checks and sanitizers. Terranova compilation was checked separately, including byte-identical C before and after analysis reuse and a C syntax check.
+
+The copied parent console header changes the print API. The baseline already has two tests expecting its older count/type contract: test_result_facts_propagate_through_cart_helpers and test_direct_builtin_calls_take_the_type_of_the_entry_they_reach. These expectations remain outside the compiler reuse changes.

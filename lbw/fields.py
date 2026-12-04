@@ -132,6 +132,8 @@ class _Forwarding:
                 alias, known = self.step(op, known)
                 operations.append(alias or op)
             rewritten.append(replace(block, operations=tuple(operations)))
+        if tuple(rewritten) == self.function.blocks:
+            return self.function
         return replace(self.function, blocks=tuple(rewritten))
 
     @staticmethod

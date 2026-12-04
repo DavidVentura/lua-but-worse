@@ -15,7 +15,6 @@ from .resolve import Binding, FunctionInfo, GlobalRef, LocalRef, UpvalueRef, Var
 from .builtin_facts import NUMERIC, rnd_picks
 from .results import ResultCount
 from .summaries import UNKNOWN
-from .types import TypeAnalysis
 from .ownership import Lifetime, Ownership, Release, Retain, classify, lifetime_of
 from .valueflow import kind as value_kind
 
@@ -185,8 +184,7 @@ class FunctionEmitter:
     # ---- analysis ----
 
     def analyze(self):
-        self.types = TypeAnalysis(self.res, self.cart.is_builtin, self.cart.type_summaries,
-                                  self.cart.known_globals).analyze(
+        self.types = self.cart.analyses.analyze(
             self.cart.lowered_functions[id(self.info)], self.cart.type_summaries.parameters(id(self.info), self.body))
         self.flow = self.types.flow
         self.blocks = {block.index: block for block in self.function.blocks}
