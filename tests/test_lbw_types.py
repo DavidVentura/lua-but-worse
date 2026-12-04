@@ -27,7 +27,7 @@ class Callers(Enum):
 
 def analyze_function(res, is_builtin, summaries, known, function, parameters=None):
     analyses = FunctionAnalyses(res)
-    analyses.update(object(), summaries)
+    analyses.update(object(), replace(summaries, effect_scans=None))
     return analyses.analyze(function, parameters)
 
 
@@ -185,7 +185,8 @@ def test_rnd_gives_a_number_unless_it_picks_from_a_table():
         local e = rnd(n)
         local picks = {{x = 1}, {x = 2}}
         local p = rnd(picks)
-    end""")
+    end
+    function _update() f(1) end""")
     from lbw.lattice import NUM, NIL, TAB, ANY
     # an empty table gives nil
     assert (t["a"], t["b"], t["c"], t["d"], t["e"]) == (NUM, NUM, NUM, NUM | NIL, ANY)
@@ -231,9 +232,10 @@ def test_a_global_read_before_init_assigns_it_can_be_nil():
     assert (g["early"], g["late"]) == (NIL | NUM, NUM)
 
 
-def test_code_that_cant_be_followed_ends_the_proof():
+def test_method_read_during_startup_ends_the_proof():
     from lbw.lattice import NUM, NIL
     g = global_types("""
+    obj={start=function() printh(b) end}
     function _init()
         a = 1
         obj:start()
@@ -310,7 +312,8 @@ def test_pairs_and_ipairs_give_the_keys_and_values_the_table_was_written_with():
         objs[list] = true
         for k, o in pairs(objs) do end
         for uk, uv in pairs(unknown) do end
-    end""")
+    end
+    function _update() f({}) end""")
     assert (t["i"], t["v"]) == (NUM, STR)
     assert t["k"] == NUM | STR | TAB
     assert t["o"] == NUM | STR | TRUE
@@ -361,7 +364,8 @@ def test_a_field_of_tables_of_several_shapes_holds_what_those_shapes_put_there()
         local n = v.x
         local s = v.y
     end
-    other = {x = "elsewhere"}""")
+    other = {x = "elsewhere"}
+    function _update() f(true) f(false) end""")
     assert t["n"] == NUM
     # not every shape has y, so it reads like any y
     assert t["s"] == NIL | STR
@@ -377,6 +381,7 @@ def test_a_write_through_a_table_of_known_shape_reaches_only_that_shape():
         local from_a = a.x
         local from_b = b.x
     end
-    function set_x(v, s) v.x = s end""")
+    function set_x(v, s) v.x = s end
+    function _update() f() end""")
     assert t["from_a"] == NUM | STR
     assert t["from_b"] == NUM

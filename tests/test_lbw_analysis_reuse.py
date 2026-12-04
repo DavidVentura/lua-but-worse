@@ -129,7 +129,7 @@ def test_resolved_indirect_callee_export_is_an_input(inputs):
     body = replace(function.blocks[0], operations=function.blocks[0].operations + (call,))
     function = replace(function, blocks=(body,))
     flow = ValueFlow({('v', function.index, ir.Value(1)): 1}, [Fn(456)], frozenset(), {},
-                     frozenset(), frozenset(), CartNames(frozenset(), False))
+                     frozenset(), frozenset(), CartNames(frozenset(), False), frozenset(), frozenset(), {}, {})
     base = replace(summaries, flow=flow, functions={456: FunctionRecord(result=Contents(NUM))})
     analyses.update(generation, base)
     first = analyses.analyze(function, None)

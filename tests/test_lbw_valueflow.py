@@ -242,3 +242,291 @@ def test_a_cart_name_made_at_run_time_is_unknown():
     function main() load("#level_"..flr(rnd(3))) return 0 end
     ''', (CONSOLE,))
     assert flow.cart_names.unknown
+
+
+def test_unreachable_functions_and_false_branches_do_not_write_globals():
+    flow, _ = solved('''
+    value=1
+    function unused() value="unused" end
+    function main()
+      if false then value="dead" end
+      return value
+    end
+    ''')
+    assert flow.global_("value") == {Primitive.NUMBER}
+
+
+def test_calls_use_the_current_local_target():
+    flow, infos = solved('''
+    function a() return 1 end
+    function b() return "x" end
+    function main()
+      local f=a
+      local first=f()
+      f=b
+      local second=f()
+    end
+    ''')
+    assert flow.variable(variable(infos, "main", "first")) == {Primitive.NUMBER}
+    assert flow.variable(variable(infos, "main", "second")) == {Str(b"x")}
+
+
+def test_returns_are_matched_to_distinct_call_sites():
+    flow, infos = solved('''
+    function id(x) return x end
+    function main()
+      local number=id(1)
+      local string=id("x")
+    end
+    ''')
+    assert flow.variable(variable(infos, "main", "number")) == {Primitive.NUMBER}
+    assert flow.variable(variable(infos, "main", "string")) == {Str(b"x")}
+
+
+def test_reassigned_local_tables_keep_their_sites():
+    flow, infos = solved('''
+    function main()
+      local t={x=1}
+      local number=t.x
+      t={x="x"}
+      local string=t.x
+    end
+    ''')
+    assert flow.variable(variable(infos, "main", "number")) == {Primitive.NUMBER}
+    assert flow.variable(variable(infos, "main", "string")) == {Str(b"x")}
+
+
+def test_nonreturning_recursion_does_not_activate_the_continuation():
+    flow, _ = solved('''
+    function forever() forever() end
+    function main()
+      forever()
+      reached=1
+    end
+    ''')
+    assert flow.global_("reached") == frozenset()
+
+
+def test_empty_return_activates_the_continuation():
+    flow, _ = solved('''
+    function done() return end
+    function main()
+      done()
+      reached=1
+    end
+    ''')
+    assert flow.global_("reached") == {Primitive.NUMBER}
+
+
+def test_type_guard_restricts_values_used_by_builtin():
+    flow, infos = solved('''
+    function choose(x)
+      if type(x)=="number" then
+        local result=rnd(x)
+      end
+    end
+    function main()
+      choose(1)
+      choose({"x"})
+    end
+    ''')
+    assert flow.variable(variable(infos, "choose", "result")) == {Primitive.NUMBER}
+
+
+def test_context_projections_keep_call_results_separate():
+    flow, infos = solved('''
+    function id(x) return x end
+    function main() local a=id(1) local b=id("x") end
+    ''')
+    info = function(infos, "id")
+    contexts = [context for context in flow.contexts if context.function == id(info)]
+    assert len(contexts) == 2
+    assert {flow.context_result(context, 0) for context in contexts} == {
+        frozenset({Primitive.NUMBER}), frozenset({Str(b"x")})}
+    assert all(context.entry == valueflow.EntryMode.DIRECT for context in contexts)
+
+
+def test_nonreturning_metamethod_does_not_activate_continuation():
+    flow, _ = solved('''
+    function forever() forever() end
+    function main()
+      local t=setmetatable({}, {__add=forever})
+      local x=t+t
+      reached=1
+    end
+    ''')
+    assert flow.global_("reached") == frozenset()
+
+
+def test_coroutine_yields_and_resumes_are_scoped_to_the_coroutine():
+    flow, infos = solved('''
+    function pause(value) return yield(value) end
+    function main()
+      local one=cocreate(function() pause(1) end)
+      local two=cocreate(function() pause("x") end)
+      coresume(one)
+      coresume(two)
+      coresume(one, 2)
+      coresume(two, "y")
+    end
+    ''')
+    one, = (value for value in flow.variable(variable(infos, "main", "one")) if isinstance(value, valueflow.Coroutine))
+    two, = (value for value in flow.variable(variable(infos, "main", "two")) if isinstance(value, valueflow.Coroutine))
+    assert flow._get((("yielded", one.site), 0)) == {Primitive.NUMBER}
+    assert flow._get((("yielded", two.site), 0)) == {Str(b"x")}
+    assert Str(b"y") not in flow._get((("resumed", one.site), 0))
+    assert Primitive.NUMBER not in flow._get((("resumed", two.site), 0))
+
+
+def test_coroutine_context_reaches_metamethod_callbacks():
+    flow, infos = solved('''
+    function main()
+      local obj=setmetatable({}, {__index=function() yield("from callback") return 1 end})
+      local co=cocreate(function() local x=obj.missing end)
+      coresume(co)
+    end
+    ''')
+    co, = (value for value in flow.variable(variable(infos, "main", "co")) if isinstance(value, valueflow.Coroutine))
+    assert Str(b"from callback") in flow._get((("yielded", co.site), 0))
+
+
+def test_nonreturning_operator_with_scalar_operand_does_not_continue():
+    flow, _ = solved('''
+    function forever() forever() end
+    function main()
+      local t=setmetatable({}, {__add=forever})
+      local x=t+1
+      reached=1
+    end
+    ''')
+    assert flow.global_("reached") == frozenset()
+
+
+def test_nonreturning_order_metamethod_does_not_continue():
+    flow, _ = solved('''
+    function forever() forever() end
+    function main()
+      local t=setmetatable({}, {__lt=forever})
+      local x=t<t
+      reached=1
+    end
+    ''')
+    assert flow.global_("reached") == frozenset()
+
+
+def test_context_return_counts_track_reachable_returns_and_varargs():
+    flow, infos = solved('''
+    function none() return end
+    function identity(...) return ... end
+    function forever() forever() end
+    function main()
+      none()
+      identity(1,2)
+      identity(1,2,3)
+      forever()
+    end
+    ''')
+    none = function(infos, "none")
+    identity = function(infos, "identity")
+    forever = function(infos, "forever")
+    assert {flow.context_count(c) for c in flow.contexts if c.function == id(none)} == {valueflow.ResultCount(0)}
+    assert {flow.context_count(c) for c in flow.contexts if c.function == id(identity)} == {
+        valueflow.ResultCount(2), valueflow.ResultCount(3)}
+    assert {flow.context_count(c) for c in flow.contexts if c.function == id(forever)} == {None}
+
+
+def test_constant_comparisons_and_not_disable_dead_edges():
+    flow, _ = solved('''
+    function main()
+      if 1==2 then dead=1 end
+      if not true then dead=2 end
+      if "a">"z" then dead=3 end
+      if false==0 then dead=4 end
+      live=1
+    end
+    ''')
+    assert flow.global_("dead") == frozenset()
+    assert flow.global_("live") == {Primitive.NUMBER}
+
+
+def test_invalid_table_write_does_not_continue():
+    flow, _ = solved('''
+    function main()
+      local t={}
+      t[nil]=1
+      reached=1
+    end
+    ''')
+    assert flow.global_("reached") == frozenset()
+
+
+def test_coresume_waits_for_yield_or_normal_coroutine_return():
+    flow, _ = solved('''
+    function forever() forever() end
+    function main()
+      local co=cocreate(forever)
+      coresume(co)
+      reached=1
+    end
+    ''')
+    assert flow.global_("reached") == frozenset()
+
+
+def test_false_assert_does_not_continue():
+    flow, _ = solved('''
+    function main()
+      assert(false)
+      reached=1
+    end
+    ''')
+    assert flow.global_("reached") == frozenset()
+
+
+def test_phi_uses_the_refined_incoming_edge():
+    flow, infos = solved('''
+    function choose(value) local result=value or "fallback" return result end
+    function main()
+      choose(false)
+      choose("yes")
+    end
+    ''')
+    assert flow.variable(variable(infos, "choose", "result")) == {Str(b"fallback"), Str(b"yes")}
+
+
+def test_nonreturning_startup_does_not_activate_engine_entries():
+    flow, _ = solved('''
+    function forever() forever() end
+    function _init() forever() end
+    function _update() reached=1 end
+    ''')
+    assert flow.global_("reached") == frozenset()
+
+
+def test_nonreturning_main_chunk_does_not_activate_engine_entries():
+    flow, _ = solved('''
+    function forever() forever() end
+    function _update() reached=1 end
+    forever()
+    ''')
+    assert flow.global_("reached") == frozenset()
+
+
+def test_zero_results_and_one_nil_have_distinct_context_counts():
+    flow, infos = solved('''
+    function choice(x) if x then return end return nil end
+    function main() choice(true) choice(false) end
+    ''')
+    info = function(infos, "choice")
+    counts = {flow.context_count(context) for context in flow.contexts if context.function == id(info)}
+    assert counts == {valueflow.ResultCount(0), valueflow.ResultCount(1)}
+    assert flow.return_count(id(info), valueflow.Body.GENERIC) == valueflow.VARYING
+
+
+def test_invalid_metatable_assignment_does_not_continue():
+    flow, _ = solved('''
+    function main()
+      setmetatable(1,{})
+      reached=1
+    end
+    ''')
+    assert flow.global_("reached") == frozenset()

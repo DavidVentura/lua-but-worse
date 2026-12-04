@@ -179,7 +179,7 @@ def test_scalar_result_storage_is_reused_between_statements():
     end
     kept = sample
     function main(t) return sample(t) end
-    """)
+    """, test_hooks=True)
     # each scalar result is a plain C local the C compiler can keep in a register, never an owned slot
     assert len(re.findall(r"rt_len\(&L\d+_v,", generated)) == 3
     assert not re.search(r"rt_len\(&r\[", generated)

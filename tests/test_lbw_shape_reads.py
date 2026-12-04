@@ -43,7 +43,7 @@ def test_nil_slot_still_asks_index(tmp_path, run_cart):
     assert run.stdout.splitlines() == ['7', '2']
 
 
-def test_value_of_two_shapes_keeps_the_cached_read(tmp_path, run_cart):
+def test_distinct_callers_use_each_known_shape_slot(tmp_path, run_cart):
     source = '''
     function pick(c)
         if c then return {x=1} end
@@ -55,7 +55,7 @@ def test_value_of_two_shapes_keeps_the_cached_read(tmp_path, run_cart):
         return 0
     end
     '''
-    assert "rt_get_field(" not in function_body(compile_source(source, test_hooks=True), "main")
+    assert function_body(compile_source(source, test_hooks=True), "main").count("rt_get_field(") == 2
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['1', '2']

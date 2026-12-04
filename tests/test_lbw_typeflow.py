@@ -57,6 +57,7 @@ def test_short_circuit_callback_cannot_refine_an_earlier_global_read():
         if shared and change() then printh(shared) end
     end
     function change() shared="changed" return true end
+    function _update() probe() end
     ''', 'shared')
     assert found[-1] & STR
 
@@ -81,8 +82,9 @@ def test_global_initialization_merges_all_paths():
     assert summaries.globals['shared'] == NUM
 
 
-def test_unknown_startup_call_keeps_prior_reads_nullable():
+def test_startup_callback_keeps_prior_reads_nullable():
     _, _, summaries, _, _ = infer('''
+    function external() printh(after) end
     function _init()
         before=1
         local callback=external

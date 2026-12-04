@@ -58,6 +58,7 @@ def test_calls_invalidate_global_facts():
         printh(shared)
     end
     function change() shared = "later" end
+    function _update() probe() end
     """, "shared")
     assert found[0] == NUM
     assert found[-1] & STR

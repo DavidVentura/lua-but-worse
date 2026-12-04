@@ -393,7 +393,12 @@ class Return:
     source: Optional[int] = None
 
 
-def successors(end: Jump | Branch | Return) -> tuple[int, ...]:
+@dataclass(frozen=True)
+class Unreachable:
+    pass
+
+
+def successors(end: Jump | Branch | Return | Unreachable) -> tuple[int, ...]:
     match end:
         case Jump(target):
             return (target,)
@@ -406,7 +411,7 @@ def successors(end: Jump | Branch | Return) -> tuple[int, ...]:
 class Block:
     index: int
     operations: tuple[Operation, ...]
-    end: Jump | Branch | Return
+    end: Jump | Branch | Return | Unreachable
 
 
 @dataclass(frozen=True)

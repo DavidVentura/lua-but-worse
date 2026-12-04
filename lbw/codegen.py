@@ -25,6 +25,7 @@ from .summaries import direct_callee, result_counts, fixed_builtin_results
 from .lattice import ANY, BOOL, NIL, NONE, NUM, SCALAR, STR, TAB, Body, FunctionRecord, TypeSummaries, only
 from .types import FunctionAnalyses, argument_types, escaping_functions, grown_keys, own_calls
 from .fields import forward_fields
+from .controlflow import executable
 from .refinement import Refinement
 from .table_writes import TableWrites
 from .effects import borrowed_loops, infer_effects
@@ -268,6 +269,7 @@ class CartGen:
                 self.lowered_functions[fid] = original
             flow = valueflow.solve(res, self.lowered_functions, self.is_builtin, self.direct, self.facts, entry_points,
                                    defined.get("_init"))
+            self.lowered_functions = {fid: executable(function, flow) for fid, function in self.lowered_functions.items()}
             generation = object()
             call_counts = {id(call): self.call_result_count(call, id(info)) for info, body in self.function_bodies()
                            for call in own_calls(body)}
@@ -392,6 +394,8 @@ class CartGen:
             analysis = self.analyses.analyze(
                 self.lowered_functions[id(info)], self.type_summaries.functions[id(info)].parameters(Body.GENERIC))
             for call in relevant:
+                if id(call) not in analysis.function.calls:
+                    continue
                 if call.func.name == "rnd":
                     if not rnd_picks(argument_types(analysis, call, 1)[0]):
                         counts[id(call)] = ResultCount(1)

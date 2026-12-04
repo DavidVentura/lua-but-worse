@@ -903,6 +903,8 @@ class FunctionEmitter:
         # what dies with this block goes on its edges, after any phi there has read it
         dying = self.with_sources(used | self.phi_inputs(block)) - self.live_out[block.index]
         match end:
+            case ir.Unreachable():
+                self.emit("__builtin_unreachable();")
             case ir.Jump(target):
                 for line in self.edge(block, target, dying):
                     self.emit(line)

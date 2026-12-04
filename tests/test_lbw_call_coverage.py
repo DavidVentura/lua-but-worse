@@ -26,7 +26,7 @@ def test_result_facts_propagate_through_cart_helpers():
     end
     ''')
     res = resolve(tree)
-    cart = CartGen(tree, res, builtins_from([CONSOLE]), [], 'cart.lua', False)
+    cart = CartGen(tree, res, builtins_from([CONSOLE]), [], 'cart.lua', True)
     randomize = cart.known_globals['randomize']
     assert cart.type_summaries.functions[id(randomize)].result_count == ResultCount(1)
     assert cart.type_summaries.functions[id(randomize)].result.types == NUM
@@ -45,7 +45,7 @@ def test_rnd_table_results_keep_unknown_count():
     function main() return pick({}) end
     ''')
     res = resolve(tree)
-    cart = CartGen(tree, res, builtins_from([]), [], 'cart.lua', False)
+    cart = CartGen(tree, res, builtins_from([]), [], 'cart.lua', True)
     info = cart.known_globals['pick']
     assert cart.type_summaries.functions[id(info)].direct.types == (TAB,)
     assert cart.type_summaries.functions[id(info)].result_count == VARYING
@@ -199,3 +199,11 @@ def test_shadowed_names_keep_cart_semantics(tmp_path, run_cart):
     ''', tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['ok']
+
+
+def test_dead_direct_call_compiles_without_activating_callee(tmp_path, run_cart):
+    run = run_cart('''
+    function dead() end
+    function main() if false then dead() end return 0 end
+    ''', tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr

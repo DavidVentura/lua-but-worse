@@ -9,7 +9,7 @@ from lbw.lattice import NUM
 def summaries(source: str):
     tree = parse(source)
     res = resolve(tree)
-    cart = CartGen(tree, res, builtins_from([]), [], "test.lua", False)
+    cart = CartGen(tree, res, builtins_from([]), [], "test.lua", True)
     functions = {info.node.name: info for info, _ in cart.function_bodies() if info.node is not None}
     effects = {name: cart.type_summaries.functions[id(info)].effect for name, info in functions.items()}
     return effects, cart, functions
@@ -82,7 +82,7 @@ def test_callbacks_suspension_and_unknown_targets_propagate():
     function visit(t, f) foreach(t, f) end
     function wait() yield() end
     function wrapper() wait() end
-    function main() invoke(unknown) visit({}, unknown) wrapper() end
+    function main() local co=cocreate(wrapper) coresume(co) visit({}, unknown) invoke(unknown) end
     """)
     assert not found["invoke"].unknown
     assert found["invoke"].may_error
@@ -162,6 +162,7 @@ def test_callback_builtins_keep_arguments_owned(tmp_path, run_cart):
 
 def test_table_mutations_preserve_scalar_binding_facts():
     _, cart, functions = summaries("""
+    container = {}
     function mutate(t) t.x = "changed" end
     function probe()
         shared = 1
@@ -206,7 +207,7 @@ def test_all_loops_can_call_eq_and_pairs_loops_can_call_pairs():
 def test_either_side_of_or_can_be_written():
     found, _, _ = summaries("""
     function write(a, b) local t = a or b t.x = 1 end
-    function main() write({}, {}) end
+    function main() write({}, {}) write(nil, {}) end
     """)
     assert found["write"].table_writes == frozenset({Parameter(0), Parameter(1)})
 

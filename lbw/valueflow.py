@@ -7,8 +7,8 @@ which lets the solve settle without widening anything to "could be anything". Ca
 functions their callee can hold, fields belong to the tables of the constructor that built them, and metatables
 are followed like any other field.
 
-The solve is flow-insensitive: a variable holds whatever any of its stores can put there. What a test like
-`if x then` rules out on one path is left to the per-function flow (typeflow.py), which narrows these sets.
+The solve follows executable control-flow edges and keeps ordinary local assignments and call contexts distinct.
+Shared captures, globals and allocation-site heap values are joined across reached operations.
 """
 from collections import deque
 from dataclasses import dataclass, replace
@@ -20,7 +20,7 @@ from .fix32 import reads_as_number
 from .builtin_facts import NUMERIC, Builtin
 from .results import ResultCount, VARYING
 from .lattice import ANY, ANY_SHAPE, ARITHMETIC, BITWISE, BOOL, COMPARISON, FALSE, FUN, METAMETHODS, NIL, NO_SHAPES, NONE, \
-    NUM, STR, TAB, THREAD, TRUE, Contents, Entries, FunctionRecord, Parameters, Shapes, TypeSummaries, operator_metamethods
+    NUM, STR, TAB, THREAD, TRUE, Body, Contents, Entries, FunctionRecord, Parameters, Shapes, TypeSummaries, operator_metamethods
 from .resolve import EnvRef, FunctionInfo, GlobalRef, LocalRef, Resolution, UpvalueRef, Var
 
 
@@ -67,6 +67,18 @@ class Iterator:
 class Coroutine:
     """The coroutines one cocreate call makes."""
     site: int
+
+
+class EntryMode(Enum):
+    DIRECT = "direct"
+    GENERIC = "generic"
+
+
+@dataclass(frozen=True)
+class Context:
+    function: int
+    site: tuple
+    entry: EntryMode
 
 
 AbstractValue = Primitive | Str | Table | Fn | Native | Iterator | Coroutine
@@ -199,6 +211,10 @@ class ValueFlow:
     invoked: frozenset[int]
     # the carts load() and reload() can name: what a game made of several carts needs installed beside it
     cart_names: "CartNames"
+    contexts: frozenset[Context]
+    executable_edges: frozenset[tuple[Context, int, int]]
+    point_bindings: dict[tuple[Context, int, int], dict]
+    counts: dict[tuple, ResultCount]
 
     def __post_init__(self):
         self.decoded: dict[tuple, frozenset] = {}
@@ -220,6 +236,53 @@ class ValueFlow:
 
     def value(self, function: int, value: ir.Value) -> frozenset:
         return self._get(("v", function, value))
+
+    def context_value(self, context: Context, value: ir.Value) -> frozenset:
+        return self._get(("v", context, value))
+
+    def body_contexts(self, function: int, body: Body) -> frozenset[Context]:
+        return frozenset(context for context in self.contexts
+                         if context.function == function and (body == Body.GENERIC or context.entry == EntryMode.DIRECT))
+
+    def reached(self, function: int, body: Body) -> frozenset[tuple[int, int]]:
+        contexts = self.body_contexts(function, body)
+        return frozenset((block, position) for context, block, position in self.point_bindings if context in contexts)
+
+    def edges(self, function: int, body: Body) -> frozenset[tuple[int, int]]:
+        contexts = self.body_contexts(function, body)
+        return frozenset((source, target) for context, source, target in self.executable_edges if context in contexts)
+
+    def call_targets(self, context: Context, value: ir.Value) -> frozenset:
+        return self._get(("targets", context, value))
+
+    def context_parameter(self, context: Context, index: int) -> frozenset:
+        return self._get(("param", context, index))
+
+    def body_value(self, function: int, body: Body, value: ir.Value) -> frozenset:
+        return frozenset(found for context in self.body_contexts(function, body)
+                         for found in self.context_value(context, value))
+
+    def return_count(self, function: int, body: Body) -> Optional[ResultCount]:
+        counts = [self.counts[("ret", context)] for context in self.body_contexts(function, body)
+                  if ("ret", context) in self.counts]
+        if not counts:
+            return None
+        count = counts[0]
+        for other in counts[1:]:
+            count = count.join(other)
+        return count
+
+    def context_count(self, context: Context) -> Optional[ResultCount]:
+        return self.counts.get(("ret", context))
+
+    def call_count(self, context: Context, value: ir.Value) -> Optional[ResultCount]:
+        return self.counts.get(("b", context, value))
+
+    def context_result(self, context: Context, position: int) -> frozenset:
+        return self._get((("ret", context), min(position, REST)))
+
+    def binding_at(self, context: Context, block: int, position: int, binding) -> frozenset:
+        return self._get(self.point_bindings[context, block, position][binding])
 
     def variable(self, var: Var) -> frozenset:
         return self._get(("var", id(var)))
@@ -253,7 +316,7 @@ class ValueFlow:
 class _Solver:
     def __init__(self, res: Resolution, functions: dict[int, ir.Function], infos: dict[int, FunctionInfo],
                  is_builtin: Callable[[str], bool], direct: dict, facts: dict[str, Builtin], initialized: set[str]):
-        self.res, self.functions, self.infos, self.is_builtin = res, functions, infos, is_builtin
+        self.res, self.functions, self.infos, self.is_builtin = res, dict(functions), dict(infos), is_builtin
         self.direct, self.facts, self.initialized = direct, facts, initialized
         self.ids: dict[tuple, int] = {}
         self.keys: list[tuple] = []
@@ -280,6 +343,14 @@ class _Solver:
         self.builtin_sites: dict[tuple, object] = {}
         # (id(FunctionInfo), Value) of the values that are several values at once
         self.bundles: set[tuple[int, ir.Value]] = set()
+        self.block_definitions: dict[tuple[Context, int], ir.Block] = {}
+        self.block_bindings: dict[tuple[int, int], dict] = {}
+        self.exit_bindings: dict[tuple[int, int], dict] = {}
+        self.load_bindings: dict[tuple[Context, ir.Value], tuple] = {}
+        self.point_bindings: dict[tuple[Context, int, int], dict] = {}
+        self.counts: dict[tuple, ResultCount] = {}
+        self.count_watchers: dict[tuple, list] = {}
+        self.count_pending: deque[tuple] = deque()
 
     # ---- the graph ----
 
@@ -351,7 +422,11 @@ class _Solver:
         return True
 
     def run(self):
-        while self.pending or self.reactions:
+        while self.pending or self.reactions or self.count_pending:
+            if self.count_pending:
+                react, count = self.count_pending.popleft()
+                react(count)
+                continue
             if self.reactions:
                 react, values = self.reactions.pop()
                 react(self.decode(values))
@@ -365,6 +440,29 @@ class _Solver:
                 for react in tuple(self.watchers[node]):
                     react(values)
 
+    def add_count(self, key: tuple, count: ResultCount):
+        previous = self.counts.get(key)
+        found = count if previous is None else previous.join(count)
+        if previous == found:
+            return
+        self.counts[key] = found
+        for react in tuple(self.count_watchers.get(key, ())):
+            self.count_pending.append((react, found))
+
+    def watch_count(self, key: tuple, react):
+        self.count_watchers.setdefault(key, []).append(react)
+        if key in self.counts:
+            self.count_pending.append((react, self.counts[key]))
+
+    def spread_count(self, function: Context, args: ir.Arguments, target: tuple):
+        if args.tail is None:
+            self.add_count(target, ResultCount(len(args.prefix)))
+        elif (function, args.tail) in self.bundles:
+            self.watch_count(("b", function, args.tail),
+                             lambda count: self.add_count(target, count.with_prefix(len(args.prefix))))
+        else:
+            self.add_count(target, ResultCount(len(args.prefix) + 1))
+
     def constant_node(self, values: frozenset) -> int:
         node = self.node(("const", values))
         self.add(node, values)
@@ -373,7 +471,10 @@ class _Solver:
     # ---- what holds values ----
 
     def v(self, function: int, value: ir.Value) -> int:
-        return self.node(("v", function, value))
+        node = self.node(("v", function, value))
+        if isinstance(function, Context):
+            self.edge(node, self.node(("v", function.function, value)))
+        return node
 
     def var(self, var: Var) -> int:
         return self.node(("var", id(var)))
@@ -423,6 +524,7 @@ class _Solver:
     def spread(self, function: int, args: ir.Arguments, bundle: tuple) -> list[int]:
         """args into bundle's positions; positions past the last value hold nil."""
         targets = self.positions(bundle)
+        self.spread_count(function, args, bundle)
         prefix = len(args.prefix)
         for j, value in enumerate(args.prefix):
             self.edge(self.v(function, value), targets[min(j, REST)])
@@ -445,6 +547,7 @@ class _Solver:
     def values_bundle(self, key: tuple, values: list[frozenset | int]) -> list[int]:
         """A bundle of these values, each a node or a set, and nil after them."""
         targets = self.positions(("vals",) + key)
+        self.add_count(("vals",) + key, ResultCount(len(values)))
         for j, item in enumerate(values):
             if isinstance(item, int):
                 self.edge(item, targets[min(j, REST)])
@@ -457,6 +560,9 @@ class _Solver:
 
     def shifted(self, key: tuple, args: list[int], drop: int) -> list[int]:
         targets = self.positions(("shift", drop) + key)
+        source_bundle = self.keys[args[0]][0]
+        self.watch_count(source_bundle, lambda count: self.add_count(
+            ("shift", drop) + key, VARYING if count.value is None else ResultCount(max(0, count.value - drop))))
         if self.once(("shift", drop) + key):
             for j in range(REST + 1):
                 self.edge(args[REST if j + drop >= REST else j + drop], targets[j])
@@ -464,6 +570,7 @@ class _Solver:
 
     def prepended(self, key: tuple, values: frozenset, args: list[int]) -> list[int]:
         targets = self.positions(("prepend",) + key)
+        self.watch_count(self.keys[args[0]][0], lambda count: self.add_count(("prepend",) + key, count.with_prefix(1)))
         if self.once(("prepend",) + key):
             self.add(targets[0], values)
             for j in range(REST + 1):
@@ -472,8 +579,23 @@ class _Solver:
 
     # ---- calls ----
 
+    def context_in(self, key):
+        if isinstance(key, Context):
+            return key
+        if isinstance(key, tuple):
+            for part in key:
+                context = self.context_in(part)
+                if context is not None:
+                    return context
+        return None
+
     def invoke(self, key: tuple, callee: AbstractValue, args: list[int], result: tuple, through_value: bool = True):
+        if key[0] == "call" and isinstance(key[1], Context):
+            self.add(self.node(("targets", key[1], key[2])), {callee})
         shared_args = self.positions(("invoke args", key, callee))
+        source_bundle = self.keys[args[0]][0]
+        if self.once(("invoke count", key, callee, source_bundle)):
+            self.watch_count(source_bundle, lambda count: self.add_count(("invoke args", key, callee), count))
         for source, target in zip(args, shared_args):
             self.edge(source, target)
         if not self.once(("invoke", key, callee)):
@@ -482,21 +604,45 @@ class _Solver:
         match callee:
             case Fn(function):
                 self.invoked.add(function)
+                def syntactic(value):
+                    if isinstance(value, Context):
+                        return value.function
+                    if isinstance(value, tuple):
+                        return tuple(syntactic(part) for part in value)
+                    return value
+                context = Context(function, syntactic(key), EntryMode.GENERIC if through_value else EntryMode.DIRECT)
+                self.functions[context] = self.functions[function]
+                self.infos[context] = self.infos[function]
+                caller = self.context_in(key)
+                if caller is not None:
+                    self.edge(self.node(("coroutines", caller)), self.node(("coroutines", context)))
+                if key[0] == "start":
+                    self.add(self.node(("coroutines", context)), {Coroutine(key[1])})
+                self.function(context)
                 if through_value:
                     self.through_values.add(function)
                 info = self.infos[function]
                 count = len(info.params)
                 for i, param in enumerate(info.params):
+                    self.edge(args[min(i, REST)], self.node(("param", context, i)))
                     self.edge(args[min(i, REST)], self.var(param))
                 for j in range(REST + 1):
-                    self.edge(args[REST if j == REST else min(count + j, REST)], self.pos(("va", function), j))
+                    self.edge(args[REST if j == REST else min(count + j, REST)], self.pos(("va", context), j))
                 for j in range(REST + 1):
-                    self.edge(self.pos(("ret", function), j), self.pos(result, j))
+                    self.edge(self.pos(("ret", context), j), self.pos(result, j))
+                    self.edge(self.pos(("ret", context), j), self.pos(("ret", function), j))
+                self.edge(self.node(("normal return", context)), self.node(("normal", result)))
+                self.watch_count(("ret", context), lambda count: self.add_count(result, count))
+                self.watch_count(("invoke args", key, callee), lambda count: self.add_count(
+                    ("va", context), VARYING if count.value is None else ResultCount(max(0, count.value - len(info.params)))))
             case Native(name):
-                self.builtin(name, args, result, key)
+                if name != "yield":
+                    self.builtin(name, args, result, key)
             case Iterator(site):
+                self.add_count(result, VARYING)
+                self.add(self.node(("normal", result)), {Primitive.TRUE})
                 self.watch(self.node(("iterated", site)), lambda new: [
-                    (self.edge(self.elements(t.site), self.pos(result, 0)), self.stepped(t.site))
+                    (self.edge(self.elements(t.site), self.pos(result, 0)), self.stepped(t.site, key))
                     for t in new if isinstance(t, Table)])
                 for j in range(REST + 1):
                     self.add(self.pos(result, j), NIL_VALUE)
@@ -523,14 +669,17 @@ class _Solver:
         callee instead would grow with their product."""
         if not self.once(("megamorphic", key, callee)):
             return
-        shared_args = self.positions(("megamorphic args",))
+        shared_args = self.positions(("megamorphic args", key))
+        self.watch_count(self.keys[args[0]][0], lambda count: self.add_count(("megamorphic args", key), count))
+        self.watch_count(("megamorphic result", key), lambda count: self.add_count(result, count))
+        self.edge(self.node(("normal", ("megamorphic result", key))), self.node(("normal", result)))
         for j in range(REST + 1):
             self.edge(args[j], shared_args[j])
-            self.edge(self.pos(("megamorphic result",), j), self.pos(result, j))
-        callees = self.node(("megamorphic callees",))
+            self.edge(self.pos(("megamorphic result", key), j), self.pos(result, j))
+        callees = self.node(("megamorphic callees", key))
         self.edge(callee, callees)
-        if self.once(("megamorphic callees",)):
-            self.watch(callees, lambda new: [self.invoke(("megamorphic",), c, shared_args, ("megamorphic result",))
+        if self.once(("megamorphic callees", key)):
+            self.watch(callees, lambda new: [self.invoke(("megamorphic", key), c, shared_args, ("megamorphic result", key))
                                              for c in new])
 
     def compared(self, key: tuple, values: int):
@@ -542,10 +691,10 @@ class _Solver:
         self.each_table(values, lambda site: self.invoke_each(("eq", site) + key, self.handlers(site, b"__eq"), args,
                                                               ("eq result",) + key, _callable))
 
-    def stepped(self, site: int):
+    def stepped(self, site: int, key: tuple):
         """An all() or foreach step over site's tables, which compares the element it gave last with the one now at
         its position."""
-        self.compared(("step", site), self.elements(site))
+        self.compared(("step", site) + key, self.elements(site))
 
     def metamethod(self, key: tuple, site: int, name: bytes, react: Callable[[AbstractValue], None]):
         """Calls react with each value that a metatable of site's tables holds under name."""
@@ -574,50 +723,58 @@ class _Solver:
                 if isinstance(o, Table):
                     self.watch(field_key, lambda keys, o=o: [self.read_site(key, o.site, k, result, mode)
                                                              for k in self.keys_of(field_key, keys)])
+                elif mode == ir.IndexMode.LUA and (isinstance(o, Str) or o == Primitive.STRING):
+                    def characters(keys):
+                        self.add(self.node(("normal access", key)), {Primitive.TRUE})
+                        if Primitive.NUMBER in keys:
+                            self.add(result, STRING)
+                        if keys - NUMBER:
+                            self.add(result, NIL_VALUE)
+                    self.watch(field_key, characters)
         self.watch(owner, owners)
 
     def read_site(self, key: tuple, site: int, k: AbstractValue, result: int, mode: ir.IndexMode):
+        self.add(self.node(("normal access", key)), {Primitive.TRUE})
         if not isinstance(k, Str) and k not in (Primitive.NUMBER, Primitive.STRING):
-            self.add(self.node(("read keys", site)), {k})
+            self.add(self.node(("read keys", key, site)), {k})
             k = OTHER_KEYS
-        self.edge(self.lookup(site, k, mode), result)
+        self.edge(self.lookup(key, site, k, mode), result)
 
-    def index_results(self, site: int) -> int:
-        """What an __index function of site's tables gives. It is called once per site, with every key read from
-        it: one call per key would grow with every name the cart has."""
-        node = self.node(("index results", site))
-        if self.once(("index results", site)):
+    def index_results(self, key: tuple, site: int) -> int:
+        """What an __index function of site's tables gives at this access, with its possible keys joined."""
+        node = self.node(("index results", key, site))
+        if self.once(("index results", key, site)):
             def calls(new):
                 # only once a function is there: most tables have none, and would build these for nothing
-                if not any(_functions(f) for f in new) or not self.once(("index calls", site)):
+                if not any(_functions(f) for f in new) or not self.once(("index calls", key, site)):
                     return
-                bundle = ("index", site)
+                bundle = ("index", key, site)
                 self.invoke_each(bundle, self.handlers(site, b"__index"),
-                                 self.values_bundle(bundle, [frozenset({Table(site)}), self.node(("read keys", site))]),
+                                 self.values_bundle(bundle, [frozenset({Table(site)}), self.node(("read keys", key, site))]),
                                  bundle, _functions)
                 self.edge(self.pos(bundle, 0), node)
             self.watch(self.handlers(site, b"__index"), calls)
         return node
 
-    def newindex_values(self, site: int) -> int:
-        """What Lua writes into site's tables store, which a __newindex function there is called with, once per site
-        with every key written to it."""
-        node = self.node(("newindex values", site))
-        if self.once(("newindex values", site)):
+    def newindex_values(self, key: tuple, site: int) -> int:
+        """What Lua writes at this access put into site's tables or pass to a __newindex function."""
+        node = self.node(("newindex values", key, site))
+        if self.once(("newindex values", key, site)):
             def calls(new):
-                if not any(_functions(f) for f in new) or not self.once(("newindex calls", site)):
+                if not any(_functions(f) for f in new) or not self.once(("newindex calls", key, site)):
                     return
-                bundle = ("newindex", site)
+                bundle = ("newindex", key, site)
                 self.invoke_each(bundle, self.handlers(site, b"__newindex"),
-                                 self.values_bundle(bundle, [frozenset({Table(site)}), self.node(("written keys", site)), node]),
+                                 self.values_bundle(bundle, [frozenset({Table(site)}), self.node(("written keys", key, site)), node]),
                                  bundle, _functions)
             self.watch(self.handlers(site, b"__newindex"), calls)
         return node
 
-    def lookup(self, site: int, k: AbstractValue, mode: ir.IndexMode) -> int:
-        """What reading k from site's tables gives, shared by every read of it: __index chains are followed once."""
-        node = self.node(("lookup", site, k, mode))
-        if not self.once(("lookup", site, k, mode)):
+    def lookup(self, key: tuple, site: int, k: AbstractValue, mode: ir.IndexMode) -> int:
+        """What reading k from site's tables gives at this access, following __index chains."""
+        node = self.node(("lookup", key, site, k, mode))
+        self.edge(node, self.node(("lookup", site, k, mode)))
+        if not self.once(("lookup", key, site, k, mode)):
             return node
         if site == GLOBALS:
             # the builtins are globals too, though nothing in the cart assigns them
@@ -642,31 +799,34 @@ class _Solver:
         if mode == ir.IndexMode.LUA:
             # a table there is where the read goes on; a function there is called
             self.metamethod(("index", site, k), site, b"__index", lambda handler: self.edge(
-                self.lookup(handler.site, k, mode), node) if isinstance(handler, Table) else None)
+                self.lookup(key, handler.site, k, mode), node) if isinstance(handler, Table) else None)
             if k != OTHER_KEYS:
-                self.add(self.node(("read keys", site)), {k})
-            self.edge(self.index_results(site), node)
+                self.add(self.node(("read keys", key, site)), {k})
+            self.edge(self.index_results(key, site), node)
         return node
 
     def write(self, key: tuple, owner: int, field_key: int, value: int, mode: ir.IndexMode):
         def owners(new):
             for o in new:
                 if isinstance(o, Table):
-                    self.watch(field_key, lambda keys, o=o: [self.store_site(o.site, k, value, mode)
+                    self.watch(field_key, lambda keys, o=o: [self.store_site(key, o.site, k, value, mode)
                                                              for k in self.keys_of(field_key, keys)])
         self.watch(owner, owners)
 
-    def store_site(self, site: int, k: AbstractValue, value: int, mode: ir.IndexMode):
+    def store_site(self, key: tuple, site: int, k: AbstractValue, value: int, mode: ir.IndexMode):
+        if k == Primitive.NIL:
+            return
+        self.add(self.node(("normal access", key)), {Primitive.TRUE})
         if not isinstance(k, Str) and k not in (Primitive.NUMBER, Primitive.STRING):
-            self.add(self.node(("written keys", site)), {k})
+            self.add(self.node(("written keys", key, site)), {k})
             self.add(self.table_keys(site), {k})
             k = OTHER_KEYS
-        self.edge(value, self.stored(site, k, mode))
+        self.edge(value, self.stored(key, site, k, mode))
 
-    def stored(self, site: int, k: AbstractValue, mode: ir.IndexMode) -> int:
-        """What writes with k into site's tables store, gathered so __newindex chains are followed once."""
-        node = self.node(("stored", site, k, mode))
-        if not self.once(("stored", site, k, mode)):
+    def stored(self, key: tuple, site: int, k: AbstractValue, mode: ir.IndexMode) -> int:
+        """What writes with k at this access store, following __newindex chains."""
+        node = self.node(("stored", key, site, k, mode))
+        if not self.once(("stored", key, site, k, mode)):
             return node
         match k:
             case Str(name):
@@ -681,10 +841,10 @@ class _Solver:
                 self.edge(node, self.others(site))
         if mode == ir.IndexMode.LUA:
             self.metamethod(("newindex", site, k), site, b"__newindex", lambda handler: self.edge(
-                node, self.stored(handler.site, k, mode)) if isinstance(handler, Table) else None)
+                node, self.stored(key, handler.site, k, mode)) if isinstance(handler, Table) else None)
             if k != OTHER_KEYS:
-                self.add(self.node(("written keys", site)), {k})
-            self.edge(node, self.newindex_values(site))
+                self.add(self.node(("written keys", key, site)), {k})
+            self.edge(node, self.newindex_values(key, site))
         return node
 
     def each_table(self, node: int, react: Callable[[int], None]):
@@ -717,7 +877,7 @@ class _Solver:
                 # a builtin's global starts as the builtin, even one the cart assigns: its top-level code runs before
                 # those assignments do, which is how a cart keeps the builtin before overriding it
                 # (`old_btn=btn function btn() ... end`)
-                if name in self.res.assigned_globals and name in self.facts and function == id(self.res.main) \
+                if name in self.res.assigned_globals and name in self.facts and (function.function if isinstance(function, Context) else function) == id(self.res.main) \
                         or self.is_builtin(name):
                     self.add(result, {Native(name)})
                 elif name not in self.initialized:
@@ -755,10 +915,13 @@ class _Solver:
                 self.invoke_each(key, self.v(function, callee), args, result)
             case ir.Method(name):
                 method = self.node(("method", function, op.result))
+                if isinstance(function, Context):
+                    self.edge(method, self.node(("method", function.function, op.result)))
                 self.read(key, self.v(function, op.arguments.prefix[0]), self.constant_node(frozenset({Str(name)})), method,
                           ir.IndexMode.LUA)
                 self.invoke_each(key, method, args, result)
             case ir.Builtin(name):
+                self.add(self.node(("targets", function, op.result)), {Native(name)})
                 arity = ResultCount(len(op.arguments.prefix)) if op.arguments.tail is None else VARYING
                 self.builtin(name, args, result, key, arity)
 
@@ -766,11 +929,31 @@ class _Solver:
         result = self.v(function, op.result)
         operator = op.operator.value
         inputs = [self.v(function, value) for value in op.inputs]
+        constants = self.functions[function].constants
+        if all(value in constants for value in op.inputs):
+            operands = tuple(constants[value] for value in op.inputs)
+            if operator == "not":
+                self.add(result, {Primitive.TRUE if operands[0] is None or operands[0] is False else Primitive.FALSE})
+                return
+            if operator in ("==", "~=", "!="):
+                equal = type(operands[0]) is type(operands[1]) and operands[0] == operands[1]
+                self.add(result, {Primitive.TRUE if equal == (operator == "==") else Primitive.FALSE})
+                return
+            if operator in ("<", "<=", ">", ">=") and type(operands[0]) in (int, bytes) \
+                    and type(operands[0]) is type(operands[1]):
+                left, right = operands
+                comparison = {"<": left < right, "<=": left <= right, ">": left > right, ">=": left >= right}
+                self.add(result, {Primitive.TRUE if comparison[operator] else Primitive.FALSE})
+                return
         if operator == "not":
-            self.add(result, BOOLEAN)
+            self.watch(inputs[0], lambda _new: self.add(result, BOOLEAN))
             return
         if operator in BITWISE or operator == "~":
-            self.add(result, NUMBER)
+            def numeric(_new):
+                if all(self.sets[node] for node in inputs):
+                    self.add(result, NUMBER)
+            for node in inputs:
+                self.watch(node, numeric)
             return
         if operator == "..":
             left = inputs[0]
@@ -784,8 +967,7 @@ class _Solver:
     def compute_operands(self, function: int, op: ir.Compute, inputs: list[int], result: int, step: int):
         operator = op.operator.value
         if operator in COMPARISON:
-            self.add(result, BOOLEAN)
-            gives = None
+            gives = BOOLEAN
         elif operator == "..":
             gives = STRING
         elif operator == "#":
@@ -797,33 +979,45 @@ class _Solver:
         args = self.values_bundle(("operands", function, op.result, step), inputs)
         bundle = ("operator", function, op.result, step)
 
-        def operand(new):
-            for o in new:
-                if isinstance(o, Table):
-                    # # of a table is its length unless __len answers
-                    if operator == "#":
-                        self.add(result, NUMBER)
-                    self.invoke_each(bundle, self.handlers(o.site, name), args, bundle, _callable)
-                elif gives is not None:
-                    self.add(result, gives)
+        def operand(_new):
+            values = [self.held(node) for node in inputs]
+            if not all(values):
+                return
+            # # of a table is its length unless __len answers
+            if (operator in ("==", "~=", "!=") or operator == "#"
+                    or all(any(not isinstance(value, Table) for value in group) for group in values)):
+                self.add(result, gives)
+            for group in values:
+                for value in group:
+                    if isinstance(value, Table):
+                        self.invoke_each(bundle, self.handlers(value.site, name), args, bundle, _callable)
         for node in inputs:
             self.watch(node, operand)
-        if gives is not None:
+        if operator in COMPARISON:
+            self.watch(self.pos(bundle, 0), lambda _new: self.add(result, BOOLEAN))
+        else:
             self.edge(self.pos(bundle, 0), result)
 
     def iterate(self, function: int, op: ir.IteratorNext):
         bundle = ("b", function, op.result)
+        self.add_count(bundle, VARYING)
         targets = self.positions(bundle)
         self.edge(targets[0], self.v(function, op.result))
         for j in range(REST + 1):
             self.add(targets[j], NIL_VALUE)
         kind = op.kind
+        normal = self.node(("normal", bundle))
+        def states(values):
+            if any(isinstance(value, Table) or value == Primitive.NIL and kind in (ir.IteratorKind.ALL, ir.IteratorKind.IPAIRS)
+                   for value in values):
+                self.add(normal, {Primitive.TRUE})
+        self.watch(self.v(function, op.state), states)
 
         def tables(site):
             custom = {ir.IteratorKind.PAIRS: b"__pairs", ir.IteratorKind.IPAIRS: b"__ipairs"}.get(kind)
             if kind == ir.IteratorKind.ALL:
                 self.edge(self.elements(site), targets[0])
-                self.stepped(site)
+                self.stepped(site, ("iterator", function, op.result))
             elif kind == ir.IteratorKind.IPAIRS:
                 self.add(targets[0], NUMBER)
                 self.edge(self.elements(site), targets[1])
@@ -849,6 +1043,7 @@ class _Solver:
             case ir.Store():
                 self.store(function, op)
             case ir.Variadic(result):
+                self.watch_count(("va", function), lambda count: self.add_count(("b", function, result), count))
                 for j in range(REST + 1):
                     self.edge(self.pos(("va", function), j), self.pos(("b", function, result), j))
                 self.edge(self.pos(("b", function, result), 0), self.v(function, result))
@@ -889,8 +1084,19 @@ class _Solver:
                             self.add(target, NUMBER)
                 self.watch(self.v(function, owner), picks)
             case ir.SetMetatable(result, owner, metatable):
-                self.edge(self.v(function, owner), self.v(function, result))
-                self.each_table(self.v(function, owner), lambda site, m=metatable: self.edge(self.v(function, m), self.metatable(site)))
+                owners = self.v(function, owner)
+                metas = self.v(function, metatable)
+                def assign_metatable(_values):
+                    valid = frozenset(value for value in self.held(metas)
+                                      if isinstance(value, Table) or value == Primitive.NIL)
+                    if not valid:
+                        return
+                    for value in self.held(owners):
+                        if isinstance(value, Table):
+                            self.add(self.metatable(value.site), valid)
+                            self.add(self.v(function, result), {value})
+                self.watch(owners, assign_metatable)
+                self.watch(metas, assign_metatable)
             case ir.IterationPick(result, bundle, 0):
                 # the loop's body only runs once a step's first value isn't the nil that ends it; the step's other
                 # values can still be nil
@@ -919,22 +1125,173 @@ class _Solver:
                 raise AssertionError(op)
 
     def function(self, function: int):
+        if not self.once(("function", function)):
+            return
         lowered = self.functions[function]
         self.bundles |= {(function, op.result) for block in lowered.blocks for op in block.operations
                          if isinstance(op, (ir.Call, ir.Variadic, ir.IteratorNext))}
+        bindings = {binding for binding in lowered.params if not binding.var.boxed}
         for block in lowered.blocks:
             for op in block.operations:
-                if isinstance(op, ir.Allocate):
-                    # what a constructor stores into the table it just built, before anything else sees it
-                    for later in block.operations:
-                        if isinstance(later, ir.StoreIndex) and later.owner == op.result \
-                                and isinstance(name := lowered.constants.get(later.key), bytes):
-                            self.constructed.setdefault(op.source.expression, set()).add(name)
+                if isinstance(op, (ir.Load, ir.Store)):
+                    binding = op.binding
+                    if isinstance(binding, ir.Cell) or isinstance(binding, LocalRef) and not binding.var.boxed:
+                        bindings.add(binding)
+                    if isinstance(binding, EnvRef) and isinstance(binding.env, LocalRef) and not binding.env.var.boxed:
+                        bindings.add(binding.env)
         for block in lowered.blocks:
-            for op in block.operations:
+            self.block_definitions[function, block.index] = block
+            self.block_bindings[function, block.index] = {
+                binding: self.node(("binding", function, block.index, binding)) for binding in bindings}
+        entry = self.block_bindings[function, lowered.blocks[0].index]
+        for binding in bindings:
+            if binding in lowered.params:
+                self.edge(self.node(("param", function, lowered.params.index(binding))), entry[binding])
+            else:
+                self.add(entry[binding], NIL_VALUE)
+        self.activate(function, lowered.blocks[0].index)
+
+    def activate_edge(self, function: int, predecessor: int, target: int):
+        if not self.once(("cfg edge", function, predecessor, target)):
+            return
+        block = self.block_definitions[function, target]
+        previous = self.exit_bindings[function, predecessor]
+        incoming = self.block_bindings[function, target]
+        restriction = self.branch_restriction(function, predecessor, target)
+        for binding, source in previous.items():
+            if restriction is not None and restriction[0] == binding and restriction[1] == source:
+                allowed = restriction[2]
+                self.watch(source, lambda new, dest=incoming[binding], mask=allowed:
+                           self.add(dest, {value for value in new if kind(value) & mask}))
+            else:
+                self.edge(source, incoming[binding])
+        for op in block.operations:
+            if isinstance(op, ir.Phi):
+                for source, value in op.incoming:
+                    if source != predecessor:
+                        continue
+                    branch = self.block_definitions[function, predecessor].end
+                    if isinstance(branch, ir.Branch) and branch.value == value and branch.yes != branch.no:
+                        falsy = NIL_VALUE if branch.condition == ir.Condition.NON_NIL else NIL_VALUE | {Primitive.FALSE}
+                        self.watch(self.v(function, value),
+                                   lambda new, dest=self.v(function, op.result), allowed=target == branch.yes, excluded=falsy:
+                                   self.add(dest, new - excluded if allowed else new & excluded))
+                    else:
+                        self.edge(self.v(function, value), self.v(function, op.result))
+        self.reactions.append((lambda _: self.activate(function, target), self.bits({Primitive.TRUE})))
+
+    def branch_restriction(self, function: Context, predecessor: int, target: int):
+        lowered = self.functions[function]
+        end = self.block_definitions[function, predecessor].end
+        if not isinstance(end, ir.Branch) or end.yes == end.no:
+            return None
+        truth = end.yes == target
+        definitions = {result: op for block in lowered.blocks for op in block.operations for result in ir.results(op)}
+        value = end.value
+        mask = ~(NIL if end.condition == ir.Condition.NON_NIL else NIL | FALSE) if truth else (
+            NIL if end.condition == ir.Condition.NON_NIL else NIL | FALSE)
+        op = definitions.get(value)
+        if isinstance(op, ir.Compute) and op.operator in (ir.Operator.EQUAL, ir.Operator.NOT_EQUAL):
+            equal = truth == (op.operator == ir.Operator.EQUAL)
+            tags = {b'nil': NIL, b'boolean': BOOL, b'number': NUM, b'string': STR,
+                    b'table': TAB, b'function': FUN, b'thread': THREAD}
+            for candidate, literal in (op.inputs, op.inputs[::-1]):
+                tag = tags.get(lowered.constants.get(literal))
+                picked = definitions.get(candidate)
+                if isinstance(picked, ir.Pick) and picked.index == 0:
+                    candidate = picked.bundle
+                call = definitions.get(candidate)
+                if tag is not None and isinstance(call, ir.Call) and isinstance(call.target, ir.Builtin) \
+                        and call.target.name == 'type' and len(call.arguments.prefix) == 1 and call.arguments.tail is None:
+                    value = call.arguments.prefix[0]
+                    mask = tag if equal else ~tag
+                    break
+        loaded = self.load_bindings.get((function, value))
+        return (*loaded, mask) if loaded is not None else None
+
+    def activate(self, function: int, index: int):
+        if not self.once(("block", function, index)):
+            return
+        bindings = self.block_bindings[function, index].copy()
+        self.continue_block(function, index, 0, bindings)
+
+    def continue_block(self, function: Context, index: int, position: int, bindings: dict):
+        block = self.block_definitions[function, index]
+        for offset, op in enumerate(block.operations[position:], position):
+            def suspend(signal):
+                def resume(_values):
+                    if self.once(("continuation", function, index, offset)):
+                        self.continue_block(function, index, offset + 1, bindings)
+                self.watch(signal, resume)
+
+            self.point_bindings[function, index, offset] = {binding: self.keys[node] for binding, node in bindings.items()}
+            if isinstance(op, ir.Load) and isinstance(op.binding, EnvRef) and op.binding.env in bindings:
+                self.read(("env", function, op.result), bindings[op.binding.env],
+                          self.constant_node(frozenset({Str(p8scii.encode(op.binding.name))})),
+                          self.v(function, op.result), ir.IndexMode.LUA)
+                suspend(self.node(("normal access", ("env", function, op.result))))
+                return
+            if isinstance(op, ir.Store) and isinstance(op.binding, EnvRef) and op.binding.env in bindings:
+                self.write(("env", function, id(op)), bindings[op.binding.env],
+                           self.constant_node(frozenset({Str(p8scii.encode(op.binding.name))})),
+                           self.v(function, op.value), ir.IndexMode.LUA)
+                suspend(self.node(("normal access", ("env", function, id(op)))))
+                return
+            if isinstance(op, ir.Load) and op.binding in bindings:
+                self.edge(bindings[op.binding], self.v(function, op.result))
+                self.load_bindings[function, op.result] = (op.binding, bindings[op.binding])
+                continue
+            if isinstance(op, ir.Store) and op.binding in bindings:
+                bindings[op.binding] = self.v(function, op.value)
+                if isinstance(op.binding, LocalRef):
+                    self.edge(bindings[op.binding], self.var(op.binding.var))
+                continue
+            if isinstance(op, ir.Allocate):
+                # what a constructor stores into the table it just built, before anything else sees it
+                names = self.constructed.setdefault(op.source.expression, set())
+                for later in block.operations:
+                    if isinstance(later, ir.StoreIndex) and later.owner == op.result \
+                            and isinstance(name := self.functions[function].constants.get(later.key), bytes):
+                        names.add(name)
+            if not isinstance(op, ir.Phi):
                 self.operation(function, op)
-            if isinstance(block.end, ir.Return):
-                self.spread(function, block.end.values, ("ret", function))
+            if isinstance(op, ir.Load) and isinstance(op.binding, EnvRef):
+                suspend(self.node(("normal access", ("env", function, op.result))))
+                return
+            if isinstance(op, ir.Store) and isinstance(op.binding, EnvRef):
+                suspend(self.node(("normal access", ("env", function, id(op)))))
+                return
+            if isinstance(op, (ir.Call, ir.IteratorNext)):
+                suspend(self.node(("normal", ("b", function, op.result))))
+                return
+            if isinstance(op, ir.LoadIndex):
+                suspend(self.node(("normal access", ("load", function, op.result))))
+                return
+            if isinstance(op, ir.StoreIndex):
+                suspend(self.node(("normal access", ("store", function, id(op)))))
+                return
+            if isinstance(op, (ir.Compute, ir.Random, ir.SetMetatable)):
+                signal = self.node(("normal operation", function, op.result))
+                self.watch(self.v(function, op.result), lambda _new: self.add(signal, {Primitive.TRUE}))
+                suspend(signal)
+                return
+        self.point_bindings[function, index, len(block.operations)] = {
+            binding: self.keys[node] for binding, node in bindings.items()}
+        self.exit_bindings[function, index] = bindings
+        match block.end:
+            case ir.Jump(target):
+                self.activate_edge(function, index, target)
+            case ir.Branch(value, yes, no, condition):
+                def branch(values):
+                    falsy = NIL_VALUE if condition == ir.Condition.NON_NIL else NIL_VALUE | {Primitive.FALSE}
+                    if values - falsy:
+                        self.activate_edge(function, index, yes)
+                    if values & falsy:
+                        self.activate_edge(function, index, no)
+                self.watch(self.v(function, value), branch)
+            case ir.Return(values, _):
+                self.spread(function, values, ("ret", function))
+                self.add(self.node(("normal return", function)), {Primitive.TRUE})
 
     # ---- builtins ----
 
@@ -954,6 +1311,10 @@ class _Solver:
 
     def builtin(self, name: str, args: list[int], result: tuple, key: tuple, arity: ResultCount = VARYING):
         out = self.positions(result)
+        normal = self.node(("normal", result))
+        self.watch(normal, lambda _new: self.add_count(result, self.facts[name].results))
+        if name not in ("assert", "coresume", "yield"):
+            self.add(normal, {Primitive.TRUE})
         # a call in the cart is a site of its own; a builtin the cart's values make run elsewhere (as __index, from
         # foreach) shares one per builtin, so the tables it makes can't make it run somewhere new forever
         site = id(self.builtin_sites.setdefault(key if key[0] == "call" else ("native", name), object()))
@@ -1003,6 +1364,10 @@ class _Solver:
                         self.edge(source, out[j])
                 gives(NUMBER | NIL_VALUE)
             case "assert":
+                def asserted(values):
+                    if values - (NIL_VALUE | {Primitive.FALSE}):
+                        self.add(normal, {Primitive.TRUE})
+                self.watch(args[0], asserted)
                 for j in range(REST + 1):
                     self.edge(args[j], out[j])
             case "pack":
@@ -1038,7 +1403,7 @@ class _Solver:
                 nil_after(3)
             case "foreach":
                 each = self.positions(("each",) + key)
-                self.each_table(args[0], lambda s: (self.edge(self.elements(s), each[0]), self.stepped(s)))
+                self.each_table(args[0], lambda s: (self.edge(self.elements(s), each[0]), self.stepped(s, key)))
                 gives(NIL_VALUE)
                 self.invoke_each(key, args[1], each, ("ignored",) + key)
             case "menuitem":
@@ -1085,20 +1450,33 @@ class _Solver:
                     for c in new:
                         if not isinstance(c, Coroutine):
                             continue
-                        finished = ("finished", c.site)
+                        finished = ("finished", c.site, key)
                         self.invoke_each(("start", c.site) + key, self.node(("body", c.site)), resumed, finished)
-                        for j in range(REST):
-                            self.edge(self.pos(finished, j), out[min(j + 1, REST)])
+                        self.edge(self.node(("normal", finished)), normal)
+                        self.edge(self.node(("yield control", c.site)), normal)
+                        self.watch(normal, lambda _new, site=c.site:
+                                   self.add(self.node(("resume control", site)), {Primitive.TRUE}))
+                        for j in range(REST + 1):
+                            self.edge(resumed[j], self.pos(("resumed", c.site), j))
+                            self.edge(self.pos(("yielded", c.site), j), out[min(j + 1, REST)])
+                            if j < REST:
+                                self.edge(self.pos(finished, j), out[j + 1])
                 self.watch(args[0], coroutines)
-                for j in range(REST + 1):
-                    self.edge(resumed[j], self.pos(("resumed",), j))
-                    self.edge(self.pos(("yielded",), j), out[min(j + 1, REST)])
                 self.add(out[0], BOOLEAN)
                 gives(STRING | NIL_VALUE, 1)
             case "yield":
-                for j in range(REST + 1):
-                    self.edge(args[j], self.pos(("yielded",), j))
-                    self.edge(self.pos(("resumed",), j), out[j])
+                context = self.context_in(key)
+                if context is not None:
+                    def yielding(coroutines):
+                        for coroutine in coroutines:
+                            if not isinstance(coroutine, Coroutine):
+                                continue
+                            self.add(self.node(("yield control", coroutine.site)), {Primitive.TRUE})
+                            self.edge(self.node(("resume control", coroutine.site)), normal)
+                            for j in range(REST + 1):
+                                self.edge(args[j], self.pos(("yielded", coroutine.site), j))
+                                self.edge(self.pos(("resumed", coroutine.site), j), out[j])
+                    self.watch(self.node(("coroutines", context)), yielding)
                 gives(NIL_VALUE)
             case "costatus" | "type" | "tostr" | "tostring" | "chr" | "sub":
                 self.add(out[0], STRING)
@@ -1185,17 +1563,38 @@ def solve(res: Resolution, functions: dict[int, ir.Function], is_builtin: Callab
     chunk has run."""
     infos = _infos(res)
     solver = _Solver(res, functions, infos, is_builtin, direct, facts, _initialized(res, functions, init))
-    for function in functions:
-        solver.function(function)
     nothing = solver.values_bundle(("engine",), [])
-    solver.invoke(("main",), Fn(id(res.main)), nothing, ("engine-result",), through_value=False)
-    for name in entry_points:
-        solver.invoke_each(("entry", name), solver.field(GLOBALS, p8scii.encode(name)), nothing, ("engine-result",))
+    solver.invoke(("main",), Fn(id(res.main)), nothing, ("main result",), through_value=False)
+    entries = tuple(entry_points)
+
+    def start_entries(_values):
+        if not solver.once(("engine entries",)):
+            return
+        for name in entries:
+            if init is not None and name == "_init":
+                continue
+            solver.invoke_each(("entry", name), solver.field(GLOBALS, p8scii.encode(name)), nothing,
+                               ("entry result", name))
+
+    def start_engine(_values):
+        if not solver.once(("engine startup",)):
+            return
+        if init is None or "_init" not in entries:
+            start_entries(_values)
+            return
+        solver.invoke_each(("entry", "_init"), solver.field(GLOBALS, p8scii.encode("_init")), nothing,
+                           ("entry result", "_init"))
+        solver.watch(solver.node(("normal", ("entry result", "_init"))), start_entries)
+
+    solver.watch(solver.node(("normal", ("main result",))), start_engine)
     solver.run()
     bits = {key: solver.sets[index] for key, index in solver.ids.items() if solver.sets[index]}
     return ValueFlow(bits, solver.values, frozenset(solver.through_values),
                      {site: frozenset(names) for site, names in solver.constructed.items()}, frozenset(solver.initialized),
-                     frozenset(solver.invoked), CartNames(frozenset(solver.cart_names), solver.cart_names_unknown))
+                     frozenset(solver.invoked), CartNames(frozenset(solver.cart_names), solver.cart_names_unknown),
+                     frozenset(key[1] for key in solver.done if key[0] == "function"),
+                     frozenset((key[1], key[2], key[3]) for key in solver.done if key[0] == "cfg edge"),
+                     solver.point_bindings, solver.counts)
 
 
 def _contents(values: frozenset) -> Contents:

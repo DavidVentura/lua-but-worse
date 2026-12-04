@@ -231,7 +231,7 @@ def test_varargs_forward_directly_to_normal_entries():
     function collect(x, ...) local t = pack(...) return t end
     function forward(x, ...) return collect(x, ...) end
     function main() return forward(1, 2, 3) end
-    """)
+    """, test_hooks=True)
     assert "rt_std_pack(varargs, nvarargs)" in generated
     assert re.search(r"f\d+_collect_value\(\w+, varargs, nvarargs\)", generated)
     assert "rt_expand_values(" not in generated
@@ -282,7 +282,7 @@ def test_tagged_numeric_calls_have_no_result_slots():
     function probe(x) return sin(x) + cos(x) + abs(x) + min(x, nil) end
     kept = probe
     function main() return probe("0.25") end
-    """)
+    """, test_hooks=True)
     assert "rt_std_sin(" in generated
     assert "rt_std_cos(" in generated
     assert "rt_std_abs(" in generated
@@ -412,7 +412,7 @@ def test_packed_scalar_results_keep_ownership_separate():
         none(a,b,c,d)
         return reference(a,b,c,d)
     end
-    """)
+    """, test_hooks=True)
     assert re.search(r"static int32_t f\d+_number_num\(const rt_value\* args, uint16_t nargs\)", generated)
     assert re.search(r"static rt_value f\d+_scalar_scalar\(const rt_value\* args, uint16_t nargs\)", generated)
     assert re.search(r"static void f\d+_none_direct\(const rt_value\* args, uint16_t nargs\)", generated)

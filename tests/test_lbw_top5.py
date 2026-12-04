@@ -54,7 +54,7 @@ def test_void_console_result_counts_propagate():
     function sprite(n) return spr(n) end
     function palette(n) return pal(n) end
     function main() sound(1) sprite(1) palette(1) end
-    ''', [CONSOLE])
+    ''', [CONSOLE], test_hooks=True)
     for name in ('sound','sprite','palette'):
         assert re.search(r'static void f\d+_' + name + r'_direct\(', generated)
 
