@@ -6,7 +6,7 @@ from lbw.parser import parse
 from lbw.resolve import resolve
 from lbw.summaries import UNKNOWN
 from lbw.lattice import NIL, NUM, TAB
-from test_lbw_cases import ROOT, run_cart
+from test_lbw_cases import ROOT
 
 
 CONSOLE = (ROOT.parent / 'src' / 'console_api.h', 'CONSOLE_API', 'p8_', 'CONSOLE_DIRECT_API')
@@ -92,7 +92,7 @@ def test_print_arity_selects_ordinary_entry():
     assert 'p8_print(NULL, 0,' in generated
 
 
-def test_random_state_and_empty_result_semantics(tmp_path):
+def test_random_state_and_empty_result_semantics(tmp_path, run_cart):
     run = run_cart('''
     via = rnd
     function length(...) return select("#", ...) end
@@ -131,7 +131,7 @@ def test_random_state_and_empty_result_semantics(tmp_path):
     assert run.stdout.splitlines() == ['ok']
 
 
-def test_add_presence_mutation_and_borrowed_result(tmp_path):
+def test_add_presence_mutation_and_borrowed_result(tmp_path, run_cart):
     run = run_cart('''
     via = add
     g = {value=9}
@@ -169,7 +169,7 @@ def test_add_presence_mutation_and_borrowed_result(tmp_path):
 
 
 @pytest.mark.parametrize('name,args', [('rnd','true'),('rnd','"not a number"'),('add','1, 2'),('add','{}, 1, {}')])
-def test_ordinary_error_parity(tmp_path, name, args):
+def test_ordinary_error_parity(tmp_path, name, args, run_cart):
     outputs = []
     for mode in ('direct','generic'):
         directory = tmp_path / mode
@@ -185,7 +185,7 @@ def test_ordinary_error_parity(tmp_path, name, args):
     assert outputs[0] == outputs[1]
 
 
-def test_shadowed_names_keep_cart_semantics(tmp_path):
+def test_shadowed_names_keep_cart_semantics(tmp_path, run_cart):
     run = run_cart('''
     function rnd(x) return "cart" end
     function add(t,v) return "helper" end

@@ -1,7 +1,6 @@
 from lbw import ast
 from lbw.lattice import ANY, NIL, NUM, STR
 from test_lbw_types import analysis_of_first
-from test_lbw_cases import run_cart
 
 
 def reads(source: str, name: str) -> list[int]:
@@ -81,7 +80,7 @@ def test_loop_and_label_entries_do_not_reuse_stale_facts():
     assert found == [NUM | STR, NUM | STR]
 
 
-def test_conversions_preserve_arithmetic_error_order(tmp_path):
+def test_conversions_preserve_arithmetic_error_order(tmp_path, run_cart):
     later = tmp_path / "later"
     later.mkdir()
     run = run_cart("""

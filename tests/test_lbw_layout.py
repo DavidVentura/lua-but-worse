@@ -1,7 +1,6 @@
 from pathlib import Path
 
 from lbw.layout import RT_STR, capacity, layout
-from test_lbw_cases import run_cart
 
 
 def test_string_tag_matches_runtime():
@@ -21,7 +20,7 @@ def test_layout_resolves_collisions_in_insertion_order():
     assert cap == 8 and len(set(slots)) == 6
 
 
-def test_layout_matches_runtime_inserts(tmp_path: Path):
+def test_layout_matches_runtime_inserts(tmp_path: Path, run_cart):
     # the same fields built through the compiler's layout and through plain inserts must read back the same,
     # and fields added afterwards must still be found where the runtime's own probing put them
     src = """

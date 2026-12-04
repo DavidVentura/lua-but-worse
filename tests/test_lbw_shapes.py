@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from test_lbw_cases import run_cart
+
 from lbw.compile import compile_source
 
 
@@ -101,12 +101,12 @@ from lbw.compile import compile_source
     end
     ''',
 ])
-def test_shared_shapes_preserve_table_semantics(source: str, tmp_path: Path):
+def test_shared_shapes_preserve_table_semantics(source: str, tmp_path: Path, run_cart):
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
 
 
-def test_large_shape_releases_all_value_slots(tmp_path: Path):
+def test_large_shape_releases_all_value_slots(tmp_path: Path, run_cart):
     fields = ",".join(f"field{i}={{{i}}}" for i in range(1, 65))
     run = run_cart(f'''
     function make() return {{{fields}}} end
@@ -130,7 +130,7 @@ def test_large_shape_releases_all_value_slots(tmp_path: Path):
     assert run.returncode == 0, run.stdout + run.stderr
 
 
-def test_constructor_ownership_checks_only_unproven_values(tmp_path: Path):
+def test_constructor_ownership_checks_only_unproven_values(tmp_path: Path, run_cart):
     source = '''
     function method() return 7 end
     function make(n)

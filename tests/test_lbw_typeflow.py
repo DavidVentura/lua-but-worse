@@ -9,7 +9,6 @@ from lbw.types import TypeAnalysis
 from lbw.lattice import ANY, BOOL, NIL, NUM, STR, TypeSummaries
 from test_lbw_types import analysis_of_first, infer
 from test_lbw_narrowing import reads
-from test_lbw_cases import run_cart
 from test_lbw_top5 import CONSOLE
 
 
@@ -107,7 +106,7 @@ def test_memory_reads_are_numeric(operator):
     'local a,b=0,{} a,b=pair()',
     'local prefix,a,b=9,pair()',
 ])
-def test_multiple_results_keep_reference_results_with_numeric_locals(assignment, tmp_path):
+def test_multiple_results_keep_reference_results_with_numeric_locals(assignment, tmp_path, run_cart):
     run = run_cart('''
     function pair() return 7,{x=8} end
     function main()
@@ -121,7 +120,7 @@ def test_multiple_results_keep_reference_results_with_numeric_locals(assignment,
     assert run.stdout.splitlines() == ['7', '8']
 
 
-def test_boxed_numeric_parameters_remain_dynamic(tmp_path):
+def test_boxed_numeric_parameters_remain_dynamic(tmp_path, run_cart):
     run = run_cart('''
     function probe(x)
         local function change() x="changed" end
@@ -135,7 +134,7 @@ def test_boxed_numeric_parameters_remain_dynamic(tmp_path):
 
 
 @pytest.mark.parametrize('operator,expected', [('^^', '6'), ('&', '1'), ('|', '7'), ('<<', '40'), ('>>', '0.625')])
-def test_numeric_compound_operators_use_lowered_types(operator, expected, tmp_path):
+def test_numeric_compound_operators_use_lowered_types(operator, expected, tmp_path, run_cart):
     run = run_cart('function main() local x=5 x' + operator + '=3 printh(x) return 0 end', tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == [expected]

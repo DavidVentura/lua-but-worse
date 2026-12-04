@@ -3,7 +3,7 @@ import re
 import pytest
 
 from lbw.compile import compile_source
-from test_lbw_cases import ROOT, run_cart
+from test_lbw_cases import ROOT
 
 CONSOLE = (ROOT.parent / 'src' / 'console_api.h', 'CONSOLE_API', 'p8_', 'CONSOLE_DIRECT_API')
 
@@ -73,7 +73,7 @@ def test_all_loop_has_no_iterator_closure_or_dynamic_step():
     assert 'rt_call(' not in generated.split('static void run_main',1)[0]
 
 
-def test_all_iteration_mutation_nil_and_extra_variables(tmp_path):
+def test_all_iteration_mutation_nil_and_extra_variables(tmp_path, run_cart):
     run = run_cart('''
     via = all
     function main()
@@ -108,7 +108,7 @@ def test_all_iteration_mutation_nil_and_extra_variables(tmp_path):
     assert run.stdout.splitlines() == ['ok']
 
 
-def test_all_ownership_break_return_closures_and_expanded_arguments(tmp_path):
+def test_all_ownership_break_return_closures_and_expanded_arguments(tmp_path, run_cart):
     run = run_cart('''
     g = {{value=7},{value=8}}
     function unknown(...) return ... end
@@ -151,7 +151,7 @@ def test_all_ownership_break_return_closures_and_expanded_arguments(tmp_path):
     assert run.stdout.splitlines() == ['ok']
 
 
-def test_all_equality_callbacks_keep_collection_alive(tmp_path):
+def test_all_equality_callbacks_keep_collection_alive(tmp_path, run_cart):
     run = run_cart('''
     list = nil
     other = nil
@@ -178,7 +178,7 @@ def test_all_equality_callbacks_keep_collection_alive(tmp_path):
     assert run.stdout.splitlines() == ['ok']
 
 
-def test_all_loop_survives_coroutine_suspension(tmp_path):
+def test_all_loop_survives_coroutine_suspension(tmp_path, run_cart):
     run = run_cart('''
     function worker()
         for a in all({2,3,4}) do yield(a) end
@@ -202,7 +202,7 @@ def test_all_loop_survives_coroutine_suspension(tmp_path):
     assert run.stdout.splitlines() == ['ok']
 
 
-def test_all_equality_callback_can_reallocate_array(tmp_path):
+def test_all_equality_callback_can_reallocate_array(tmp_path, run_cart):
     run = run_cart('''
     function main()
         local list
@@ -240,13 +240,13 @@ def test_all_equality_callback_can_reallocate_array(tmp_path):
 
 
 @pytest.mark.parametrize('prefix,call', [('', 'all(false)'), ('each=all','each(false)')])
-def test_all_invalid_arguments_fail(tmp_path,prefix,call):
+def test_all_invalid_arguments_fail(tmp_path,prefix,call, run_cart):
     run = run_cart(prefix + ' function main() for v in ' + call + ' do end end',tmp_path)
     assert run.returncode != 0
     assert "to 'all' (table expected, got boolean)" in run.stdout
 
 
-def test_shadowed_all_keeps_generic_iteration(tmp_path):
+def test_shadowed_all_keeps_generic_iteration(tmp_path, run_cart):
     run = run_cart('''
     function all(t) local n=0 return function() n+=1 if n < 3 then return n*2 end end end
     function main()

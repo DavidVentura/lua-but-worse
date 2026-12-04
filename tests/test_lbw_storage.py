@@ -1,6 +1,3 @@
-import os
-import subprocess
-
 import pytest
 
 from lbw import ir
@@ -8,8 +5,6 @@ from lbw.codegen import CartGen
 from lbw.compile import builtins_from
 from lbw.parser import parse
 from lbw.resolve import resolve
-from test_lbw_cases import ROOT, RUNTIME, run_cart
-
 
 
 def emitted_plans(source: str) -> tuple[CartGen, dict[int, list[ir.Function]]]:
@@ -50,7 +45,7 @@ def builds_into_caller(source: str, function: str) -> bool:
     return any(len(plans) > 1 for fid, plans in emitted.items() if named(cart, fid, function))
 
 
-def test_used_local_table_aliases_dynamic_keys_and_nonretaining_calls(tmp_path):
+def test_used_local_table_aliases_dynamic_keys_and_nonretaining_calls(tmp_path, run_cart):
     source = '''
     function read(t,key) return t[key] end
     function change(t,key,value) t[key]=value end
@@ -73,7 +68,7 @@ def test_used_local_table_aliases_dynamic_keys_and_nonretaining_calls(tmp_path):
     assert run.stdout.splitlines() == ['1', '7', '9']
 
 
-def test_local_container_retains_inner_scope_table(tmp_path):
+def test_local_container_retains_inner_scope_table(tmp_path, run_cart):
     source = '''
     function put(box,value) box.item=value end
     function get(box) return box.item end
@@ -93,7 +88,7 @@ def test_local_container_retains_inner_scope_table(tmp_path):
     assert run.stdout.splitlines() == ['5']
 
 
-def test_fresh_result_storage_passes_through_two_returning_helpers(tmp_path):
+def test_fresh_result_storage_passes_through_two_returning_helpers(tmp_path, run_cart):
     source = '''
     function make(n)
         if n==1 then return {x=n} end
@@ -130,7 +125,7 @@ def test_fresh_result_storage_passes_through_two_returning_helpers(tmp_path):
     'saved=identity(p)',
     'rawset(savedbox,pair(p)) saved=savedbox[0]',
 ])
-def test_retained_tables_keep_persistent_storage(escape, tmp_path):
+def test_retained_tables_keep_persistent_storage(escape, tmp_path, run_cart):
     source = '''
     function keep(p) saved=p end
     function keep_box(p) saved={item=p} saved=saved.item end
@@ -151,7 +146,7 @@ def test_retained_tables_keep_persistent_storage(escape, tmp_path):
     assert run.stdout.splitlines() == ['7']
 
 
-def test_loop_carried_and_iteration_local_lifetimes(tmp_path):
+def test_loop_carried_and_iteration_local_lifetimes(tmp_path, run_cart):
     source = '''
     function make(n) return {x=n} end
     function main()
@@ -175,7 +170,7 @@ def test_loop_carried_and_iteration_local_lifetimes(tmp_path):
     assert run.stdout.splitlines() == ['465']
 
 
-def test_coroutine_retains_table_across_suspension(tmp_path):
+def test_coroutine_retains_table_across_suspension(tmp_path, run_cart):
     source = '''
     function worker()
         local p={x=7}
@@ -198,7 +193,7 @@ def test_coroutine_retains_table_across_suspension(tmp_path):
 
 
 @pytest.mark.parametrize('store,read', [('box.item={x=7}', 'box.item.x'), ('add(box.items,{x=7})', 'box.items[1].x')])
-def test_callee_stores_fresh_table_in_parameter(store, read, tmp_path):
+def test_callee_stores_fresh_table_in_parameter(store, read, tmp_path, run_cart):
     source = '''
     function put(box) ''' + store + ''' end
     function main()
@@ -216,7 +211,7 @@ def test_callee_stores_fresh_table_in_parameter(store, read, tmp_path):
     assert run.stdout.splitlines() == ['7']
 
 
-def test_local_reference_cycle_keeps_persistent_storage(tmp_path):
+def test_local_reference_cycle_keeps_persistent_storage(tmp_path, run_cart):
     source = '''
     function main()
         local a={x=1}
@@ -233,7 +228,7 @@ def test_local_reference_cycle_keeps_persistent_storage(tmp_path):
     assert run.stdout.splitlines() == ['2']
 
 
-def test_local_iterator_shadow_can_retain_argument(tmp_path):
+def test_local_iterator_shadow_can_retain_argument(tmp_path, run_cart):
     source = '''
     function f()
         local function all(t)
@@ -251,7 +246,7 @@ def test_local_iterator_shadow_can_retain_argument(tmp_path):
     assert run.stdout.splitlines() == ['7']
 
 
-def test_coexisting_return_candidates_do_not_share_one_storage(tmp_path):
+def test_coexisting_return_candidates_do_not_share_one_storage(tmp_path, run_cart):
     source = '''
     function make(n)
         local child={x=1}
@@ -273,7 +268,7 @@ def test_coexisting_return_candidates_do_not_share_one_storage(tmp_path):
     assert run.stdout.splitlines() == ['1', '2']
 
 
-def test_deep_returned_field_alias_remains_alive(tmp_path):
+def test_deep_returned_field_alias_remains_alive(tmp_path, run_cart):
     source = '''
     function get(t) return t.a.b.c.d end
     function f()
@@ -289,7 +284,7 @@ def test_deep_returned_field_alias_remains_alive(tmp_path):
     assert run.stdout.splitlines() == ['7']
 
 
-def test_runtime_reset_after_local_storage_frame_unwinds(tmp_path):
+def test_runtime_reset_after_local_storage_frame_unwinds(tmp_path, runtime):
     source = tmp_path / 'reset.c'
     source.write_text('''
     #include <assert.h>
@@ -337,12 +332,8 @@ def test_runtime_reset_after_local_storage_frame_unwinds(tmp_path):
         return 0;
     }
     ''')
-    exe = tmp_path / 'reset'
-    subprocess.run(['gcc', '-std=gnu11', '-O0', '-g', '-fsanitize=address,undefined',
-                    f'-I{ROOT / "rt"}', str(source), *map(str, RUNTIME), '-lm', '-o', str(exe)],
-                   check=True, capture_output=True, text=True)
-    env = dict(os.environ, ASAN_OPTIONS='verify_asan_link_order=0:detect_leaks=0:detect_stack_use_after_return=1')
-    run = subprocess.run([str(exe)], capture_output=True, text=True, env=env)
+    run = runtime.run(runtime.build([source], tmp_path / 'reset'),
+                      'verify_asan_link_order=0:detect_leaks=0:detect_stack_use_after_return=1')
     assert run.returncode == 0, run.stdout + run.stderr
 
 
@@ -355,7 +346,7 @@ def test_runtime_reset_after_local_storage_frame_unwinds(tmp_path):
     ('function keep(p) saved=p end obj={m=function() end}', 'obj:m(keep(p))'),
     ('function keep(p) saved=p return 1 end', 'local n=1 n+=keep(p)'),
 ])
-def test_tables_reaching_other_code_keep_persistent_storage(setup, escape, tmp_path):
+def test_tables_reaching_other_code_keep_persistent_storage(setup, escape, tmp_path, run_cart):
     source = setup + '''
     function f()
         local p={x=7}
@@ -374,7 +365,7 @@ def test_tables_reaching_other_code_keep_persistent_storage(setup, escape, tmp_p
     assert run.stdout.splitlines() == ['7']
 
 
-def test_call_storage_holds_result_beside_table_stored_in_argument(tmp_path):
+def test_call_storage_holds_result_beside_table_stored_in_argument(tmp_path, run_cart):
     source = '''
     function make(box) box.item={x=1} return {y=2} end
     function main()
@@ -390,7 +381,7 @@ def test_call_storage_holds_result_beside_table_stored_in_argument(tmp_path):
     assert run.stdout.splitlines() == ['3']
 
 
-def test_call_storage_refuses_escaping_result_beside_local_argument_table(tmp_path):
+def test_call_storage_refuses_escaping_result_beside_local_argument_table(tmp_path, run_cart):
     source = '''
     function make(box) box.item={x=1} return {y=2} end
     function f() local box={} saved=make(box) end
@@ -402,7 +393,7 @@ def test_call_storage_refuses_escaping_result_beside_local_argument_table(tmp_pa
     assert run.stdout.splitlines() == ['2']
 
 
-def test_table_stored_through_closure_assigned_local_keeps_persistent_storage(tmp_path):
+def test_table_stored_through_closure_assigned_local_keeps_persistent_storage(tmp_path, run_cart):
     source = '''
     store={}
     function f()

@@ -1,10 +1,9 @@
 import pytest
 
 from lbw.compile import compile_source
-from test_lbw_cases import run_cart
 
 
-def test_loop_that_only_reads_its_table_lends_each_element(tmp_path):
+def test_loop_that_only_reads_its_table_lends_each_element(tmp_path, run_cart):
     source = '''
     function vec(x,y) return {x=x,y=y} end
     function shift(points,d)
@@ -39,7 +38,7 @@ def test_loop_that_only_reads_its_table_lends_each_element(tmp_path):
     ('local other=list if v==1 then deli(other,1) end', ['1', '2', '3', '4', '5']),
     ('local f=list.f if f then f(list) end', ['1', '2', '3', '4', '5']),
 ])
-def test_loop_that_may_change_its_table_keeps_counting(body, expected, tmp_path):
+def test_loop_that_may_change_its_table_keeps_counting(body, expected, tmp_path, run_cart):
     source = '''
     function grow(t,v) if v==2 then add(t,9) end end
     function main()
@@ -58,7 +57,7 @@ def test_loop_that_may_change_its_table_keeps_counting(body, expected, tmp_path)
     assert run.stdout.splitlines() == expected
 
 
-def test_loop_over_a_table_reached_through_a_field_of_the_written_one(tmp_path):
+def test_loop_over_a_table_reached_through_a_field_of_the_written_one(tmp_path, run_cart):
     source = '''
     function main()
         local list={1,2,3}
@@ -76,7 +75,7 @@ def test_loop_over_a_table_reached_through_a_field_of_the_written_one(tmp_path):
     assert run.stdout.splitlines() == ['1', '3']
 
 
-def test_loop_that_writes_only_string_keys_elsewhere_lends_each_element(tmp_path):
+def test_loop_that_writes_only_string_keys_elsewhere_lends_each_element(tmp_path, run_cart):
     source = '''
     names={}
     function main()

@@ -1,7 +1,6 @@
 import re
 
 from lbw.compile import compile_source
-from test_lbw_cases import run_cart
 
 
 def function_body(generated: str, name: str) -> str:
@@ -9,7 +8,7 @@ def function_body(generated: str, name: str) -> str:
     return generated[start:generated.index("\n}\n", start)]
 
 
-def test_read_of_a_constructed_table_uses_its_slot(tmp_path):
+def test_read_of_a_constructed_table_uses_its_slot(tmp_path, run_cart):
     source = '''
     function vec(x,y) return {x=x,y=y} end
     function main()
@@ -26,7 +25,7 @@ def test_read_of_a_constructed_table_uses_its_slot(tmp_path):
     assert run.stdout.splitlines() == ['3']
 
 
-def test_nil_slot_still_asks_index(tmp_path):
+def test_nil_slot_still_asks_index(tmp_path, run_cart):
     source = '''
     function make()
         return setmetatable({x=nil,y=2},{__index=function(t,k) return 7 end})
@@ -44,7 +43,7 @@ def test_nil_slot_still_asks_index(tmp_path):
     assert run.stdout.splitlines() == ['7', '2']
 
 
-def test_value_of_two_shapes_keeps_the_cached_read(tmp_path):
+def test_value_of_two_shapes_keeps_the_cached_read(tmp_path, run_cart):
     source = '''
     function pick(c)
         if c then return {x=1} end
@@ -62,7 +61,7 @@ def test_value_of_two_shapes_keeps_the_cached_read(tmp_path):
     assert run.stdout.splitlines() == ['1', '2']
 
 
-def test_later_writes_by_name_widen_a_shaped_field(tmp_path):
+def test_later_writes_by_name_widen_a_shaped_field(tmp_path, run_cart):
     source = '''
     function vec(x,y) return {x=x,y=y} end
     function spoil(t) t.x="5" end
@@ -81,7 +80,7 @@ def test_later_writes_by_name_widen_a_shaped_field(tmp_path):
     assert run.stdout.splitlines() == ['6']
 
 
-def test_a_function_also_called_through_a_value_has_one_body_for_every_caller(tmp_path):
+def test_a_function_also_called_through_a_value_has_one_body_for_every_caller(tmp_path, run_cart):
     source = '''
     function vec(x,y) return {x=x,y=y,plus=add_vec} end
     function add_vec(a,b) return vec(a.x+b.x,a.y+b.y) end
@@ -105,7 +104,7 @@ def test_a_function_also_called_through_a_value_has_one_body_for_every_caller(tm
     assert run.stdout.splitlines() == ['4,6', '11,21']
 
 
-def test_elements_of_tables_held_by_globals_keep_their_shape(tmp_path):
+def test_elements_of_tables_held_by_globals_keep_their_shape(tmp_path, run_cart):
     source = '''
     function vec(x,y) return {x=x,y=y} end
     function fill()
@@ -131,7 +130,7 @@ def test_elements_of_tables_held_by_globals_keep_their_shape(tmp_path):
     assert run.stdout.splitlines() == ['44']
 
 
-def test_unknown_element_writes_keep_reads_by_name(tmp_path):
+def test_unknown_element_writes_keep_reads_by_name(tmp_path, run_cart):
     source = '''
     function vec(x,y) return {x=x,y=y} end
     function put(t,v) t[#t+1]=v end
@@ -153,7 +152,7 @@ def test_unknown_element_writes_keep_reads_by_name(tmp_path):
     assert run.stdout.splitlines() == ['1', '7']
 
 
-def test_index_metamethods_keep_element_reads_by_name(tmp_path):
+def test_index_metamethods_keep_element_reads_by_name(tmp_path, run_cart):
     source = '''
     function vec(x,y) return {x=x,y=y} end
     function main()
@@ -171,7 +170,7 @@ def test_index_metamethods_keep_element_reads_by_name(tmp_path):
     assert run.stdout.splitlines() == ['1', '9', '1']
 
 
-def test_keys_written_after_construction_get_a_slot(tmp_path):
+def test_keys_written_after_construction_get_a_slot(tmp_path, run_cart):
     source = '''
     function vec(x,y) return {x=x,y=y} end
     function c(v) return v.c end
@@ -197,7 +196,7 @@ def test_keys_written_after_construction_get_a_slot(tmp_path):
     assert run.stdout.splitlines() == ['5 7']
 
 
-def test_absent_grown_keys_still_ask_newindex(tmp_path):
+def test_absent_grown_keys_still_ask_newindex(tmp_path, run_cart):
     source = '''
     function make() return setmetatable({x=1},{__newindex=function(t,k,v) rawset(t,k,v*10) end}) end
     function main()
@@ -215,7 +214,7 @@ def test_absent_grown_keys_still_ask_newindex(tmp_path):
 
 
 # pico-8's ipairs reads raw, so an __index table doesn't extend the sequence
-def test_ipairs_ignores_a_table_index_metamethod(tmp_path):
+def test_ipairs_ignores_a_table_index_metamethod(tmp_path, run_cart):
     run = run_cart('''
     function main()
         local t={1}
@@ -228,7 +227,7 @@ def test_ipairs_ignores_a_table_index_metamethod(tmp_path):
     assert run.stdout.splitlines() == ['1']
 
 
-def test_table_index_metamethod_preserves_raw_shapes_and_widens_lua_reads(tmp_path):
+def test_table_index_metamethod_preserves_raw_shapes_and_widens_lua_reads(tmp_path, run_cart):
     source = '''
     function vec(x,y) return {x=x,y=y} end
     function main()
@@ -252,7 +251,7 @@ def test_table_index_metamethod_preserves_raw_shapes_and_widens_lua_reads(tmp_pa
     assert run.stdout.splitlines() == ['1', '1', '1', '9']
 
 
-def test_a_table_that_may_be_nil_still_reads_its_slot(tmp_path):
+def test_a_table_that_may_be_nil_still_reads_its_slot(tmp_path, run_cart):
     source = '''
     function find(c)
         if c then return {x=1,y=2} end
@@ -269,7 +268,7 @@ def test_a_table_that_may_be_nil_still_reads_its_slot(tmp_path):
     assert run.stdout.splitlines() == ['3']
 
 
-def test_a_closure_reads_the_slots_of_a_captured_table(tmp_path):
+def test_a_closure_reads_the_slots_of_a_captured_table(tmp_path, run_cart):
     source = '''
     function main()
         local v={x=1,y=2}
@@ -287,7 +286,7 @@ def test_a_closure_reads_the_slots_of_a_captured_table(tmp_path):
     assert run.stdout.splitlines() == ['3']
 
 
-def test_an_empty_constructor_filled_by_name_reads_its_slots(tmp_path):
+def test_an_empty_constructor_filled_by_name_reads_its_slots(tmp_path, run_cart):
     source = '''
     function make()
         local p={}
@@ -308,7 +307,7 @@ def test_an_empty_constructor_filled_by_name_reads_its_slots(tmp_path):
     assert run.stdout.splitlines() == ['3']
 
 
-def test_a_foreach_callback_reads_the_slots_of_the_elements(tmp_path):
+def test_a_foreach_callback_reads_the_slots_of_the_elements(tmp_path, run_cart):
     source = '''
     function main()
         local ps={}

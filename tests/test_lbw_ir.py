@@ -4,7 +4,6 @@ from lbw import ir
 from lbw.parser import parse
 from lbw.parser import BINARY_PRECEDENCE, UNARY_OPS
 from lbw.resolve import resolve
-from test_lbw_cases import run_cart
 
 
 @pytest.mark.parametrize('source', [
@@ -42,7 +41,7 @@ from test_lbw_cases import run_cart
     function main() f() printh(saved.x) return 0 end
     ''',
 ])
-def test_lowered_retention_preserves_escaping_tables(source, tmp_path):
+def test_lowered_retention_preserves_escaping_tables(source, tmp_path, run_cart):
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['2']
@@ -67,7 +66,7 @@ def test_rawset_and_assignment_lower_to_key_and_value_stores():
     assert [op.mode for op in stores] == [ir.IndexMode.RAW, ir.IndexMode.LUA]
 
 
-def test_coroutine_frames_preserve_arrays_boxes_and_literal_identifiers(tmp_path):
+def test_coroutine_frames_preserve_arrays_boxes_and_literal_identifiers(tmp_path, run_cart):
     run = run_cart('''
     function worker()
         local n=1
@@ -93,7 +92,7 @@ def test_coroutine_frames_preserve_arrays_boxes_and_literal_identifiers(tmp_path
     assert run.stdout.splitlines() == ['r n0 p0 L1_a', '1', '2', '1', 'r n0 p0 L1_a', '2', '3', '1']
 
 
-def test_coroutine_goto_uses_labels_separate_from_frame_locals(tmp_path):
+def test_coroutine_goto_uses_labels_separate_from_frame_locals(tmp_path, run_cart):
     run = run_cart('''
     function worker()
         local n=0

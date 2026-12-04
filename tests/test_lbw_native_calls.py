@@ -1,13 +1,11 @@
-import os
 import re
-import subprocess
 
 import pytest
 
 from lbw.compile import compile_source
 from lbw.builtin_facts import NUMERIC
 from lbw.codegen import NATIVE_BUILTINS, builtin_names, RT_DIR
-from test_lbw_cases import ROOT, RUNTIME, run_cart
+from test_lbw_cases import ROOT
 
 
 def inline_symbols() -> set[str]:
@@ -75,7 +73,7 @@ def test_expanding_and_extra_arguments_use_tagged_numeric_entries():
     assert "rt_std_cos(" in generated
 
 
-def test_numeric_builtin_edges_match_generic_calls(tmp_path):
+def test_numeric_builtin_edges_match_generic_calls(tmp_path, run_cart):
     source = []
     builtins = {name: b.arity for name, b in NUMERIC.items() if name != "atan2"}
     source += [f"via_{name} = {name}" for name in builtins]
@@ -113,7 +111,7 @@ def test_normal_calls_cover_values_void_captures_and_varargs():
     assert re.search(r"r\[\d+\] = f\d+_object_value\(", generated)
 
 
-def test_normal_and_generic_calls_preserve_lua_semantics(tmp_path):
+def test_normal_and_generic_calls_preserve_lua_semantics(tmp_path, run_cart):
     run = run_cart("""
     local captured = {value=3}
     local log = 0
@@ -168,7 +166,7 @@ def test_normal_and_generic_calls_preserve_lua_semantics(tmp_path):
     assert run.stdout.splitlines() == ["ok"]
 
 
-def test_normal_stdlib_matches_generic_entries(tmp_path):
+def test_normal_stdlib_matches_generic_entries(tmp_path, run_cart):
     run = run_cart("""
     via_pack = pack
     via_rawset = rawset
@@ -204,7 +202,7 @@ def test_normal_stdlib_matches_generic_entries(tmp_path):
     assert run.stdout.splitlines() == ["ok"]
 
 
-def test_argument_lifetimes_and_return_ownership(tmp_path):
+def test_argument_lifetimes_and_return_ownership(tmp_path, run_cart):
     run = run_cart("""
     g = {value=7}
     local box = {value=11}
@@ -239,7 +237,7 @@ def test_varargs_forward_directly_to_normal_entries():
     assert "rt_expand_values(" not in generated
 
 
-def test_typed_normal_entries_run_with_inferred_parameters(tmp_path):
+def test_typed_normal_entries_run_with_inferred_parameters(tmp_path, runtime):
     source = """
     local captured = 7
     function calc(a, b) return a * b + captured end
@@ -260,19 +258,14 @@ def test_typed_normal_entries_run_with_inferred_parameters(tmp_path):
     """
     cart = tmp_path / "cart.c"
     cart.write_text(generated + harness)
-    exe = tmp_path / "cart"
-    subprocess.run(["gcc", "-std=gnu11", "-O0", "-fsanitize=address,undefined",
-                    "-fno-sanitize-recover=undefined", f"-I{ROOT / 'rt'}", str(cart),
-                    *map(str, RUNTIME), "-lm", "-o", str(exe)], check=True, capture_output=True, text=True)
-    run = subprocess.run([str(exe)], capture_output=True, text=True,
-                         env=dict(os.environ, ASAN_OPTIONS="verify_asan_link_order=0:detect_leaks=0"))
+    run = runtime.run(runtime.build([cart], tmp_path / "cart"))
     assert run.returncode == 0, run.stdout + run.stderr
 
 
 @pytest.mark.parametrize("name,args", [
     ("rawget", ""), ("rawset", "1, {}, {}"), ("rawlen", "nil"), ("setmetatable", "1, nil"),
 ])
-def test_normal_stdlib_errors_match_generic_calls(tmp_path, name, args):
+def test_normal_stdlib_errors_match_generic_calls(tmp_path, name, args, run_cart):
     outputs = []
     for mode in ("direct", "generic"):
         directory = tmp_path / mode
@@ -298,7 +291,7 @@ def test_tagged_numeric_calls_have_no_result_slots():
     assert "rt_bi_sin(" not in generated
 
 
-def test_tagged_numeric_coercions_match_generic_calls(tmp_path):
+def test_tagged_numeric_coercions_match_generic_calls(tmp_path, run_cart):
     builtins = {name: b.arity for name, b in NUMERIC.items()}
     source = [f"via_{name} = {name}" for name in builtins]
     source.append("function main()")
@@ -324,7 +317,7 @@ def test_tagged_numeric_coercions_match_generic_calls(tmp_path):
     ("min", '"0", {}'), ("mid", '0, 1, {}'), ("atan2", '0, {}'),
     ("band", "nil, 1"), ("bnot", '"bad"'),
 ])
-def test_tagged_numeric_other_values_match_generic_calls(tmp_path, name, args):
+def test_tagged_numeric_other_values_match_generic_calls(tmp_path, name, args, run_cart):
     outputs = []
     for mode in ("direct", "generic"):
         directory = tmp_path / mode
@@ -336,7 +329,7 @@ def test_tagged_numeric_other_values_match_generic_calls(tmp_path, name, args):
     assert outputs[0] == outputs[1]
 
 
-def test_numeric_conversion_follows_operand_evaluation(tmp_path):
+def test_numeric_conversion_follows_operand_evaluation(tmp_path, run_cart):
     run = run_cart("""
     function later() printh("later") return 0 end
     function main() return {} + later() end
@@ -345,7 +338,7 @@ def test_numeric_conversion_follows_operand_evaluation(tmp_path):
     assert run.stdout == "later\nruntime error: attempt to perform arithmetic on a table value\n"
 
 
-def test_packed_calls_expansions_and_result_ownership(tmp_path):
+def test_packed_calls_expansions_and_result_ownership(tmp_path, run_cart):
     run = run_cart("""
     local captured = {}
     function many(a,b,c,d,e,f,g,...) local x,y = ... return {a=a,g=g,x=x,y=y,n=pack(...).n,cap=captured} end
@@ -426,7 +419,7 @@ def test_packed_scalar_results_keep_ownership_separate():
     assert not re.search(r"f\d+_reference_value\(", generated)
 
 
-def test_tagged_numeric_defaults_keep_existing_values(tmp_path):
+def test_tagged_numeric_defaults_keep_existing_values(tmp_path, run_cart):
     run = run_cart("""
     function main()
         __internal_debug_assert_eq(sin("0.25"), -1)
