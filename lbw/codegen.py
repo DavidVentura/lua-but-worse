@@ -330,6 +330,7 @@ class CartGen:
         summaries = {fid: self.storage.function_id(fid) for fid in self.lowered_functions}
         self.allocations = plan_allocations(self.lowered_functions, summaries, frozenset(self.storage_entries))
         self.function_infos = {id(info): info for info, _ in self.function_bodies()}
+        self.captured_functions = frozenset(fid for fid, info in self.function_infos.items() if info.upvalues)
         self.function_globals = {id(info): name for name, info in self.known_globals.items()}
 
     def entry_params(self, info: FunctionInfo, body: Body) -> tuple[int, ...]:

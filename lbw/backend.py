@@ -15,6 +15,8 @@ from .resolve import Binding, FunctionInfo, GlobalRef, LocalRef, UpvalueRef, Var
 from .builtin_facts import NUMERIC, fixed_results, rnd_picks
 from .summaries import UNKNOWN
 from .types import TypeAnalysis
+from .ownership import Lifetime, Ownership, Release, Retain, classify, lifetime_of
+from .valueflow import kind as value_kind
 
 if TYPE_CHECKING:
     from .codegen import CartGen, NativeEntry
@@ -193,6 +195,13 @@ class FunctionEmitter:
             for i, op in enumerate(block.operations):
                 for value in ir.results(op):
                     self.definitions[value] = (block.index, i, op)
+        self.ownership: dict[ir.Value, Ownership] = {}
+        flow = self.cart.type_summaries.flow
+        assert flow is not None
+        for value in self.definitions:
+            types = self.flow.get(value)
+            candidates = frozenset(v for v in flow.value(self.function.index, value) if value_kind(v) & types)
+            self.ownership[value] = classify(types, lifetime_of(candidates, self.cart.captured_functions))
         self.call_ast = {invocation.result: ast_id for ast_id, invocation in self.function.calls.items()}
         # the statement each operation belongs to, counted from its block's start; its end shares the last one
         self.segments = {}
@@ -551,12 +560,12 @@ class FunctionEmitter:
                validity: Validity = Validity.ALWAYS, source=None,
                pinned: bool = False):
         c = operand.code
-        if repr == Repr.VALUE and only(self.flow.get(value), SCALAR):
+        if repr == Repr.VALUE and self.ownership[value] == Ownership.SCALAR:
             repr = Repr.SCALAR
         snapshot = not pinned and validity != Validity.ALWAYS and self.needs_snapshot(value, validity, source)
         if snapshot and repr == Repr.VALUE:
             slot = self.slot()
-            self.fill_copy(self.slot_ref(slot), c)
+            self.fill_copy(self.slot_ref(slot), c, self.ownership[value])
             self.values[value] = Emitted(repr, self.slot_ref(slot), owned=slot)
             return
         if snapshot or isinstance(operand, CExpression):
@@ -579,12 +588,16 @@ class FunctionEmitter:
         self.expect_empty(target)
         self.emit(f"{target} = {owned};")
 
-    def fill_copy(self, target: str, borrowed: str):
+    def fill_copy(self, target: str, borrowed: str, ownership: Ownership):
         self.expect_empty(target)
-        self.emit(f"rt_init(&{target}, {borrowed});")
+        if ownership.retain == Retain.NONE:
+            self.emit(f"{target} = {borrowed};")
+            return
+        helper = "rt_init_ref" if ownership.retain == Retain.REFERENCE else "rt_init"
+        self.emit(f"{helper}(&{target}, {borrowed});")
 
     def define_owned(self, value: ir.Value, call: str):
-        if only(self.flow.get(value), SCALAR):
+        if self.ownership[value] == Ownership.SCALAR:
             name = self.new_label("v", value)
             self.declare(CType.VALUE, name, call)
             self.values[value] = Emitted(Repr.SCALAR, name)
@@ -594,7 +607,7 @@ class FunctionEmitter:
         self.values[value] = Emitted(Repr.VALUE, self.slot_ref(slot), owned=slot)
 
     def result_slot(self, value: ir.Value) -> str:
-        if only(self.flow.get(value), SCALAR):
+        if self.ownership[value] == Ownership.SCALAR:
             name = self.new_label("v", value)
             self.declare(CType.VALUE, name, "RT_NIL_V")
             self.values[value] = Emitted(Repr.SCALAR, name)
@@ -632,15 +645,17 @@ class FunctionEmitter:
         e = self.values.get(value)
         if e is None or e.owned is None:
             return
-        self.emit(self.release_c(self.slot_ref(e.owned), self.flow.get(value)))
+        self.emit(self.release_c(self.slot_ref(e.owned), self.ownership[value]))
         # a slot another pass through a loop writes again stays this value's, and one still live on another path
         # through the function can't be handed out again here
         if e.owned not in self.permanent and self.block_local(value):
             self.free_slots.append(e.owned)
             e.owned = None
 
-    def release_c(self, target: str, t: int) -> str:
-        if t != NONE and not t & SCALAR:
+    def release_c(self, target: str, ownership: Ownership) -> str:
+        if ownership.release == Release.CLEAR:
+            return f"{target} = RT_NIL_V;"
+        if ownership.release == Release.REFERENCE:
             return f"rt_release_ref(&{target});"
         return f"rt_release(&{target});"
 
@@ -648,7 +663,7 @@ class FunctionEmitter:
         kind, name = self.bindings.get(binding, (None, None))
         if kind == "slot":
             t = self.flow.var_types.get(id(binding.var), ANY) if isinstance(binding, LocalRef) else ANY
-            self.emit(self.release_c(name, t))
+            self.emit(self.release_c(name, classify(t, Lifetime.MAY_BE_COUNTED)))
         elif kind == "box":
             self.emit(f"if ({name}) {{ rt_box_decref({name}); {name} = NULL; }}")
 
@@ -712,7 +727,7 @@ class FunctionEmitter:
                 self.emit(f"rt_release(&{self.slot_ref(item.owned)});")
         e = self.values.get(value)
         if e is not None and e.owned is not None:
-            self.emit(self.release_c(self.slot_ref(e.owned), self.flow.get(value)))
+            self.emit(self.release_c(self.slot_ref(e.owned), self.ownership[value]))
 
     @staticmethod
     def sort_key(item: ir.Value | ir.Cell | Binding) -> tuple:
@@ -1125,9 +1140,11 @@ class FunctionEmitter:
             e.owned = None
             return
         if empty:
-            self.fill_copy(target, self.value_c(value))
+            self.fill_copy(target, self.value_c(value), self.ownership[value])
             return
-        self.emit(f"rt_store(&{target}, {self.value_c(value)});")
+        retain = self.ownership[value].retain
+        helper = {Retain.NONE: "rt_move", Retain.REFERENCE: "rt_store_ref", Retain.CHECKED: "rt_store"}[retain]
+        self.emit(f"{helper}(&{target}, {self.value_c(value)});")
 
     def site(self, key: ir.Value) -> Optional[int]:
         """A numbered access site for a constant string key (rt_register_sites)."""
@@ -1169,7 +1186,7 @@ class FunctionEmitter:
         allocate = self.definitions_of(result)
         values = self.pending_constructors.pop(result)
         n = self.cart.layout_number(list(allocate.keys), 0)
-        checked = [i for i, value in enumerate(values) if self.counted(value)]
+        checked = [i for i, value in enumerate(values) if self.ownership[value].retain != Retain.NONE]
         refs = "NULL"
         if checked:
             plan = tuple(checked)
@@ -1190,22 +1207,6 @@ class FunctionEmitter:
         if checked:
             self.emit(f"rt_shape_refs({target}, {refs}, {len(checked)});")
         self.values[result] = Emitted(Repr.VALUE, target, owned=slot)
-
-    def counted(self, value: ir.Value) -> bool:
-        e = self.values[value]
-        if e.repr in (Repr.NUMBER, Repr.BOOLEAN, Repr.SCALAR) or e.pinned or only(self.flow.get(value), SCALAR):
-            return False
-        op = self.definitions_of(value)
-        if isinstance(op, ir.Closure) and not self.res_function(op.function).upvalues:
-            return False
-        if isinstance(op, ir.Load) and isinstance(op.binding, GlobalRef):
-            name = op.binding.name
-            if self.cart.is_builtin(name) and not self.cart.uses_env:
-                return False
-            info = self.cart.constant_functions.get(name)
-            if info is not None and not info.upvalues:
-                return False
-        return True
 
     def res_function(self, function: int) -> FunctionInfo:
         return self.cart.function_infos[function]
@@ -1346,7 +1347,11 @@ class FunctionEmitter:
         for i, capture in enumerate(captures):
             if isinstance(capture, ir.CaptureValue):
                 value = self.value_c(capture.value)
-                self.emit(f"{c}->up[{i}].v = {value}; rt_incref({value});")
+                self.emit(f"{c}->up[{i}].v = {value};")
+                retain = self.ownership[capture.value].retain
+                if retain != Retain.NONE:
+                    helper = "rt_incref_obj" if retain == Retain.REFERENCE else "rt_incref"
+                    self.emit(f"{helper}({c}->up[{i}].v);")
             elif isinstance(capture.binding, LocalRef):
                 box = self.binding_c(capture.binding)[1]
                 self.emit(f"rt_box_incref({box}); {c}->up[{i}].box = {box};")
@@ -1425,7 +1430,7 @@ class FunctionEmitter:
                          pinned=item.pinned)
         if claims:
             item.owned = None
-        if picked.repr == Repr.VALUE and only(self.flow.get(result), SCALAR):
+        if picked.repr == Repr.VALUE and self.ownership[result] == Ownership.SCALAR:
             picked.repr = Repr.SCALAR
         if picked.owned is None:
             self.define(result, picked.repr, CReference(picked.c), picked.validity, picked.source, picked.pinned)
@@ -1765,7 +1770,7 @@ class FunctionEmitter:
         if op.kind == ir.IteratorKind.ALL:
             table = self.slot()
             self.permanent.add(table)
-            self.fill_copy(self.slot_ref(table), self.value_c(op.table))
+            self.fill_copy(self.slot_ref(table), self.value_c(op.table), self.ownership[op.table])
             self.emit(f"rt_all_check({self.slot_ref(table)});")
             cursor = self.new_label("cursor", persistent=True)
             self.declare(CType.NUMBER, cursor, "1")

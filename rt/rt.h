@@ -122,18 +122,20 @@ static inline __attribute__((always_inline)) void rt_incref(rt_value v) {
 static inline __attribute__((always_inline)) void rt_decref(rt_value v) {
     if (v.tag >= RT_STR) rt_decref_obj(v);
 }
-// takes a new reference to src, then releases what dst held
-static inline void rt_store(rt_value* dst, rt_value src) {
-    rt_incref(src);
-    rt_value old = *dst;
-    *dst = src;
-    rt_decref(old);
-}
 // moves an owned reference into dst, releasing what dst held
 static inline void rt_move(rt_value* dst, rt_value owned) {
     rt_value old = *dst;
     *dst = owned;
     rt_decref(old);
+}
+// takes a new reference to src, then releases what dst held
+static inline void rt_store(rt_value* dst, rt_value src) {
+    rt_incref(src);
+    rt_move(dst, src);
+}
+static inline void rt_store_ref(rt_value* dst, rt_value src) {
+    rt_incref_obj(src);
+    rt_move(dst, src);
 }
 static inline void rt_release(rt_value* slot) {
     rt_value old = *slot;
@@ -143,6 +145,10 @@ static inline void rt_release(rt_value* slot) {
 // the compiler proved the slot holds nothing, so there is no old value to release
 static inline void rt_init(rt_value* empty, rt_value src) {
     rt_incref(src);
+    *empty = src;
+}
+static inline void rt_init_ref(rt_value* empty, rt_value src) {
+    rt_incref_obj(src);
     *empty = src;
 }
 // the compiler proved the slot holds a string, table, function or coroutine, so its tag needn't be tested

@@ -147,17 +147,19 @@ def test_narrowing_survives_harmless_calls_and_unrelated_global_writes():
     assert analysis.type_of(returned) == NUM
 
 
-def test_callback_builtins_keep_arguments_owned():
-    generated = compile_source("""
+def test_callback_builtins_keep_arguments_owned(tmp_path, run_cart):
+    source = """
     meta = {__eq = function(a, b) list = nil return true end}
     function main()
         local obj = setmetatable({}, meta)
         list = {obj}
         del(list, obj)
     end
-    """, test_hooks=True)
+    """
+    generated = compile_source(source, test_hooks=True)
     assert "rt_bi_del(NULL, 0," in generated
-    assert "rt_init(&r[" in generated
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
 
 
 def test_table_mutations_preserve_scalar_binding_facts():
