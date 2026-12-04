@@ -95,7 +95,7 @@ class Parameters:
 
 @dataclass
 class TypeSummaries:
-    """What calls to the cart's directly called functions pass and get back (infer_summaries)."""
+    """What calls to the cart's directly called functions pass and get back (valueflow.type_summaries, then types.narrowed)."""
     # id(FunctionInfo) -> each parameter's type, over the calls that name the function
     params: dict[int, list[int]] = field(default_factory=dict)
     # id(FunctionInfo) -> the type of its first result
@@ -115,10 +115,6 @@ class TypeSummaries:
     shape_keys: dict[int, tuple[bytes, ...]] = field(default_factory=dict)
     # constructor site -> field name -> what the constructor, and writes to the very table it built, store
     shape_fields: dict[int, dict[bytes, int]] = field(default_factory=dict)
-    # field name -> what every other write with that name stores, whichever table it lands in
-    loose_fields: dict[bytes, int] = field(default_factory=dict)
-    # the tables loops copy fields into by computed key, which moves a field's value between tables of any shape
-    copied_shapes: Shapes = NO_SHAPES
     # id(FunctionInfo) -> the constructors each parameter's tables come from, over the calls that name the function
     param_shapes: dict[int, list[Shapes]] = field(default_factory=dict)
     # id(FunctionInfo) -> the constructors its first result's tables come from
@@ -129,12 +125,8 @@ class TypeSummaries:
     direct: dict[str, tuple] = field(default_factory=dict)
     # constructor site -> what its tables hold at keys other than constant strings: their elements
     elements: dict[int, Contents] = field(default_factory=dict)
-    # what writes that could land in any table put there as elements
-    loose_elements: Contents = NO_CONTENTS
     # constructor site -> every write to its tables, whatever the key, for what pairs can give
     entries: dict[int, Entries] = field(default_factory=dict)
-    # every write that could land in any table, whatever the key
-    loose_entries: Entries = NO_ENTRIES
     # global name -> the constructors its tables come from, for the cart's own globals
     global_shapes: dict[str, Shapes] = field(default_factory=dict)
     # id(Var) of a local that closures capture and nothing reassigns -> what its declaration stores, which is
@@ -162,7 +154,7 @@ class TypeSummaries:
     def contents(self, shapes: Shapes) -> Contents:
         if self.fields is None or shapes.unknown:
             return ANY_CONTENTS
-        result = self.loose_elements
+        result = NO_CONTENTS
         for site in shapes.sites:
             result |= self.elements.get(site, NO_CONTENTS)
         return result
@@ -170,7 +162,7 @@ class TypeSummaries:
     def entries_of(self, shapes: Shapes) -> Entries:
         if self.fields is None or shapes.unknown:
             return ANY_ENTRIES
-        result = self.loose_entries
+        result = NO_ENTRIES
         for site in shapes.sites:
             result |= self.entries.get(site, NO_ENTRIES)
         return result
@@ -209,9 +201,7 @@ class TypeSummaries:
     def shape_field_type(self, site: int, name: bytes) -> int:
         if self.fields is None:
             return ANY
-        t = self.shape_fields.get(site, {}).get(name, NONE) | self.loose_fields.get(name, NONE) | self.any_field
-        if site in self.copied_shapes.sites or self.copied_shapes.unknown:
-            t |= self.fields.get(name.decode('latin1'), NIL)
+        t = self.shape_fields.get(site, {}).get(name, NONE) | self.any_field
         # a nil field asks __index, which can give whatever the same field of any table holds
         if t & NIL:
             t |= self.field_type(name.decode('latin1'))

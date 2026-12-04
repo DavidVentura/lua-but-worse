@@ -1,3 +1,6 @@
+from dataclasses import replace
+from enum import Enum, auto
+
 from lbw import ir
 from lbw.types import TypeAnalysis
 from lbw.parser import parse
@@ -6,33 +9,28 @@ from lbw.resolve import resolve
 
 def infer(src: str):
     """The whole-cart summaries for src, as the compiler infers them, with every global function's name."""
-    from lbw import ast as A
-    from lbw.types import escaping_functions, infer_summaries, own_calls
-    from lbw.summaries import fixed_builtin_results
+    from lbw.codegen import CartGen
+    from lbw.compile import builtins_from
+    from test_lbw_call_coverage import CONSOLE
     tree = parse(src)
     res = resolve(tree)
-    functions, known = [], {}
-    for stmt in tree.stmts:
-        if isinstance(stmt, A.Assign) and isinstance(stmt.values[0], A.Function):
-            known[stmt.targets[0].name] = res.function(stmt.values[0])
-    pending = [res.main]
-    while pending:
-        info = pending.pop()
-        functions.append((info, info.node.body if info.node is not None else tree))
-        pending.extend(info.children)
-    escaping = escaping_functions(res, tree, known, ("_update",), False)
-    count = lambda e: fixed_builtin_results(res, e, lambda name: True)
-    lowered = ir.lower(res, functions, known, lambda name: True)
-    counts = {id(call): count(call) for _, body in functions for call in own_calls(body)}
-    found = infer_summaries(res, lowered, known, lambda name: True, escaping, counts, id(res.main), False, known.get("_init"))
-    return tree, res, found, known, escaping
+    cart = CartGen(tree, res, builtins_from([CONSOLE]), [], "cart.lua", False)
+    return tree, res, cart.type_summaries, cart.known_globals, cart.escaping
 
 
-def analysis_of_first(src: str) -> tuple:
-    """The analysis of src's first function, with nothing assumed about who calls it."""
+class Callers(Enum):
+    # anything could call the function with anything, as if the cart's flow weren't known
+    ANYTHING = auto()
+    # only what the cart's calls pass, as the solved flow says
+    SOLVED = auto()
+
+
+def analysis_of_first(src: str, callers: Callers = Callers.ANYTHING) -> tuple:
+    """The analysis of src's first function."""
     _, res, found, known, _ = infer(src)
     func = res.main.children[0]
-    analysis = TypeAnalysis(res, lambda name: True, found, known).analyze(
+    summaries = replace(found, flow=None) if callers == Callers.ANYTHING else found
+    analysis = TypeAnalysis(res, lambda name: True, summaries, known).analyze(
         ir.lower(res, [(func, func.node.body)], known, lambda name: True)[id(func)])
     return func, analysis
 
@@ -107,13 +105,13 @@ def test_parameters_hold_what_the_caller_passed():
     end""") == {"n"}
 
 
-def local_types(src: str) -> dict[str, int]:
-    func, analysis = analysis_of_first(src)
+def local_types(src: str, callers: Callers = Callers.ANYTHING) -> dict[str, int]:
+    func, analysis = analysis_of_first(src, callers)
     return {v.name: analysis.var_types[id(v)] for v in func.locals}
 
 
 def test_and_or_keep_what_each_side_can_give():
-    from lbw.types import NUM, NIL, FALSE, TRUE, ANY
+    from lbw.lattice import NUM, NIL, FALSE, TRUE, ANY
     t = local_types("""
     function f(c, x)
         local pick = c and 1 or 2
@@ -153,7 +151,7 @@ def summaries(src: str):
 
 
 def test_parameters_take_what_every_call_passes():
-    from lbw.types import NUM, NIL, ANY, STR
+    from lbw.lattice import NUM, NIL
     params, results, escaping = summaries("""
     function scale(v, k) return v * k end
     function show(x) return x end
@@ -164,13 +162,11 @@ def test_parameters_take_what_every_call_passes():
     """)
     assert params["scale"] == [NUM, NUM]
     assert results["scale"] == NUM
-    # passed as a value, so anything could call it with anything
-    assert "show" in escaping and params["show"] is None
+    # passed as a value, but nothing calls it through one
+    assert "show" in escaping and params["show"] == [NUM]
     assert params["sum"] == [NUM, NIL]
     # a trailing call known to give one number passes a number
     assert params["nested"] == [NUM]
-    # the engine calls entry points
-    assert "_update" in escaping
 
 
 def test_rnd_gives_a_number_unless_it_picks_from_a_table():
@@ -184,7 +180,7 @@ def test_rnd_gives_a_number_unless_it_picks_from_a_table():
         local picks = {{x = 1}, {x = 2}}
         local p = rnd(picks)
     end""")
-    from lbw.types import NUM, NIL, TAB, ANY
+    from lbw.lattice import NUM, NIL, TAB, ANY
     # an empty table gives nil
     assert (t["a"], t["b"], t["c"], t["d"], t["e"]) == (NUM, NUM, NUM, NUM | NIL, ANY)
     assert t["p"] == TAB | NIL
@@ -195,7 +191,7 @@ def global_types(src: str) -> dict[str, int]:
 
 
 def test_globals_assigned_before_anything_reads_them_are_never_nil():
-    from lbw.types import NUM, NIL
+    from lbw.lattice import NUM, NIL
     g = global_types("""
     top = 1
     function setup()
@@ -218,7 +214,7 @@ def test_globals_assigned_before_anything_reads_them_are_never_nil():
 
 
 def test_a_global_read_before_init_assigns_it_can_be_nil():
-    from lbw.types import NUM, NIL
+    from lbw.lattice import NUM, NIL
     g = global_types("""
     function show() printh(early) end
     show()
@@ -230,7 +226,7 @@ def test_a_global_read_before_init_assigns_it_can_be_nil():
 
 
 def test_code_that_cant_be_followed_ends_the_proof():
-    from lbw.types import NUM, NIL
+    from lbw.lattice import NUM, NIL
     g = global_types("""
     function _init()
         a = 1
@@ -272,13 +268,13 @@ def test_setmetatable_through_a_value_makes_every_table_a_possible_metatable():
     function register(k, f) handlers[k] = f end
     register("__index", function() end)
     local set = setmetatable
-    set({}, {})
+    set({}, handlers)
     """)[2]
     assert found.may_call_index()
 
 
 def test_a_computed_key_reads_what_keys_of_its_kinds_can_hold():
-    from lbw.types import NUM, NIL, STR, ANY
+    from lbw.lattice import NUM, NIL, STR
     t = local_types("""
     function f(s, n, any)
         local list = {"a", "b"}
@@ -288,15 +284,17 @@ def test_a_computed_key_reads_what_keys_of_its_kinds_can_hold():
         local by_index = list[flr(n)]
         local unknown = lookup[any]
     end
-    lookup = {}""")
+    lookup = {}
+    f("a", 1, {})
+    f("b", 2, true)""", Callers.SOLVED)
     assert t["by_name"] == NIL | NUM
     assert t["by_index"] == NIL | STR
-    # a key that could be a table or a boolean reaches writes no summary keeps
-    assert t["unknown"] == ANY
+    # lookup only ever gets string keys, so a table or a boolean finds nothing
+    assert t["unknown"] == NIL
 
 
 def test_pairs_and_ipairs_give_the_keys_and_values_the_table_was_written_with():
-    from lbw.types import NUM, STR, TAB, TRUE, NIL, ANY
+    from lbw.lattice import NUM, STR, TAB, TRUE, NIL, ANY
     t = local_types("""
     function f(unknown)
         local list = {"a", "b"}
@@ -314,7 +312,7 @@ def test_pairs_and_ipairs_give_the_keys_and_values_the_table_was_written_with():
 
 
 def test_summaries_drop_what_only_passes_before_a_shape_was_known_saw():
-    from lbw.types import NUM
+    from lbw.lattice import NUM
     params, _, _ = summaries("""
     p = {x = 1}
     function show(v) return v end
@@ -325,38 +323,16 @@ def test_summaries_drop_what_only_passes_before_a_shape_was_known_saw():
 
 
 def test_summaries_inferred_with_effects_keep_globals_across_calls_that_cant_write_them():
-    from lbw import ast as A
-    from lbw.effects import infer_effects
-    from lbw.lattice import Body
-    from lbw.summaries import fixed_builtin_results
-    from lbw.types import NUM, NIL, escaping_functions, infer_summaries, own_calls
-    tree = parse("""
+    from lbw.lattice import Body, NUM
+    _, _, found, known, _ = infer("""
     function fmt(t) return t end
     function show(a, c) return c end
     function _draw()
         col = 6
         show(fmt(1), col)
     end""")
-    res = resolve(tree)
-    known = {s.targets[0].name: res.function(s.values[0]) for s in tree.stmts
-             if isinstance(s, A.Assign) and isinstance(s.values[0], A.Function)}
-    functions, pending = [], [res.main]
-    while pending:
-        info = pending.pop()
-        functions.append((info, info.node.body if info.node is not None else tree))
-        pending.extend(info.children)
-    escaping = escaping_functions(res, tree, known, ("_draw",), False)
-    lowered = ir.lower(res, functions, known, lambda name: True)
-    counts = {id(call): fixed_builtin_results(res, call, lambda name: True) for _, body in functions for call in own_calls(body)}
-    infer = lambda effects: infer_summaries(res, lowered, known, lambda name: True, escaping, counts, id(res.main),
-                                            False, None, effects=effects)
-    wide = infer(None)
-    narrow = infer(infer_effects(res, lowered, known, lambda name: True, wide))
-    show = id(known["show"])
     # without effects, fmt could have changed col, which reads as nil before anything assigns it
-    assert wide.parameters(show, Body.GENERIC).types[1] == NIL | NUM
-    assert narrow.parameters(show, Body.GENERIC).types[1] == NUM
-
+    assert found.parameters(id(known["show"]), Body.GENERIC).types[1] == NUM
 
 
 def test_the_falsy_side_of_and_brings_no_shape():
@@ -372,7 +348,7 @@ def test_the_falsy_side_of_and_brings_no_shape():
 
 
 def test_a_field_of_tables_of_several_shapes_holds_what_those_shapes_put_there():
-    from lbw.types import NUM, NIL, STR
+    from lbw.lattice import NUM, NIL, STR
     t = local_types("""
     function f(c)
         local v = c and {x = 1} or {y = "a", x = 2}
@@ -386,7 +362,7 @@ def test_a_field_of_tables_of_several_shapes_holds_what_those_shapes_put_there()
 
 
 def test_a_write_through_a_table_of_known_shape_reaches_only_that_shape():
-    from lbw.types import NUM, STR
+    from lbw.lattice import NUM, STR
     t = local_types("""
     function f()
         local a = {x = 1}

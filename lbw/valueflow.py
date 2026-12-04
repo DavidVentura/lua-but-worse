@@ -1004,16 +1004,23 @@ class _Solver:
         """A builtin that only talks to the console: what its direct entries or facts say it gives, from the entries
         a call passing arity arguments can reach when that's known; a call no entry takes goes through the builtin's
         generic entry, which its facts describe."""
-        entries = [entry for entry in self.direct.get(name, ()) if arity == UNKNOWN
-                   or entry.fewest <= arity and (entry.most is None or arity <= entry.most)]
-        builtin = BUILTINS.get(name)
-        if entries:
-            t = 0
-            for entry in entries:
-                t |= entry.entry.result.type
-            count = 1
-        else:
-            t = builtin.type if builtin is not None else CONSOLE_KINDS
+        # a call takes the first entry, in order of preference, that fits it (DirectCall.fits); one that needs
+        # number arguments may be passed over for a later one, or for the generic entry, but one that takes
+        # whatever is passed is always taken
+        t, count, settled = NONE, 1, False
+        for entry in self.direct.get(name, ()):
+            params = entry.entry.params if arity == UNKNOWN else entry.entry.params[:arity]
+            if arity == UNKNOWN and not (entry.fewest == 0 and entry.most is None and NUM not in params):
+                continue
+            if arity != UNKNOWN and (arity < entry.fewest or entry.most is not None and arity > entry.most):
+                continue
+            t |= entry.entry.result.type
+            if NUM not in params:
+                settled = True
+                break
+        if not settled:
+            builtin = BUILTINS.get(name)
+            t |= builtin.type if builtin is not None else CONSOLE_KINDS
             count = builtin.results if builtin is not None else UNKNOWN
         values = primitives(t & CONSOLE_KINDS) | NIL_VALUE if t & ~CONSOLE_KINDS else primitives(t)
         if count == UNKNOWN:

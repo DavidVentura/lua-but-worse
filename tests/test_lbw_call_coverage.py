@@ -5,7 +5,7 @@ from lbw.compile import builtins_from, compile_source
 from lbw.parser import parse
 from lbw.resolve import resolve
 from lbw.summaries import UNKNOWN
-from lbw.types import NIL, NUM, TAB
+from lbw.lattice import NIL, NUM, TAB
 from test_lbw_cases import ROOT, run_cart
 
 

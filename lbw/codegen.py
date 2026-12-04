@@ -9,7 +9,7 @@ held, so every exit path is leak-free by construction.
 Parameters that are never assigned are read straight from `args` (borrowed, never released), and numeric for
 loops count with raw fixed-point integers.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from fractions import Fraction
 from pathlib import Path
@@ -23,8 +23,8 @@ from .c import KindChecks, closure_signature
 from .effect_facts import custom_iteration
 from .api import Identifier, Invocation, Number, ParseError, identifier, natural, read_macro
 from .summaries import UNKNOWN, direct_callee, result_counts, fixed_builtin_results
-from .lattice import BOOL, NIL, Body
-from .types import ANY, NUM, SCALAR, TypeAnalysis, argument_types, escaping_functions, grown_keys, narrowed, only, own_calls
+from .lattice import ANY, BOOL, NIL, NUM, SCALAR, Body, only
+from .types import TypeAnalysis, argument_types, escaping_functions, grown_keys, narrowed, own_calls
 from .effects import borrowed_loops, infer_effects
 from .storage import StorageAnalysis
 from .ir import lower as lower_functions
@@ -235,7 +235,9 @@ class CartGen:
             grown = {site: tuple(sorted(set(grown.get(site, ())) | more.get(site, set()))) for site in grown.keys() | more.keys()}
         self.effects = infer_effects(res, self.lowered_functions, self.known_globals, self.is_builtin,
                                      self.type_summaries)
-        self.type_summaries.effects = self.effects
+        # what a call can't write stays as it was across it, which narrows what later calls pass
+        self.type_summaries = narrowed(res, self.lowered_functions, self.known_globals, self.is_builtin,
+                                      replace(self.type_summaries, effects=self.effects))
         # the result counts came from flows that didn't know the effects yet; a call that knowing them narrowed
         # onto another direct entry would give a count the code above didn't plan for
         assert self.refine_builtin_counts() == self.builtin_counts

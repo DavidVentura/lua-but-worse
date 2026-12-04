@@ -3,7 +3,8 @@ from lbw.compile import builtins_from, compile_source
 from lbw.effect_facts import CapturedTable, GlobalTable, Parameter
 from lbw.parser import parse
 from lbw.resolve import GlobalRef, resolve
-from lbw.types import NUM, TypeAnalysis
+from lbw.types import TypeAnalysis
+from lbw.lattice import NUM
 
 
 def summaries(source: str):

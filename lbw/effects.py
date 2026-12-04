@@ -6,7 +6,8 @@ from .resolve import FunctionInfo, GlobalRef, LocalRef, Resolution, UpvalueRef
 from .effect_facts import CapturedTable, Effects, FreshTable, GlobalTable, Origins, Parameter, TableOrigin, UNKNOWN_TABLE, builtin_effects, runs_code
 from .storage import Allocation, FunctionStorage
 from .lattice import Body
-from .types import TypeAnalysis, TypeSummaries
+from .types import TypeAnalysis
+from .lattice import TypeSummaries
 
 
 ITERATOR_BUILTINS = {kind: name for name, kind in ir.ITERATORS.items()}

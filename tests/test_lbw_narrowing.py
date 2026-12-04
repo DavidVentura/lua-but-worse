@@ -1,5 +1,5 @@
 from lbw import ast
-from lbw.types import ANY, NIL, NUM, STR
+from lbw.lattice import ANY, NIL, NUM, STR
 from test_lbw_types import analysis_of_first
 from test_lbw_cases import run_cart
 

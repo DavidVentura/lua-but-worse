@@ -5,7 +5,8 @@ import pytest
 from lbw import ir
 from lbw.resolve import LocalRef, Resolution, Var, FunctionInfo
 from lbw.codegen import direct_calls
-from lbw.types import ANY, BOOL, NIL, NUM, STR, TypeAnalysis, TypeSummaries
+from lbw.types import TypeAnalysis
+from lbw.lattice import ANY, BOOL, NIL, NUM, STR, TypeSummaries
 from test_lbw_types import analysis_of_first, infer
 from test_lbw_narrowing import reads
 from test_lbw_cases import run_cart
@@ -156,6 +157,7 @@ def test_direct_builtin_calls_take_the_type_of_the_entry_they_reach():
     function probe(...)
         return btn(), btn(0), print("a"), print("a", 1, 2), btn(...)
     end
+    function _update() probe(0) probe() end
     ''')
     summaries = replace(found, direct=direct_calls(CONSOLE[0], CONSOLE[3]))
     func = res.main.children[0]
