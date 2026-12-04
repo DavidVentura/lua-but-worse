@@ -48,16 +48,20 @@ def test_methods_called_through_a_field_get_the_tables_their_callers_pass():
 
 def test_a_table_filled_after_an_empty_constructor_keeps_what_each_field_got():
     flow, infos = solved('''
+    function read(o)
+      local x, name = o.x, o.name
+      return 0
+    end
     function main()
       local o={}
       o.x=1
       o.name="a"
-      local x, name = o.x, o.name
+      read(o)
       return 0
     end
     ''')
-    assert valueflow.kinds(flow.variable(variable(infos, "main", "x"))) == NUM | NIL
-    assert flow.variable(variable(infos, "main", "name")) == {Str(b"a"), Primitive.NIL}
+    assert valueflow.kinds(flow.variable(variable(infos, "read", "x"))) == NUM | NIL
+    assert flow.variable(variable(infos, "read", "name")) == {Str(b"a"), Primitive.NIL}
 
 
 def test_a_constructor_field_reads_without_nil():

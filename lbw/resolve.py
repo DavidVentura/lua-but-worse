@@ -30,6 +30,8 @@ class Var:
     name: str
     func: "FunctionInfo"
     line: int
+    # position among every variable the cart declares, in source order
+    ordinal: int
     captured: bool = False
     # assigned anywhere besides its declaration
     reassigned: bool = False
@@ -63,6 +65,20 @@ class EnvRef:
 
 
 Binding = Union[LocalRef, UpvalueRef, GlobalRef, EnvRef]
+
+
+def binding_order(binding: Binding) -> tuple:
+    # a binding's repr walks its variable's whole function, so ordering by it is far too slow
+    match binding:
+        case LocalRef(var):
+            return (0, var.ordinal)
+        case UpvalueRef(var, index):
+            return (1, var.ordinal, index)
+        case GlobalRef(name):
+            return (2, name)
+        case EnvRef(env, name):
+            return (3, binding_order(env), name)
+    raise TypeError(f"not a binding: {binding!r}")
 
 
 @dataclass(eq=False)
@@ -117,6 +133,7 @@ class Resolver:
         self.declarations: dict[int, list[Var]] = {}
         self.assigned_globals: set[str] = set()
         self.goto_targets: dict[int, ast.Label] = {}
+        self.declared = 0
         self.func: Optional[FunctionInfo] = None
         # per function: stack of block scopes
         self.scopes: list[_Scope] = []
@@ -135,7 +152,8 @@ class Resolver:
     # ---- scopes ----
 
     def _declare(self, name: str, line: int, is_param: bool = False) -> Var:
-        var = Var(name, self.func, line)
+        var = Var(name, self.func, line, self.declared)
+        self.declared += 1
         if is_param:
             self.func.params.append(var)
         else:

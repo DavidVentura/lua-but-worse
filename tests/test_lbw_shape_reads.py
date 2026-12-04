@@ -174,20 +174,23 @@ def test_index_metamethods_keep_element_reads_by_name(tmp_path):
 def test_keys_written_after_construction_get_a_slot(tmp_path):
     source = '''
     function vec(x,y) return {x=x,y=y} end
+    function c(v) return v.c end
     function main()
         local v=vec(1,2)
         local n=0
         for k in pairs(v) do n+=1 end
         v.c=7
         for k in pairs(v) do n+=1 end
-        printh(n.." "..v.c)
+        printh(n.." "..c(v))
         return 0
     end
     '''
     generated = compile_source(source, test_hooks=True)
     main = function_body(generated, "main")
     assert "rt_set_field(" in main and "rt_setindex_site(" not in main
-    assert "rt_get_field(" in main and "rt_get_site(" not in main
+    # read where nothing is known of the table, so the read goes to its slot
+    read = function_body(generated, "c")
+    assert "rt_get_field(" in read and "rt_get_site(" not in read
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     # the slot holds nil until written, which pairs doesn't see

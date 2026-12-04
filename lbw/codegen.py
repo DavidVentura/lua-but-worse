@@ -25,6 +25,7 @@ from .api import Identifier, Invocation, Number, ParseError, flags, identifier, 
 from .summaries import UNKNOWN, direct_callee, result_counts, fixed_builtin_results
 from .lattice import ANY, BOOL, NIL, NONE, NUM, SCALAR, STR, TAB, Body, only
 from .types import TypeAnalysis, argument_types, escaping_functions, grown_keys, narrowed, own_calls
+from .fields import forward_fields
 from .effects import borrowed_loops, infer_effects
 from .storage import StorageAnalysis
 from .ir import lower as lower_functions
@@ -284,6 +285,8 @@ class CartGen:
         # the result counts came from flows that didn't know the effects yet; a call that knowing them narrowed
         # onto another direct entry would give a count the code above didn't plan for
         assert self.refine_builtin_counts() == self.builtin_counts
+        if not self.uses_env:
+            self.lowered_functions = forward_fields(self.lowered_functions, self.effects, flow)
         self.native_functions: dict[int, NativeEntry] = {}
         # functions that can also be called through a value, but whose direct calls pass more than anything: they
         # get a second body for those calls, typed by what they pass

@@ -15,7 +15,7 @@ from test_lbw_top5 import CONSOLE
 
 def test_types_follow_ir_values_without_a_source_tree():
     info = FunctionInfo(None, None)
-    var = Var('value', info, 1)
+    var = Var('value', info, 1, 0)
     binding = LocalRef(var)
     number, first, text, second = (ir.Value(i) for i in range(1, 5))
     function = ir.Function(id(info), (), False, (

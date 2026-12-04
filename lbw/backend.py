@@ -11,7 +11,7 @@ from .c import Declaration as CDeclaration, KindChecks, Locals as CLocals, Type 
 from .effect_facts import Effects, builtin_effects, runs_code
 from .lattice import ANY, NIL, NONE, NUM, SCALAR, Body, only
 from .liveness import color_locals, solve
-from .resolve import FunctionInfo, GlobalRef, LocalRef, UpvalueRef, Var
+from .resolve import Binding, FunctionInfo, GlobalRef, LocalRef, UpvalueRef, Var, binding_order
 from .builtin_facts import NUMERIC, fixed_results, rnd_picks
 from .summaries import UNKNOWN
 from .types import TypeAnalysis
@@ -720,8 +720,13 @@ class FunctionEmitter:
             self.emit(self.release_c(self.slot_ref(e.owned), self.flow.get(value)))
 
     @staticmethod
-    def sort_key(item) -> tuple:
-        return (0, item.index) if isinstance(item, ir.Value) else (1, str(item))
+    def sort_key(item: ir.Value | ir.Cell | Binding) -> tuple:
+        match item:
+            case ir.Value(index):
+                return (0, index)
+            case ir.Cell(index):
+                return (1, index)
+        return (2, binding_order(item))
 
     # ---- the function ----
 
