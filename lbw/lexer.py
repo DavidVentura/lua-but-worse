@@ -37,11 +37,15 @@ OPERATORS = sorted([
 
 # pico-8 predefines globals with these glyph names, holding button indices and fill patterns;
 # names are stored without the emoji variation selector, see Lexer._token
+# the glyphs' values as 16.16 bits: the buttons' numbers, and fill patterns whose fraction (0.5) is the bit that
+# leaves the pattern's gaps transparent, as pico-8 has them
+_TRANSPARENT_GAPS = 0x8000
 GLYPH_GLOBALS = {
-    "⬅": 0, "➡": 1, "⬆": 2, "⬇": 3, "🅾": 4, "❎": 5,
-    "█": 0, "▒": 0x5a5a, "🐱": 0x511f, "░": 0x7d7d, "✽": 0xb81d, "●": 0xf99f, "♥": 0x51bf,
-    "☉": 0xb5bf, "웃": 0x999f, "⌂": 0xb11f, "😐": 0xa0e0, "♪": 0x9b3f, "◆": 0xb1bf, "…": 0xf5ff,
-    "★": 0xb15f, "⧗": 0x1b1f, "ˇ": 0xf5bf, "∧": 0x7adf, "▤": 0x0f0f, "▥": 0x5555,
+    **{glyph: button << 16 for glyph, button in {"⬅": 0, "➡": 1, "⬆": 2, "⬇": 3, "🅾": 4, "❎": 5}.items()},
+    **{glyph: pattern << 16 | _TRANSPARENT_GAPS for glyph, pattern in {
+        "█": 0, "▒": 0x5a5a, "🐱": 0x511f, "░": 0x7d7d, "✽": 0xb81d, "●": 0xf99f, "♥": 0x51bf,
+        "☉": 0xb5bf, "웃": 0x999f, "⌂": 0xb11f, "😐": 0xa0e0, "♪": 0x9b3f, "◆": 0xb1bf, "…": 0xf5ff,
+        "★": 0xb15f, "⧗": 0x1b1f, "ˇ": 0xf5bf, "∧": 0x7adf, "▤": 0x0f0f, "▥": 0x5555}.items()},
 }
 
 # P8SCII control characters produced by pico-8's extra string escapes

@@ -580,7 +580,7 @@ class Lowerer:
             case ast.Name():
                 binding = self.res.binding(e)
                 if isinstance(binding, GlobalRef) and is_constant_glyph(self.res, binding.name):
-                    return self.constant(GLYPH_GLOBALS[binding.name] << 16)
+                    return self.constant(GLYPH_GLOBALS[binding.name])
                 return self.load(binding)
             case ast.Paren(_, inner):
                 return self.expr(inner)
