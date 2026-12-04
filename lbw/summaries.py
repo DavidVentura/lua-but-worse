@@ -11,6 +11,7 @@ from typing import Callable, Optional, Sequence
 from . import ast
 from .builtin_facts import UNKNOWN, Builtin, fixed_results
 from .resolve import FunctionInfo, GlobalRef, Resolution
+from .results import CountState, ResultCount
 
 
 
@@ -19,15 +20,9 @@ def argument_count(args: Sequence[ast.Expr], result_count: Callable[[ast.Expr], 
         return 0
     last = args[-1]
     tail = result_count(last) if isinstance(last, (ast.Call, ast.MethodCall, ast.Vararg)) else 1
-    return UNKNOWN if tail == UNKNOWN else len(args) - 1 + tail
-
-
-def _join(a: Optional[int], b: Optional[int]) -> Optional[int]:
-    if a is None:
-        return b
-    if b is None or a == b:
-        return a
-    return UNKNOWN
+    count = ResultCount.from_legacy(tail).with_prefix(len(args) - 1).to_legacy()
+    assert count is not None
+    return count
 
 
 def _returns(body: ast.Block) -> list[ast.Return]:
@@ -60,38 +55,36 @@ def result_counts(res: Resolution, functions: list[tuple[FunctionInfo, ast.Block
     """id of each FunctionInfo -> the number of results it always returns, or UNKNOWN."""
     returns = {id(info): _returns(body) for info, body in functions}
     falls = {id(info): _falls_through(body) for info, body in functions}
-    counts: dict[int, Optional[int]] = {id(info): None for info, _ in functions}
+    counts = {id(info): ResultCount(CountState.UNRESOLVED) for info, _ in functions}
 
-    def count(r: ast.Return) -> Optional[int]:
+    def count(r: ast.Return) -> ResultCount:
         if not r.values:
-            return 0
+            return ResultCount(0)
         last = r.values[-1]
         if builtin_counts is not None and id(last) in builtin_counts:
-            return len(r.values) - 1 + builtin_counts[id(last)]
-        if isinstance(last, (ast.Vararg, ast.MethodCall)):
-            return UNKNOWN
-        builtin_count = fixed_builtin_results(res, last, is_builtin, facts)
-        if builtin_count != UNKNOWN:
-            return len(r.values) - 1 + builtin_count
-        if isinstance(last, ast.Call):
-            callee = direct_callee(res, last, known_globals)
-            if callee is None:
-                return UNKNOWN
-            inner = counts[id(callee)]
-            if inner is None or inner == UNKNOWN:
-                return inner
-            return len(r.values) - 1 + inner
-        return len(r.values)
+            tail = ResultCount.from_legacy(builtin_counts[id(last)])
+        elif isinstance(last, (ast.Vararg, ast.MethodCall)):
+            tail = ResultCount(CountState.UNKNOWN)
+        else:
+            builtin_count = fixed_builtin_results(res, last, is_builtin, facts)
+            if builtin_count != UNKNOWN:
+                tail = ResultCount.from_legacy(builtin_count)
+            elif isinstance(last, ast.Call):
+                callee = direct_callee(res, last, known_globals)
+                tail = counts[id(callee)] if callee is not None else ResultCount(CountState.UNKNOWN)
+            else:
+                tail = ResultCount(1)
+        return tail.with_prefix(len(r.values) - 1)
 
     changed = True
     while changed:
         changed = False
         for info, _ in functions:
-            c = 0 if falls[id(info)] else None
+            c = ResultCount(0 if falls[id(info)] else CountState.UNRESOLVED)
             for r in returns[id(info)]:
-                c = _join(c, count(r))
+                c = c.join(count(r))
             if c != counts[id(info)]:
                 counts[id(info)] = c
                 changed = True
     # a function that never gets as far as returning (it only recurses, or loops forever) has no count to rely on
-    return {fid: UNKNOWN if c is None else c for fid, c in counts.items()}
+    return {fid: UNKNOWN if c.value == CountState.UNRESOLVED else c.to_legacy() for fid, c in counts.items()}

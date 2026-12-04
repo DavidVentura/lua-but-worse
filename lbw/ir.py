@@ -10,6 +10,7 @@ from .layout import MAX_KEYS
 from .lexer import GLYPH_GLOBALS
 from .resolve import Binding, EnvRef, GlobalRef, LocalRef, Resolution, UpvalueRef, is_constant_glyph
 from .summaries import direct_callee
+from .results import ResultCount
 
 
 @dataclass(frozen=True)
@@ -86,6 +87,11 @@ class Arguments:
 
     def values(self) -> tuple[Value, ...]:
         return self.prefix + ((self.tail,) if self.tail is not None else ())
+
+    def count(self, tail: ResultCount) -> ResultCount:
+        if self.tail is None:
+            return ResultCount(len(self.prefix))
+        return tail.with_prefix(len(self.prefix))
 
 
 @dataclass(frozen=True)

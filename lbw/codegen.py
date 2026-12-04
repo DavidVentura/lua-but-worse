@@ -33,6 +33,7 @@ from . import valueflow
 from .backend import FunctionEmitter
 from .layout import layout
 from .resumable import resumable_functions
+from .results import ResultCount
 from .resolve import FunctionInfo, GlobalRef, Resolution
 
 
@@ -158,10 +159,10 @@ class DirectCall:
 
     def fits(self, arity: int, types: list[int]) -> bool:
         """Whether a call passing `arity` arguments (or UNKNOWN), of these types, can call it."""
-        if arity == UNKNOWN:
-            return self.fewest == 0 and self.most is None and NUM not in self.entry.params
-        if arity < self.fewest or self.most is not None and arity > self.most:
+        if not ResultCount.from_legacy(arity).fits(self.fewest, self.most):
             return False
+        if arity == UNKNOWN:
+            return NUM not in self.entry.params
         return all(types[i] == NUM for i, t in enumerate(self.entry.params[:arity]) if t == NUM)
 
 

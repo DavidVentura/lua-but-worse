@@ -12,7 +12,8 @@ from .effect_facts import Effects
 from .lattice import ANY, NIL, NONE, NUM, SCALAR, Body, only
 from .liveness import color_locals, solve
 from .resolve import Binding, FunctionInfo, GlobalRef, LocalRef, UpvalueRef, Var, binding_order
-from .builtin_facts import NUMERIC, fixed_results, rnd_picks
+from .builtin_facts import NUMERIC, rnd_picks
+from .results import ResultCount
 from .summaries import UNKNOWN
 from .types import TypeAnalysis
 from .ownership import Lifetime, Ownership, Release, Retain, classify, lifetime_of
@@ -202,7 +203,6 @@ class FunctionEmitter:
             types = self.flow.get(value)
             candidates = frozenset(v for v in flow.value(self.function.index, value) if value_kind(v) & types)
             self.ownership[value] = classify(types, lifetime_of(candidates, self.cart.captured_functions))
-        self.call_ast = {invocation.result: ast_id for ast_id, invocation in self.function.calls.items()}
         # the statement each operation belongs to, counted from its block's start; its end shares the last one
         self.segments = {}
         for block in self.function.blocks:
@@ -1373,21 +1373,10 @@ class FunctionEmitter:
 
     # ---- results of calls and varargs ----
 
-    def result_count(self, op) -> int:
-        match op:
-            case ir.Call(_, ir.Direct(function), _, _):
-                return self.cart.result_counts[function]
-            case ir.Call(result, ir.Builtin(name), _, _):
-                ast_id = self.call_ast.get(result)
-                if ast_id in self.cart.builtin_counts:
-                    return self.cart.builtin_counts[ast_id]
-                return fixed_results(name, self.cart.facts)
-        return UNKNOWN
-
     def wanted(self, op) -> int:
         bundle = self.bundles[op.result]
         if bundle.consumer is not None:
-            count = self.result_count(op)
+            count = self.flow.count(op.result)
             return count if count != UNKNOWN else UNKNOWN
         return bundle.picks
 
@@ -1625,7 +1614,7 @@ class FunctionEmitter:
         tail = arguments.tail
         tail_source = self.definitions_of(tail) if tail is not None else None
         forward_varargs = entry.vararg and isinstance(tail_source, ir.Variadic) and len(arguments.prefix) == len(entry.params)
-        count = 1 if tail is None else (self.result_count(tail_source) if isinstance(tail_source, ir.Call) else UNKNOWN)
+        count = 1 if tail is None else self.flow.count(tail)
         input_types = self.flow.arguments(arguments, max(len(entry.params), len(arguments.prefix)))
         known = len(arguments.prefix) + (count if tail is not None and count != UNKNOWN else 0)
         if entry.layout == ArgumentLayout.POSITIONAL:
@@ -1692,11 +1681,10 @@ class FunctionEmitter:
         return result
 
     def argument_count(self, arguments: ir.Arguments) -> int:
-        if arguments.tail is None:
-            return len(arguments.prefix)
-        source = self.definitions_of(arguments.tail)
-        count = self.result_count(source) if isinstance(source, ir.Call) else UNKNOWN
-        return UNKNOWN if count == UNKNOWN else len(arguments.prefix) + count
+        count = arguments.count(ResultCount.from_legacy(self.flow.count(arguments.tail))
+                                if arguments.tail is not None else ResultCount(0)).to_legacy()
+        assert count is not None
+        return count
 
     def native_result(self, kind, call: str, value: ir.Value) -> Emitted:
         from .codegen import ReturnKind

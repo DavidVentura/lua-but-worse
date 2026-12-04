@@ -5,7 +5,8 @@ from . import ir, valueflow
 from .invocation import Invocations
 from .resolve import Binding, GlobalRef, LocalRef, Resolution, UpvalueRef, is_constant_glyph
 from .effect_facts import builtin_effects
-from .builtin_facts import NUMERIC, UNKNOWN, rnd_picks
+from .builtin_facts import NUMERIC, UNKNOWN, fixed_results, rnd_picks
+from .results import Position, ResultCount, project
 from .lattice import (ANY, ARITHMETIC, BITWISE, BOOL, COMPARISON, FALSE,
                     FALSY, FUN, NIL, NONE, NUM, STR, TAB, THREAD, TRUE,
                     ANY_SHAPE, NO_SHAPES, ANY_CONTENTS, NO_CONTENTS, ANY_ENTRIES, Contents, Parameters, Shapes, TypeSummaries, constant_type, only)
@@ -244,11 +245,20 @@ class TypeFlow:
 
     def count(self, value):
         call = self.calls.get(value)
-        return self.summaries.call_counts.get(call[0], UNKNOWN) if call is not None else UNKNOWN
+        if call is not None:
+            return self.summaries.call_counts.get(call[0], UNKNOWN)
+        operation = self.definitions.get(value)
+        if isinstance(operation, ir.Call) and isinstance(operation.target, ir.Builtin):
+            return fixed_results(operation.target.name, self.summaries.facts)
+        if isinstance(operation, (ir.Call, ir.Variadic, ir.IteratorNext)):
+            return UNKNOWN
+        return 1
 
     def argument_count(self, args):
         tail = self.count(args.tail) if args.tail is not None else 0
-        return UNKNOWN if tail == UNKNOWN else len(args.prefix) + tail
+        count = args.count(ResultCount.from_legacy(tail)).to_legacy()
+        assert count is not None
+        return count
 
     def direct_entry(self, name: str, args):
         """The first of a builtin's direct entries that a call to it fits, if any does."""
@@ -258,19 +268,20 @@ class TypeFlow:
 
     def spread(self, args, count, read, unknown, missing):
         result = []
-        tail_count = self.count(args.tail) if args.tail is not None else 0
+        tail_count = ResultCount.from_legacy(self.count(args.tail) if args.tail is not None else 0)
         for i in range(count):
-            if i < len(args.prefix):
-                result.append(read(args.prefix[i]))
-            elif i >= len(args.prefix) + tail_count and tail_count != UNKNOWN:
-                result.append(missing)
-            elif i > len(args.prefix):
-                result.append(unknown)
-            elif tail_count == UNKNOWN:
-                # the tail's own value is its first result, which a tail giving nothing doesn't pass
-                result.append(read(args.tail) | missing)
-            else:
-                result.append(read(args.tail))
+            match project(len(args.prefix), tail_count, i):
+                case Position.PREFIX:
+                    result.append(read(args.prefix[i]))
+                case Position.MISSING:
+                    result.append(missing)
+                case Position.LATER_TAIL:
+                    result.append(unknown)
+                case Position.FIRST_TAIL_OR_MISSING:
+                    # the tail's own value is its first result, which a tail giving nothing doesn't pass
+                    result.append(read(args.tail) | missing)
+                case Position.FIRST_TAIL:
+                    result.append(read(args.tail))
         return result
 
     def arguments(self, args, count):
