@@ -154,7 +154,7 @@ def test_callback_builtins_keep_arguments_owned():
         list = {obj}
         del(list, obj)
     end
-    """)
+    """, test_hooks=True)
     assert "rt_bi_del(NULL, 0," in generated
     assert "rt_store(&r[" in generated
 

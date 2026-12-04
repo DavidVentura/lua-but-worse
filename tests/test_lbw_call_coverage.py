@@ -53,7 +53,8 @@ def test_rnd_table_results_keep_unknown_count():
     function tail(t) return rnd(t) end
     keep_sample = sample
     keep_tail = tail
-    ''')
+    function main() keep_sample({1}) keep_tail({2}) return 0 end
+    ''', test_hooks=True)
     assert 'rt_std_rnd(' in generated
     assert 'rt_bi_rnd(out, nout,' in generated
 
@@ -67,7 +68,7 @@ def test_rnd_numeric_and_add_calls_skip_output_protocol():
         local d = add({}, 5, nil)
         return a,b,c,d
     end
-    ''')
+    ''', test_hooks=True)
     assert 'rt_rnd_limit(' in generated
     assert 'rt_std_rnd_number(' in generated
     assert 'rt_std_add(' in generated
@@ -85,7 +86,7 @@ def test_print_arity_selects_ordinary_entry():
         print("at", nil, nil)
         print(unknown("dynamic", 1, 2))
     end
-    ''', [CONSOLE])
+    ''', [CONSOLE], test_hooks=True)
     assert 'p8_print_cursor(' in generated
     assert 'p8_print_at(' in generated
     assert 'p8_print(NULL, 0,' in generated

@@ -149,7 +149,7 @@ def test_scalar_call_and_operator_results_do_not_use_owned_slots():
         local c = #{}
         return a, b, c
     end
-    """)
+    """, test_hooks=True)
     assert re.search(r"int32_t \w+ = fix32_abs\(", generated)
     assert re.search(r"int32_t \w+ = f\d+_scalar_num\(", generated)
     assert "fix32_band(" in generated
@@ -166,7 +166,7 @@ def test_reference_and_multiple_results_still_use_owned_slots():
         local b, c = pair()
         return a, b, c
     end
-    """)
+    """, test_hooks=True)
     assert re.search(r"rt_move\(&r\[\d+\], f\d+_object_value\(", generated)
     assert re.search(r"f\d+_pair\(NULL, &r\[\d+\], 2,", generated)
 

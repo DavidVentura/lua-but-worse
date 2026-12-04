@@ -4,7 +4,7 @@ from typing import AbstractSet, Iterable, Optional
 from . import ir, valueflow
 from .resolve import Binding, GlobalRef, LocalRef, Resolution, UpvalueRef, is_constant_glyph
 from .effect_facts import builtin_effects, custom_iteration, operator_may_invoke, runs_code
-from .builtin_facts import BUILTINS, NUMERIC, UNKNOWN, rnd_picks
+from .builtin_facts import NUMERIC, UNKNOWN, rnd_picks
 from .lattice import (ANY, ARITHMETIC, ARITHMETIC_METAMETHODS, BITWISE, BOOL, COMPARISON, FALSE,
                     FALSY, FUN, NIL, NONE, NUM, SCALAR, STR, TAB, THREAD, TRUE,
                     ANY_SHAPE, NO_SHAPES, ANY_CONTENTS, NO_CONTENTS, ANY_ENTRIES, Contents, Parameters, Shapes, TypeSummaries, constant_type, only)
@@ -286,7 +286,8 @@ class TypeFlow:
         if name in self.summaries.direct:
             direct = self.direct_entry(name, op.arguments)
             return ANY if direct is None else direct.entry.result.type
-        return BUILTINS[name].type if name in BUILTINS else ANY
+        facts = self.summaries.facts
+        return facts[name].type if name in facts else ANY
 
     def edge_type(self, predecessor, target, value):
         t = self.get(value)

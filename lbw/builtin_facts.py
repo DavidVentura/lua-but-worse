@@ -105,19 +105,9 @@ BUILTINS = {
     # rnd picks an element of a table argument
     "rnd": Builtin(reads=True, external=True),
     "costatus": _console(1),
-    "mget": _console(1, NUM),
-    "pget": _console(1, NUM),
-    "sget": _console(1, NUM),
-    "fget": _console(1),
-    "stat": _console(1),
-    "dget": _console(1, NUM),
-    "cartdata": _console(1),
-    # peek with a count gives that many values
-    "peek": _console(type=NUM),
-    "peek2": _console(type=NUM),
-    "peek4": _console(type=NUM),
-    # the first seven's result counts and types come from their direct entries in the API header
+    # an engine API's header gives its functions' result counts and types (codegen.api_functions)
     **{name: _console() for name in (
+        "mget", "pget", "sget", "fget", "stat", "dget", "cartdata", "peek", "peek2", "peek4",
         "time", "t", "sfx", "spr", "pal", "btn", "btnp",
         "srand", "__internal_debug_tables_used", "__internal_debug_str_used",
         "camera", "circ", "circfill", "clip", "cls", "color", "cstore", "cursor", "dset", "fillp", "fset",
@@ -134,6 +124,6 @@ def rnd_picks(argument: int) -> bool:
 NUMERIC = {name: builtin for name, builtin in BUILTINS.items() if builtin.arity is not None}
 
 
-def fixed_results(name: str) -> int:
-    builtin = BUILTINS.get(name)
+def fixed_results(name: str, facts: dict[str, Builtin]) -> int:
+    builtin = facts.get(name)
     return UNKNOWN if builtin is None else builtin.results

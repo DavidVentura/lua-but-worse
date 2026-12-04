@@ -7,7 +7,8 @@ import sys
 from pathlib import Path
 
 from .c import KindChecks
-from .codegen import RT_DIR, Builtins, builtin_names, direct_calls, generate
+from .builtin_facts import BUILTINS
+from .codegen import RT_DIR, Builtins, api_functions, builtin_names, direct_calls, generate
 from .parser import parse
 from .resolve import resolve
 
@@ -17,14 +18,16 @@ def builtins_from(apis: list[tuple[Path, str, str, str]]) -> Builtins:
     <prefix><name>, and its list of direct entries."""
     symbols = {name: f"rt_bi_{name}" for name in builtin_names(RT_DIR / "builtins.h", "RT_BUILTINS")}
     direct = {}
+    facts = dict(BUILTINS)
     for header, macro, prefix, direct_macro in apis:
-        for name in builtin_names(header, macro):
+        for name, builtin in api_functions(header, macro).items():
             symbols[name] = f"{prefix}{name}"
+            facts[name] = builtin
         for name, calls in direct_calls(header, direct_macro).items():
             if name not in symbols:
                 raise ValueError(f"{header}: {direct_macro} names {name}, which isn't a builtin")
             direct[name] = calls
-    return Builtins(symbols, direct)
+    return Builtins(symbols, direct, facts)
 
 
 def compile_source(src: str, apis: list[tuple[Path, str, str, str]] = (), entry: str = "cart_exports",

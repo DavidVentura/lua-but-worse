@@ -18,12 +18,12 @@ from typing import Optional
 from . import ast, ir
 from .allocation import plan_allocations
 from .fix32 import decimal_bits
-from .builtin_facts import NUMERIC, rnd_picks
+from .builtin_facts import BUILTINS, NUMERIC, Builtin, rnd_picks
 from .c import KindChecks, closure_signature
 from .effect_facts import custom_iteration
-from .api import Identifier, Invocation, Number, ParseError, identifier, natural, read_macro
+from .api import Identifier, Invocation, Number, ParseError, flags, identifier, natural, read_macro
 from .summaries import UNKNOWN, direct_callee, result_counts, fixed_builtin_results
-from .lattice import ANY, BOOL, NIL, NUM, SCALAR, Body, only
+from .lattice import ANY, BOOL, NIL, NONE, NUM, SCALAR, STR, TAB, Body, only
 from .types import TypeAnalysis, argument_types, escaping_functions, grown_keys, narrowed, own_calls
 from .effects import borrowed_loops, infer_effects
 from .storage import StorageAnalysis
@@ -54,7 +54,44 @@ def builtin_names(header: Path, macro: str) -> list[str]:
     return names
 
 
+API_KINDS = {"NUMBER": NUM, "BOOLEAN": BOOL, "STRING": STR, "TABLE": TAB}
+
+
+def api_functions(header: Path, macro: str) -> dict[str, Builtin]:
+    """The entries of an `#define MACRO(X) X(name, results, kinds) ...` list: what each function gives, as facts
+    about its results, the rest of which are those of a console function."""
+    found = {}
+    for entry in read_macro(header, macro):
+        if len(entry.arguments) != 3:
+            raise ParseError(f"{header}: {macro} entries are X(name, results, kinds)")
+        name_arg, results_arg, kinds_arg = entry.arguments
+        name = identifier(name_arg)
+        results = UNKNOWN if results_arg == Identifier("VARIES") else natural(results_arg)
+        kinds = flags(kinds_arg)
+        if kinds == ("NONE",):
+            if results != 0:
+                raise ParseError(f"{header}: {name} gives values of no kind")
+            t = NONE
+        elif any(kind not in API_KINDS for kind in kinds):
+            raise ParseError(f"{header}: {name} has an unknown kind among {kinds}")
+        else:
+            t = 0
+            for kind in kinds:
+                t |= API_KINDS[kind]
+        if name in found:
+            raise ParseError(f"{header}: {macro} lists {name} twice")
+        known = BUILTINS.get(name, Builtin(external=True))
+        # the header alone says what an engine function gives
+        if known.results != UNKNOWN or known.type != ANY:
+            raise ValueError(f"builtin_facts also describes the results of {name}")
+        # a value past those a call gives is nil, so a count that varies can mean nil
+        found[name] = replace(known, results=results, type=t | NIL if results == UNKNOWN else t)
+    return found
+
+
 ENTRY_POINTS = ("_init", "_update", "_update60", "_draw")
+# the closure entry of every function no call reaches
+UNREACHABLE = "cart_unreachable"
 MAX_INLINE_ARGS = 32
 MAX_NATIVE_ARG_WORDS = 6
 # the storage a caller passes for a function to build its returned table in
@@ -131,6 +168,7 @@ class DirectCall:
 class Builtins:
     symbols: dict[str, str]                         # pico-8 name -> C symbol of its generic entry
     direct: dict[str, tuple[DirectCall, ...]]       # pico-8 name -> its direct entries, in order of preference
+    facts: dict[str, Builtin]                       # pico-8 name -> what calling it does and gives
 
 
 DIRECT_RESULTS = {"NONE": ReturnKind.NONE, "NUMBER": ReturnKind.NUMBER, "BOOLEAN": ReturnKind.BOOLEAN,
@@ -189,6 +227,7 @@ class CartGen:
         self.res = res
         self.builtins = builtins.symbols    # pico-8 name -> C symbol
         self.direct = builtins.direct
+        self.facts = builtins.facts
         self.consts: dict[bytes, int] = {}
         self.globals: dict[str, int] = {}
         self.function_names: dict[int, str] = {}
@@ -205,7 +244,7 @@ class CartGen:
         self.constant_functions = {} if self.uses_env else defined
         self.resumable = resumable_functions(res, self.function_bodies(), self.known_globals, self.is_builtin)
         self.builtin_counts: dict[int, int] = {}
-        self.result_counts = result_counts(res, self.function_bodies(), self.known_globals, self.is_builtin)
+        self.result_counts = result_counts(res, self.function_bodies(), self.known_globals, self.is_builtin, builtins.facts)
         # tests call main() by name, so with test hooks it's one more way in from outside
         entry_points = ENTRY_POINTS + ("main",) if test_hooks else ENTRY_POINTS
         escaping = escaping_functions(res, chunk, self.known_globals, entry_points, self.uses_env)
@@ -214,25 +253,29 @@ class CartGen:
         while True:
             self.lowered_functions = lower_functions(self.res, self.function_bodies(), self.known_globals,
                                                      self.is_builtin, grown=grown)
-            flow = valueflow.solve(res, self.lowered_functions, self.is_builtin, self.direct, entry_points,
+            flow = valueflow.solve(res, self.lowered_functions, self.is_builtin, self.direct, self.facts, entry_points,
                                    defined.get("_init"))
             while True:
                 call_counts = {id(call): self.call_result_count(call) for _, body in self.function_bodies()
                                for call in own_calls(body)}
                 self.type_summaries = narrowed(res, self.lowered_functions, self.known_globals, self.is_builtin,
-                                              valueflow.type_summaries(flow, res, self.lowered_functions, call_counts, self.direct))
+                                              valueflow.type_summaries(flow, res, self.lowered_functions, call_counts, self.direct,
+                                                                       self.facts))
                 counts = self.refine_builtin_counts()
                 if counts == self.builtin_counts:
                     break
                 # knowing more counts only narrows types, which only adds counts: a growing set of calls ends
                 assert self.builtin_counts.items() <= counts.items()
                 self.builtin_counts = counts
-                self.result_counts = result_counts(res, self.function_bodies(), self.known_globals, self.is_builtin, counts)
+                self.result_counts = result_counts(res, self.function_bodies(), self.known_globals, self.is_builtin,
+                                                   builtins.facts, counts)
             # a constructor that gains keys is lowered again with them; its keys only grow, so this ends
             more = grown_keys(res, self.lowered_functions, self.known_globals, self.is_builtin, self.type_summaries)
             if not more:
                 break
             grown = {site: tuple(sorted(set(grown.get(site, ())) | more.get(site, set()))) for site in grown.keys() | more.keys()}
+        # functions no call reaches keep only their closures, which can still be stored, compared and printed
+        self.unreached = frozenset(fid for fid in self.lowered_functions if fid != id(res.main) and fid not in flow.invoked)
         self.effects = infer_effects(res, self.lowered_functions, self.known_globals, self.is_builtin,
                                      self.type_summaries)
         # what a call can't write stays as it was across it, which narrows what later calls pass
@@ -377,7 +420,7 @@ class CartGen:
         callee = direct_callee(self.res, e, self.known_globals)
         if callee is not None:
             return self.result_counts[id(callee)]
-        return fixed_builtin_results(self.res, e, self.is_builtin)
+        return fixed_builtin_results(self.res, e, self.is_builtin, self.facts)
 
     def is_builtin(self, name: str) -> bool:
         # a cart may define its own function under a builtin's name
@@ -417,6 +460,10 @@ class CartGen:
         self.function_names[id(self.res.main)] = main_name
         while pending:
             info = pending.pop()
+            if id(info) in self.unreached:
+                # what it nests is only created by its body, so nothing reaches that either
+                assert all(id(child) in self.unreached for child in info.children)
+                continue
             function = self.allocations[id(info)].normal
             bodies.append(FunctionEmitter(self, info, self.function_name(info), function, Body.GENERIC).generate())
             if id(info) in self.specialized:
@@ -454,12 +501,17 @@ class CartGen:
             out.append("    {\"\", 0},")
         out.append("};")
         for info_id, name in self.function_names.items():
+            out.append(f"static uint32_t {name}_cache;")
+            if info_id in self.unreached:
+                continue
             out.append(closure_signature(name) + ";")
             if info_id in self.native_functions:
                 out.append(self.native_functions[info_id].signature(name) + ";")
             if info_id in self.used_storage_entries:
                 out.append(self.storage_entries[info_id].signature(name + "_local", STORAGE_PARAMETER) + ";")
-            out.append(f"static uint32_t {name}_cache;")
+        if self.unreached & self.function_names.keys():
+            out.append(closure_signature(UNREACHABLE)
+                       + ' { (void)self; (void)out; (void)nout; (void)args; (void)nargs; rt_error("called a function proven never called"); }')
         for name in sorted(self.used_wrappers):
             w = self.builtin_wrapper(name)
             out.append(f"static uint32_t {w}_cache;")

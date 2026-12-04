@@ -19,7 +19,7 @@ def test_console_calls_use_raw_defaults_and_boolean_results():
         if btnp(1) then pal() end
         return btn(), btnp()
     end
-    ''', [CONSOLE])
+    ''', [CONSOLE], test_hooks=True)
     for symbol in ('p8_sfx_raw', 'p8_spr_raw', 'p8_pal_raw', 'p8_pal_reset',
                    'p8_btn_raw', 'p8_btnp_raw', 'p8_btn_mask', 'p8_btnp_mask'):
         assert symbol + '(' in generated
@@ -41,7 +41,8 @@ def test_mixed_arguments_keep_ordinary_entries_and_expansion():
         return b,p
     end
     kept = mixed
-    ''', [CONSOLE])
+    function main() kept(1) kept("a") end
+    ''', [CONSOLE], test_hooks=True)
     for symbol in ('p8_sfx_args','p8_spr_args','p8_pal_args','p8_btn_value','p8_btnp_args'):
         assert symbol + '(' in generated
     assert 'p8_spr_raw(' not in generated
@@ -65,7 +66,7 @@ def test_all_loop_has_no_iterator_closure_or_dynamic_step():
         for a,b in all({1,2,3}) do n += a end
         return n
     end
-    ''')
+    ''', test_hooks=True)
     assert 'rt_all_check(' in generated
     assert 'rt_all_next' in generated
     assert 'rt_std_all(' not in generated

@@ -12,7 +12,7 @@ def solved(src: str):
     tree = parse(src)
     res = resolve(tree)
     cart = CartGen(tree, res, builtins_from([]), [], "cart.lua", True)
-    flow = valueflow.solve(res, cart.lowered_functions, cart.is_builtin, cart.direct, ENTRY_POINTS + ("main",),
+    flow = valueflow.solve(res, cart.lowered_functions, cart.is_builtin, cart.direct, cart.facts, ENTRY_POINTS + ("main",),
                            cart.constant_functions.get("_init"))
     return flow, valueflow._infos(res)
 

@@ -35,7 +35,7 @@ def test_numeric_calls_use_primitive_signatures():
     generated = compile_source("""
     function scale(x, y) return sqrt(x * x + y * y) end
     function main() local x = scale(3, 4) return x + sin(0.25) end
-    """)
+    """, test_hooks=True)
     assert re.search(r"static int32_t f\d+_scale_num\(int32_t a0, int32_t a1\)", generated)
     assert "fix32_sqrt(" in generated
     assert "fix32_sin(" in generated
@@ -52,7 +52,7 @@ def test_optional_arguments_and_escaping_functions_keep_generic_entries():
         local b = callback(3)
         return a + b + sin("0.25")
     end
-    """)
+    """, test_hooks=True)
     # calls through the value reach a generic body; the call naming it passes a number to its own
     assert re.search(r"static int32_t f\d+_callback_num\(int32_t a0\)", generated)
     assert re.search(r"static void f\d+_callback\(rt_closure\* self, [^)]*\) \{\n(?!.*_callback_num)", generated)
@@ -68,7 +68,7 @@ def test_expanding_and_extra_arguments_use_tagged_numeric_entries():
         local y = cos(1, pair())
         return x + y
     end
-    """)
+    """, test_hooks=True)
     assert "fix32_sin(" not in generated
     assert "fix32_cos(" not in generated
     assert "rt_std_sin(" in generated
@@ -106,7 +106,7 @@ def test_normal_calls_cover_values_void_captures_and_varargs():
         local b = first(0, a)
         return b
     end
-    """)
+    """, test_hooks=True)
     assert re.search(r"static rt_value f\d+_object_value\(rt_closure\* self, rt_value a0\)", generated)
     assert re.search(r"static void f\d+_consume_direct\(rt_closure\* self, int32_t a0, const rt_value\* varargs, uint16_t nvarargs\)", generated)
     assert re.search(r"static rt_value f\d+_first_value\(int32_t a0, const rt_value\* varargs, uint16_t nvarargs\)", generated)
@@ -387,7 +387,7 @@ def test_dynamic_expansion_uses_direct_scalar_return():
     generated = compile_source("""
     function unknown(...) return ... end
     function main() return sin(unknown("0.25")) end
-    """)
+    """, test_hooks=True)
     assert "rt_expand_results(" in generated
     assert "rt_std_sin(" in generated
     assert "rt_bi_sin(" not in generated
@@ -398,7 +398,7 @@ def test_console_clock_has_scalar_and_generic_entries():
     header = ROOT.parent / "src" / "console_api.h"
     generated = compile_source("""
     function main() return time() + t(1) end
-    """, [(header, "CONSOLE_API", "p8_", "CONSOLE_DIRECT_API")])
+    """, [(header, "CONSOLE_API", "p8_", "CONSOLE_DIRECT_API")], test_hooks=True)
     assert generated.count("= p8_time_value();") == 2
     assert "rt_value q[" not in generated
 

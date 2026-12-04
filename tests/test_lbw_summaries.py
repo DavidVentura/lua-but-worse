@@ -1,5 +1,6 @@
 from lbw.parser import parse
 from lbw.resolve import GlobalRef, resolve
+from lbw.builtin_facts import BUILTINS
 from lbw.summaries import UNKNOWN, result_counts
 from lbw import ast
 
@@ -13,7 +14,7 @@ def counts(src: str) -> dict[str, int]:
             info = res.function(stmt.values[0])
             functions.append((info, stmt.values[0].body))
             known[stmt.targets[0].name] = info
-    found = result_counts(res, functions, known, is_builtin=lambda name: True)
+    found = result_counts(res, functions, known, is_builtin=lambda name: True, facts=BUILTINS)
     return {name: found[id(info)] for name, info in known.items()}
 
 

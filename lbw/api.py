@@ -38,7 +38,13 @@ class Invocation:
     arguments: tuple["Argument", ...]
 
 
-Argument = Identifier | Number | Invocation
+@dataclass(frozen=True)
+class Alternatives:
+    """Identifiers joined by |, as C flags are."""
+    names: tuple[str, ...]
+
+
+Argument = Identifier | Number | Invocation | Alternatives
 
 
 @dataclass(frozen=True)
@@ -148,6 +154,9 @@ def argument(items: list[Token]) -> Argument:
         if not number.is_finite():
             raise ParseError("non-finite API number")
         return Number(number)
+    if len(items) >= 3 and len(items) % 2 == 1 and all(t.kind == TokenKind.IDENTIFIER for t in items[::2]) \
+            and all(t.text == "|" for t in items[1::2]):
+        return Alternatives(tuple(t.text for t in items[::2]))
     if len(items) >= 3 and items[0].kind == TokenKind.IDENTIFIER and items[1].text == "(" and items[-1].text == ")":
         return Invocation(items[0].text, arguments(items[2:-1]))
     raise ParseError("unsupported API argument")
@@ -188,6 +197,15 @@ def identifier(value: Argument) -> str:
     if not isinstance(value, Identifier):
         raise ParseError("API identifier expected")
     return value.name
+
+
+def flags(value: Argument) -> tuple[str, ...]:
+    """An identifier, or identifiers joined by |."""
+    if isinstance(value, Identifier):
+        return (value.name,)
+    if not isinstance(value, Alternatives):
+        raise ParseError("API identifier or identifiers joined by | expected")
+    return value.names
 
 
 def natural(value: Argument) -> int:

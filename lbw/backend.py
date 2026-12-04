@@ -1265,6 +1265,12 @@ class FunctionEmitter:
         slot = self.slot()
         target = self.slot_ref(slot)
         self.values[result] = Emitted(Repr.VALUE, target, owned=slot)
+        if function in self.cart.unreached:
+            from .codegen import UNREACHABLE
+            # each evaluation of a closure that captures makes a new function, which equality tells apart
+            self.emit(f"rt_closure_static(&{target}, {UNREACHABLE}, &{c_name}_cache);" if not info.upvalues
+                      else f"rt_move(&{target}, rt_closure_new({UNREACHABLE}, 0, 0));")
+            return
         if not info.upvalues:
             self.emit(f"rt_closure_static(&{target}, {c_name}, &{c_name}_cache);")
             return
@@ -1307,7 +1313,7 @@ class FunctionEmitter:
                 ast_id = self.call_ast.get(result)
                 if ast_id in self.cart.builtin_counts:
                     return self.cart.builtin_counts[ast_id]
-                return fixed_results(name)
+                return fixed_results(name, self.cart.facts)
         return UNKNOWN
 
     def wanted(self, op) -> int:

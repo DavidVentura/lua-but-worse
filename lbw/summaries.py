@@ -9,7 +9,7 @@ values or builtins, makes it unknown.
 from typing import Callable, Optional, Sequence
 
 from . import ast
-from .builtin_facts import UNKNOWN, fixed_results
+from .builtin_facts import UNKNOWN, Builtin, fixed_results
 from .resolve import FunctionInfo, GlobalRef, Resolution
 
 
@@ -48,13 +48,14 @@ def direct_callee(res: Resolution, call: ast.Expr, known_globals: dict[str, Func
     return known_globals.get(call.func.name) if isinstance(binding, GlobalRef) else None
 
 
-def fixed_builtin_results(res: Resolution, call: ast.Expr, is_builtin: Callable[[str], bool]) -> int:
+def fixed_builtin_results(res: Resolution, call: ast.Expr, is_builtin: Callable[[str], bool],
+                          facts: dict[str, Builtin]) -> int:
     name = res.builtin_name(call.func, is_builtin) if isinstance(call, ast.Call) else None
-    return UNKNOWN if name is None else fixed_results(name)
+    return UNKNOWN if name is None else fixed_results(name, facts)
 
 
 def result_counts(res: Resolution, functions: list[tuple[FunctionInfo, ast.Block]],
-                  known_globals: dict[str, FunctionInfo], is_builtin: Callable[[str], bool],
+                  known_globals: dict[str, FunctionInfo], is_builtin: Callable[[str], bool], facts: dict[str, Builtin],
                   builtin_counts: Optional[dict[int, int]] = None) -> dict[int, int]:
     """id of each FunctionInfo -> the number of results it always returns, or UNKNOWN."""
     returns = {id(info): _returns(body) for info, body in functions}
@@ -69,7 +70,7 @@ def result_counts(res: Resolution, functions: list[tuple[FunctionInfo, ast.Block
             return len(r.values) - 1 + builtin_counts[id(last)]
         if isinstance(last, (ast.Vararg, ast.MethodCall)):
             return UNKNOWN
-        builtin_count = fixed_builtin_results(res, last, is_builtin)
+        builtin_count = fixed_builtin_results(res, last, is_builtin, facts)
         if builtin_count != UNKNOWN:
             return len(r.values) - 1 + builtin_count
         if isinstance(last, ast.Call):

@@ -123,6 +123,8 @@ class TypeSummaries:
     indirect: frozenset[int] = frozenset()
     # builtin name -> the engine functions its calls can reach directly, from the API headers (codegen.DirectCall)
     direct: dict[str, tuple] = field(default_factory=dict)
+    # builtin name -> what calling it does and gives (builtin_facts.Builtin), engine APIs' as their headers say
+    facts: dict[str, object] = field(default_factory=dict)
     # constructor site -> what its tables hold at keys other than constant strings: their elements
     elements: dict[int, Contents] = field(default_factory=dict)
     # constructor site -> every write to its tables, whatever the key, for what pairs can give

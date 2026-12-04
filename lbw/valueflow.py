@@ -16,7 +16,7 @@ from enum import Enum
 from typing import Callable, Iterable, Optional
 
 from . import ir, p8scii
-from .builtin_facts import BUILTINS, NUMERIC, UNKNOWN
+from .builtin_facts import NUMERIC, UNKNOWN, Builtin
 from .lattice import ANY, ANY_SHAPE, ARITHMETIC, BITWISE, BOOL, COMPARISON, FALSE, FUN, METAMETHODS, NIL, NO_SHAPES, NONE, \
     NUM, STR, TAB, THREAD, TRUE, Contents, Entries, Shapes, TypeSummaries
 from .resolve import EnvRef, FunctionInfo, GlobalRef, LocalRef, Resolution, UpvalueRef, Var
@@ -148,6 +148,8 @@ class ValueFlow:
     constructed: dict[int, frozenset[bytes]]
     # the globals assigned before anything but the main chunk reads them
     initialized: frozenset[str]
+    # id(FunctionInfo) of the functions some call reaches, the main chunk aside
+    invoked: frozenset[int]
 
     def __post_init__(self):
         self.decoded: dict[tuple, frozenset] = {}
@@ -194,9 +196,9 @@ class ValueFlow:
 
 class _Solver:
     def __init__(self, res: Resolution, functions: dict[int, ir.Function], infos: dict[int, FunctionInfo],
-                 is_builtin: Callable[[str], bool], direct: dict, initialized: set[str]):
+                 is_builtin: Callable[[str], bool], direct: dict, facts: dict[str, Builtin], initialized: set[str]):
         self.res, self.functions, self.infos, self.is_builtin = res, functions, infos, is_builtin
-        self.direct, self.initialized = direct, initialized
+        self.direct, self.facts, self.initialized = direct, facts, initialized
         self.ids: dict[tuple, int] = {}
         self.keys: list[tuple] = []
         # each set is a bitset over the abstract values met so far, by their index here: unions and what's new are
@@ -213,6 +215,7 @@ class _Solver:
         self.reactions: list[tuple[Callable, int]] = []
         self.done: set = set()
         self.through_values: set[int] = set()
+        self.invoked: set[int] = set()
         # constant string fields each constructor sets when it builds a table, which reading never finds absent
         self.constructed: dict[int, set[bytes]] = {GLOBALS: set()}
         # tables a builtin call makes are a site of their own, told apart by an object kept alive for its id
@@ -416,6 +419,7 @@ class _Solver:
             return
         match callee:
             case Fn(function):
+                self.invoked.add(function)
                 if through_value:
                     self.through_values.add(function)
                 info = self.infos[function]
@@ -430,7 +434,8 @@ class _Solver:
                 self.builtin(name, args, result, key)
             case Iterator(site):
                 self.watch(self.node(("iterated", site)), lambda new: [
-                    self.edge(self.elements(t.site), self.pos(result, 0)) for t in new if isinstance(t, Table)])
+                    (self.edge(self.elements(t.site), self.pos(result, 0)), self.stepped(t.site))
+                    for t in new if isinstance(t, Table)])
                 for j in range(REST + 1):
                     self.add(self.pos(result, j), NIL_VALUE)
             case Table(site):
@@ -465,6 +470,20 @@ class _Solver:
         if self.once(("megamorphic callees",)):
             self.watch(callees, lambda new: [self.invoke(("megamorphic",), c, shared_args, ("megamorphic result",))
                                              for c in new])
+
+    def compared(self, key: tuple, values: int):
+        """values are compared with each other by == inside a builtin (rt_eq), which calls the __eq of a table's
+        metatable."""
+        if not self.once(("compared", key)):
+            return
+        args = self.values_bundle(("eq",) + key, [values, values])
+        self.each_table(values, lambda site: self.invoke_each(("eq", site) + key, self.handlers(site, b"__eq"), args,
+                                                              ("eq result",) + key, _functions))
+
+    def stepped(self, site: int):
+        """An all() or foreach step over site's tables, which compares the element it gave last with the one now at
+        its position."""
+        self.compared(("step", site), self.elements(site))
 
     def metamethod(self, key: tuple, site: int, name: bytes, react: Callable[[AbstractValue], None]):
         """Calls react with each value that a metatable of site's tables holds under name."""
@@ -539,7 +558,7 @@ class _Solver:
             return node
         if site == GLOBALS:
             # the builtins are globals too, though nothing in the cart assigns them
-            names = [k.value.decode("latin1")] if isinstance(k, Str) else BUILTINS if k == Primitive.STRING else []
+            names = [k.value.decode("latin1")] if isinstance(k, Str) else self.facts if k == Primitive.STRING else []
             self.add(node, {Native(name) for name in names if self.is_builtin(name)})
         match k:
             case Str(name):
@@ -729,6 +748,7 @@ class _Solver:
             custom = {ir.IteratorKind.PAIRS: b"__pairs", ir.IteratorKind.IPAIRS: b"__ipairs"}.get(kind)
             if kind == ir.IteratorKind.ALL:
                 self.edge(self.elements(site), targets[0])
+                self.stepped(site)
             elif kind == ir.IteratorKind.IPAIRS:
                 self.add(targets[0], NUMBER)
                 self.edge(self.elements(site), targets[1])
@@ -924,7 +944,7 @@ class _Solver:
                 nil_after(3)
             case "foreach":
                 each = self.positions(("each",) + key)
-                self.each_table(args[0], lambda s: self.edge(self.elements(s), each[0]))
+                self.each_table(args[0], lambda s: (self.edge(self.elements(s), each[0]), self.stepped(s)))
                 gives(NIL_VALUE)
                 self.invoke_each(key, args[1], each, ("ignored",) + key)
             case "menuitem":
@@ -936,7 +956,15 @@ class _Solver:
                 self.edge(args[1], out[0])
                 nil_after(1)
                 gives(NIL_VALUE, 0, 0)
-            case "del":
+            case "del" | "count":
+                searched = self.node(("searched",) + key)
+                self.edge(args[1], searched)
+                self.each_table(args[0], lambda s: self.edge(self.elements(s), searched))
+                self.compared(key, searched)
+                if name == "count":
+                    self.add(out[0], NUMBER)
+                    nil_after(1)
+                    return
                 self.edge(args[1], out[0])
                 gives(NIL_VALUE)
             case "deli":
@@ -991,7 +1019,7 @@ class _Solver:
             case "rawequal":
                 self.add(out[0], BOOLEAN)
                 nil_after(1)
-            case "count" | "rawlen":
+            case "rawlen":
                 self.add(out[0], NUMBER)
                 nil_after(1)
             case _ if name in NUMERIC:
@@ -1019,9 +1047,9 @@ class _Solver:
                 settled = True
                 break
         if not settled:
-            builtin = BUILTINS.get(name)
-            t |= builtin.type if builtin is not None else CONSOLE_KINDS
-            count = builtin.results if builtin is not None else UNKNOWN
+            builtin = self.facts[name]
+            t |= builtin.type
+            count = builtin.results
         values = primitives(t & CONSOLE_KINDS) | NIL_VALUE if t & ~CONSOLE_KINDS else primitives(t)
         if count == UNKNOWN:
             for node in out:
@@ -1054,11 +1082,11 @@ def _initialized(res: Resolution, functions: dict[int, ir.Function], init: Optio
 
 
 def solve(res: Resolution, functions: dict[int, ir.Function], is_builtin: Callable[[str], bool],
-          direct: dict, entry_points: Iterable[str], init: Optional[FunctionInfo] = None) -> ValueFlow:
+          direct: dict, facts: dict[str, Builtin], entry_points: Iterable[str], init: Optional[FunctionInfo] = None) -> ValueFlow:
     """Every set in the cart; entry_points are the globals the engine calls, with no arguments, after the main
     chunk has run."""
     infos = _infos(res)
-    solver = _Solver(res, functions, infos, is_builtin, direct, _initialized(res, functions, init))
+    solver = _Solver(res, functions, infos, is_builtin, direct, facts, _initialized(res, functions, init))
     for function in functions:
         solver.function(function)
     nothing = solver.values_bundle(("engine",), [])
@@ -1068,7 +1096,8 @@ def solve(res: Resolution, functions: dict[int, ir.Function], is_builtin: Callab
     solver.run()
     bits = {key: solver.sets[index] for key, index in solver.ids.items() if solver.sets[index]}
     return ValueFlow(bits, solver.values, frozenset(solver.through_values),
-                     {site: frozenset(names) for site, names in solver.constructed.items()}, frozenset(solver.initialized))
+                     {site: frozenset(names) for site, names in solver.constructed.items()}, frozenset(solver.initialized),
+                     frozenset(solver.invoked))
 
 
 def _contents(values: frozenset) -> Contents:
@@ -1076,7 +1105,7 @@ def _contents(values: frozenset) -> Contents:
 
 
 def type_summaries(flow: ValueFlow, res: Resolution, functions: dict[int, ir.Function], call_counts: dict[int, int],
-                   direct: dict) -> TypeSummaries:
+                   direct: dict, facts: dict[str, Builtin]) -> TypeSummaries:
     """The solved sets in the form the per-function flow and the backend read. They are coarser than the sets
     themselves, which the flow narrows each value to (TypeSummaries.flow)."""
     from .types import constructor_keys
@@ -1141,7 +1170,7 @@ def type_summaries(flow: ValueFlow, res: Resolution, functions: dict[int, ir.Fun
     return TypeSummaries(
         params=params, results=results, globals=globals_, fields=fields, any_field=any_field, metamethods=metamethods,
         call_counts=call_counts, shape_keys=constructor_keys(functions), shape_fields=shape_fields,
-        param_shapes=param_shapes, result_shapes=result_shapes, direct=dict(direct),
+        param_shapes=param_shapes, result_shapes=result_shapes, direct=dict(direct), facts=facts,
         indirect=frozenset(fid for fid in flow.through_values if fid in params),
         all_params=params, all_param_shapes=param_shapes,
         elements={site: _contents(held("elem", site)) for site in sites}, entries=entries,
