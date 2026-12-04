@@ -20,15 +20,20 @@ typedef enum {
     RT_LOCAL_TAB,
 } rt_tag;
 
-// 8 bytes on 32-bit targets, so a value travels in two registers without repacking
-typedef struct {
-    uint32_t tag;
-    union {
-        fix32_t num;
-        uint32_t b;
-        uint32_t idx;   // string id, table or closure handle
-        struct rt_table_storage* local;
+// 8 bytes on 32-bit targets, so a value travels in two registers without repacking. The 64-bit member is what
+// keeps it in registers: gcc gives a plain two-word struct no machine mode on Xtensa, so it went through the
+// stack at every call.
+typedef union {
+    struct {
+        uint32_t tag;
+        union {
+            fix32_t num;
+            uint32_t b;
+            uint32_t idx;   // string id, table or closure handle
+            struct rt_table_storage* local;
+        };
     };
+    uint64_t word;
 } rt_value;
 _Static_assert(sizeof(rt_value) == 2 * sizeof(uintptr_t), "rt_value must stay two words");
 
@@ -110,10 +115,11 @@ void rt_reset(void);
 
 void rt_incref_obj(rt_value v);
 void rt_decref_obj(rt_value v);
-static inline void rt_incref(rt_value v) {
+// out of line, rt_release, rt_store and rt_move each made a second call just to test the tag
+static inline __attribute__((always_inline)) void rt_incref(rt_value v) {
     if (v.tag >= RT_STR) rt_incref_obj(v);
 }
-static inline void rt_decref(rt_value v) {
+static inline __attribute__((always_inline)) void rt_decref(rt_value v) {
     if (v.tag >= RT_STR) rt_decref_obj(v);
 }
 // takes a new reference to src, then releases what dst held
@@ -520,6 +526,10 @@ static inline int32_t rt_std_rotr(rt_value a, rt_value b) {
 static inline int32_t rt_std_bnot(rt_value a) {
     return fix32_bnot(rt_num_value(a, __ZERO)).bits;
 }
+
+// Bumped whenever what carts and the firmware pass between them changes without changing the names below (a
+// value's layout, how it's passed): carts built for another number would load and then misbehave.
+#define RT_ABI 2
 
 // Every out-of-line symbol compiled carts may reference: the ELF loader resolves carts against this list,
 // so a function added above but missing here fails to load instead of linking against garbage.
