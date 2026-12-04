@@ -1178,14 +1178,18 @@ class FunctionEmitter:
                 self.cart.constructor_refs[plan] = p
                 self.cart.layouts.append(f"static const uint8_t LR{p}[] = {{{', '.join(map(str, plan))}}};")
             refs = f"LR{self.cart.constructor_refs[plan]}"
-        array = self.new_label("a")
-        self.array(array, str(len(values)), tuple(self.value_c(v) for v in values))
-        storage = self.storage_target(allocate.storage)
-        construct = (f"rt_table_from_shape_direct(&LAYOUT{n}, {array}, {refs}, {len(checked)}, {storage})" if storage
-                     else f"rt_table_from_shape_refs(&LAYOUT{n}, {array}, {refs}, {len(checked)})")
+        storage = self.storage_target(allocate.storage) or "NULL"
         slot = self.slot()
-        self.fill(self.slot_ref(slot), construct)
-        self.values[result] = Emitted(Repr.VALUE, self.slot_ref(slot), owned=slot)
+        target = self.slot_ref(slot)
+        self.expect_empty(target)
+        # the fields are written where the table keeps them, rather than gathered for the runtime to copy
+        fields = self.new_label("f")
+        self.declare(CType.VALUES, fields, f"rt_shape_begin(&LAYOUT{n}, {storage}, &{target})")
+        for i, value in enumerate(values):
+            self.emit(f"{fields}[{i}] = {self.value_c(value)};")
+        if checked:
+            self.emit(f"rt_shape_refs({target}, {refs}, {len(checked)});")
+        self.values[result] = Emitted(Repr.VALUE, target, owned=slot)
 
     def counted(self, value: ir.Value) -> bool:
         e = self.values[value]

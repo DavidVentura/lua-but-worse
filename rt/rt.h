@@ -238,13 +238,15 @@ struct rt_table_storage {
     uint16_t refs;
     rt_table header;
 };
-rt_value rt_table_from_shape_refs(const rt_layout* layout, const rt_value* values, const uint8_t* checked_slots, uint8_t nchecked);   // owned; values borrowed       // owned
+// A table of this layout, in storage or else on the heap, stored owned into *table (which holds nothing): the
+// cart then writes every one of the returned fields before anything reads the table, without references
+rt_value* rt_shape_begin(const rt_layout* layout, rt_table_storage* storage, rt_value* table);
+// takes the references the fields at checked_slots hold, once the cart has written them
+void rt_shape_refs(rt_value t, const uint8_t* checked_slots, uint8_t nchecked);
 // borrowed; for a read the compiler proved lands on a table of this layout
 rt_value rt_get_field(rt_value t, const rt_layout* layout, uint8_t slot);
 // value borrowed; for a write the compiler proved lands on a table of this layout
 void rt_set_field(rt_value t, const rt_layout* layout, uint8_t slot, rt_value value);
-rt_value rt_table_from_shape_local(const rt_layout* layout, const rt_value* values, const uint8_t* checked_slots, uint8_t nchecked, rt_table_storage* storage);
-rt_value rt_table_from_shape_direct(const rt_layout* layout, const rt_value* values, const uint8_t* checked_slots, uint8_t nchecked, rt_table_storage* storage);
 void rt_rawget(rt_value* out, rt_value t, rt_value key);
 void rt_rawset(rt_value t, rt_value key, rt_value value);
 uint16_t rt_rawlen(rt_value t);
@@ -537,7 +539,7 @@ static inline int32_t rt_std_bnot(rt_value a) {
 #define RT_EXPORTS(X) \
     X(rt_incref_obj) X(rt_decref_obj) X(rt_box_new) X(rt_box_incref) X(rt_box_decref) X(rt_error) X(rt_typename) X(rt_check_kind) X(rt_check_empty) \
     X(rt_register_const_strs) X(rt_register_cart_strs) X(rt_str_new) X(rt_str_data) X(rt_str_len) \
-    X(rt_table_new) X(rt_table_from_shape_refs) X(rt_table_from_shape_local) X(rt_get_field) X(rt_set_field) X(rt_rawget) X(rt_rawset) X(rt_rawlen) X(rt_next) X(rt_setmetatable) X(rt_getmetatable) \
+    X(rt_table_new) X(rt_shape_begin) X(rt_shape_refs) X(rt_get_field) X(rt_set_field) X(rt_rawget) X(rt_rawset) X(rt_rawlen) X(rt_next) X(rt_setmetatable) X(rt_getmetatable) \
     X(rt_table_setlist) X(rt_closure_new) X(rt_closure_get) X(rt_closure_static) X(rt_call) X(rt_method_call) \
     X(rt_return) X(rt_index) X(rt_get) X(rt_setindex) X(rt_register_sites) X(rt_get_site) X(rt_setindex_site) X(rt_arith) X(rt_unm_slow) X(rt_len) X(rt_concat) X(rt_eq) X(rt_lt) \
     X(rt_le) X(rt_tonumber_arith_slow) X(rt_for_number_slow) X(rt_bitop) X(rt_bnot) X(rt_tostring) X(rt_peek_op) \
@@ -548,7 +550,6 @@ static inline int32_t rt_std_bnot(rt_value a) {
     X(rt_std_add) X(rt_std_insert) X(rt_std_add_args) X(rt_rnd_limit) X(rt_std_rnd_number) X(rt_std_rnd) \
     X(rt_std_pack) X(rt_std_setmetatable) X(rt_std_getmetatable) X(rt_std_rawget) X(rt_std_rawset) X(rt_std_rawequal) X(rt_std_rawlen) \
     X(rt_num_slow) X(fix32_atan2) \
-    X(fix32_sqrt) X(fix32_sin) X(fix32_cos) \
-    X(rt_table_from_shape_direct)
+    X(fix32_sqrt) X(fix32_sin) X(fix32_cos)
 
 #endif

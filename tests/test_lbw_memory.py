@@ -10,10 +10,23 @@ from lbw.resolve import resolve
 from test_lbw_cases import ROOT, RUNTIME, RUNNER, run_cart
 
 
+# a shaped table built the way compiled carts build one
+SHAPED = '''
+static rt_value shaped(const rt_layout* layout, const rt_value* values, const uint8_t* checked, uint8_t nchecked,
+                       rt_table_storage* storage) {
+    rt_value table = RT_NIL_V;
+    rt_value* fields = rt_shape_begin(layout, storage, &table);
+    for (uint16_t i = 0; i < layout->n; i++) fields[i] = values[i];
+    if (nchecked) rt_shape_refs(table, checked, nchecked);
+    return table;
+}
+'''
+
+
 def runtime_probe(code, tmp_path, defines=()):
     source = tmp_path / 'probe.c'
     source.write_text('#include <assert.h>\n#include "' + str(ROOT / 'rt/rt.c') + '"\n'
-                      'uint8_t rt_peek(uint16_t address) { return 0; }\n' + code)
+                      'uint8_t rt_peek(uint16_t address) { return 0; }\n' + SHAPED + code)
     exe = tmp_path / 'probe'
     subprocess.run(['gcc', '-std=gnu11', '-O1', '-g', '-fsanitize=address,undefined',
                     '-fno-sanitize-recover=undefined', *defines, str(source), str(ROOT / 'rt/builtins.c'),
@@ -80,8 +93,8 @@ def test_shaped_tables_keep_fields_arrays_and_hash_entries_together(tmp_path, lo
         rt_register_cart_strs(strings,3,ids);
         rt_value initial[]={RT_INT(7),RT_INT(8)},fields[2];
         rt_table_storage storage={.fields=fields,.capacity=2};
-        rt_value table=''' + ('rt_table_from_shape_direct(&layout,initial,NULL,0,&storage)' if local
-                             else 'rt_table_from_shape_refs(&layout,initial,NULL,0)') + ''';
+        rt_value table=''' + ('shaped(&layout,initial,NULL,0,&storage)' if local
+                             else 'shaped(&layout,initial,NULL,0,NULL)') + ''';
         assert(tab(table)->shaped.extra==NULL);
         rt_rawset(table,RT_STR_V(2),RT_NIL_V);
         assert(tab(table)->shaped.extra==NULL);
@@ -123,8 +136,8 @@ def test_shaped_table_release_handles_scalar_pinned_and_mutated_fields(tmp_path,
             rt_value initial[]={RT_INT(7),RT_STR_V(2)},fields[2];
             rt_table_storage storage={.fields=fields,.capacity=2};
             const uint8_t checked[]={1};
-            rt_value table=''' + ('rt_table_from_shape_direct(&layout,initial,checked,1,&storage)' if local
-                                 else 'rt_table_from_shape_refs(&layout,initial,checked,1)') + ''';
+            rt_value table=''' + ('shaped(&layout,initial,checked,1,&storage)' if local
+                                 else 'shaped(&layout,initial,checked,1,NULL)') + ''';
             assert(tab(table)->shaped.release_slots==0 && tab(table)->shaped.extra==NULL);
             rt_value meta=rt_table_new(0,0);
             rt_setmetatable(table,meta);
@@ -171,7 +184,7 @@ def test_local_table_values_pass_through_generic_calls_without_handles(tmp_path,
         rt_value fields[2],initial[]={RT_INT(7),RT_INT(8)};
         rt_table_storage storage={.fields=fields,.capacity=2};
         for (unsigned i=0;i<40000;i++) {
-            rt_value table=rt_table_from_shape_direct(&layout,initial,NULL,0,&storage);
+            rt_value table=shaped(&layout,initial,NULL,0,&storage);
             assert(table.tag==RT_LOCAL_TAB && table.local==&storage);
             assert(tables.slots.cap==0 && table_hot_cap==0 && table_chunk_count==0);
             assert(read_x(table).num.i==7 && strcmp(rt_typename(table),"table")==0);
@@ -199,7 +212,7 @@ def test_reset_reclaims_local_sidecars_after_their_frame_is_abandoned(tmp_path):
     static void abandon(void) {
         rt_value fields[2],initial[]={RT_INT(7),RT_INT(8)};
         rt_table_storage storage={.fields=fields,.capacity=2};
-        rt_value table=rt_table_from_shape_direct(&layout,initial,NULL,0,&storage);
+        rt_value table=shaped(&layout,initial,NULL,0,&storage);
         rt_value child=rt_table_new(0,0);
         rt_rawset(table,RT_INT(1),child);
         rt_rawset(table,RT_STR_V(2),child);

@@ -589,55 +589,45 @@ static inline void mark_release(uint32_t* slots, uint16_t slot, rt_value key, rt
 
 static rt_value table_new(uint16_t narr, uint16_t nhash, uint16_t inline_fields);
 
-typedef enum { TABLE_HANDLE, TABLE_DIRECT } table_reference;
 
-static rt_value table_from_shape(const rt_layout* layout, const rt_value* values, const uint8_t* checked_slots, uint8_t nchecked, rt_table_storage* storage, table_reference reference) {
+rt_value* rt_shape_begin(const rt_layout* layout, rt_table_storage* storage, rt_value* table) {
     if (storage && (storage->table.tag != RT_NIL || storage->capacity < layout->n)) {
         rt_error("invalid local table storage");
     }
-    rt_value tv = reference == TABLE_DIRECT ? (rt_value){.tag = RT_LOCAL_TAB, .local = storage}
-        : table_new(0, 0, storage ? 0 : layout->n);
+    rt_value tv = storage ? (rt_value){.tag = RT_LOCAL_TAB, .local = storage} : table_new(0, 0, layout->n);
     rt_table* t = tab(tv);
-    if (reference == TABLE_DIRECT) {
+    if (storage) {
         storage->refs = 1;
         t->meta = 0;
         t->shaped.extra = NULL;
         t->shaped.release_slots = 0;
     }
-    // Shared keys need no per-instance clearing; every value slot is overwritten below.
+    // Shared keys need no per-instance clearing; the cart writes every value slot next.
     t->kind = TABLE_SHAPED;
     t->shaped.layout = layout;
     t->shaped.local = storage;
     rt_value* fields = table_values(t);
-    if (storage) storage->table = tv;
-    memcpy(fields, values, layout->n * sizeof(rt_value));
-    if (reference == TABLE_HANDLE) {
+    if (storage) {
+        storage->table = tv;
+    } else {
         table_shape[tv.idx] = layout->id;
         table_fields[tv.idx] = fields;
     }
+    *table = tv;
+    return fields;
+}
+
+void rt_shape_refs(rt_value tv, const uint8_t* checked_slots, uint8_t nchecked) {
+    rt_table* t = tab(tv);
+    rt_value* fields = table_values(t);
     // constant keys are pinned, so they need no reference
     for (uint8_t j = 0; j < nchecked; j++) {
         uint8_t i = checked_slots[j];
-        rt_value value = values[i];
+        rt_value value = fields[i];
         if (value.tag < RT_STR || pinned(value)) continue;
         rt_incref_obj(value);
         if (i < RELEASE_SLOTS) t->shaped.release_slots |= 1u << i;
     }
-    return tv;
-}
-
-rt_value rt_table_from_shape_refs(const rt_layout* layout, const rt_value* values, const uint8_t* checked_slots, uint8_t nchecked) {
-    return table_from_shape(layout, values, checked_slots, nchecked, NULL, TABLE_HANDLE);
-}
-
-rt_value rt_table_from_shape_local(const rt_layout* layout, const rt_value* values, const uint8_t* checked_slots, uint8_t nchecked, rt_table_storage* storage) {
-    if (storage == NULL) rt_error("missing local table storage");
-    return table_from_shape(layout, values, checked_slots, nchecked, storage, TABLE_HANDLE);
-}
-
-rt_value rt_table_from_shape_direct(const rt_layout* layout, const rt_value* values, const uint8_t* checked_slots, uint8_t nchecked, rt_table_storage* storage) {
-    if (storage == NULL) rt_error("missing local table storage");
-    return table_from_shape(layout, values, checked_slots, nchecked, storage, TABLE_DIRECT);
 }
 
 static rt_value table_new(uint16_t narr, uint16_t nhash, uint16_t inline_fields) {

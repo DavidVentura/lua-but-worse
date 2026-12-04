@@ -3,8 +3,51 @@ import subprocess
 
 import pytest
 
-from lbw.compile import compile_source
+from lbw import ir
+from lbw.codegen import CartGen
+from lbw.compile import builtins_from
+from lbw.parser import parse
+from lbw.resolve import resolve
 from test_lbw_cases import ROOT, RUNTIME, run_cart
+
+
+
+def emitted_plans(source: str) -> tuple[CartGen, dict[int, list[ir.Function]]]:
+    """The allocation plans the cart emits, by function: each reached function's own, and the copy building its
+    result into a caller's storage once a call emitted with one passes it storage."""
+    tree = parse(source)
+    res = resolve(tree)
+    cart = CartGen(tree, res, builtins_from([]), [], 'storage.lua', True)
+    emitted = {fid: [plan.normal] for fid, plan in cart.allocations.items() if fid not in cart.unreached}
+    pending = [planned for plans in emitted.values() for planned in plans]
+    while pending:
+        for block in pending.pop().blocks:
+            for op in block.operations:
+                if not isinstance(op, ir.Call) or not isinstance(op.target, ir.Direct) \
+                        or op.result_storage == ir.HEAP_STORAGE or len(emitted[op.target.function]) > 1:
+                    continue
+                caller = cart.allocations[op.target.function].caller
+                emitted[op.target.function].append(caller)
+                pending.append(caller)
+    return cart, emitted
+
+
+def named(cart: CartGen, fid: int, function: str | None) -> bool:
+    info = cart.function_infos[fid]
+    return function is None or info.node is not None and info.node.name == function
+
+
+def local_tables(source: str, function: str | None = None) -> list:
+    """The storage of each table built somewhere other than the heap, in the named function or in any."""
+    cart, emitted = emitted_plans(source)
+    return [op.storage for fid, plans in emitted.items() if named(cart, fid, function)
+            for planned in plans for block in planned.blocks + planned.unreachable for op in block.operations
+            if isinstance(op, ir.Allocate) and op.storage != ir.HEAP_STORAGE]
+
+
+def builds_into_caller(source: str, function: str) -> bool:
+    cart, emitted = emitted_plans(source)
+    return any(len(plans) > 1 for fid, plans in emitted.items() if named(cart, fid, function))
 
 
 def test_used_local_table_aliases_dynamic_keys_and_nonretaining_calls(tmp_path):
@@ -24,7 +67,7 @@ def test_used_local_table_aliases_dynamic_keys_and_nonretaining_calls(tmp_path):
         return 0
     end
     '''
-    assert 'rt_table_from_shape_direct(' in compile_source(source, test_hooks=True)
+    assert local_tables(source)
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['1', '7', '9']
@@ -44,7 +87,7 @@ def test_local_container_retains_inner_scope_table(tmp_path):
         return 0
     end
     '''
-    assert compile_source(source, test_hooks=True).count('rt_table_from_shape_direct(') == 2
+    assert len(local_tables(source)) == 2
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['5']
@@ -68,10 +111,7 @@ def test_fresh_result_storage_passes_through_two_returning_helpers(tmp_path):
         return 0
     end
     '''
-    generated = compile_source(source, test_hooks=True)
-    assert '_make_local_value(rt_table_storage*' in generated
-    assert '_middle_local_value(rt_table_storage*' in generated
-    assert '_outer_local_value(rt_table_storage*' in generated
+    assert all(builds_into_caller(source, name) for name in ("make", "middle", "outer"))
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
 
@@ -105,7 +145,7 @@ def test_retained_tables_keep_persistent_storage(escape, tmp_path):
     end
     function main() f() printh(saved.x) return 0 end
     '''
-    assert 'rt_table_from_shape_direct(' not in compile_source(source, test_hooks=True)
+    assert not local_tables(source)
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['7']
@@ -128,9 +168,8 @@ def test_loop_carried_and_iteration_local_lifetimes(tmp_path):
         return 0
     end
     '''
-    generated = compile_source(source, test_hooks=True)
-    assert '_make_local_value(' not in generated
-    assert 'rt_table_from_shape_direct(' in generated
+    # only the temporary is built in the frame: make's result is kept, so make gets no copy building into its caller
+    assert local_tables(source, "main") and not builds_into_caller(source, "make")
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['465']
@@ -152,7 +191,7 @@ def test_coroutine_retains_table_across_suspension(tmp_path):
         return 0
     end
     '''
-    assert 'rt_table_from_shape_direct(' not in compile_source(source, test_hooks=True)
+    assert not local_tables(source)
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['7', '8']
@@ -170,10 +209,8 @@ def test_callee_stores_fresh_table_in_parameter(store, read, tmp_path):
         return 0
     end
     '''
-    generated = compile_source(source, test_hooks=True)
-    put = generated[generated.index("// put (line"):]
     # the table put stores outlives its frame; the caller's own box may live in the caller's
-    assert 'rt_table_from_shape_direct(' not in put[:put.index("\n}\n")]
+    assert not local_tables(source, "put")
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['7']
@@ -190,7 +227,7 @@ def test_local_reference_cycle_keeps_persistent_storage(tmp_path):
         return 0
     end
     '''
-    assert 'rt_table_from_shape_direct(' not in compile_source(source, test_hooks=True)
+    assert not local_tables(source)
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['2']
@@ -208,7 +245,7 @@ def test_local_iterator_shadow_can_retain_argument(tmp_path):
     end
     function main() f() printh(saved.x) return 0 end
     '''
-    assert 'rt_table_from_shape_direct(' not in compile_source(source, test_hooks=True)
+    assert not local_tables(source)
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['7']
@@ -230,7 +267,7 @@ def test_coexisting_return_candidates_do_not_share_one_storage(tmp_path):
         return 0
     end
     '''
-    assert '_make_local_value(' not in compile_source(source, test_hooks=True)
+    assert not builds_into_caller(source, "make")
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['1', '2']
@@ -246,7 +283,7 @@ def test_deep_returned_field_alias_remains_alive(tmp_path):
     end
     function main() f() printh(saved.x) return 0 end
     '''
-    assert 'rt_table_from_shape_direct(' not in compile_source(source, test_hooks=True)
+    assert not local_tables(source)
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['7']
@@ -259,6 +296,14 @@ def test_runtime_reset_after_local_storage_frame_unwinds(tmp_path):
     #include <setjmp.h>
     #include "rt.h"
     static jmp_buf jump;
+    static rt_value shaped(const rt_layout* layout, const rt_value* values, const uint8_t* checked, uint8_t nchecked,
+                           rt_table_storage* storage) {
+        rt_value table = RT_NIL_V;
+        rt_value* fields = rt_shape_begin(layout, storage, &table);
+        for (uint16_t i = 0; i < layout->n; i++) fields[i] = values[i];
+        if (nchecked) rt_shape_refs(table, checked, nchecked);
+        return table;
+    }
     static const uint16_t keys[]={0};
     static const uint8_t index_slots[]={1,0,0,0};
     static const uint8_t checked[]={0};
@@ -268,7 +313,7 @@ def test_runtime_reset_after_local_storage_frame_unwinds(tmp_path):
         rt_value fields[1];
         rt_table_storage storage={.fields=fields,.capacity=1};
         rt_value child=rt_table_new(0,0);
-        rt_value table=rt_table_from_shape_local(&shape,&child,checked,1,&storage);
+        rt_value table=shaped(&shape,&child,checked,1,&storage);
         rt_decref(child);
         rt_rawset(table,RT_INT(1),RT_INT(7));
         rt_rawset(table,RT_INT(3),RT_INT(9));
@@ -285,7 +330,7 @@ def test_runtime_reset_after_local_storage_frame_unwinds(tmp_path):
         rt_value fields[1];
         rt_table_storage storage={.fields=fields,.capacity=1};
         rt_value value=RT_INT(7);
-        rt_value table=rt_table_from_shape_local(&shape,&value,NULL,0,&storage);
+        rt_value table=shaped(&shape,&value,NULL,0,&storage);
         rt_decref(table);
         assert(storage.table.tag==RT_NIL);
         rt_reset();
@@ -323,7 +368,7 @@ def test_tables_reaching_other_code_keep_persistent_storage(setup, escape, tmp_p
         return 0
     end
     '''
-    assert 'rt_table_from_shape_direct(' not in compile_source(source, test_hooks=True)
+    assert not local_tables(source)
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['7']
@@ -339,7 +384,7 @@ def test_call_storage_holds_result_beside_table_stored_in_argument(tmp_path):
         return 0
     end
     '''
-    assert '_make_local_value(rt_table_storage*' in compile_source(source, test_hooks=True)
+    assert builds_into_caller(source, "make")
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['3']
@@ -351,7 +396,7 @@ def test_call_storage_refuses_escaping_result_beside_local_argument_table(tmp_pa
     function f() local box={} saved=make(box) end
     function main() f() printh(saved.y) return 0 end
     '''
-    assert '_make_local_value(' not in compile_source(source, test_hooks=True)
+    assert not builds_into_caller(source, "make")
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['2']
@@ -369,7 +414,7 @@ def test_table_stored_through_closure_assigned_local_keeps_persistent_storage(tm
     end
     function main() f() printh(store.item.x) return 0 end
     '''
-    assert 'rt_table_from_shape_direct(' not in compile_source(source, test_hooks=True)
+    assert not local_tables(source)
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['7']
