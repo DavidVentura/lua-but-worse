@@ -36,6 +36,12 @@ def only(t: int, tags: int) -> bool:
     return t != NONE and t & ~tags == 0
 
 
+def operator_metamethods(operator: str, arity: int) -> tuple[str, ...]:
+    if operator in BITWISE or operator == "~":
+        return ()
+    return (UNARY_METAMETHODS if arity == 1 else OPERATOR_METAMETHODS).get(operator, ())
+
+
 @dataclass(frozen=True)
 class Shapes:
     sites: frozenset[int] = frozenset()

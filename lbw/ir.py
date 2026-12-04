@@ -180,7 +180,6 @@ class Compute:
     result: Value
     operator: Operator
     inputs: tuple[Value, ...]
-    invokes_lua: bool = False
 
 
 @dataclass(frozen=True)
@@ -660,7 +659,7 @@ class Lowerer:
                 if len(parts) == 1:
                     return parts[0]
                 result = self.value()
-                self.emit(Compute(result, Operator.CONCATENATE, tuple(parts), True))
+                self.emit(Compute(result, Operator.CONCATENATE, tuple(parts)))
                 return result
             case ast.BinOp(_, op, left, right):
                 inputs = (self.expr(left), self.expr(right))
@@ -669,7 +668,7 @@ class Lowerer:
                 if folded is not None:
                     return folded
                 result = self.value()
-                self.emit(Compute(result, Operator(op), inputs, True))
+                self.emit(Compute(result, Operator(op), inputs))
                 return result
             case ast.UnOp(_, op, operand):
                 value = self.expr(operand)
@@ -679,7 +678,7 @@ class Lowerer:
                 elif (folded := self.folded(op, (value,))) is not None:
                     return folded
                 else:
-                    self.emit(Compute(result, Operator(op), (value,), op != "not"))
+                    self.emit(Compute(result, Operator(op), (value,)))
                 return result
         raise AssertionError(f"unhandled lowered expression {e!r}")
 
@@ -790,7 +789,7 @@ class Lowerer:
                     self.expressions[id(target)] = current
                     rhs = self.expr(value)
                     result = self.value()
-                    self.emit(Compute(result, Operator(op), (current, rhs), True))
+                    self.emit(Compute(result, Operator(op), (current, rhs)))
                     self.store(prepared, result)
                 case ast.CallStmt(_, call):
                     # only a plain call takes it, first thing, before its arguments could see it

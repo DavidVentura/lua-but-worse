@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Optional
 from . import ir
 from .c import Declaration as CDeclaration, KindChecks, Locals as CLocals, Type as CType, argument_or_nil, arguments_from, \
     closure_signature, kinds, render_scratch
-from .effect_facts import Effects, builtin_effects, runs_code
+from .effect_facts import Effects, builtin_effects
 from .lattice import ANY, NIL, NONE, NUM, SCALAR, Body, only
 from .liveness import color_locals, solve
 from .resolve import Binding, FunctionInfo, GlobalRef, LocalRef, UpvalueRef, Var, binding_order
@@ -251,7 +251,7 @@ class FunctionEmitter:
                 if id(op) in self.constructors:
                     return [key, value]
                 return [owner, key, value]
-            case ir.Compute(_, _, inputs, _):
+            case ir.Compute(_, _, inputs):
                 return list(inputs)
             case ir.ReadMemory(_, address, _):
                 return [address]
@@ -491,7 +491,7 @@ class FunctionEmitter:
         # running cart code can reassign globals and boxes or free any table
         if isinstance(op, ir.Call):
             return not self.call_effect(op).preserves_values
-        return runs_code(op, self.cart.type_summaries, self.flow.invokes)
+        return self.flow.invocations.runs_code(op)
 
     def frees(self, op) -> bool:
         if self.runs_code(op):

@@ -4,6 +4,7 @@ from typing import Optional
 
 from . import ir
 from .builtin_facts import BUILTINS
+from .invocation import Invocations
 from .resolve import LocalRef
 
 
@@ -75,10 +76,11 @@ class FunctionStorage:
 
 
 class StorageAnalysis:
-    def __init__(self, functions: dict[int, ir.Function], resumable: set[int], may_equal: bool = True,
+    def __init__(self, functions: dict[int, ir.Function], resumable: set[int], invocations: dict[int, Invocations], may_equal: bool = True,
                  custom_iterations: frozenset[ir.IteratorKind] = frozenset({ir.IteratorKind.PAIRS, ir.IteratorKind.IPAIRS})):
         self.functions = functions
         self.resumable = resumable
+        self.invocations = invocations
         self.may_equal = may_equal
         # the loop kinds that may iterate with what __pairs or __ipairs gave: the cart's own code, handed the table
         self.custom_iterations = custom_iterations
@@ -265,7 +267,8 @@ class _Function:
                 self.retain(self.get(owner))
                 self.retain(self.get(metatable))
                 self.put(result, self.get(owner))
-            case ir.Compute(result, _, inputs, invokes_lua):
+            case ir.Compute(result, _, inputs):
+                invokes_lua = self.analysis.invocations[self.function.index].operator(op)
                 if invokes_lua:
                     for value in inputs:
                         self.retain(self.get(value))

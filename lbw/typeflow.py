@@ -2,11 +2,12 @@ from dataclasses import dataclass, field
 from typing import AbstractSet, Iterable, Optional
 
 from . import ir, valueflow
+from .invocation import Invocations
 from .resolve import Binding, GlobalRef, LocalRef, Resolution, UpvalueRef, is_constant_glyph
-from .effect_facts import builtin_effects, custom_iteration, operator_may_invoke, runs_code
+from .effect_facts import builtin_effects, custom_iteration
 from .builtin_facts import NUMERIC, UNKNOWN, rnd_picks
-from .lattice import (ANY, ARITHMETIC, ARITHMETIC_METAMETHODS, BITWISE, BOOL, COMPARISON, FALSE,
-                    FALSY, FUN, NIL, NONE, NUM, SCALAR, STR, TAB, THREAD, TRUE,
+from .lattice import (ANY, ARITHMETIC, BITWISE, BOOL, COMPARISON, FALSE,
+                    FALSY, FUN, NIL, NONE, NUM, STR, TAB, THREAD, TRUE,
                     ANY_SHAPE, NO_SHAPES, ANY_CONTENTS, NO_CONTENTS, ANY_ENTRIES, Contents, Parameters, Shapes, TypeSummaries, constant_type, only)
 
 
@@ -83,6 +84,7 @@ class TypeFlow:
         for i, b in enumerate(function.params):
             self.var_shapes[id(b.var)] |= parameters.shapes[i] if parameters is not None and not b.var.boxed else ANY_SHAPE
         self.values = {}
+        self.invocations = Invocations(summaries, self.get, self.shape)
         self.load_versions = {}
         self.edges = {}
         self.stores = {}
@@ -258,14 +260,12 @@ class TypeFlow:
 
     def compute(self, op):
         operator = op.operator.value
-        operands = union(self.get(v) for v in op.inputs)
         if operator in ARITHMETIC:
-            names = ('__unm',) if len(op.inputs) == 1 else ARITHMETIC_METAMETHODS
-            return NUM if not self.summaries.may_define(*names) or operands & ~(SCALAR | STR) == 0 else ANY
+            return ANY if self.invokes(op) else NUM
         if operator == '#':
-            return ANY if self.summaries.may_define('__len') else NUM
+            return ANY if self.invokes(op) else NUM
         if operator == '..':
-            return ANY if self.summaries.may_define('__concat') else STR
+            return ANY if self.invokes(op) else STR
         if operator in BITWISE or operator == '~':
             return NUM
         if operator in COMPARISON or operator == 'not':
@@ -273,7 +273,7 @@ class TypeFlow:
         raise AssertionError(op)
 
     def invokes(self, op):
-        return bool(union(self.get(v) for v in op.inputs) & ~(SCALAR | STR)) and operator_may_invoke(op, self.summaries)
+        return self.invocations.operator(op)
 
     def call_type(self, op):
         if isinstance(op.target, ir.Direct):
@@ -391,7 +391,7 @@ class TypeFlow:
                 facts.versions[binding] = self.clobbers[id(op)]
 
     def effects(self, op, facts):
-        if runs_code(op, self.summaries, self.invokes):
+        if self.invocations.runs_code(op):
             self.invalidate(facts, op)
         if not isinstance(op, ir.Call):
             return

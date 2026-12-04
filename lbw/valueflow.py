@@ -19,7 +19,7 @@ from . import ir, p8scii
 from .fix32 import reads_as_number
 from .builtin_facts import NUMERIC, UNKNOWN, Builtin
 from .lattice import ANY, ANY_SHAPE, ARITHMETIC, BITWISE, BOOL, COMPARISON, FALSE, FUN, METAMETHODS, NIL, NO_SHAPES, NONE, \
-    NUM, STR, TAB, THREAD, TRUE, Contents, Entries, Shapes, TypeSummaries
+    NUM, STR, TAB, THREAD, TRUE, Contents, Entries, Shapes, TypeSummaries, operator_metamethods
 from .resolve import EnvRef, FunctionInfo, GlobalRef, LocalRef, Resolution, UpvalueRef, Var
 
 
@@ -93,7 +93,11 @@ _KIND = {Primitive.NIL: NIL, Primitive.FALSE: FALSE, Primitive.TRUE: TRUE, Primi
 
 def _functions(value: AbstractValue) -> bool:
     """What a metamethod's value must be for pico-8 to call it."""
-    return isinstance(value, (Fn, Native))
+    return isinstance(value, (Fn, Native, Iterator))
+
+
+def _callable(value: AbstractValue) -> bool:
+    return isinstance(value, (Fn, Native, Iterator, Table))
 
 
 def kind(value: AbstractValue) -> int:
@@ -227,6 +231,9 @@ class ValueFlow:
 
     def metatable(self, site: int) -> frozenset:
         return self._get(("meta", site))
+
+    def string_writes(self, site: int) -> frozenset:
+        return self._get(("strings", site))
 
     def global_(self, name: str) -> frozenset:
         return self.field(GLOBALS, p8scii.encode(name))
@@ -453,8 +460,12 @@ class _Solver:
     # ---- calls ----
 
     def invoke(self, key: tuple, callee: AbstractValue, args: list[int], result: tuple, through_value: bool = True):
+        shared_args = self.positions(("invoke args", key, callee))
+        for source, target in zip(args, shared_args):
+            self.edge(source, target)
         if not self.once(("invoke", key, callee)):
             return
+        args = shared_args
         match callee:
             case Fn(function):
                 self.invoked.add(function)
@@ -477,9 +488,9 @@ class _Solver:
                 for j in range(REST + 1):
                     self.add(self.pos(result, j), NIL_VALUE)
             case Table(site):
-                # a table with __call is called with itself first; pico-8 calls only a function found there
-                self.invoke_each(("__call", site) + key, self.handlers(site, b"__call"),
-                                 self.prepended(key + (site,), frozenset({callee}), args), result, _functions)
+                # a table with __call is called with itself first, including through another table's __call
+                self.invoke_each(key, self.handlers(site, b"__call"),
+                                 self.prepended(key + (site,), frozenset({callee}), args), result, _callable)
 
     def invoke_each(self, key: tuple, callee: int, args: list[int], result: tuple,
                     accept: Callable[[AbstractValue], bool] = lambda value: True):
@@ -516,7 +527,7 @@ class _Solver:
             return
         args = self.values_bundle(("eq",) + key, [values, values])
         self.each_table(values, lambda site: self.invoke_each(("eq", site) + key, self.handlers(site, b"__eq"), args,
-                                                              ("eq result",) + key, _functions))
+                                                              ("eq result",) + key, _callable))
 
     def stepped(self, site: int):
         """An all() or foreach step over site's tables, which compares the element it gave last with the one now at
@@ -531,7 +542,8 @@ class _Solver:
         """Every value site's metatables hold under name, gathered once for all who look it up."""
         node = self.node(("handlers", site, name))
         if self.once(("handlers", site, name)):
-            self.each_table(self.metatable(site), lambda m: self.edge(self.field(m, name), node))
+            self.each_table(self.metatable(site), lambda m: (self.edge(self.field(m, name), node),
+                                                             self.edge(self.strings(m), node)))
         return node
 
     # ---- reading and writing tables ----
@@ -741,28 +753,36 @@ class _Solver:
         result = self.v(function, op.result)
         operator = op.operator.value
         inputs = [self.v(function, value) for value in op.inputs]
-        unary = len(inputs) == 1
         if operator == "not":
             self.add(result, BOOLEAN)
             return
         if operator in BITWISE or operator == "~":
             self.add(result, NUMBER)
             return
+        if operator == "..":
+            left = inputs[0]
+            for step, right in enumerate(inputs[1:], 1):
+                target = result if step == len(inputs) - 1 else self.node(("concat", function, op.result, step))
+                self.compute_operands(function, op, [left, right], target, step)
+                left = target
+            return
+        self.compute_operands(function, op, inputs, result, 0)
+
+    def compute_operands(self, function: int, op: ir.Compute, inputs: list[int], result: int, step: int):
+        operator = op.operator.value
         if operator in COMPARISON:
             self.add(result, BOOLEAN)
-            name = {"==": b"__eq", "!=": b"__eq", "<": b"__lt", ">": b"__lt", "<=": b"__le", ">=": b"__le"}[operator]
             gives = None
         elif operator == "..":
-            name, gives = b"__concat", STRING
+            gives = STRING
         elif operator == "#":
-            name, gives = b"__len", NUMBER
+            gives = NUMBER
         else:
             assert operator in ARITHMETIC or operator == "-", operator
-            name, gives = (b"__unm" if unary else
-                           {"+": b"__add", "-": b"__sub", "*": b"__mul", "/": b"__div", "%": b"__mod", "^": b"__pow",
-                            "\\": b"__idiv"}[operator]), NUMBER
-        args = self.values_bundle(("operands", function, op.result), inputs)
-        bundle = ("operator", function, op.result)
+            gives = NUMBER
+        name = operator_metamethods(operator, len(inputs))[0].encode("latin1")
+        args = self.values_bundle(("operands", function, op.result, step), inputs)
+        bundle = ("operator", function, op.result, step)
 
         def operand(new):
             for o in new:
@@ -770,7 +790,7 @@ class _Solver:
                     # # of a table is its length unless __len answers
                     if operator == "#":
                         self.add(result, NUMBER)
-                    self.invoke_each(bundle, self.handlers(o.site, name), args, bundle, _functions)
+                    self.invoke_each(bundle, self.handlers(o.site, name), args, bundle, _callable)
                 elif gives is not None:
                     self.add(result, gives)
         for node in inputs:
@@ -802,7 +822,7 @@ class _Solver:
                 key = ("custom", function, op.result, site)
                 triple = ("triple",) + key
                 self.invoke_each(key, self.handlers(site, custom), self.values_bundle(key, [frozenset({Table(site)})]), triple,
-                                 _functions)
+                                 _callable)
                 step = self.values_bundle(("step",) + key, [self.pos(triple, 1), self.v(function, op.control)])
                 self.invoke_each(("next",) + key, self.pos(triple, 0), step, bundle)
         self.each_table(self.v(function, op.state), tables)
@@ -1201,8 +1221,8 @@ def type_summaries(flow: ValueFlow, res: Resolution, functions: dict[int, ir.Fun
         entries[site] = Entries(_contents(held("keys", site)), _contents(values))
     metatables = {m.site for (site,) in by_kind["meta"] for m in held("meta", site) if isinstance(m, Table)}
     metamethods = frozenset(name for name in METAMETHODS for m in metatables
-                            if kinds(held("field", m, p8scii.encode(name))) & (FUN | TAB))
-    index_functions = any(kinds(held("field", m, b"__index")) & FUN for m in metatables)
+                            if kinds(held("field", m, p8scii.encode(name)) | held("strings", m)) & (FUN | TAB))
+    index_functions = any(kinds(held("field", m, b"__index") | held("strings", m)) & FUN for m in metatables)
 
     def parameters(info: FunctionInfo) -> tuple[list[int], list[Shapes]]:
         # a function nothing calls gets nothing, which can't type its body; anything does

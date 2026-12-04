@@ -3,7 +3,7 @@ from typing import Callable, Optional
 
 from . import ir
 from .resolve import FunctionInfo, GlobalRef, LocalRef, Resolution, UpvalueRef
-from .effect_facts import CapturedTable, Effects, FreshTable, GlobalTable, Origins, Parameter, Reached, TableOrigin, UNKNOWN_TABLE, builtin_effects, runs_code
+from .effect_facts import CapturedTable, Effects, FreshTable, GlobalTable, Origins, Parameter, Reached, TableOrigin, UNKNOWN_TABLE, builtin_effects
 from .storage import Allocation, FunctionStorage
 from .lattice import Body
 from .types import TypeAnalysis
@@ -77,7 +77,7 @@ class _FunctionEffects:
             case ir.Alias(result, value) | ir.SetMetatable(result, value, _) | ir.IteratorState(result, _, value):
                 self.put(result, self.get(value))
             case ir.Pick(result, _, _) | ir.Call(result, _, _, _) | ir.Variadic(result) | ir.Random(result, _) \
-                    | ir.IteratorNext(result, _, _, _, _, _) | ir.IteratorControl(result, _, _) | ir.Compute(result, _, _, _):
+                    | ir.IteratorNext(result, _, _, _, _, _) | ir.IteratorControl(result, _, _) | ir.Compute(result, _, _):
                 self.put(result, frozenset({UNKNOWN_TABLE}))
 
     def instantiate(self, effects: Effects, arguments: ir.Arguments) -> Effects:
@@ -100,7 +100,7 @@ class _FunctionEffects:
                        array_writes=roots(effects.array_writes))
 
     def runs_code(self, op) -> bool:
-        return runs_code(op, self.summaries, self.flow.invokes)
+        return self.flow.invocations.runs_code(op)
 
     def builtin(self, name: str, *arguments: ir.Value) -> Effects:
         return self.instantiate(builtin_effects(name, self.summaries), ir.Arguments(arguments))

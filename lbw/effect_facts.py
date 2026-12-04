@@ -3,7 +3,7 @@ from typing import Callable
 
 from . import ir
 from .builtin_facts import BUILTINS, Calls
-from .lattice import BITWISE, OPERATOR_METAMETHODS, TypeSummaries, UNARY_METAMETHODS
+from .lattice import TypeSummaries, operator_metamethods
 from .resolve import GlobalRef, Var
 
 
@@ -89,9 +89,8 @@ def custom_iteration(kind: ir.IteratorKind, summaries: TypeSummaries) -> bool:
 
 def operator_may_invoke(op: ir.Compute, summaries: TypeSummaries) -> bool:
     """Whether an operator may call a metamethod, whatever its operands; bitwise ones never do in pico-8."""
-    operator = op.operator.value
-    names = (UNARY_METAMETHODS if len(op.inputs) == 1 else OPERATOR_METAMETHODS).get(operator, ())
-    return bool(names) and operator not in BITWISE and operator != "~" and summaries.may_define(*names)
+    names = operator_metamethods(op.operator.value, len(op.inputs))
+    return bool(names) and summaries.may_define(*names)
 
 
 def runs_code(op, summaries: TypeSummaries, invokes: Callable[[ir.Compute], bool]) -> bool:

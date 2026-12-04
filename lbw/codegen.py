@@ -311,7 +311,10 @@ class CartGen:
             self.native_functions[id(info)] = NativeEntry(result, params, bool(info.upvalues), info.node.is_vararg, argument_layout)
             if specialize:
                 self.specialized.add(id(info))
-        self.storage = StorageAnalysis(self.lowered_functions, self.resumable, self.type_summaries.may_define("__eq"),
+        invocations = {fid: TypeAnalysis(res, self.is_builtin, self.type_summaries, self.known_globals).analyze(
+            function, self.type_summaries.parameters(fid, Body.GENERIC)).flow.invocations
+            for fid, function in self.lowered_functions.items()}
+        self.storage = StorageAnalysis(self.lowered_functions, self.resumable, invocations, self.type_summaries.may_define("__eq"),
                                        frozenset(kind for kind in ir.IteratorKind if custom_iteration(kind, self.type_summaries)))
         self.borrowed_loops = frozenset().union(*(
             borrowed_loops(self.effects, function, self.storage.function_id(fid), self.type_summaries)
