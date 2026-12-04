@@ -1,6 +1,22 @@
 # Compiler refactor plan
 
-Status: approved for implementation in the compiler worktree.
+Status: implementation in progress in the compiler worktree; stages 1–6 committed, stage 7 under integration.
+
+## Implementation progress
+
+| Stage | State | Evidence and remaining work |
+| --- | --- | --- |
+| 1 | Committed: `061899e` | Unified count/reference representations and invocation dispatch; 663 sanitizer-backed tests passed. |
+| 2 | Committed: `9301639` | Function-owned facts and immutable solved results replaced snapshot-owned cache entries. |
+| 3 | Committed: `fe7ee76` | Preserved refinements and scheduled dependent functions; 668 sanitizer-backed tests passed across stages 2–3. |
+| 4–6 | Committed together: `cec2477` | Executable edges, function activation, point-local bindings, finite call-site contexts, coroutine dependencies and matched normal returns; 692 sanitizer-backed tests passed. The driver prunes unreachable IR before emission. |
+| 7 | In progress, uncommitted | Consumers now project CFE results; TypeFlow, the corrective refinement pass and the AST count solver have been removed from the working tree. Field forwarding has a separate must-equality fact phase over executable edges and a pure rewrite. Full validation and cleanup remain. |
+
+The stage 7 integration gate is still open. The first broad consumer run passed 628 tests and exposed six failures: three involve preservation of global narrowing, one is a variadic return runtime failure, and two emitted-code expectations need review against more precise matched-call counts. Standalone analysis fixtures and immutable-result sharing tests are being migrated to explicit CFE entry contracts. Specialized emitted bodies also need pruning to their own reached contexts. These changes are not yet claimed complete.
+
+Startup initialization remains a separately justified pre-activation must-initialization proof. Its purpose is deciding whether a global read may precede its first write; it delegates invocation semantics and does not solve value/type transfers. Replacing it safely would require invocation provenance and a coordinated must domain, rather than another full value solve. This follows the separately justified purpose allowance in the removal ledger below.
+
+Final acceptance still requires the complete sanitizer-backed suite, Terranova compilation/workload review, removal accounting, and a committed stage 7 result. Integration into the master checkout has not been performed for these stages.
 
 This plan supersedes the deferred solver work in INTERNAL_REUSE.md. It combines control-flow-edge (CFE) propagation, removal of excess abstraction, and correction of fact ownership and analysis scheduling. It targets the compiler now applied to the master checkout, including the semantic reuse changes.
 
