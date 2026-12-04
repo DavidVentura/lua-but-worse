@@ -1191,8 +1191,10 @@ class FunctionEmitter:
         if operator == "~":
             self.define_number(result, f"rt_std_bnot({self.value_c(inputs[0])})")
             return
+        # a metamethod can give a number too, so only operands that can't run one take the numeric path
+        numeric = t == NUM and not self.flow.invokes(op)
         if operator == "-" and len(inputs) == 1:
-            if t == NUM:
+            if numeric:
                 self.define_number(result, f"rt_nneg({self.number_c(inputs[0])})")
             else:
                 out = self.result_slot(result)
@@ -1209,7 +1211,7 @@ class FunctionEmitter:
             self.emit(f"rt_concat(&{out}, {array}, {len(inputs)});")
             return
         a, b = inputs
-        if t == NUM:
+        if numeric:
             x, y = self.number_c(a), self.number_c(b)
             if operator in ARITH_C:
                 self.define_number(result, f"rt_n{ARITH_C[operator]}({x}, {y})")
@@ -1841,6 +1843,10 @@ class FunctionEmitter:
                 closure_signature(self.c_name) + " {",
                 "    (void)self; (void)args; (void)nargs;",
             ]
+            # the native entry trusts its parameters' kinds, which calls through this one must then have
+            if self.cart.kind_checks == KindChecks.CHECKED and entry.layout != ArgumentLayout.PACKED:
+                wrapper += [f"    rt_check_kind({argument_or_nil(i)}, {kinds(t)}, {self.where()});"
+                            for i, t in enumerate(entry.params) if t not in (NONE, ANY)]
             if entry.result == ReturnKind.NONE:
                 wrapper += [f"    {call};", "    rt_return(out, nout, NULL, 0);"]
             else:

@@ -1,7 +1,7 @@
 from dataclasses import dataclass, field
 from typing import AbstractSet, Iterable, Optional
 
-from . import ir
+from . import ir, valueflow
 from .resolve import Binding, GlobalRef, LocalRef, Resolution, UpvalueRef, is_constant_glyph
 from .effect_facts import builtin_effects, custom_iteration, operator_may_invoke, runs_code
 from .builtin_facts import BUILTINS, NUMERIC, UNKNOWN, rnd_picks
@@ -471,6 +471,28 @@ class TypeFlow:
                     return self.restrict(candidate, facts, tag if equal else ~tag)
         return self.restrict(value, facts, ~FALSY if truth else FALSY)
 
+    # The whole cart's flow (valueflow.py) knows what each value can hold anywhere, and this flow what it can hold
+    # on the paths through this function: both are sound, so a value holds only what both allow. What comes from
+    # tables or other functions this flow only knows through the summaries, which the cart's flow is finer than, so
+    # there its sets are the answer. A value the cart's flow never reaches is code nothing runs, which keeps what
+    # this flow says.
+    SOLVED = (ir.LoadIndex, ir.Call, ir.Variadic, ir.IteratorNext, ir.Random)
+
+    def bounded(self, op, value, t: int) -> int:
+        flow = self.summaries.flow
+        solved = flow.value(self.function.index, value) if flow is not None else frozenset()
+        if not solved:
+            return t
+        return valueflow.kinds(solved) if isinstance(op, self.SOLVED) else t & valueflow.kinds(solved)
+
+    def bounded_shapes(self, op, value, shapes: Shapes) -> Shapes:
+        flow = self.summaries.flow
+        solved = flow.value(self.function.index, value) if flow is not None else frozenset()
+        if not solved:
+            return shapes
+        sites = frozenset(v.site for v in solved if isinstance(v, valueflow.Table))
+        return Shapes(sites if shapes.unknown or isinstance(op, self.SOLVED) else shapes.sites & sites)
+
     def analyze(self):
         self.value_blocks = {value: block.index for block in self.blocks.values() for op in block.operations for value in ir.results(op)}
         changed = True
@@ -479,10 +501,10 @@ class TypeFlow:
             for block in self.ordered_blocks:
                 for op in block.operations:
                     for value in ir.results(op):
-                        self.shapes[value] = self.shape(value) | self.operation_shapes(op, block.index)
+                        self.shapes[value] = self.shape(value) | self.bounded_shapes(op, value, self.operation_shapes(op, block.index))
                     result = self.operation_type(op, block=block.index)
                     if result is not None:
-                        self.values[op.result] = self.get(op.result) | result
+                        self.values[op.result] = self.get(op.result) | self.bounded(op, op.result, result)
                     if isinstance(op, ir.NumericNext):
                         self.values[op.value], self.values[op.valid] = NUM, BOOL
                     if isinstance(op, ir.Store) and isinstance(op.binding, LocalRef) and not op.binding.var.boxed:
@@ -507,7 +529,7 @@ class TypeFlow:
                 for op in block.operations:
                     result = self.operation_type(op, facts, block.index)
                     if result is not None:
-                        self.values[op.result] = self.get(op.result) | result
+                        self.values[op.result] = self.get(op.result) | self.bounded(op, op.result, result)
                     if isinstance(op, ir.Load):
                         facts.loads.add(op.result)
                         facts.killed.discard(op.result)

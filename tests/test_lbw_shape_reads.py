@@ -81,7 +81,7 @@ def test_later_writes_by_name_widen_a_shaped_field(tmp_path):
     assert run.stdout.splitlines() == ['6']
 
 
-def test_functions_called_through_values_read_slots_in_their_direct_body(tmp_path):
+def test_a_function_also_called_through_a_value_has_one_body_for_every_caller(tmp_path):
     source = '''
     function vec(x,y) return {x=x,y=y,plus=add_vec} end
     function add_vec(a,b) return vec(a.x+b.x,a.y+b.y) end
@@ -96,10 +96,10 @@ def test_functions_called_through_values_read_slots_in_their_direct_body(tmp_pat
     '''
     generated = compile_source(source, test_hooks=True)
     bodies = re.findall(r"// add_vec \(line \d+\)\n(static .*?)\n}\n", generated, re.S)
-    generic = [b for b in bodies if b.startswith("static void f")]
-    direct = [b for b in bodies if not b.startswith("static void f")]
-    assert len(generic) == 1 and "rt_get_site(" in generic[0] and "rt_get_field(" not in generic[0]
-    assert direct and all("rt_get_site(" not in b and "rt_get_field(" in b for b in direct)
+    # the call through other.plus is followed like the named one, so the closure entry only converts for it
+    assert len([b for b in bodies if re.match(r"static \w+ f\d+_add_vec_value\(", b)]) == 1
+    wrapper = re.search(r"static void f\d+_add_vec\(rt_closure\* self.*?\n}\n", generated, re.S).group(0)
+    assert "_add_vec_value(" in wrapper and "rt_get_site(" not in wrapper
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['4,6', '11,21']
@@ -276,7 +276,7 @@ def test_a_closure_reads_the_slots_of_a_captured_table(tmp_path):
     end
     '''
     generated = compile_source(source, test_hooks=True)
-    closure = generated[generated.index("_anon_value(rt_closure* self) {"):]
+    closure = generated[re.search(r"_anon_\w+\(rt_closure\* self\) \{", generated).start():]
     closure = closure[:closure.index("\n}\n")]
     assert closure.count("rt_get_field(") == 2 and "rt_get_site(" not in closure
     run = run_cart(source, tmp_path)

@@ -150,7 +150,7 @@ def test_scalar_call_and_operator_results_do_not_use_owned_slots():
         return a, b, c
     end
     """)
-    assert re.search(r"int32_t \w+ = rt_std_abs\(", generated)
+    assert re.search(r"int32_t \w+ = fix32_abs\(", generated)
     assert re.search(r"int32_t \w+ = f\d+_scalar_num\(", generated)
     assert "fix32_band(" in generated
     # a scalar result is a plain C local, not an owned slot

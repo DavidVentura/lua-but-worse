@@ -24,10 +24,11 @@ from .effect_facts import custom_iteration
 from .api import Identifier, Invocation, Number, ParseError, identifier, natural, read_macro
 from .summaries import UNKNOWN, direct_callee, result_counts, fixed_builtin_results
 from .lattice import BOOL, NIL, Body
-from .types import ANY, NUM, SCALAR, TypeAnalysis, argument_types, escaping_functions, grown_keys, infer_summaries, only, own_calls
+from .types import ANY, NUM, SCALAR, TypeAnalysis, argument_types, escaping_functions, grown_keys, narrowed, only, own_calls
 from .effects import borrowed_loops, infer_effects
 from .storage import StorageAnalysis
 from .ir import lower as lower_functions
+from . import valueflow
 from .backend import FunctionEmitter
 from .layout import layout
 from .resumable import resumable_functions
@@ -213,12 +214,13 @@ class CartGen:
         while True:
             self.lowered_functions = lower_functions(self.res, self.function_bodies(), self.known_globals,
                                                      self.is_builtin, grown=grown)
+            flow = valueflow.solve(res, self.lowered_functions, self.is_builtin, self.direct, entry_points,
+                                   defined.get("_init"))
             while True:
                 call_counts = {id(call): self.call_result_count(call) for _, body in self.function_bodies()
                                for call in own_calls(body)}
-                self.type_summaries = infer_summaries(res, self.lowered_functions, self.known_globals, self.is_builtin,
-                                                     escaping, call_counts, id(res.main), self.uses_env, defined.get("_init"),
-                                                     self.direct)
+                self.type_summaries = narrowed(res, self.lowered_functions, self.known_globals, self.is_builtin,
+                                              valueflow.type_summaries(flow, res, self.lowered_functions, call_counts, self.direct))
                 counts = self.refine_builtin_counts()
                 if counts == self.builtin_counts:
                     break
@@ -233,13 +235,9 @@ class CartGen:
             grown = {site: tuple(sorted(set(grown.get(site, ())) | more.get(site, set()))) for site in grown.keys() | more.keys()}
         self.effects = infer_effects(res, self.lowered_functions, self.known_globals, self.is_builtin,
                                      self.type_summaries)
-        # knowing what each call can change keeps what a flow knows across it, which narrows what calls pass;
-        # the effects came from wider summaries, so they hold for these too
-        self.type_summaries = infer_summaries(res, self.lowered_functions, self.known_globals, self.is_builtin,
-                                              escaping, call_counts, id(res.main), self.uses_env, defined.get("_init"),
-                                              self.direct, self.effects)
-        # the result counts came from the wider summaries; a call these narrowed onto another direct entry would
-        # give a count the code above didn't plan for
+        self.type_summaries.effects = self.effects
+        # the result counts came from flows that didn't know the effects yet; a call that knowing them narrowed
+        # onto another direct entry would give a count the code above didn't plan for
         assert self.refine_builtin_counts() == self.builtin_counts
         self.native_functions: dict[int, NativeEntry] = {}
         # functions that can also be called through a value, but whose direct calls pass more than anything: they

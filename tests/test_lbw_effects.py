@@ -110,7 +110,7 @@ def test_metamethods_are_callbacks_but_numeric_operands_are_not():
     setmetatable({}, meta)
     function generic(a, b) return a + b end
     function numeric() return 1 + 2 end
-    function main() generic(unknown, unknown) numeric() end
+    function main() generic(setmetatable({}, meta), 1) numeric() end
     """)
     assert found["generic"].callbacks
     assert not found["numeric"].callbacks

@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING, Optional
 
 if TYPE_CHECKING:
     from .effects import EffectSummaries
+    from .valueflow import ValueFlow
 
 NIL, FALSE, TRUE, NUM, STR, TAB, FUN, THREAD = (1 << i for i in range(8))
 BOOL = FALSE | TRUE
@@ -144,6 +145,14 @@ class TypeSummaries:
     field_shapes: dict[str, Shapes] = field(default_factory=dict)
     # what writes with a computed key that could be a string can put in any field
     any_field_shapes: Shapes = NO_SHAPES
+    # whether some metatable's __index is a function, which then runs for a field a table lacks
+    index_functions: bool = False
+    # id(FunctionInfo) -> each parameter's type and constructors over every call, through values too, which a
+    # generic body of a function in indirect is reached by
+    all_params: dict[int, list[int]] = field(default_factory=dict)
+    all_param_shapes: dict[int, list[Shapes]] = field(default_factory=dict)
+    # the whole cart's value flow, which bounds what each value of each function can hold
+    flow: Optional["ValueFlow"] = None
 
     def field_shape(self, name: str) -> Shapes:
         if self.fields is None:
@@ -169,7 +178,11 @@ class TypeSummaries:
     def parameters(self, function: int, body: Body) -> Optional[Parameters]:
         # a generic body is reached by calls through values too, so only a direct one can rely on what callers
         # that name it pass
-        if function not in self.params or (body == Body.GENERIC and function in self.indirect):
+        if body == Body.GENERIC and function in self.indirect:
+            if function not in self.all_params:
+                return None
+            return Parameters(tuple(self.all_params[function]), tuple(self.all_param_shapes[function]))
+        if function not in self.params:
             return None
         return Parameters(tuple(self.params[function]), tuple(self.param_shapes[function]))
 
@@ -207,7 +220,7 @@ class TypeSummaries:
     def may_call_index(self) -> bool:
         # fields are dropped when an __index function may answer a read, or when the cart uses _ENV, whose fields
         # (and so whether one was given an __index function) aren't tracked
-        return self.fields is None
+        return self.fields is None or self.index_functions
 
     def may_define(self, *names: str) -> bool:
         return self.fields is None or any(n in self.metamethods for n in names)

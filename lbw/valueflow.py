@@ -10,14 +10,15 @@ are followed like any other field.
 The solve is flow-insensitive: a variable holds whatever any of its stores can put there. What a test like
 `if x then` rules out on one path is left to the per-function flow (typeflow.py), which narrows these sets.
 """
+from collections import deque
 from dataclasses import dataclass
 from enum import Enum
 from typing import Callable, Iterable, Optional
 
-from . import ir
+from . import ir, p8scii
 from .builtin_facts import BUILTINS, NUMERIC, UNKNOWN
-from .lattice import ARITHMETIC, BITWISE, BOOL, COMPARISON, FALSE, FUN, METAMETHODS, NIL, NUM, STR, TAB, THREAD, TRUE, \
-    TypeSummaries
+from .lattice import ANY, ANY_SHAPE, ARITHMETIC, BITWISE, BOOL, COMPARISON, FALSE, FUN, METAMETHODS, NIL, NO_SHAPES, NONE, \
+    NUM, STR, TAB, THREAD, TRUE, Contents, Entries, Shapes, TypeSummaries
 from .resolve import EnvRef, FunctionInfo, GlobalRef, LocalRef, Resolution, UpvalueRef, Var
 
 
@@ -73,6 +74,8 @@ NIL_VALUE = frozenset({Primitive.NIL})
 NUMBER = frozenset({Primitive.NUMBER})
 BOOLEAN = frozenset({Primitive.FALSE, Primitive.TRUE})
 STRING = frozenset({Primitive.STRING})
+# calls whose callee can be more functions than this are merged with each other (_Solver.megamorphic)
+MEGAMORPHIC = 64
 # the first values of a multiple-value bundle are told apart, and the ones after them are merged
 POSITIONS = 8
 REST = POSITIONS
@@ -85,6 +88,11 @@ OTHER_KEYS = "other keys"
 
 _KIND = {Primitive.NIL: NIL, Primitive.FALSE: FALSE, Primitive.TRUE: TRUE, Primitive.NUMBER: NUM,
          Primitive.STRING: STR}
+
+
+def _functions(value: AbstractValue) -> bool:
+    """What a metamethod's value must be for pico-8 to call it."""
+    return isinstance(value, (Fn, Native))
 
 
 def kind(value: AbstractValue) -> int:
@@ -130,13 +138,34 @@ def constant(value: bytes | int | bool | None) -> AbstractValue:
 @dataclass
 class ValueFlow:
     """The solved sets, by what holds them."""
-    sets: dict[tuple, frozenset]
+    # what holds them -> its bitset over values; sets are decoded only when asked for, as most never are
+    bits: dict[tuple, int]
+    values: list
     # id(FunctionInfo) of the functions some call reaches through a value: by an indirect or method call, as a
     # metamethod, from a builtin that calls back, or from the engine
     through_values: frozenset[int]
+    # site -> the constant string fields its constructor sets, which reading never finds absent
+    constructed: dict[int, frozenset[bytes]]
+    # the globals assigned before anything but the main chunk reads them
+    initialized: frozenset[str]
+
+    def __post_init__(self):
+        self.decoded: dict[tuple, frozenset] = {}
 
     def _get(self, key) -> frozenset:
-        return self.sets.get(key, frozenset())
+        found = self.decoded.get(key)
+        if found is None:
+            bits, values = self.bits.get(key, 0), []
+            while bits:
+                low = bits & -bits
+                values.append(self.values[low.bit_length() - 1])
+                bits ^= low
+            found = self.decoded[key] = frozenset(values)
+        return found
+
+    def keys(self, kind: str) -> list[tuple]:
+        """What holds sets of one kind ("field", "var", ...), without the kind."""
+        return [key[1:] for key in self.bits if key[0] == kind]
 
     def value(self, function: int, value: ir.Value) -> frozenset:
         return self._get(("v", function, value))
@@ -160,7 +189,7 @@ class ValueFlow:
         return self._get(("meta", site))
 
     def global_(self, name: str) -> frozenset:
-        return self.field(GLOBALS, name.encode("latin1"))
+        return self.field(GLOBALS, p8scii.encode(name))
 
 
 class _Solver:
@@ -170,11 +199,18 @@ class _Solver:
         self.direct, self.initialized = direct, initialized
         self.ids: dict[tuple, int] = {}
         self.keys: list[tuple] = []
-        self.sets: list[set] = []
+        # each set is a bitset over the abstract values met so far, by their index here: unions and what's new are
+        # then single integer operations, however many values a set holds
+        self.sets: list[int] = []
+        self.index: dict[AbstractValue, int] = {}
+        self.values: list[AbstractValue] = []
         self.edges: list[set[int]] = []
         self.watchers: list[list[Callable]] = []
-        self.pending: list[tuple[int, frozenset]] = []
-        self.reactions: list[tuple[Callable, frozenset]] = []
+        # nodes whose new values haven't reached their edges and watchers yet, each queued once with everything it
+        # gained meanwhile, so a node passes on many values in one step rather than one step each
+        self.pending: deque[int] = deque()
+        self.delta: list[int] = []
+        self.reactions: list[tuple[Callable, int]] = []
         self.done: set = set()
         self.through_values: set[int] = set()
         # constant string fields each constructor sets when it builds a table, which reading never finds absent
@@ -191,16 +227,43 @@ class _Solver:
         if index is None:
             index = self.ids[key] = len(self.keys)
             self.keys.append(key)
-            self.sets.append(set())
+            self.sets.append(0)
+            self.delta.append(0)
             self.edges.append(set())
             self.watchers.append([])
         return index
 
+    def bits(self, values: Iterable[AbstractValue]) -> int:
+        result = 0
+        for value in values:
+            index = self.index.get(value)
+            if index is None:
+                index = self.index[value] = len(self.values)
+                self.values.append(value)
+            result |= 1 << index
+        return result
+
+    def decode(self, bits: int) -> frozenset:
+        found = []
+        while bits:
+            low = bits & -bits
+            found.append(self.values[low.bit_length() - 1])
+            bits ^= low
+        return frozenset(found)
+
+    def held(self, node: int) -> frozenset:
+        return self.decode(self.sets[node])
+
     def add(self, node: int, values: Iterable[AbstractValue]):
-        new = frozenset(values) - self.sets[node]
+        self.add_bits(node, self.bits(values))
+
+    def add_bits(self, node: int, bits: int):
+        new = bits & ~self.sets[node]
         if new:
             self.sets[node] |= new
-            self.pending.append((node, new))
+            if not self.delta[node]:
+                self.pending.append(node)
+            self.delta[node] |= new
 
     def edge_without(self, source: int, target: int, excluded: frozenset):
         if self.once(("without", source, target)):
@@ -210,8 +273,7 @@ class _Solver:
         if source == target or target in self.edges[source]:
             return
         self.edges[source].add(target)
-        if self.sets[source]:
-            self.add(target, self.sets[source])
+        self.add_bits(target, self.sets[source])
 
     def watch(self, node: int, react: Callable[[frozenset], None]):
         """Calls react with what node holds now, and again with every value it gains."""
@@ -219,7 +281,7 @@ class _Solver:
         # through the worklist rather than now: reactions add watchers of their own, and long chains of them would
         # otherwise nest as deep as the cart's longest path of values
         if self.sets[node]:
-            self.reactions.append((react, frozenset(self.sets[node])))
+            self.reactions.append((react, self.sets[node]))
 
     def once(self, key) -> bool:
         if key in self.done:
@@ -231,13 +293,16 @@ class _Solver:
         while self.pending or self.reactions:
             if self.reactions:
                 react, values = self.reactions.pop()
-                react(values)
+                react(self.decode(values))
                 continue
-            node, new = self.pending.pop()
+            node = self.pending.popleft()
+            new, self.delta[node] = self.delta[node], 0
             for target in tuple(self.edges[node]):
-                self.add(target, new)
-            for react in tuple(self.watchers[node]):
-                react(new)
+                self.add_bits(target, new)
+            if self.watchers[node]:
+                values = self.decode(new)
+                for react in tuple(self.watchers[node]):
+                    react(values)
 
     def constant_node(self, values: frozenset) -> int:
         node = self.node(("const", values))
@@ -370,12 +435,36 @@ class _Solver:
                     self.add(self.pos(result, j), NIL_VALUE)
             case Table(site):
                 # a table with __call is called with itself first; pico-8 calls only a function found there
-                self.metamethod(("call",) + key, site, b"__call", lambda f: self.invoke(
-                    ("__call", site) + key, f, self.prepended(key + (site,), frozenset({callee}), args), result)
-                    if isinstance(f, (Fn, Native)) else None)
+                self.invoke_each(("__call", site) + key, self.handlers(site, b"__call"),
+                                 self.prepended(key + (site,), frozenset({callee}), args), result, _functions)
 
-    def invoke_each(self, key: tuple, callee: int, args: list[int], result: tuple):
-        self.watch(callee, lambda new: [self.invoke(key, c, args, result) for c in new])
+    def invoke_each(self, key: tuple, callee: int, args: list[int], result: tuple,
+                    accept: Callable[[AbstractValue], bool] = lambda value: True):
+        """Calls each value callee holds that accept takes."""
+        def react(new):
+            if self.sets[callee].bit_count() > MEGAMORPHIC:
+                self.megamorphic(key, callee, args, result)
+                return
+            for c in new:
+                if accept(c):
+                    self.invoke(key, c, args, result)
+        self.watch(callee, react)
+
+    def megamorphic(self, key: tuple, callee: int, args: list[int], result: tuple):
+        """A call that can reach many functions passes its arguments to, and takes its results from, all the calls
+        like it at once: they are still the cart's own values, only merged, and following each pair of call and
+        callee instead would grow with their product."""
+        if not self.once(("megamorphic", key, callee)):
+            return
+        shared_args = self.positions(("megamorphic args",))
+        for j in range(REST + 1):
+            self.edge(args[j], shared_args[j])
+            self.edge(self.pos(("megamorphic result",), j), self.pos(result, j))
+        callees = self.node(("megamorphic callees",))
+        self.edge(callee, callees)
+        if self.once(("megamorphic callees",)):
+            self.watch(callees, lambda new: [self.invoke(("megamorphic",), c, shared_args, ("megamorphic result",))
+                                             for c in new])
 
     def metamethod(self, key: tuple, site: int, name: bytes, react: Callable[[AbstractValue], None]):
         """Calls react with each value that a metatable of site's tables holds under name."""
@@ -390,11 +479,19 @@ class _Solver:
 
     # ---- reading and writing tables ----
 
+    def keys_of(self, field_key: int, new: frozenset) -> frozenset:
+        """The keys an access uses: past MEGAMORPHIC constant strings, any string, which every field answers to,
+        so that one access isn't followed once per name the cart has."""
+        if self.sets[field_key].bit_count() > MEGAMORPHIC:
+            return frozenset(Primitive.STRING if isinstance(k, Str) else k for k in new)
+        return new
+
     def read(self, key: tuple, owner: int, field_key: int, result: int, mode: ir.IndexMode):
         def owners(new):
             for o in new:
                 if isinstance(o, Table):
-                    self.watch(field_key, lambda keys, o=o: [self.read_site(key, o.site, k, result, mode) for k in keys])
+                    self.watch(field_key, lambda keys, o=o: [self.read_site(key, o.site, k, result, mode)
+                                                             for k in self.keys_of(field_key, keys)])
         self.watch(owner, owners)
 
     def read_site(self, key: tuple, site: int, k: AbstractValue, result: int, mode: ir.IndexMode):
@@ -403,11 +500,47 @@ class _Solver:
             k = OTHER_KEYS
         self.edge(self.lookup(site, k, mode), result)
 
+    def index_results(self, site: int) -> int:
+        """What an __index function of site's tables gives. It is called once per site, with every key read from
+        it: one call per key would grow with every name the cart has."""
+        node = self.node(("index results", site))
+        if self.once(("index results", site)):
+            def calls(new):
+                # only once a function is there: most tables have none, and would build these for nothing
+                if not any(_functions(f) for f in new) or not self.once(("index calls", site)):
+                    return
+                bundle = ("index", site)
+                self.invoke_each(bundle, self.handlers(site, b"__index"),
+                                 self.values_bundle(bundle, [frozenset({Table(site)}), self.node(("read keys", site))]),
+                                 bundle, _functions)
+                self.edge(self.pos(bundle, 0), node)
+            self.watch(self.handlers(site, b"__index"), calls)
+        return node
+
+    def newindex_values(self, site: int) -> int:
+        """What Lua writes into site's tables store, which a __newindex function there is called with, once per site
+        with every key written to it."""
+        node = self.node(("newindex values", site))
+        if self.once(("newindex values", site)):
+            def calls(new):
+                if not any(_functions(f) for f in new) or not self.once(("newindex calls", site)):
+                    return
+                bundle = ("newindex", site)
+                self.invoke_each(bundle, self.handlers(site, b"__newindex"),
+                                 self.values_bundle(bundle, [frozenset({Table(site)}), self.node(("written keys", site)), node]),
+                                 bundle, _functions)
+            self.watch(self.handlers(site, b"__newindex"), calls)
+        return node
+
     def lookup(self, site: int, k: AbstractValue, mode: ir.IndexMode) -> int:
         """What reading k from site's tables gives, shared by every read of it: __index chains are followed once."""
         node = self.node(("lookup", site, k, mode))
         if not self.once(("lookup", site, k, mode)):
             return node
+        if site == GLOBALS:
+            # the builtins are globals too, though nothing in the cart assigns them
+            names = [k.value.decode("latin1")] if isinstance(k, Str) else BUILTINS if k == Primitive.STRING else []
+            self.add(node, {Native(name) for name in names if self.is_builtin(name)})
         match k:
             case Str(name):
                 self.edge(self.field(site, name), node)
@@ -425,22 +558,20 @@ class _Solver:
                 self.edge(self.others(site), node)
                 self.add(node, NIL_VALUE)
         if mode == ir.IndexMode.LUA:
-            def index(handler):
-                if isinstance(handler, Table):
-                    self.edge(self.lookup(handler.site, k, mode), node)
-                elif isinstance(handler, (Fn, Native)):
-                    bundle = ("index", site, k)
-                    keys = self.node(("read keys", site)) if k == OTHER_KEYS else frozenset({k})
-                    self.invoke(bundle, handler, self.values_bundle(bundle, [frozenset({Table(site)}), keys]), bundle)
-                    self.edge(self.pos(bundle, 0), node)
-            self.metamethod(("index", site, k), site, b"__index", index)
+            # a table there is where the read goes on; a function there is called
+            self.metamethod(("index", site, k), site, b"__index", lambda handler: self.edge(
+                self.lookup(handler.site, k, mode), node) if isinstance(handler, Table) else None)
+            if k != OTHER_KEYS:
+                self.add(self.node(("read keys", site)), {k})
+            self.edge(self.index_results(site), node)
         return node
 
     def write(self, key: tuple, owner: int, field_key: int, value: int, mode: ir.IndexMode):
         def owners(new):
             for o in new:
                 if isinstance(o, Table):
-                    self.watch(field_key, lambda keys, o=o: [self.store_site(o.site, k, value, mode) for k in keys])
+                    self.watch(field_key, lambda keys, o=o: [self.store_site(o.site, k, value, mode)
+                                                             for k in self.keys_of(field_key, keys)])
         self.watch(owner, owners)
 
     def store_site(self, site: int, k: AbstractValue, value: int, mode: ir.IndexMode):
@@ -467,14 +598,11 @@ class _Solver:
             case _:
                 self.edge(node, self.others(site))
         if mode == ir.IndexMode.LUA:
-            def newindex(handler):
-                if isinstance(handler, Table):
-                    self.edge(node, self.stored(handler.site, k, mode))
-                elif isinstance(handler, (Fn, Native)):
-                    bundle = ("newindex", site, k)
-                    keys = self.node(("written keys", site)) if k == OTHER_KEYS else frozenset({k})
-                    self.invoke(bundle, handler, self.values_bundle(bundle, [frozenset({Table(site)}), keys, node]), bundle)
-            self.metamethod(("newindex", site, k), site, b"__newindex", newindex)
+            self.metamethod(("newindex", site, k), site, b"__newindex", lambda handler: self.edge(
+                node, self.stored(handler.site, k, mode)) if isinstance(handler, Table) else None)
+            if k != OTHER_KEYS:
+                self.add(self.node(("written keys", site)), {k})
+            self.edge(node, self.newindex_values(site))
         return node
 
     def each_table(self, node: int, react: Callable[[int], None]):
@@ -500,14 +628,16 @@ class _Solver:
         match binding:
             case GlobalRef("_ENV"):
                 self.add(result, {Table(GLOBALS)})
-            case GlobalRef(name) if name in self.res.assigned_globals:
-                self.edge(self.field(GLOBALS, name.encode("latin1")), result)
-                if name not in self.initialized:
-                    self.add(result, NIL_VALUE)
             case GlobalRef(name):
-                self.add(result, {Native(name)} if self.is_builtin(name) else NIL_VALUE)
+                # writes through _ENV can set a global the cart never assigns by name, or one with a computed key
+                self.edge(self.field(GLOBALS, p8scii.encode(name)), result)
+                self.edge(self.strings(GLOBALS), result)
+                if name not in self.res.assigned_globals and self.is_builtin(name):
+                    self.add(result, {Native(name)})
+                elif name not in self.initialized:
+                    self.add(result, NIL_VALUE)
             case EnvRef(env, name):
-                self.read(("env", function, op.result), self.var(env.var), self.constant_node(frozenset({Str(name.encode("latin1"))})),
+                self.read(("env", function, op.result), self.var(env.var), self.constant_node(frozenset({Str(p8scii.encode(name))})),
                           result, ir.IndexMode.LUA)
             case _:
                 raise AssertionError(binding)
@@ -520,9 +650,9 @@ class _Solver:
             return
         match op.binding:
             case GlobalRef(name):
-                self.edge(value, self.field(GLOBALS, name.encode("latin1")))
+                self.edge(value, self.field(GLOBALS, p8scii.encode(name)))
             case EnvRef(env, name):
-                self.write(("env", function, id(op)), self.var(env.var), self.constant_node(frozenset({Str(name.encode("latin1"))})),
+                self.write(("env", function, id(op)), self.var(env.var), self.constant_node(frozenset({Str(p8scii.encode(name))})),
                            value, ir.IndexMode.LUA)
             case _:
                 raise AssertionError(op.binding)
@@ -543,7 +673,8 @@ class _Solver:
                           ir.IndexMode.LUA)
                 self.invoke_each(key, method, args, result)
             case ir.Builtin(name):
-                self.builtin(name, args, result, key)
+                arity = len(op.arguments.prefix) if op.arguments.tail is None else UNKNOWN
+                self.builtin(name, args, result, key, arity)
 
     def compute(self, function: int, op: ir.Compute):
         result = self.v(function, op.result)
@@ -578,8 +709,7 @@ class _Solver:
                     # # of a table is its length unless __len answers
                     if operator == "#":
                         self.add(result, NUMBER)
-                    self.metamethod(("op", function, op.result, o.site), o.site, name,
-                                    lambda f: self.invoke(bundle, f, args, bundle))
+                    self.invoke_each(bundle, self.handlers(o.site, name), args, bundle, _functions)
                 elif gives is not None:
                     self.add(result, gives)
         for node in inputs:
@@ -590,6 +720,7 @@ class _Solver:
     def iterate(self, function: int, op: ir.IteratorNext):
         bundle = ("b", function, op.result)
         targets = self.positions(bundle)
+        self.edge(targets[0], self.v(function, op.result))
         for j in range(REST + 1):
             self.add(targets[j], NIL_VALUE)
         kind = op.kind
@@ -608,8 +739,8 @@ class _Solver:
                 # __pairs gives the triple the loop then calls, as a generic for-in would
                 key = ("custom", function, op.result, site)
                 triple = ("triple",) + key
-                self.metamethod(key, site, custom, lambda f: self.invoke(
-                    key, f, self.values_bundle(key, [frozenset({Table(site)})]), triple))
+                self.invoke_each(key, self.handlers(site, custom), self.values_bundle(key, [frozenset({Table(site)})]), triple,
+                                 _functions)
                 step = self.values_bundle(("step",) + key, [self.pos(triple, 1), self.v(function, op.control)])
                 self.invoke_each(("next",) + key, self.pos(triple, 0), step, bundle)
         self.each_table(self.v(function, op.state), tables)
@@ -665,8 +796,10 @@ class _Solver:
             case ir.SetMetatable(result, owner, metatable):
                 self.edge(self.v(function, owner), self.v(function, result))
                 self.each_table(self.v(function, owner), lambda site, m=metatable: self.edge(self.v(function, m), self.metatable(site)))
-            case ir.IterationPick(result, bundle, index):
-                self.edge_without(self.bundled(function, bundle, index), self.v(function, result), NIL_VALUE)
+            case ir.IterationPick(result, bundle, 0):
+                # the loop's body only runs once a step's first value isn't the nil that ends it; the step's other
+                # values can still be nil
+                self.edge_without(self.bundled(function, bundle, 0), self.v(function, result), NIL_VALUE)
             case ir.Pick(result, bundle, index):
                 self.edge(self.bundled(function, bundle, index), self.v(function, result))
             case ir.Closure(result, captures, callee):
@@ -710,9 +843,11 @@ class _Solver:
 
     # ---- builtins ----
 
-    def builtin(self, name: str, args: list[int], result: tuple, key: tuple):
+    def builtin(self, name: str, args: list[int], result: tuple, key: tuple, arity: int = UNKNOWN):
         out = self.positions(result)
-        site = id(self.builtin_sites.setdefault(key, object()))
+        # a call in the cart is a site of its own; a builtin the cart's values make run elsewhere (as __index, from
+        # foreach) shares one per builtin, so the tables it makes can't make it run somewhere new forever
+        site = id(self.builtin_sites.setdefault(key if key[0] == "call" else ("native", name), object()))
 
         def gives(values, first=0, last=REST):
             for j in range(first, last + 1):
@@ -765,6 +900,12 @@ class _Solver:
                 self.add(self.field(site, b"n"), NUMBER)
                 self.add(self.table_keys(site), NUMBER)
                 self.add(out[0], {table})
+                nil_after(1)
+            case "ls":
+                self.constructed.setdefault(site, set())
+                self.add(self.elements(site), STRING)
+                self.add(self.table_keys(site), NUMBER)
+                self.add(out[0], {Table(site)} | NIL_VALUE)
                 nil_after(1)
             case "split":
                 self.constructed.setdefault(site, set())
@@ -857,11 +998,14 @@ class _Solver:
                 self.add(out[0], NUMBER)
                 nil_after(1)
             case _:
-                self.console(name, out)
+                self.console(name, out, arity)
 
-    def console(self, name: str, out: list[int]):
-        """A builtin that only talks to the console: what its direct entries or facts say it gives."""
-        entries = self.direct.get(name, ())
+    def console(self, name: str, out: list[int], arity: int):
+        """A builtin that only talks to the console: what its direct entries or facts say it gives, from the entries
+        a call passing arity arguments can reach when that's known; a call no entry takes goes through the builtin's
+        generic entry, which its facts describe."""
+        entries = [entry for entry in self.direct.get(name, ()) if arity == UNKNOWN
+                   or entry.fewest <= arity and (entry.most is None or arity <= entry.most)]
         builtin = BUILTINS.get(name)
         if entries:
             t = 0
@@ -913,7 +1057,86 @@ def solve(res: Resolution, functions: dict[int, ir.Function], is_builtin: Callab
     nothing = solver.values_bundle(("engine",), [])
     solver.invoke(("main",), Fn(id(res.main)), nothing, ("engine-result",), through_value=False)
     for name in entry_points:
-        solver.invoke_each(("entry", name), solver.field(GLOBALS, name.encode("latin1")), nothing, ("engine-result",))
+        solver.invoke_each(("entry", name), solver.field(GLOBALS, p8scii.encode(name)), nothing, ("engine-result",))
     solver.run()
-    sets = {key: frozenset(solver.sets[index]) for key, index in solver.ids.items()}
-    return ValueFlow(sets, frozenset(solver.through_values))
+    bits = {key: solver.sets[index] for key, index in solver.ids.items() if solver.sets[index]}
+    return ValueFlow(bits, solver.values, frozenset(solver.through_values),
+                     {site: frozenset(names) for site, names in solver.constructed.items()}, frozenset(solver.initialized))
+
+
+def _contents(values: frozenset) -> Contents:
+    return Contents(kinds(values), Shapes(frozenset(v.site for v in values if isinstance(v, Table))))
+
+
+def type_summaries(flow: ValueFlow, res: Resolution, functions: dict[int, ir.Function], call_counts: dict[int, int],
+                   direct: dict) -> TypeSummaries:
+    """The solved sets in the form the per-function flow and the backend read. They are coarser than the sets
+    themselves, which the flow narrows each value to (TypeSummaries.flow)."""
+    from .types import constructor_keys
+    infos = _infos(res)
+    needed = ("field", "elem", "strings", "others", "keys", "meta", "var", "lookup")
+    by_kind: dict[str, dict] = {kind: {} for kind in needed}
+    for key in flow.bits:
+        if key[0] in by_kind:
+            by_kind[key[0]][key[1:]] = None
+
+    def held(kind: str, *key) -> frozenset:
+        return flow._get((kind,) + key)
+
+    sites = {key[0] for kind in ("field", "elem", "strings", "others", "keys") for key in by_kind.get(kind, {})}
+    names_by_site: dict[int, list[bytes]] = {}
+    for site, name in by_kind["field"]:
+        names_by_site.setdefault(site, []).append(name)
+    shape_fields: dict[int, dict[bytes, int]] = {}
+    fields: dict[str, int] = {}
+    field_shapes: dict[str, Shapes] = {}
+    any_field, any_field_shapes = NONE, NO_SHAPES
+    for site, name in by_kind["field"]:
+        values = held("field", site, name)
+        # what reading it gives, __index included, which a read of a field this table lacks asks
+        read = values | held("strings", site) | (frozenset() if name in flow.constructed.get(site, ()) else NIL_VALUE) \
+            | held("lookup", site, Str(name), ir.IndexMode.LUA)
+        shape_fields.setdefault(site, {})[name] = kinds(read)
+        text = name.decode("latin1")
+        fields[text] = fields.get(text, NIL) | kinds(read)
+        field_shapes[text] = field_shapes.get(text, NO_SHAPES) | _contents(values).shapes
+    for site in sites:
+        written = held("strings", site)
+        any_field |= kinds(written)
+        any_field_shapes |= _contents(written).shapes
+    entries = {}
+    for site in sites:
+        values = held("strings", site) | held("elem", site) | held("others", site)
+        for name in names_by_site.get(site, ()):
+            values |= held("field", site, name)
+        entries[site] = Entries(_contents(held("keys", site)), _contents(values))
+    metatables = {m.site for (site,) in by_kind["meta"] for m in held("meta", site) if isinstance(m, Table)}
+    metamethods = frozenset(name for name in METAMETHODS for m in metatables
+                            if kinds(held("field", m, p8scii.encode(name))) & (FUN | TAB))
+    index_functions = any(kinds(held("field", m, b"__index")) & FUN for m in metatables)
+
+    def parameters(info: FunctionInfo) -> tuple[list[int], list[Shapes]]:
+        # a function nothing calls gets nothing, which can't type its body; anything does
+        sets = [flow.parameter(info, i) for i in range(len(info.params))]
+        return [kinds(s) or ANY for s in sets], [_contents(s).shapes if s else ANY_SHAPE for s in sets]
+    params, param_shapes = {}, {}
+    for fid, info in infos.items():
+        params[fid], param_shapes[fid] = parameters(info)
+    results = {fid: kinds(flow.result(fid, 0)) or ANY for fid in infos}
+    result_shapes = {fid: _contents(flow.result(fid, 0)).shapes for fid in infos}
+    globals_, global_shapes = {}, {}
+    for name in res.assigned_globals:
+        values = flow.global_(name) | held("strings", GLOBALS)
+        globals_[name] = kinds(values) | (NONE if name in flow.initialized else NIL) or ANY
+        global_shapes[name] = _contents(values).shapes
+    captured = {var: kinds(held("var", var)) or ANY for (var,) in by_kind["var"]}
+    captured_shapes = {var: _contents(held("var", var)).shapes for (var,) in by_kind["var"]}
+    return TypeSummaries(
+        params=params, results=results, globals=globals_, fields=fields, any_field=any_field, metamethods=metamethods,
+        call_counts=call_counts, shape_keys=constructor_keys(functions), shape_fields=shape_fields,
+        param_shapes=param_shapes, result_shapes=result_shapes, direct=dict(direct),
+        indirect=frozenset(fid for fid in flow.through_values if fid in params),
+        all_params=params, all_param_shapes=param_shapes,
+        elements={site: _contents(held("elem", site)) for site in sites}, entries=entries,
+        global_shapes=global_shapes, captured=captured, captured_shapes=captured_shapes, field_shapes=field_shapes,
+        any_field_shapes=any_field_shapes, index_functions=index_functions, flow=flow)

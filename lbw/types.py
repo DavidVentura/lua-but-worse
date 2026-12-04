@@ -11,6 +11,7 @@ Expressions whose type isn't known here are ANY: parameters, upvalues, globals, 
 of calls into Lua code.
 """
 from collections import Counter
+from dataclasses import replace
 from enum import Enum, auto
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Callable, Mapping, Optional
@@ -543,3 +544,43 @@ def infer_summaries(res: Resolution, functions: dict[int, ir.Function],
         global_shapes=current.global_shapes, field_shapes=current.field_shapes,
         any_field_shapes=current.any_field_shapes, direct=current.direct, effects=current.effects,
         captured={var: t or ANY for var, t in current.captured.items()}, captured_shapes=current.captured_shapes)
+
+
+def narrowed(res: Resolution, functions: dict[int, ir.Function], known_globals: dict[str, FunctionInfo],
+             is_builtin: Callable[[str], bool], summaries: TypeSummaries) -> TypeSummaries:
+    """The summaries after one pass of every function's flow under them: what calls naming a function pass, and
+    what its returns give, narrowed along the paths to them (a test like `if x then f(x)`), which the cart-wide
+    sets can't tell apart. Each flow holds under the summaries it ran with, so what it finds holds too.
+
+    Calls through values aren't followed here, so these are what a direct body gets; a generic body of a function
+    reached through a value keeps what the cart-wide flow gives over every call (all_params)."""
+    flow = summaries.flow
+    assert flow is not None
+    params = {fid: [NONE] * len(types) for fid, types in summaries.params.items()}
+    param_shapes = {fid: [NO_SHAPES] * len(shapes) for fid, shapes in summaries.param_shapes.items()}
+    results = {fid: NONE for fid in summaries.results}
+    result_shapes = {fid: NO_SHAPES for fid in summaries.result_shapes}
+    for fid, function in functions.items():
+        analysis = TypeAnalysis(res, is_builtin, summaries, known_globals).analyze(function, summaries.parameters(fid, Body.GENERIC))
+        current = analysis.flow
+        for call in function.calls.values():
+            if not isinstance(call.target, ir.Direct) or call.target.function not in params:
+                continue
+            callee = call.target.function
+            for i, t in enumerate(current.arguments(call.arguments, len(params[callee]))):
+                params[callee][i] |= t
+            for i, shapes in enumerate(current.spread(call.arguments, len(params[callee]), current.shape, ANY_SHAPE, NO_SHAPES)):
+                param_shapes[callee][i] |= shapes
+        for block in function.blocks:
+            if isinstance(block.end, ir.Return):
+                values = block.end.values
+                first = values.prefix[0] if values.prefix else values.tail
+                results[fid] |= NIL if first is None else current.get(first)
+                result_shapes[fid] |= NO_SHAPES if first is None else current.shape(first)
+    # nothing seen means never called or never returning: nothing to rely on
+    return replace(summaries,
+                   params={fid: [t or ANY for t in types] for fid, types in params.items()},
+                   param_shapes={fid: [s if t else ANY_SHAPE for t, s in zip(params[fid], shapes)]
+                                 for fid, shapes in param_shapes.items()},
+                   results={fid: t or ANY for fid, t in results.items()},
+                   result_shapes={fid: s if results[fid] else ANY_SHAPE for fid, s in result_shapes.items()})
