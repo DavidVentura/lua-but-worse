@@ -26,6 +26,22 @@ def test_read_of_a_constructed_table_uses_its_slot(tmp_path, run_cart):
     assert run.stdout.splitlines() == ['3']
 
 
+def test_arithmetic_on_a_field_set_after_an_and_or_in_its_constructor_has_no_nil_check(tmp_path, run_cart):
+    source = '''
+    function make(e) return {pal=e==1 and 5, x=e, y=2} end
+    function main()
+        local v=make(1)
+        printh(v.x*v.y)
+        return 0
+    end
+    '''
+    main = function_body(compile_source(EVALUATOR, source, test_hooks=True), "main")
+    assert "rt_arith_num" not in main and "rt_tonumber_arith" not in main
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['2']
+
+
 def test_nil_slot_still_asks_index(tmp_path, run_cart):
     source = '''
     function make()

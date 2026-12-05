@@ -23,6 +23,7 @@ from .builtin_facts import NUMERIC, Builtin
 from .results import ResultCount, VARYING
 from .lattice import ARITHMETIC, BITWISE, BOOL, COMPARISON, FALSE, FUN, METAMETHODS, NIL, NONE, \
     NUM, STR, TAB, THREAD, TRUE, Body, Contents, FunctionRecord, Parameters, Shapes, TypeSummaries, operator_metamethods
+from .construction import constructed_fields
 from .resolve import EnvRef, FunctionInfo, GlobalRef, LocalRef, Resolution, UpvalueRef, Var
 
 
@@ -230,7 +231,8 @@ class ValueFlow:
     # id(FunctionInfo) of the functions some call reaches through a value: by an indirect or method call, as a
     # metamethod, from a builtin that calls back, or from the engine
     through_values: frozenset[int]
-    # site -> the constant string fields its constructor sets, which reading never finds absent
+    # site -> the constant string fields its tables have once anything but the code building them can see them,
+    # which reading never finds absent
     constructed: dict[int, frozenset[bytes]]
     # the globals assigned before anything but the main chunk reads them
     initialized: frozenset[str]
@@ -393,8 +395,9 @@ class _Solver:
         self.invoked: set[int] = set()
         self.cart_names: set[bytes] = set()
         self.cart_names_unknown = False
-        # constant string fields each constructor sets when it builds a table, which reading never finds absent
-        self.constructed: dict[int, set[bytes]] = {GLOBALS: set()}
+        # constant string fields each constructor's tables have once anything but the code building them can see
+        # them (construction.py), which reading never finds absent
+        self.constructed: dict[int, set[bytes]] = {GLOBALS: set()} | constructed_fields(functions.values())
         # tables a builtin call makes are a site of their own, told apart by an object kept alive for its id
         self.builtin_sites: dict[tuple, object] = {}
         # (id(FunctionInfo), Value) of the values that are several values at once
@@ -1229,7 +1232,6 @@ class _Solver:
                 self.edge(self.pos(("b", function, result), 0), self.v(function, result))
             case ir.Allocate(result, source, _):
                 self.add(self.v(function, result), {Table(source.expression)})
-                self.constructed.setdefault(source.expression, set())
             case ir.LoadIndex(result, owner, key, mode):
                 self.read(("load", function, result), self.v(function, owner), self.v(function, key), self.v(function, result), mode)
             case ir.StoreIndex(owner, key, value, mode, _):
@@ -1600,13 +1602,6 @@ class _Solver:
                     self.store(function, op)
                     self.add(self.node(("global writes", function)), {Str(p8scii.encode(op.binding.name))})
                 continue
-            if isinstance(op, ir.Allocate):
-                # what a constructor stores into the table it just built, before anything else sees it
-                names = self.constructed.setdefault(op.source.expression, set())
-                for later in block.operations:
-                    if isinstance(later, ir.StoreIndex) and later.owner == op.result \
-                            and isinstance(name := self.functions[function].constants.get(later.key), bytes):
-                        names.add(name)
             if not isinstance(op, ir.Phi):
                 self.operation(function, op)
             if isinstance(op, ir.Load) and isinstance(op.binding, EnvRef):

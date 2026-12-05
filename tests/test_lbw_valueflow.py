@@ -66,8 +66,88 @@ def test_a_table_filled_after_an_empty_constructor_keeps_what_each_field_got():
       return 0
     end
     ''')
-    assert valueflow.kinds(flow.variable(variable(infos, "read", "x"))) == NUM | NIL
-    assert flow.variable(variable(infos, "read", "name")) == {Str(b"a"), Primitive.NIL}
+    assert flow.variable(variable(infos, "read", "x")) == {Primitive.NUMBER}
+    assert flow.variable(variable(infos, "read", "name")) == {Str(b"a")}
+
+
+def test_a_field_set_only_after_the_table_escapes_reads_nil():
+    flow, infos = solved('''
+    function read(o)
+      local x, y = o.x, o.y
+      return 0
+    end
+    function main()
+      local o={}
+      o.x=1
+      read(o)
+      o.y=2
+      return 0
+    end
+    ''')
+    assert flow.variable(variable(infos, "read", "x")) == {Primitive.NUMBER}
+    assert flow.variable(variable(infos, "read", "y")) == {Primitive.NUMBER, Primitive.NIL}
+
+
+def test_a_field_set_on_some_paths_reads_nil():
+    flow, infos = solved('''
+    function read(o)
+      local x, y = o.x, o.y
+      return 0
+    end
+    function main()
+      local o={}
+      o.x=1
+      if rnd(1)>0.5 then o.y=2 end
+      read(o)
+      return 0
+    end
+    ''')
+    assert flow.variable(variable(infos, "read", "x")) == {Primitive.NUMBER}
+    assert flow.variable(variable(infos, "read", "y")) == {Primitive.NUMBER, Primitive.NIL}
+
+
+def test_a_field_read_before_it_is_set_reads_nil():
+    flow, infos = solved('''
+    function main()
+      local o={}
+      local y=o.x
+      o.x=1
+      return 0
+    end
+    ''')
+    assert flow.variable(variable(infos, "main", "y")) == {Primitive.NUMBER, Primitive.NIL}
+
+
+def test_a_table_held_by_a_local_on_some_paths_escapes_where_they_meet():
+    flow, infos = solved('''
+    function read(o) return o.y end
+    function main()
+      local o={}
+      local last={y=2}
+      if rnd(1)>0.5 then last=o end
+      local y=last.y
+      o.y=1
+      read(o)
+      return 0
+    end
+    ''')
+    assert flow.variable(variable(infos, "main", "y")) == {Primitive.NUMBER, Primitive.NIL}
+
+
+def test_a_table_built_again_in_a_loop_lets_the_last_one_escape_as_it_was():
+    flow, infos = solved('''
+    objects={}
+    function main()
+      local last={z=0}
+      while true do
+        local o={}
+        local z=last.z
+        last=o
+        if rnd(1)>0.5 then o.z=1 add(objects,o) return 0 end
+      end
+    end
+    ''')
+    assert flow.variable(variable(infos, "main", "z")) == {Primitive.NUMBER, Primitive.NIL}
 
 
 def test_a_constructor_field_reads_without_nil():
@@ -78,6 +158,20 @@ def test_a_constructor_field_reads_without_nil():
       return 0
     end
     ''')
+    assert flow.variable(variable(infos, "main", "x")) == {Primitive.NUMBER}
+
+
+def test_a_constructor_field_after_an_and_or_reads_without_nil():
+    flow, infos = solved('''
+    function make(c) return {pal=c and 1, rot=c or 2, x=3} end
+    function main()
+      local v=make(rnd(1)>0.5)
+      local pal,rot,x=v.pal,v.rot,v.x
+      return 0
+    end
+    ''')
+    assert flow.variable(variable(infos, "main", "pal")) == {Primitive.NUMBER, Primitive.FALSE}
+    assert flow.variable(variable(infos, "main", "rot")) == {Primitive.NUMBER, Primitive.TRUE}
     assert flow.variable(variable(infos, "main", "x")) == {Primitive.NUMBER}
 
 

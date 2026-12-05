@@ -353,7 +353,7 @@ Operation = Line | Constant | Load | Store | Variadic | Allocate | LoadIndex | S
 
 
 def operands(item) -> tuple[Value, ...]:
-    produced = set(results(item)) if not isinstance(item, (Jump, Branch, Return)) else set()
+    produced = set(results(item)) if not isinstance(item, (Jump, Branch, Return, Unreachable)) else set()
     found = []
 
     def walk(x):
