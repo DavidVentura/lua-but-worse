@@ -341,13 +341,13 @@ def test_runtime_reset_after_local_storage_frame_unwinds(tmp_path, runtime):
         longjmp(jump,1);
     }
     int main(void) {
-        static const rt_const_str strings[]={{"x",1}};
+        static const uint16_t strings_offsets[]={0,1};
         uint16_t ids[1];
-        rt_register_cart_strs(strings,1,ids);
+        rt_register_cart_strs("x",strings_offsets,1,ids);
         if (!setjmp(jump)) create_and_unwind();
         rt_reset();
         assert(rt_debug_tables_used()==0);
-        rt_register_cart_strs(strings,1,ids);
+        rt_register_cart_strs("x",strings_offsets,1,ids);
         rt_value fields[1];
         rt_table_storage storage={.fields=fields,.capacity=1};
         rt_value value=RT_INT(7);

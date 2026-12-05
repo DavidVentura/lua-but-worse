@@ -502,12 +502,16 @@ class CartGen:
         out += self.layouts
         out += [f"static const {ctype} D{i}[{len(items)}] = {{{', '.join(items)}}};"
                 for i, ((ctype, items), _) in enumerate(self.data.items())]
-        out.append(f"static const rt_const_str K_SRC[{max(len(consts), 1)}] = {{")
+        offsets = [0]
         for value, _ in consts:
-            out.append(f"    {{{self.c_string(value)}, {len(value)}}},")
-        if not consts:
-            out.append("    {\"\", 0},")
-        out.append("};")
+            offsets.append(offsets[-1] + len(value))
+        if offsets[-1] > 0xFFFF:
+            raise CodegenError(f"the cart's strings take {offsets[-1]} bytes, more than K_OFFSETS can reach", 0)
+        # one literal of every constant back to back, cut at each string only to read
+        out.append("static const char K_BYTES[] =")
+        out += [f"    {self.c_string(value)}" for value, _ in consts] or ['    ""']
+        out[-1] += ";"
+        out.append(f"static const uint16_t K_OFFSETS[{len(offsets)}] = {{{', '.join(map(str, offsets))}}};")
         for info_id, name in self.function_names.items():
             out.append(f"static uint32_t {name}_cache;")
             if info_id in self.unreached:
@@ -631,7 +635,7 @@ class CartGen:
         ] + [f"    {name}_cache = 0;" for name in self.function_names.values()
         ] + [f"    {w}_cache = 0;" for w in sorted(self.builtin_wrapper(n) for n in self.used_wrappers)
         ] + (["    env_index_cache = 0;", "    env_newindex_cache = 0;"] if self.uses_env else []) + [
-            f"    rt_register_cart_strs(K_SRC, {nconsts}, K);",
+            f"    rt_register_cart_strs(K_BYTES, K_OFFSETS, {nconsts}, K);",
             "    rt_register_sites(IC);",
         ] + (["    env_init();"] if self.uses_env else []) + seeding + [
             "    cart_main(NULL, NULL, 0, NULL, 0);",

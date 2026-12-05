@@ -194,8 +194,9 @@ typedef struct {
 } rt_const_str;
 // registers a cart's constant strings, which are never freed; ids[i] receives the id of strs[i]
 void rt_register_const_strs(const rt_const_str* strs, uint16_t n, uint16_t* ids);
-// a cart's own constants, which must come out as handles 0..n-1 (see hash_value in rt.c)
-void rt_register_cart_strs(const rt_const_str* consts, uint16_t n, uint16_t* ids);
+// a cart's own constants, which must come out as handles 0..n-1 (see hash_value in rt.c): string i is
+// bytes[offsets[i]..offsets[i + 1]), so offsets has n + 1 entries
+void rt_register_cart_strs(const char* bytes, const uint16_t* offsets, uint16_t n, uint16_t* ids);
 rt_value rt_str_new(const uint8_t* data, uint16_t len);   // owned
 const uint8_t* rt_str_data(rt_value s);
 uint16_t rt_str_len(rt_value s);

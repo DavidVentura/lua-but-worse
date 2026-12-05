@@ -440,8 +440,10 @@ void rt_register_const_strs(const rt_const_str* consts, uint16_t n, uint16_t* id
 // a cart's constants are handles 0..n-1 and all pinned, so whether a string is one needs no memory access
 static uint16_t cart_strs;
 
-void rt_register_cart_strs(const rt_const_str* consts, uint16_t n, uint16_t* ids) {
-    for (uint16_t i = 0; i < n; i++) ids[i] = str_intern((const uint8_t*)consts[i].data, consts[i].len, STRING_BORROWED);
+void rt_register_cart_strs(const char* bytes, const uint16_t* offsets, uint16_t n, uint16_t* ids) {
+    for (uint16_t i = 0; i < n; i++) {
+        ids[i] = str_intern((const uint8_t*)bytes + offsets[i], offsets[i + 1] - offsets[i], STRING_BORROWED);
+    }
     cart_strs = n;
     // the compiler laid out the cart's constructors for these handles
     for (uint16_t i = 0; i < n; i++) {

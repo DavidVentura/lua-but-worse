@@ -91,10 +91,10 @@ def test_handle_summaries_cross_group_boundaries_and_reuse_freed_slots(probes, d
 CONSTANT_STRINGS = '''
 static int probe_constant_strings(int variant) {
     static const char text[]="constant";
-    static const rt_const_str cart_strings[]={{text,8}};
+    static const uint16_t cart_strings_offsets[]={0,8};
     for (unsigned pass=0;pass<3;pass++) {
         uint16_t ids[1];
-        rt_register_cart_strs(cart_strings,1,ids);
+        rt_register_cart_strs(text,cart_strings_offsets,1,ids);
         assert(ids[0]==0 && rt_str_data(RT_STR_V(0))==(const uint8_t*)text);
         char transient[]="temporary";
         const rt_const_str strings[]={{transient,9}};
@@ -122,12 +122,12 @@ def test_constant_string_ownership_and_handle_reset(probes, defines):
 
 SHAPED_TABLES = '''
 static int probe_shaped_tables(int local) {
-    static const rt_const_str strings[]={{"x",1},{"y",1},{"extra",5}};
+    static const uint16_t strings_offsets[]={0,1,2,7};
     static const uint16_t keys[]={0,1};
     static const uint8_t indices[]={1,2,0,0};
     static const rt_layout layout={4,0x8001,2,keys,indices};
     uint16_t ids[3];
-    rt_register_cart_strs(strings,3,ids);
+    rt_register_cart_strs("xyextra",strings_offsets,3,ids);
     rt_value initial[]={RT_INT(7),RT_INT(8)},fields[2];
     rt_table_storage storage={.fields=fields,.capacity=2};
     rt_value table=shaped(&layout,initial,NULL,0,local ? &storage : NULL);
@@ -166,12 +166,12 @@ def test_shaped_tables_keep_fields_arrays_and_hash_entries_together(probes, loca
 
 SHAPED_RELEASE = '''
 static int probe_shaped_release(int local) {
-    static const rt_const_str strings[]={{"x",1},{"y",1},{"pinned",6}};
+    static const uint16_t strings_offsets[]={0,1,2,8};
     static const uint16_t keys[]={0,1};
     static const uint8_t indices[]={1,2,0,0};
     static const rt_layout layout={4,0x8001,2,keys,indices};
     uint16_t ids[3];
-    rt_register_cart_strs(strings,3,ids);
+    rt_register_cart_strs("xypinned",strings_offsets,3,ids);
     for (unsigned mode=0;mode<3;mode++) {
         rt_value initial[]={RT_INT(7),RT_STR_V(2)},fields[2];
         rt_table_storage storage={.fields=fields,.capacity=2};
@@ -216,12 +216,12 @@ static rt_value local_values_read_x(rt_value table) {
     return rt_get_site(table,0);
 }
 static int probe_local_values(int variant) {
-    static const rt_const_str strings[]={{"x",1},{"y",1}};
+    static const uint16_t strings_offsets[]={0,1,2};
     static const uint16_t keys[]={0,1};
     static const uint8_t indices[]={1,2,0,0};
     static const rt_layout layout={4,0x8001,2,keys,indices};
     uint16_t ids[2];
-    rt_register_cart_strs(strings,2,ids);
+    rt_register_cart_strs("xy",strings_offsets,2,ids);
     rt_icache sites[]={{.key=0}};
     rt_register_sites(sites);
     rt_value fields[2],initial[]={RT_INT(7),RT_INT(8)};
@@ -264,13 +264,13 @@ static void abandoned_sidecars_frame(const rt_layout* layout) {
     assert(local_parts!=NULL);
 }
 static int probe_abandoned_sidecars(int variant) {
-    static const rt_const_str strings[]={{"x",1},{"y",1},{"extra",5}};
+    static const uint16_t strings_offsets[]={0,1,2,7};
     static const uint16_t keys[]={0,1};
     static const uint8_t indices[]={1,2,0,0};
     static const rt_layout layout={4,0x8001,2,keys,indices};
     for(unsigned pass=0;pass<3;pass++) {
         uint16_t ids[3];
-        rt_register_cart_strs(strings,3,ids);
+        rt_register_cart_strs("xyextra",strings_offsets,3,ids);
         abandoned_sidecars_frame(&layout);
         rt_reset();
         assert(local_parts==NULL && tables.slots.cap==0);
@@ -308,9 +308,9 @@ static void local_arrays_frame(rt_value child, unsigned grow) {
     assert(storage.table.tag==RT_NIL && local_parts==NULL);
 }
 static int probe_local_arrays(int grow) {
-    static const rt_const_str strings[]={{"extra",5}};
+    static const uint16_t strings_offsets[]={0,5};
     uint16_t ids[1];
-    rt_register_cart_strs(strings,1,ids);
+    rt_register_cart_strs("extra",strings_offsets,1,ids);
     rt_value child=rt_table_new(0,0);
     local_arrays_frame(child,grow);
     if (grow==2) {

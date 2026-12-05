@@ -2,7 +2,7 @@ import re
 
 import pytest
 
-from lbw.codegen import direct_calls
+from lbw.codegen import CodegenError, direct_calls
 from lbw.compile import builtins_from, compile_source
 from lbw.results import ResultCount
 from lbw.valueflow import NUM, STR
@@ -108,3 +108,11 @@ def test_an_entry_taking_words_must_give_a_fixed_number_of_results(tmp_path):
                       "#define DIRECT(X) X(peek, p8_peek_words, NUMBER, 0, MANY, NUM(0), NUMS(0))\n")
     with pytest.raises(ValueError, match="varying number of results"):
         builtins_from(EVALUATOR, [(header, "API", "p8_", "DIRECT")])
+
+
+def test_the_carts_strings_are_one_run_of_bytes_its_offsets_can_reach():
+    generated = compile_source(EVALUATOR, 'function main() printh("ab" .. "cd") return 0 end', test_hooks=True)
+    assert re.search(r'static const char K_BYTES\[\] =\n(    ".*"\n)*    ".*";', generated)
+    strings = " ".join(f'printh("{i:05d}{"x" * 9000}")' for i in range(8))
+    with pytest.raises(CodegenError, match="more than K_OFFSETS can reach"):
+        compile_source(EVALUATOR, f"function main() {strings} return 0 end", test_hooks=True)
