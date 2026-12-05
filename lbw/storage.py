@@ -349,7 +349,9 @@ class _Function:
         visible = summary.reach(summary.results | frozenset(Parameter(i) for i in range(len(callee.params))))
         imported = {}
         for origin in visible:
-            if isinstance(origin, Allocation):
+            # what the callee retains is foreign to every caller as well: a copy of it at each call would multiply
+            # with the depth of the calls that reach it, and could only be retained in turn
+            if isinstance(origin, Allocation) and origin not in summary.retained:
                 new = Allocation(origin.site, (op.source.expression,) + origin.path)
                 imported[origin] = new
                 obj = summary.objects[origin]

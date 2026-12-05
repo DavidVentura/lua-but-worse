@@ -284,6 +284,31 @@ def test_deep_returned_field_alias_remains_alive(tmp_path, run_cart):
     assert run.stdout.splitlines() == ['7']
 
 
+def test_tables_a_callee_retains_are_one_foreign_value_at_every_depth_of_calls(tmp_path, run_cart):
+    # each level calls the one below twice: a copy of the retained table for each call would double at every level
+    levels = 12
+    chain = "\n".join(f"function f{i}(t) f{i - 1}(t) f{i - 1}(t) end" for i in range(1, levels))
+    source = f'''
+    kept={{}}
+    function f0(t) local made={{n=#kept}} add(kept,made) t.last=made end
+    {chain}
+    function main()
+        local holder={{}}
+        f{levels - 1}(holder)
+        local p={{x=1}}
+        printh(p.x+holder.last.n)
+        return 0
+    end
+    '''
+    tree = parse(source)
+    cart = CartGen(tree, resolve(tree), builtins_from([]), [], 'storage.lua', True)
+    assert max(len(summary.objects) for summary in cart.storage.summaries.values()) <= 2
+    assert len(local_tables(source, "main")) == 2
+    run = run_cart(source.replace(f"f{levels - 1}(holder)", "f3(holder)"), tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['8']
+
+
 def test_runtime_reset_after_local_storage_frame_unwinds(tmp_path, runtime):
     source = tmp_path / 'reset.c'
     source.write_text('''
