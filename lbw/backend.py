@@ -1304,9 +1304,9 @@ class FunctionEmitter:
             return
         shaped = self.flow.shaped_field(owner, key)
         if shaped is not None:
-            keys = self.cart.type_summaries.shape_keys[shaped[0]]
-            n = self.cart.layout_number(list(keys), 0)
-            self.define(result, Repr.VALUE, CExpression(f"rt_get_field({o}, &LAYOUT{n}, {shaped[1]})"), Validity.MUTABLE)
+            n, arranged = self.cart.layout(self.cart.type_summaries.shape_keys[shaped[0]])
+            self.define(result, Repr.VALUE, CExpression(f"rt_get_field({o}, &LAYOUT{n}, {arranged.slots[shaped[1]]})"),
+                        Validity.MUTABLE)
             return
         site = self.site(key)
         if site is not None:
@@ -1320,8 +1320,8 @@ class FunctionEmitter:
     def set_index(self, owner: ir.Value, key: ir.Value, value: ir.Value):
         shaped = self.flow.shaped_field(owner, key)
         if shaped is not None:
-            n = self.cart.layout_number(list(self.cart.type_summaries.shape_keys[shaped[0]]), 0)
-            self.emit(f"rt_set_field({self.value_c(owner)}, &LAYOUT{n}, {shaped[1]}, {self.value_c(value)});")
+            n, arranged = self.cart.layout(self.cart.type_summaries.shape_keys[shaped[0]])
+            self.emit(f"rt_set_field({self.value_c(owner)}, &LAYOUT{n}, {arranged.slots[shaped[1]]}, {self.value_c(value)});")
             return
         site = self.site(key)
         if site is not None:
@@ -1340,10 +1340,10 @@ class FunctionEmitter:
         if allocate.positional:
             self.construct_array(result, allocate, values, checked)
             return
-        n = self.cart.layout_number(list(allocate.keys + allocate.grown), 0)
+        n, arranged = self.cart.layout(allocate.keys + allocate.grown)
         refs = "NULL"
         if checked:
-            plan = tuple(checked)
+            plan = tuple(sorted(arranged.slots[i] for i in checked))
             if plan not in self.cart.constructor_refs:
                 p = len(self.cart.constructor_refs)
                 self.cart.constructor_refs[plan] = p
@@ -1356,9 +1356,20 @@ class FunctionEmitter:
         # the fields are written where the table keeps them, rather than gathered for the runtime to copy
         fields = self.new_label("f")
         self.declare(CType.VALUES, fields, f"rt_shape_begin(&LAYOUT{n}, {storage}, &{target})")
-        self.write_fields(fields, values)
-        for i in range(len(values), len(values) + len(allocate.grown)):
-            self.emit(f"{fields}[{i}] = RT_NIL_V;")
+        by_slot: list[Optional[ir.Value]] = [None] * len(arranged.slots)
+        for i, value in enumerate(values):
+            by_slot[arranged.slots[i]] = value
+        # a key grown onto the constructor starts nil; the slots between those are written as runs, so a run of
+        # constants still comes from the cart's data
+        start = 0
+        for field in range(len(by_slot) + 1):
+            if field < len(by_slot) and by_slot[field] is not None:
+                continue
+            if start < field:
+                self.write_fields(f"({fields} + {start})" if start else fields, by_slot[start:field])
+            if field < len(by_slot):
+                self.emit(f"{fields}[{field}] = RT_NIL_V;")
+            start = field + 1
         if checked:
             self.emit(f"rt_shape_refs({target}, {refs}, {len(checked)});")
         self.values[result] = Emitted(Repr.VALUE, target, owned=slot)

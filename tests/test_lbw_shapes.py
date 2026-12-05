@@ -156,6 +156,7 @@ def test_constructor_ownership_checks_only_unproven_values(tmp_path: Path, run_c
     end
     '''
     generated = compile_source(EVALUATOR, source, test_hooks=True)
-    assert '[] = {0, 4, 5};' in generated
+    # x, callback and child, after the slots holding values of several kinds (lbw/slots.py)
+    assert '[] = {3, 4, 5};' in generated
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr

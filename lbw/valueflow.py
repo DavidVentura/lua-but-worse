@@ -2006,6 +2006,15 @@ def _contents(values: frozenset) -> Contents:
     return Contents(kinds(values), Shapes(frozenset(v.site for v in values if isinstance(v, Table))))
 
 
+def slot_contents(flow: ValueFlow, shape_keys: dict[int, tuple[bytes, ...]]) -> dict[int, tuple[int, ...]]:
+    """For each constructor site, the kinds (lattice bits) each of its keys can hold in the table itself, nil among
+    them if a read can find it absent. What __index gives isn't held there, so it's left out."""
+    return {site: tuple(kinds(flow._get(("field", site, name)) | flow._get(("strings", site))
+                              | (frozenset() if name in flow.constructed.get(site, ()) else NIL_VALUE))
+                        for name in keys)
+            for site, keys in shape_keys.items()}
+
+
 def type_summaries(flow: ValueFlow, res: Resolution, functions: dict[int, ir.Function],
                    direct: dict, facts: dict[str, Builtin]) -> TypeSummaries:
     """The solved sets in the form the per-function flow and the backend read. They are coarser than the sets

@@ -34,6 +34,7 @@ from .ir import lower as lower_functions
 from . import valueflow
 from .backend import FunctionEmitter
 from .layout import layout
+from .slots import Layout, arrangements
 from .resumable import resumable_functions
 from .results import ResultCount, VARYING
 from .resolve import FunctionInfo, GlobalRef, Resolution
@@ -278,7 +279,7 @@ class CartGen:
         self.evaluator = builtins.evaluator
         # file-scope constant arrays by type and contents, each defined once however many places use it
         self.data: dict[tuple[str, tuple[str, ...]], str] = {}
-        self.shapes: dict[tuple[int, ...], int] = {}
+        self.shapes: dict[tuple[bytes, ...], int] = {}
         self.constructor_refs: dict[tuple[int, ...], int] = {}
         self.functions_out: list[list[str]] = []
         defined = self.defined_once()
@@ -307,6 +308,8 @@ class CartGen:
             self.lowered_functions = grow_constructors(self.lowered_functions, grown)
             self.type_summaries = replace(self.type_summaries, shape_keys=constructor_keys(self.lowered_functions))
             self.analyses = FunctionAnalyses(res, self.lowered_functions, self.type_summaries)
+        shape_keys = self.type_summaries.shape_keys
+        self.arranged = arrangements(shape_keys, valueflow.slot_contents(flow, shape_keys))
         # functions no call reaches keep only their closures, which can still be stored, compared and printed
         self.unreached = frozenset(fid for fid in self.lowered_functions if fid != id(res.main) and fid not in flow.invoked)
         records, self.effects = infer_effects(self.lowered_functions, self.analyses)
@@ -401,14 +404,15 @@ class CartGen:
                         and isinstance(self.res.binding(node.func), GlobalRef)}
         return {name: info for name, info in defined.items() if name in direct_calls}
 
-    def layout_number(self, keys: list[bytes], line: int) -> int:
-        kidx = [self.const_str(k) for k in keys]
-        shape = tuple(kidx)
-        if shape not in self.shapes:
+    def layout(self, keys: tuple[bytes, ...]) -> tuple[int, Layout]:
+        """The number of the layout of tables built with these constructor keys, and where it keeps each key."""
+        arranged = self.arranged[keys]
+        if keys not in self.shapes:
             n = len(self.shapes)
             if n >= 0x7fff:
-                raise CodegenError("too many table shapes", line)
-            self.shapes[shape] = n
+                raise CodegenError("too many table shapes", 0)
+            self.shapes[keys] = n
+            kidx = [self.const_str(k) for k in arranged.keys]
             cap, slots = layout(kidx)
             index = [0] * cap
             for i, slot in enumerate(slots):
@@ -418,7 +422,7 @@ class CartGen:
                 f"static const uint8_t LI{n}[] = {{{', '.join(map(str, index))}}};",
                 f"static const rt_layout LAYOUT{n} = {{{cap}, {0x8001 + n}, {len(keys)}, LK{n}, LI{n}}};",
             ]
-        return self.shapes[shape]
+        return self.shapes[keys], arranged
 
     def const_str(self, value: bytes) -> int:
         if value not in self.consts:
