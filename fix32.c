@@ -19,30 +19,7 @@ fix32_t fix32_from_parts(int16_t i, uint16_t f) {
 	return (fix32_t){.i=i, .f=f};
 }
 
-fix32_t fix32_mul(fix32_t a, fix32_t b) {
-	int32_t _a = fix32_to_bits(a);
-	int32_t _b = fix32_to_bits(b);
-	int32_t res = ((int64_t)_a * _b) >> 16;
-	return fix32_from_bits(res);
-}
 
-fix32_t fix32_div(fix32_t a, fix32_t b) {
-	int32_t _a = fix32_to_bits(a);
-	int32_t _b = fix32_to_bits(b);
-
-	// This special case ensures 0x8000/0x1 = 0x8000, not 0x8000.0001
-	if (_b == 0x10000) return a;
-
-	// a quotient past either end clamps to it, as dividing by zero does; the negative end is 0x8000.0001, not
-	// 0x8000.0000, just like PICO-8
-	if (_b) {
-		int64_t result = ((int64_t)_a) * 0x10000 / _b;
-		if (result > 0x7fffffff) return fix32_from_bits(0x7fffffff);
-		if (result < -0x7fffffff) return fix32_from_bits((int32_t)0x80000001u);
-		return fix32_from_bits((int32_t)result);
-	}
-	return fix32_from_bits((_a ^ _b) >= 0 ? 0x7fffffffu : 0x80000001u);
-}
 
 bool fix32_equals(fix32_t a, fix32_t b) {
 	return a.i == b.i && a.f == b.f;
@@ -84,13 +61,6 @@ bool fix32_leq(fix32_t a, fix32_t b) {
 	return true;
 }
 
-fix32_t fix32_mod(fix32_t a, fix32_t b) {
-	// http://www.lua.org/manual/5.2/manual.html#3.4.1
-	// a % b == a - math.floor(a/b)*b
-	if(a.i==0 && a.f == 0) return a;
-	if(b.i==0 && b.f == 0) return a;
-	return fix32_sub(a, fix32_mul(fix32_flr(fix32_div(a, b)), b));
-}
 
 fix32_t fix32_sqrt(fix32_t v) {
 	// pico-8 gives 0 for a negative
@@ -432,9 +402,6 @@ void print_fix32(fix32_t num, char* buf) {
 	*buf = 0;
 }
 
-fix32_t fix32_fdiv(fix32_t a, fix32_t b) {
-	return fix32_flr(fix32_div(a, b));
-}
 
 
 // atan(i/2048) in 16.16 turns, rounded: the octant pico-8's atan2 looks its ratio up in

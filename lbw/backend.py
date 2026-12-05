@@ -64,7 +64,7 @@ class Bundle:
     fixed: int = 0                      # how many values that consumer puts before them
 
 
-ARITH_C = {"+": "add", "-": "sub", "*": "mul"}
+ARITH_C = {"+": "add", "-": "sub", "*": "mul", "/": "div", "\\": "idiv", "%": "mod", "^": "pow"}
 BITWISE_C = {"&": "&", "|": "|", "^^": "^", "<<": "<", ">>": ">", ">>>": "l", "<<>": "L", ">><": "R"}
 COMPARE = {"<", "<=", ">", ">=", "==", "!="}
 
@@ -1307,11 +1307,7 @@ class FunctionEmitter:
         a, b = inputs
         if numeric:
             x, y = self.number_c(a), self.number_c(b)
-            if operator in ARITH_C:
-                self.define_number(result, f"rt_n{ARITH_C[operator]}({x}, {y})")
-            else:
-                code = "\\\\" if operator == "\\" else operator
-                self.define_number(result, f"rt_narith('{code}', {x}, {y})")
+            self.define_number(result, f"rt_n{ARITH_C[operator]}({x}, {y})")
             return
         out = self.result_slot(result)
         x, y = self.value_c(a), self.value_c(b)

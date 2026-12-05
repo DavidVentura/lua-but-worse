@@ -1921,8 +1921,8 @@ void rt_arith(rt_value* out, char op, rt_value a, rt_value b) {
     call_binary_mm(out, handler, a, b);
 }
 
-int32_t rt_narith(char op, int32_t a, int32_t b) {
-    return number_arith(op, (fix32_t){.bits = a}, (fix32_t){.bits = b}).bits;
+int32_t rt_npow(int32_t a, int32_t b) {
+    return fix32_pow(fix32_from_bits(a), fix32_from_bits(b)).bits;
 }
 
 void rt_unm_slow(rt_value* out, rt_value a) {

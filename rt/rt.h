@@ -344,7 +344,8 @@ static inline bool rt_truthy(rt_value v) {
 }
 // a number operand is read inline; the slow path coerces strings and raises the error
 fix32_t rt_tonumber_arith_slow(rt_value v);
-static inline fix32_t rt_tonumber_arith(rt_value v) {
+// forced inline: for an operand known to be a number, the test then folds away instead of costing a call
+static inline __attribute__((always_inline)) fix32_t rt_tonumber_arith(rt_value v) {
     return v.tag == RT_NUM ? v.num : rt_tonumber_arith_slow(v);
 }
 // a numeric for's start, limit or step (`what`), which a string that spells a number may also be
@@ -392,7 +393,23 @@ static inline bool rt_eq_fast(rt_value a, rt_value b) {
 
 // ---- raw fixed-point arithmetic, for values the compiler proved to be numbers ----
 static inline __attribute__((always_inline)) int32_t rt_nmul(int32_t a, int32_t b) { return (int32_t)(((int64_t)a * b) >> 16); }
-int32_t rt_narith(char op, int32_t a, int32_t b);   // op: / \ % ^
+// Division by a constant, the usual case (x % 16, x \ 8, x / 2), is inlined for the compiler to reduce to shifts and
+// masks; by anything else it's a call to one copy, as 64-bit division and pico-8's clamping are too much to repeat
+// wherever a cart divides. __builtin_constant_p is settled when compiling, so neither costs a test when running.
+static __attribute__((noinline, unused)) int32_t rt_ndiv_call(int32_t a, int32_t b) { return fix32_div(fix32_from_bits(a), fix32_from_bits(b)).bits; }
+static __attribute__((noinline, unused)) int32_t rt_nidiv_call(int32_t a, int32_t b) { return fix32_fdiv(fix32_from_bits(a), fix32_from_bits(b)).bits; }
+static __attribute__((noinline, unused)) int32_t rt_nmod_call(int32_t a, int32_t b) { return fix32_mod(fix32_from_bits(a), fix32_from_bits(b)).bits; }
+static inline __attribute__((always_inline)) int32_t rt_ndiv(int32_t a, int32_t b) {
+    return __builtin_constant_p(b) ? fix32_div(fix32_from_bits(a), fix32_from_bits(b)).bits : rt_ndiv_call(a, b);
+}
+static inline __attribute__((always_inline)) int32_t rt_nidiv(int32_t a, int32_t b) {
+    return __builtin_constant_p(b) ? fix32_fdiv(fix32_from_bits(a), fix32_from_bits(b)).bits : rt_nidiv_call(a, b);
+}
+static inline __attribute__((always_inline)) int32_t rt_nmod(int32_t a, int32_t b) {
+    return __builtin_constant_p(b) ? fix32_mod(fix32_from_bits(a), fix32_from_bits(b)).bits : rt_nmod_call(a, b);
+}
+// ^ is the only arithmetic on numbers too big to compile into every cart
+int32_t rt_npow(int32_t a, int32_t b);
 
 // ---- argument helpers for builtins ----
 static inline rt_value rt_arg(const rt_value* args, uint16_t nargs, uint16_t i) {
@@ -564,7 +581,7 @@ static inline int32_t rt_std_bnot(rt_value a) {
     X(rt_return) X(rt_index) X(rt_get) X(rt_setindex) X(rt_register_sites) X(rt_get_site) X(rt_setindex_site) X(rt_arith) X(rt_unm_slow) X(rt_len) X(rt_concat) X(rt_eq) X(rt_lt) \
     X(rt_le) X(rt_tonumber_arith_slow) X(rt_for_number_slow) X(rt_bitop) X(rt_bnot) X(rt_tostring) X(rt_peek_op) \
     X(rt_arg_int_slow) X(rt_arg_opt_int_slow) X(rt_arg_opt_bool) \
-    X(rt_narith) X(rt_expand_results) X(rt_expand_values) X(rt_expand_end) X(rt_frame_enter) X(rt_frame_leave) \
+    X(rt_npow) X(rt_expand_results) X(rt_expand_values) X(rt_expand_end) X(rt_frame_enter) X(rt_frame_leave) \
     X(rt_rcall) X(rt_rmethod_call) X(rt_rcall_static) X(rt_yield_point) \
     X(rt_all_check) X(rt_all_next) X(rt_all_next_borrowed) X(rt_std_all) \
     X(rt_std_add) X(rt_std_insert) X(rt_std_add_args) X(rt_rnd_limit) X(rt_std_rnd_number) X(rt_std_rnd) \
