@@ -2,6 +2,7 @@
 // (drawing, input, sound, time) are implemented by the engine with the same calling convention.
 #include "builtins.h"
 
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -58,9 +59,13 @@ void rt_bi_tostring(rt_value* out, uint8_t nout, const rt_value* args, uint16_t 
 void rt_bi_tostr(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
     rt_value v = rt_arg(args, nargs, 0);
     char buf[32];
-    if (v.tag == RT_NUM && rt_arg_opt_bool(args, nargs, 1, false)) {
-        // tostr(n, true): hex with the fraction, as pico-8 prints it
-        snprintf(buf, sizeof(buf), "0x%04x.%04x", (uint16_t)v.num.i, v.num.f);
+    // the format flags: 0x1 the raw bits in hex, 0x2 the bits as a 32-bit integer, both 8 hex digits; true is 0x1
+    rt_value format = rt_arg(args, nargs, 1);
+    uint16_t flags = format.tag == RT_BOOL ? format.b : (uint16_t)rt_num_value(format, __ZERO).i;
+    if (v.tag == RT_NUM && (flags & 0x3)) {
+        if ((flags & 0x3) == 0x3) snprintf(buf, sizeof(buf), "0x%08" PRIx32, (uint32_t)v.num.bits);
+        else if (flags & 0x1) snprintf(buf, sizeof(buf), "0x%04x.%04x", (uint16_t)v.num.i, v.num.f);
+        else snprintf(buf, sizeof(buf), "%" PRId32, v.num.bits);
         ret1_owned(out, nout, rt_str_new((const uint8_t*)buf, strlen(buf)));
         return;
     }
