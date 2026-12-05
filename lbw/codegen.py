@@ -18,7 +18,7 @@ from typing import Optional
 from . import ast
 from .allocation import plan_allocations
 from .fix32 import decimal_bits
-from .builtin_facts import BUILTINS, NUMERIC, Builtin
+from .builtin_facts import NUMERIC, Builtin, Calls, Retains
 from .c import KindChecks, closure_signature
 from .api import Identifier, Invocation, Number, ParseError, flags, identifier, natural, read_macro
 from .lattice import ANY, BOOL, NIL, NONE, NUM, SCALAR, STR, TAB, Body, only
@@ -57,16 +57,17 @@ def builtin_names(header: Path, macro: str) -> list[str]:
 
 
 API_KINDS = {"NUMBER": NUM, "BOOLEAN": BOOL, "STRING": STR, "TABLE": TAB}
+API_EFFECTS = frozenset({"RETAINS", "READS", "CALLS", "SUSPENDS", "ALLOCATES"})
 
 
 def api_functions(header: Path, macro: str) -> dict[str, Builtin]:
-    """The entries of an `#define MACRO(X) X(name, results, kinds) ...` list: what each function gives, as facts
-    about its results, the rest of which are those of a console function."""
+    """The entries of an `#define MACRO(X) X(name, results, kinds, effects) ...` list: what calling each function
+    does and gives."""
     found = {}
     for entry in read_macro(header, macro):
-        if len(entry.arguments) != 3:
-            raise ParseError(f"{header}: {macro} entries are X(name, results, kinds)")
-        name_arg, results_arg, kinds_arg = entry.arguments
+        if len(entry.arguments) != 4:
+            raise ParseError(f"{header}: {macro} entries are X(name, results, kinds, effects)")
+        name_arg, results_arg, kinds_arg, effects_arg = entry.arguments
         name = identifier(name_arg)
         results = VARYING if results_arg == Identifier("VARIES") else ResultCount(natural(results_arg))
         kinds = flags(kinds_arg)
@@ -80,14 +81,23 @@ def api_functions(header: Path, macro: str) -> dict[str, Builtin]:
             t = 0
             for kind in kinds:
                 t |= API_KINDS[kind]
+        effects = flags(effects_arg)
+        if effects == ("NONE",):
+            effects = ()
+        elif any(effect not in API_EFFECTS for effect in effects):
+            raise ParseError(f"{header}: {name} has an unknown effect among {effects}")
+        if len(set(effects)) != len(effects):
+            raise ParseError(f"{header}: {name} lists an effect twice")
         if name in found:
             raise ParseError(f"{header}: {macro} lists {name} twice")
-        known = BUILTINS.get(name, Builtin(external=True))
-        # the header alone says what an engine function gives
-        if known.results != VARYING or known.type != ANY:
-            raise ValueError(f"builtin_facts also describes the results of {name}")
-        # a value past those a call gives is nil, so a count that varies can mean nil
-        found[name] = replace(known, results=results, type=t | NIL if results == VARYING else t)
+        # the header's contract for every engine function: it talks to the console, and never writes the contents of
+        # a table it is passed
+        found[name] = Builtin(
+            # a value past those a call gives is nil, so a count that varies can mean nil
+            results=results, type=t | NIL if results == VARYING else t,
+            retains=Retains.EVERYTHING if "RETAINS" in effects else Retains.NOTHING,
+            reads="READS" in effects, writes=False, array_writes=False, allocates="ALLOCATES" in effects, external=True,
+            suspends="SUSPENDS" in effects, calls=Calls.ALWAYS if "CALLS" in effects else Calls.NEVER, numeric=None)
     return found
 
 
@@ -169,10 +179,15 @@ class DirectCall:
 
 
 @dataclass(frozen=True)
+class BuiltinFunction:
+    symbol: str                                     # C symbol of its generic entry
+    facts: Builtin                                  # what calling it does and gives
+
+
+@dataclass(frozen=True)
 class Builtins:
-    symbols: dict[str, str]                         # pico-8 name -> C symbol of its generic entry
+    functions: dict[str, BuiltinFunction]           # pico-8 name -> its generic entry and facts
     direct: dict[str, tuple[DirectCall, ...]]       # pico-8 name -> its direct entries, in order of preference
-    facts: dict[str, Builtin]                       # pico-8 name -> what calling it does and gives
 
 
 DIRECT_RESULTS = {"NONE": ReturnKind.NONE, "NUMBER": ReturnKind.NUMBER, "BOOLEAN": ReturnKind.BOOLEAN,
@@ -229,9 +244,9 @@ class CartGen:
         self.source_name = source_name
         self.extra_headers = extra_headers
         self.res = res
-        self.builtins = builtins.symbols    # pico-8 name -> C symbol
+        self.builtins = {name: function.symbol for name, function in builtins.functions.items()}    # pico-8 name -> C symbol
         self.direct = builtins.direct
-        self.facts = builtins.facts
+        self.facts = {name: function.facts for name, function in builtins.functions.items()}
         self.consts: dict[bytes, int] = {}
         self.globals: dict[str, int] = {}
         self.function_names: dict[int, str] = {}
@@ -297,7 +312,7 @@ class CartGen:
                 self.specialized.add(id(info))
         invocations = {fid: self.analyses.body(fid) for fid in self.lowered_functions}
         self.storage = StorageAnalysis(self.lowered_functions, self.resumable, invocations,
-                                       {fid: scan.callees for fid, scan in self.effects.scans.items()})
+                                       {fid: scan.callees for fid, scan in self.effects.scans.items()}, self.facts)
         self.borrowed_loops = frozenset().union(*(
             borrowed_loops(self.table_writes, function)
             for fid, function in self.lowered_functions.items()))

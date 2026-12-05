@@ -9,7 +9,7 @@ from pathlib import Path
 
 from .c import KindChecks
 from .builtin_facts import BUILTINS
-from .codegen import RT_DIR, Builtins, CartGen, api_functions, builtin_names, direct_calls
+from .codegen import RT_DIR, BuiltinFunction, Builtins, CartGen, api_functions, builtin_names, direct_calls
 from .parser import parse
 from .resolve import resolve
 from .valueflow import CartNames
@@ -18,18 +18,22 @@ from .valueflow import CartNames
 def builtins_from(apis: list[tuple[Path, str, str, str]]) -> Builtins:
     """The runtime's builtins plus each engine-provided API: a header, its X-macro list of functions named
     <prefix><name>, and its list of direct entries."""
-    symbols = {name: f"rt_bi_{name}" for name in builtin_names(RT_DIR / "builtins.h", "RT_BUILTINS")}
+    names = builtin_names(RT_DIR / "builtins.h", "RT_BUILTINS")
+    if set(names) != set(BUILTINS):
+        raise ValueError(f"builtin_facts must describe exactly the runtime's builtins: it lacks "
+                         f"{sorted(set(names) - set(BUILTINS))} and has {sorted(set(BUILTINS) - set(names))} besides")
+    functions = {name: BuiltinFunction(f"rt_bi_{name}", BUILTINS[name]) for name in names}
     direct = {}
-    facts = dict(BUILTINS)
     for header, macro, prefix, direct_macro in apis:
         for name, builtin in api_functions(header, macro).items():
-            symbols[name] = f"{prefix}{name}"
-            facts[name] = builtin
+            if name in functions:
+                raise ValueError(f"{header}: {macro} names {name}, which is already a builtin")
+            functions[name] = BuiltinFunction(f"{prefix}{name}", builtin)
         for name, calls in direct_calls(header, direct_macro).items():
-            if name not in symbols:
+            if name not in functions:
                 raise ValueError(f"{header}: {direct_macro} names {name}, which isn't a builtin")
             direct[name] = calls
-    return Builtins(symbols, direct, facts)
+    return Builtins(functions, direct)
 
 
 @dataclass(frozen=True)

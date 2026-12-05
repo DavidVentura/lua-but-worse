@@ -1,11 +1,13 @@
 from decimal import Decimal
+from pathlib import Path
 
 import pytest
 
 from lbw.api import Identifier, Invocation, Number, ParseError, read_macro
 from lbw.results import ResultCount, VARYING
 from lbw.codegen import api_functions, builtin_names, direct_calls
-from lbw.lattice import BOOL, NIL, NONE, NUM
+from lbw.builtin_facts import Builtin, Calls, Retains
+from lbw.lattice import BOOL, NIL, NONE, NUM, TAB
 from lbw.fix32 import literal
 
 
@@ -56,7 +58,7 @@ def test_api_export_parser_validates_entry_shape(tmp_path):
 
 def test_api_functions_declare_what_they_give(tmp_path):
     path = tmp_path / 'api.h'
-    path.write_text('#define API(X) X(foo, 1, NUMBER|BOOLEAN) X(bar, 0, NONE) X(baz, VARIES, NUMBER)\n')
+    path.write_text('#define API(X) X(foo, 1, NUMBER|BOOLEAN, NONE) X(bar, 0, NONE, NONE) X(baz, VARIES, NUMBER, NONE)\n')
     found = api_functions(path, 'API')
     assert (found['foo'].results, found['foo'].type) == (ResultCount(1), NUM | BOOL)
     assert (found['bar'].results, found['bar'].type) == (ResultCount(0), NONE)
@@ -64,7 +66,36 @@ def test_api_functions_declare_what_they_give(tmp_path):
     assert (found['baz'].results, found['baz'].type) == (VARYING, NUM | NIL)
 
 
-@pytest.mark.parametrize('entry', ['foo', 'foo, 1', 'foo, 1, NONE', 'foo, 0, THING', 'foo, 1, NUMBER|'])
+def test_api_functions_take_every_fact_from_the_header(tmp_path):
+    path = tmp_path / 'api.h'
+    path.write_text('#define API(X) X(plain, 0, NONE, NONE) X(busy, 1, TABLE, RETAINS|READS|CALLS|SUSPENDS|ALLOCATES)\n')
+    found = api_functions(path, 'API')
+    assert found['plain'] == Builtin(
+        results=ResultCount(0), type=NONE, retains=Retains.NOTHING, reads=False, writes=False, array_writes=False,
+        allocates=False, external=True, suspends=False, calls=Calls.NEVER, numeric=None)
+    assert found['busy'] == Builtin(
+        results=ResultCount(1), type=TAB, retains=Retains.EVERYTHING, reads=True, writes=False, array_writes=False,
+        allocates=True, external=True, suspends=True, calls=Calls.ALWAYS, numeric=None)
+
+
+def test_console_api_facts_are_the_headers(tmp_path):
+    header = Path(__file__).resolve().parents[2] / 'src' / 'console_api.h'
+    found = api_functions(header, 'CONSOLE_API')
+    assert (found['flip'].calls, found['flip'].suspends) == (Calls.ALWAYS, True)
+    assert found['menuitem'].retains == Retains.EVERYTHING
+    assert found['pal'].reads
+    assert (found['spr'].retains, found['spr'].calls) == (Retains.NOTHING, Calls.NEVER)
+    # a header that says otherwise is what the compiler then believes
+    text = header.read_text().replace('X(spr, 0, NONE, NONE)', 'X(spr, 0, NONE, RETAINS|CALLS)')
+    path = tmp_path / 'console_api.h'
+    path.write_text(text)
+    changed = api_functions(path, 'CONSOLE_API')['spr']
+    assert (changed.retains, changed.calls) == (Retains.EVERYTHING, Calls.ALWAYS)
+
+
+@pytest.mark.parametrize('entry', ['foo', 'foo, 1', 'foo, 1, NONE', 'foo, 0, THING', 'foo, 1, NUMBER|',
+                                   'foo, 0, NONE', 'foo, 1, NUMBER, THING', 'foo, 1, NUMBER, CALLS|CALLS',
+                                   'foo, 1, NUMBER, NONE, NONE'])
 def test_api_functions_must_say_what_they_give(tmp_path, entry):
     path = tmp_path / 'api.h'
     path.write_text(f'#define API(X) X({entry})\n')

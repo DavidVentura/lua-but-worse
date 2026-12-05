@@ -1532,8 +1532,6 @@ class _Solver:
         builtin_count = self.facts[name].results
         entries = self.direct.get(name, ())
         needed = max((len(entry.entry.params) for entry in entries), default=0)
-        if name == "rnd":
-            needed = max(needed, 1)
         tracked_args = [args[min(index, REST)] for index in range(needed)]
         def publish_count(_new):
             if not self.sets[normal]:
@@ -1545,9 +1543,6 @@ class _Solver:
             if arity_found is None or any(not self.sets[node] for node in tracked_args):
                 return
             types = [kinds(self.held(node)) for node in tracked_args]
-            if name == "rnd" and not types[0] & TAB:
-                self.add_count(result, ResultCount(1))
-                return
             entry = next((entry for entry in entries if entry.fits(arity_found, types)), None)
             self.add_count(result, VARYING if entry is None else ResultCount(int(entry.entry.result.name != "NONE")))
         self.watch(normal, publish_count)
@@ -1785,7 +1780,8 @@ def _infos(res: Resolution) -> dict[int, FunctionInfo]:
     return found
 
 
-def _initialized(res: Resolution, functions: dict[int, ir.Function], init: Optional[FunctionInfo]) -> set[str]:
+def _initialized(res: Resolution, functions: dict[int, ir.Function], facts: dict[str, Builtin],
+                 init: Optional[FunctionInfo]) -> set[str]:
     """The globals that hold what they were assigned by the time anything but the main chunk reads them."""
     from .types import _StartOrder
     # without setmetatable no operator or index can run the cart's code, so only calls can
@@ -1793,7 +1789,8 @@ def _initialized(res: Resolution, functions: dict[int, ir.Function], init: Optio
         isinstance(op, ir.Call) and isinstance(op.target, ir.Builtin) and op.target.name == "setmetatable"
         or isinstance(op, ir.Load) and op.binding == GlobalRef("setmetatable")
         for function in functions.values() for block in function.blocks for op in block.operations)
-    summaries = TypeSummaries(fields=None if metatables else {}, metamethods=frozenset(METAMETHODS) if metatables else frozenset())
+    summaries = TypeSummaries(fields=None if metatables else {}, metamethods=frozenset(METAMETHODS) if metatables else frozenset(),
+                              facts=facts)
     order = _StartOrder(functions, summaries, set(res.assigned_globals))
     return order.initialized(id(res.main), id(init) if init is not None else None)
 
@@ -1803,7 +1800,7 @@ def solve(res: Resolution, functions: dict[int, ir.Function], is_builtin: Callab
     """Every set in the cart; entry_points are the globals the engine calls, with no arguments, after the main
     chunk has run."""
     infos = _infos(res)
-    solver = _Solver(res, functions, infos, is_builtin, direct, facts, _initialized(res, functions, init))
+    solver = _Solver(res, functions, infos, is_builtin, direct, facts, _initialized(res, functions, facts, init))
     nothing = solver.values_bundle(("engine",), [])
     solver.invoke(("main",), Fn(id(res.main)), nothing, ("main result",), through_value=False)
     entries = tuple(entry_points)

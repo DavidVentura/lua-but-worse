@@ -1,6 +1,6 @@
 from dataclasses import dataclass
 from . import ir
-from .builtin_facts import BUILTINS, Calls
+from .builtin_facts import Calls
 from .lattice import TypeSummaries
 from .resolve import GlobalRef, Var
 
@@ -86,9 +86,7 @@ def custom_iteration(kind: ir.IteratorKind, summaries: TypeSummaries) -> bool:
 
 
 def builtin_effects(name: str, summaries: TypeSummaries) -> Effects:
-    builtin = BUILTINS.get(name)
-    if builtin is None:
-        return Effects(unknown=True, may_error=True)
+    builtin = summaries.facts[name]
     first = frozenset({Parameter(0)})
     match builtin.calls:
         case Calls.NEVER:

@@ -3,7 +3,7 @@ from functools import cache
 from typing import Optional
 
 from . import ir
-from .builtin_facts import BUILTINS, Retains
+from .builtin_facts import Builtin, Retains
 from .calls import Callees
 from .flow_facts import FunctionFacts, operation_key
 from .resolve import LocalRef
@@ -78,8 +78,9 @@ class FunctionStorage:
 
 class StorageAnalysis:
     def __init__(self, functions: dict[int, ir.Function], resumable: set[int], invocations: dict[int, FunctionFacts],
-                 callees: dict[int, dict[ir.Value, Callees]]):
+                 callees: dict[int, dict[ir.Value, Callees]], facts: dict[str, Builtin]):
         self.functions = functions
+        self.facts = facts
         self.resumable = resumable
         self.invocations = invocations
         self.callees = callees
@@ -325,7 +326,7 @@ class _Function:
     def call(self, op: ir.Call):
         callees = self.analysis.callees[self.function.index][op.result]
         retaining = callees.unknown or self.analysis.invocations[self.function.index].operation_facts[operation_key(op)].lookup \
-            or any(name not in BUILTINS or BUILTINS[name].retains == Retains.EVERYTHING for name in callees.builtins)
+            or any(self.analysis.facts[name].retains == Retains.EVERYTHING for name in callees.builtins)
         if retaining:
             if isinstance(op.target, ir.Indirect):
                 self.retain(self.get(op.target.value))
@@ -335,7 +336,7 @@ class _Function:
             for value in op.arguments.values():
                 self.retain(self.get(value))
             self.put(op.result, FOREIGN)
-        if any(name in BUILTINS and BUILTINS[name].retains == Retains.CONTENTS for name in callees.builtins):
+        if any(self.analysis.facts[name].retains == Retains.CONTENTS for name in callees.builtins):
             table = op.arguments.prefix[0] if op.arguments.prefix else op.arguments.tail
             if table is not None:
                 self.put(op.result, self.read(self.get(table), None))

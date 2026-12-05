@@ -39,7 +39,7 @@ def test_result_facts_propagate_through_cart_helpers():
     assert cart.type_summaries.functions[id(cart.known_globals['append'])].result_count == VARYING
 
 
-def test_rnd_table_results_keep_unknown_count():
+def test_rnd_of_a_table_gives_one_result():
     tree = parse('''
     function pick(t) return rnd(t) end
     function main() return pick({}) end
@@ -48,7 +48,8 @@ def test_rnd_table_results_keep_unknown_count():
     cart = CartGen(tree, res, builtins_from([]), [], 'cart.lua', True)
     info = cart.known_globals['pick']
     assert cart.type_summaries.functions[id(info)].direct.types == (TAB,)
-    assert cart.type_summaries.functions[id(info)].result_count == VARYING
+    # an empty table gives one nil
+    assert cart.type_summaries.functions[id(info)].result_count == ResultCount(1)
     generated = compile_source('''
     function sample(t) local v = rnd(t) return v end
     function tail(t) return rnd(t) end
@@ -57,7 +58,8 @@ def test_rnd_table_results_keep_unknown_count():
     function main() keep_sample({1}) keep_tail({2}) return 0 end
     ''', test_hooks=True)
     assert 'rt_std_rnd(' in generated
-    assert 'rt_bi_rnd(out, nout,' in generated
+    # where every result counts, rnd is the generic builtin's, which gives its one result into a slot
+    assert 'rt_bi_rnd(&r[0], 1,' in generated
 
 
 def test_rnd_numeric_and_add_calls_skip_output_protocol():

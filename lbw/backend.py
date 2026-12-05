@@ -1539,10 +1539,12 @@ class FunctionEmitter:
                 return
             self.expand(op.result, lambda out, nout: self.call_into(op, out, nout))
             return
-        if wanted <= 1:
+        # storage planned for the one result can only be passed through the native entry, and the values past it
+        # are nil
+        if wanted <= 1 or op.result_storage != ir.HEAP_STORAGE:
             native = self.native_call(op)
             if native is not None:
-                self.bundle_items[op.result] = [native] if wanted == 1 or native.owned is not None else []
+                self.bundle_items[op.result] = [native] if wanted >= 1 or native.owned is not None else []
                 return
         if wanted == 0:
             self.call_into(op, "NULL", "0")
