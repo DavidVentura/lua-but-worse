@@ -15,13 +15,20 @@ class Calls(Enum):
     ALWAYS = "always"
 
 
+class Retains(Enum):
+    # neither keeps its arguments nor hands back anything reachable from them
+    NOTHING = "nothing"
+    # keeps nothing, and hands back only what the table in its first argument holds, read raw
+    CONTENTS = "contents"
+    EVERYTHING = "everything"
+
+
 @dataclass(frozen=True)
 class Builtin:
     results: ResultCount = VARYING
     # what its results can hold whatever the arguments
     type: int = ANY
-    # false for builtins that neither keep their arguments nor hand back anything reachable from them
-    retains: bool = True
+    retains: Retains = Retains.EVERYTHING
     reads: bool = False
     writes: bool = False
     array_writes: bool = False
@@ -34,14 +41,14 @@ class Builtin:
 
 
 def _math(arity: int, fix32: Optional[str] = None) -> Builtin:
-    return Builtin(results=ResultCount(1), type=NUM, retains=False, arity=arity, fix32=fix32)
+    return Builtin(results=ResultCount(1), type=NUM, retains=Retains.NOTHING, arity=arity, fix32=fix32)
 
 
 def _console(results: ResultCount = VARYING, type: int = ANY) -> Builtin:
     return Builtin(results=results, type=type, external=True)
 
 
-_READS = Builtin(reads=True)
+_READS_CONTENTS = Builtin(reads=True, retains=Retains.CONTENTS)
 _ALLOCATES = Builtin(reads=True, allocates=True)
 _WRITES = Builtin(reads=True, writes=True, array_writes=True)
 _CALLS = Builtin(external=True, calls=Calls.ALWAYS)
@@ -55,22 +62,22 @@ BUILTINS = {
     "lshr": _math(2, "fix32_lshr"), "rotl": _math(2, "fix32_rotl"), "rotr": _math(2, "fix32_rotr"),
 
     # tonum gives nothing for what it can't convert
-    "tonum": Builtin(retains=False),
-    "type": Builtin(results=ResultCount(1), retains=False),
-    "rawequal": Builtin(results=ResultCount(1), retains=False),
+    "tonum": Builtin(retains=Retains.NOTHING),
+    "type": Builtin(results=ResultCount(1), retains=Retains.NOTHING),
+    "rawequal": Builtin(results=ResultCount(1), retains=Retains.NOTHING),
     "assert": Builtin(),
     "select": Builtin(),
     "__internal_debug_assert_eq": Builtin(),
 
     "count": Builtin(results=ResultCount(1), type=NUM, reads=True, calls=Calls.EQUALITY),
-    "rawlen": Builtin(results=ResultCount(1), retains=False, reads=True),
-    "rawget": Builtin(results=ResultCount(1), reads=True),
+    "rawlen": Builtin(results=ResultCount(1), retains=Retains.NOTHING, reads=True),
+    "rawget": Builtin(results=ResultCount(1), reads=True, retains=Retains.CONTENTS),
     "getmetatable": Builtin(results=ResultCount(1), reads=True),
-    "next": _READS,
-    "unpack": _READS,
-    "inext": _READS,
+    "next": _READS_CONTENTS,
+    "unpack": _READS_CONTENTS,
+    "inext": _READS_CONTENTS,
 
-    "tostr": Builtin(results=ResultCount(1), retains=False, reads=True, allocates=True),
+    "tostr": Builtin(results=ResultCount(1), retains=Retains.NOTHING, reads=True, allocates=True),
     "tostring": Builtin(results=ResultCount(1), reads=True, allocates=True),
     "chr": Builtin(results=ResultCount(1), reads=True, allocates=True),
     "split": Builtin(results=ResultCount(1), reads=True, allocates=True),
@@ -99,8 +106,8 @@ BUILTINS = {
     "coresume": Builtin(external=True, suspends=True, calls=Calls.ALWAYS),
     "flip": Builtin(external=True, suspends=True, calls=Calls.ALWAYS),
 
-    "print": Builtin(retains=False, external=True),
-    "printh": Builtin(retains=False, external=True),
+    "print": Builtin(retains=Retains.NOTHING, external=True),
+    "printh": Builtin(retains=Retains.NOTHING, external=True),
     # rnd picks an element of a table argument
     "rnd": Builtin(reads=True, external=True),
     "costatus": _console(ResultCount(1)),

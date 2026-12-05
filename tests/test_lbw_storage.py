@@ -409,3 +409,21 @@ def test_table_stored_through_closure_assigned_local_keeps_persistent_storage(tm
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['7']
+
+
+@pytest.mark.parametrize('read', ['unpack(t)', 'rawget(t,1)', 'select(2,next(t))', 'select(2,inext(t,0))'])
+def test_what_a_builtin_hands_back_from_a_table_escapes_with_its_holder(tmp_path, run_cart, read):
+    run = run_cart(f'''
+    function grab(t) return {read} end
+    function main()
+        local inner={{5}}
+        kept=grab({{inner}})
+        return 0
+    end
+    function after() printh(kept[1]) end
+    ''' + '''
+    _main=main
+    function main() _main() after() return 0 end
+    ''', tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['5']

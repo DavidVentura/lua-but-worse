@@ -160,3 +160,13 @@ def test_a_constructor_expanding_its_last_call_keeps_no_element_slots():
     ''')
     function = compiler.allocations[id(next(info for info in compiler.res.functions.values() if info.node.name == 'main'))].normal
     assert targets(function)[0] == ir.HEAP_STORAGE
+
+
+@pytest.mark.parametrize('read', ['unpack(p)', 'next(p)', 'rawget(p,1)'])
+def test_a_table_only_read_raw_by_a_builtin_stays_in_the_frame(read):
+    compiler = cart(f'''
+    function first(p) local x={read} return x end
+    function main() printh(first({{1,2}})) end
+    ''')
+    function = compiler.allocations[id(next(info for info in compiler.res.functions.values() if info.node.name == 'main'))].normal
+    assert targets(function)[0] == ir.FrameStorage(0, 2)

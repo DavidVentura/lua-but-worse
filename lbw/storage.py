@@ -3,7 +3,7 @@ from functools import cache
 from typing import Optional
 
 from . import ir
-from .builtin_facts import BUILTINS
+from .builtin_facts import BUILTINS, Retains
 from .calls import Callees
 from .flow_facts import FunctionFacts, operation_key
 from .resolve import LocalRef
@@ -325,7 +325,7 @@ class _Function:
     def call(self, op: ir.Call):
         callees = self.analysis.callees[self.function.index][op.result]
         retaining = callees.unknown or self.analysis.invocations[self.function.index].operation_facts[operation_key(op)].lookup \
-            or any(name not in BUILTINS or BUILTINS[name].retains for name in callees.builtins)
+            or any(name not in BUILTINS or BUILTINS[name].retains == Retains.EVERYTHING for name in callees.builtins)
         if retaining:
             if isinstance(op.target, ir.Indirect):
                 self.retain(self.get(op.target.value))
@@ -335,6 +335,10 @@ class _Function:
             for value in op.arguments.values():
                 self.retain(self.get(value))
             self.put(op.result, FOREIGN)
+        if any(name in BUILTINS and BUILTINS[name].retains == Retains.CONTENTS for name in callees.builtins):
+            table = op.arguments.prefix[0] if op.arguments.prefix else op.arguments.tail
+            if table is not None:
+                self.put(op.result, self.read(self.get(table), None))
         for function in callees.functions:
             self.call_direct(op, function)
 
