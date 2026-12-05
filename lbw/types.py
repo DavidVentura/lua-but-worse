@@ -20,6 +20,7 @@ from .invocation import Invocations
 from .lattice import ANY, TypeSummaries, ANY_SHAPE, Body
 from .flow_facts import FunctionFacts, project_body
 from .layout import MAX_KEYS
+from .valueflow import Fn, Iterator, Native
 
 
 class FunctionAnalyses:
@@ -58,8 +59,9 @@ class FunctionAnalyses:
 # builtins that run the cart's own code before they return, through the functions they're given. menuitem
 # only keeps its callback for the pause menu, which can't open before _init.
 class _StartOrder:
-    def __init__(self, functions: dict[int, ir.Function], summaries: TypeSummaries, tracked: set[str]):
-        self.functions, self.summaries, self.tracked = functions, summaries, tracked
+    def __init__(self, functions: dict[int, ir.Function], summaries: TypeSummaries, tracked: set[str],
+                 callees: dict[tuple[int, ir.Value], set]):
+        self.functions, self.summaries, self.tracked, self.callees = functions, summaries, tracked, callees
         self.invocations = {fid: Invocations(summaries, lambda _: ANY, lambda _: ANY_SHAPE,
                                             {value: op for block in function.blocks for op in block.operations
                                              for value in ir.results(op)}, function.constants)
@@ -71,17 +73,33 @@ class _StartOrder:
         self.written: set[str] = set()
         self.nonreturning: set[int] = set()
 
+    def runs_builtin_code(self, name):
+        effect = builtin_effects(name, self.summaries)
+        return effect.callbacks or effect.unknown
+
     def unknown(self, fid, op):
         if isinstance(op, ir.Call):
             if isinstance(op.target, (ir.Indirect, ir.Method)):
-                return True
+                # a table's __call handlers are among what the call reached, so the table itself runs nothing
+                return any(isinstance(callee, Native) and self.runs_builtin_code(callee.name)
+                           or isinstance(callee, Iterator) and self.summaries.may_define("__eq")
+                           for callee in self.callees.get((fid, op.result), ()))
             if isinstance(op.target, ir.Builtin):
-                effect = builtin_effects(op.target.name, self.summaries)
-                return effect.callbacks or effect.unknown
+                return self.runs_builtin_code(op.target.name)
         if isinstance(op, ir.Load) and isinstance(op.binding, GlobalRef) and op.binding.name == '_ENV':
             return True
         # without the operand types the flow would give, any operator that can call a metamethod might
         return self.invocations[fid].runs_code(op)
+
+    def called(self, fid, op) -> list[int]:
+        if not isinstance(op, ir.Call):
+            return []
+        if isinstance(op.target, ir.Direct):
+            return [op.target.function]
+        if isinstance(op.target, (ir.Indirect, ir.Method)):
+            # a call the solve never reached runs nothing before a read that finds a global nil
+            return [callee.function for callee in self.callees.get((fid, op.result), ()) if isinstance(callee, Fn)]
+        return []
 
     def reads_of(self, fid):
         if fid not in self.local_reads:
@@ -97,8 +115,7 @@ class _StartOrder:
                             reads |= self.tracked
                         if isinstance(op, ir.Load) and isinstance(op.binding, GlobalRef):
                             reads.add(op.binding.name)
-                        if isinstance(op, ir.Call) and isinstance(op.target, ir.Direct):
-                            pending.append(op.target.function)
+                        pending.extend(self.called(current, op))
             self.local_reads[fid] = reads
         return self.local_reads[fid]
 
@@ -132,8 +149,9 @@ class _StartOrder:
                     if isinstance(op, ir.Store) and isinstance(op.binding, GlobalRef):
                         done.add(op.binding.name)
                         self.written.add(op.binding.name)
-                    if isinstance(op, ir.Call) and isinstance(op.target, ir.Direct):
-                        done = self.call(op.target.function, done)
+                    called = self.called(fid, op)
+                    if called:
+                        done = set.intersection(*(self.call(callee, done) for callee in called))
                 match block.end:
                     case ir.Jump(target):
                         edges[block.index, target] = done

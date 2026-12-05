@@ -275,6 +275,77 @@ def test_method_read_during_startup_ends_the_proof():
     assert (g["a"], g["b"]) == (NUM, NIL | NUM)
 
 
+def test_startup_follows_calls_through_values_to_what_they_reach():
+    from lbw.lattice import NUM, TRUE
+    g = global_types("""
+    modes={logo={init=function() off_y=0 shown=true end}}
+    function apply(fn, v) return fn(v) end
+    function double(v) scale=2 return v*2 end
+    function _init()
+        mode=modes.logo
+        mode.init()
+        doubled=apply(double, 3)
+    end
+    function _update() printh(off_y+scale+doubled) printh(shown) end""")
+    assert (g["off_y"], g["scale"], g["doubled"], g["shown"]) == (NUM, NUM, NUM, TRUE)
+
+
+def test_a_call_through_a_value_during_startup_can_still_read_a_global_first():
+    from lbw.lattice import NUM, NIL
+    g = global_types("""
+    handlers={function() printh(late) end}
+    choices={function() some=1 end, function() end}
+    function _init()
+        handlers[1]()
+        late=1
+        choices[flr(rnd(2))+1]()
+        both=1
+    end
+    function _update() printh(late+some+both) end""")
+    # one of the functions the second call can reach assigns nothing
+    assert (g["late"], g["some"], g["both"]) == (NIL | NUM, NIL | NUM, NUM)
+
+
+def test_a_global_assigned_nil_through_a_call_through_a_value_keeps_nil():
+    from lbw.lattice import NUM, NIL
+    g = global_types("""
+    function clear() level=nil end
+    resets={clear}
+    function _init()
+        level=1
+        resets[1]()
+    end
+    function _update() printh(level) end""")
+    assert g["level"] == NIL | NUM
+
+
+def test_a_call_reached_only_once_a_global_can_be_nil_is_followed():
+    from lbw.lattice import NUM, NIL
+    g = global_types("""
+    function early() printh(x) end
+    function _init()
+        if not started then f=early end
+        f()
+        x=1
+    end
+    function _update() started=true printh(x) end""")
+    # f is only set because started starts nil, and then f() reads x before it's assigned
+    assert g["x"] == NIL | NUM
+
+
+def test_a_global_read_first_through_a_value_call_reads_nil(tmp_path, run_cart):
+    run = run_cart("""
+    function early() printh(x) end
+    hooks={}
+    if not started then hooks[1]=early end
+    hooks[1]()
+    x=1
+    started=true
+    function main() printh(x+1) return 0 end""", tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ["[nil]", "2"]
+
+
 def test_only_tables_given_as_metatables_define_metamethods():
     found = infer("""
     handlers = {}

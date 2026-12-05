@@ -416,6 +416,10 @@ class _Solver:
         self.layouts: dict[int, tuple[dict, dict, dict]] = {}
         # the argument bundles of calls of a table, kept until a __call of it can be called
         self.table_calls: dict[tuple[tuple, int], list[list[int]]] = {}
+        # (id(FunctionInfo), the call's result) -> what the call reached, in any context
+        self.callees: dict[tuple[int, ir.Value], set[AbstractValue]] = defaultdict(set)
+        # the reads of globals taken to be initialized, which gain nil if the start order finds they aren't
+        self.start_reads: dict[str, list[int]] = defaultdict(list)
 
     # ---- the graph ----
 
@@ -733,6 +737,12 @@ class _Solver:
         shared_args = self.shared_args(key, callee, args)
         if not self.once(("invoke", key, callee)):
             return
+        match key:
+            case ("call", Context() as caller, ir.Value() as call) | \
+                    ("megamorphic", ("call", Context() as caller, ir.Value() as call)):
+                self.callees[caller.function, call].add(callee)
+            case ("call", *_) | ("megamorphic", ("call", *_)):
+                raise AssertionError(f"a call outside a context: {key}")
         args = shared_args
         match callee:
             case Fn(function):
@@ -1007,8 +1017,20 @@ class _Solver:
         if name in self.res.assigned_globals and name in self.facts and function.function == id(self.res.main) \
                 or self.is_builtin(name):
             self.add(result, {Native(name)})
-        elif name not in self.initialized:
-            self.add(result, NIL_VALUE)
+        else:
+            self.start_value(name, result)
+
+    def start_value(self, name: str, result: int):
+        if name in self.initialized:
+            self.start_reads[name].append(result)
+            return
+        self.add(result, NIL_VALUE)
+
+    def uninitialize(self, names: set[str]):
+        self.initialized -= names
+        for name in names:
+            for result in self.start_reads.pop(name, ()):
+                self.add(result, NIL_VALUE)
 
     def load(self, function: int, op: ir.Load):
         result = self.v(function, op.result)
@@ -1030,8 +1052,8 @@ class _Solver:
                 if name in self.res.assigned_globals and name in self.facts and (function.function if isinstance(function, Context) else function) == id(self.res.main) \
                         or self.is_builtin(name):
                     self.add(result, {Native(name)})
-                elif name not in self.initialized:
-                    self.add(result, NIL_VALUE)
+                else:
+                    self.start_value(name, result)
             case EnvRef(env, name):
                 self.read(("env", function, op.result), self.var(env.var), self.constant_node(frozenset({Str(p8scii.encode(name))})),
                           result, ir.IndexMode.LUA)
@@ -1898,7 +1920,7 @@ def _infos(res: Resolution) -> dict[int, FunctionInfo]:
 
 
 def _initialized(res: Resolution, functions: dict[int, ir.Function], facts: dict[str, Builtin],
-                 init: Optional[FunctionInfo]) -> set[str]:
+                 init: Optional[FunctionInfo], callees: dict[tuple[int, ir.Value], set[AbstractValue]]) -> set[str]:
     """The globals that hold what they were assigned by the time anything but the main chunk reads them."""
     from .types import _StartOrder
     # without setmetatable no operator or index can run the cart's code, so only calls can
@@ -1908,7 +1930,7 @@ def _initialized(res: Resolution, functions: dict[int, ir.Function], facts: dict
         for function in functions.values() for block in function.blocks for op in block.operations)
     summaries = TypeSummaries(fields=None if metatables else {}, metamethods=frozenset(METAMETHODS) if metatables else frozenset(),
                               facts=facts)
-    order = _StartOrder(functions, summaries, set(res.assigned_globals))
+    order = _StartOrder(functions, summaries, set(res.assigned_globals), callees)
     return order.initialized(id(res.main), id(init) if init is not None else None)
 
 
@@ -1917,7 +1939,7 @@ def solve(res: Resolution, functions: dict[int, ir.Function], is_builtin: Callab
     """Every set in the cart; entry_points are the globals the engine calls, with no arguments, after the main
     chunk has run."""
     infos = _infos(res)
-    solver = _Solver(res, functions, infos, is_builtin, direct, facts, _initialized(res, functions, facts, init))
+    solver = _Solver(res, functions, infos, is_builtin, direct, facts, set(res.assigned_globals))
     nothing = solver.values_bundle(("engine",), [])
     solver.invoke(("main",), Fn(id(res.main)), nothing, ("main result",), through_value=False)
     entries = tuple(entry_points)
@@ -1942,6 +1964,20 @@ def solve(res: Resolution, functions: dict[int, ir.Function], is_builtin: Callab
         solver.watch(solver.node(("normal", ("entry result", "_init"))), start_entries)
 
     solver.watch(solver.node(("normal", ("main result",))), start_engine)
+    # the start order follows calls through values to what the solve found they reach, which depends on which
+    # globals start nil: so every global starts out initialized, and those the start order then finds read
+    # first gain nil, until nothing changes. Up to the first read of a global still taken to be initialized that
+    # finds it nil, every value the cart handles is one the solve found, so every call reaches what the start
+    # order followed, which shows that global assigned before that read: no such read exists
+    while True:
+        solver.run()
+        initialized = _initialized(res, functions, facts, init, solver.callees)
+        if initialized == solver.initialized:
+            break
+        if not initialized <= solver.initialized:
+            raise AssertionError(f"the start order initialized more as calls reached more: "
+                                 f"{sorted(initialized - solver.initialized)}")
+        solver.uninitialize(solver.initialized - initialized)
     return _finish(solver)
 
 
