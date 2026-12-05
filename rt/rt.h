@@ -494,6 +494,9 @@ uint8_t rt_debug_hot_external(void);
 uint16_t rt_debug_tables_internal(void);
 void rt_debug_pool(void);
 #endif
+// what the pools and the heap handed out since the cart started: "pool use ..." lines per size class, then
+// "heap use outside the pools: N blocks"
+void rt_debug_heap_use(void);
 uint16_t rt_debug_strings_used(void);
 uint16_t rt_debug_closures_used(void);
 uint16_t rt_debug_max_refcount(void);

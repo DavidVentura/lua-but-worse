@@ -129,13 +129,22 @@ static void arena_free(arena* a, uint16_t idx) {
     a->items[idx] = NULL;
 }
 
-static void* xmalloc(size_t n) {
+// heap blocks taken outside the pools since the cart started (closures, boxes, coroutines' frames), for rt_debug_heap_use
+static uint32_t heap_direct;
+
+static void* heap_block(size_t n) {
     void* p = malloc(n);
     if (p == NULL && n != 0) rt_error("out of memory (%u bytes)", (unsigned)n);
     return p;
 }
 
+static void* xmalloc(size_t n) {
+    heap_direct++;
+    return heap_block(n);
+}
+
 static void* xcalloc(size_t n, size_t size) {
+    heap_direct++;
     void* p = calloc(n, size);
     if (p == NULL && n != 0) rt_error("out of memory (%u bytes)", (unsigned)(n * size));
     return p;
@@ -186,6 +195,24 @@ static size_t pool_size(size_t bytes) {
     return bytes > POOL_LARGEST ? bytes : pool_class_size(pool_class(bytes));
 }
 
+// What the pools handed out since the cart started, to size them by: per class, and for buffers above the largest
+// by power of two from 8KB. Fresh blocks came from the heap; live and peak count blocks out at once.
+typedef struct {
+    uint32_t reused, fresh, freed, live, peak;
+} PoolUse;
+#define POOL_BIG_BUCKETS 8
+static PoolUse pool_use[POOL_CLASSES], pool_big_use[POOL_BIG_BUCKETS];
+
+static PoolUse* pool_use_of(size_t size) {
+    if (size <= POOL_LARGEST) return &pool_use[pool_class(size)];
+    uint8_t bucket = 31 - __builtin_clz((uint32_t)size - 1) - 12;
+    return &pool_big_use[bucket < POOL_BIG_BUCKETS ? bucket : POOL_BIG_BUCKETS - 1];
+}
+
+static void pool_use_out(PoolUse* use) {
+    if (++use->live > use->peak) use->peak = use->live;
+}
+
 // a buffer of pool_size(bytes) with whatever it last held
 static void* pool_take(size_t bytes) {
     size_t size = pool_size(bytes);
@@ -197,10 +224,15 @@ static void* pool_take(size_t bytes) {
             POOL_UNPOISON(p, size);
             pool_free_list[k] = *(void**)p;
             pool_count[k]--;
+            pool_use[k].reused++;
+            pool_use_out(&pool_use[k]);
             return p;
         }
     }
-    return xmalloc(size);
+    PoolUse* use = pool_use_of(size);
+    use->fresh++;
+    pool_use_out(use);
+    return heap_block(size);
 }
 
 // a zeroed buffer of pool_size(bytes)
@@ -214,6 +246,9 @@ static void* pool_alloc(size_t bytes) {
 static void pool_release(void* p, size_t bytes) {
     if (p == NULL) return;
     size_t size = pool_size(bytes);
+    PoolUse* use = pool_use_of(size);
+    use->freed++;
+    use->live--;
     if (size > POOL_LARGEST) {
         free(p);
         return;
@@ -2297,6 +2332,23 @@ void rt_debug_pool(void) {
 }
 #endif
 
+void rt_debug_heap_use(void) {
+    for (uint8_t k = 0; k < POOL_CLASSES; k++) {
+        const PoolUse* u = &pool_use[k];
+        if (u->reused + u->fresh == 0) continue;
+        printf("pool use %u: reused %lu, fresh %lu, freed %lu, live %lu, peak %lu\n", (unsigned)pool_class_size(k),
+               (unsigned long)u->reused, (unsigned long)u->fresh, (unsigned long)u->freed, (unsigned long)u->live,
+               (unsigned long)u->peak);
+    }
+    for (uint8_t b = 0; b < POOL_BIG_BUCKETS; b++) {
+        const PoolUse* u = &pool_big_use[b];
+        if (u->fresh == 0) continue;
+        printf("pool use up to %luK: fresh %lu, freed %lu, live %lu, peak %lu\n", (unsigned long)(8u << b),
+               (unsigned long)u->fresh, (unsigned long)u->freed, (unsigned long)u->live, (unsigned long)u->peak);
+    }
+    printf("heap use outside the pools: %lu blocks\n", (unsigned long)heap_direct);
+}
+
 uint16_t rt_debug_tables_used(void) {
     return tables.slots.live;
 }
@@ -2473,6 +2525,9 @@ void rt_reset(void) {
         }
         pool_count[k] = pool_taken[k] = pool_keep[k] = 0;
     }
+    memset(pool_use, 0, sizeof(pool_use));
+    memset(pool_big_use, 0, sizeof(pool_big_use));
+    heap_direct = 0;
     // what these held pointed into the objects just freed
     rt_mret_n = 0;
     site_caches = NULL;
