@@ -736,24 +736,27 @@ void rt_bi_atan2(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nar
     ret1(out, nout, RT_NUM_BITS(rt_std_atan2(rt_arg(args, nargs, 0), rt_arg(args, nargs, 1))));
 }
 
-static uint32_t rng_state = 1;
+// pico-8's own generator, so that a cart seeding it with srand() gets the numbers it gets on pico-8; it starts as
+// srand(0) leaves it
+static uint32_t rng_lo = 0x42cfadf8, rng_hi = 0xd67ce1e8;
 
 static uint32_t rng_next(void) {
-    // xorshift32: deterministic for a given seed on every platform, unlike rand()
-    rng_state ^= rng_state << 13;
-    rng_state ^= rng_state >> 17;
-    rng_state ^= rng_state << 5;
-    return rng_state;
+    rng_hi = ((rng_hi >> 16) | (rng_hi << 16)) + rng_lo;
+    rng_lo += rng_hi;
+    return rng_hi;
 }
 
 void rt_bi_srand(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
-    rng_state = (uint32_t)rt_arg_num(args, nargs, 0, __ZERO).bits;
-    if (rng_state == 0) rng_state = 0x2545F491;
+    uint32_t seed = (uint32_t)rt_arg_num(args, nargs, 0, __ZERO).bits;
+    rng_lo = seed == 0 ? 0xdeadbeef : seed;
+    rng_hi = rng_lo ^ 0xbead29ba;
+    for (int i = 0; i < 32; i++) rng_next();
     rt_return(out, nout, NULL, 0);
 }
 
 int32_t rt_rnd_limit(int32_t limit) {
-    if (limit <= 0) return 0;
+    // rnd(0) leaves the generator where it was, and a negative limit is the unsigned one with its bits
+    if (limit == 0) return 0;
     return rng_next() % (uint32_t)limit;
 }
 
@@ -764,7 +767,8 @@ int32_t rt_std_rnd_number(rt_value a) {
 rt_value rt_std_rnd(rt_value a) {
     if (!rt_is_table(a)) return RT_NUM_BITS(rt_std_rnd_number(a));
     uint16_t len = rt_rawlen(a);
-    return len == 0 ? RT_NIL_V : get(a, 1 + rng_next() % len);
+    // pico-8 picks with the top 24 bits, and an empty table leaves the generator where it was
+    return len == 0 ? RT_NIL_V : get(a, 1 + (rng_next() >> 8) % len);
 }
 
 void rt_bi_rnd(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {

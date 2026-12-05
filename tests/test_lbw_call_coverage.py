@@ -112,7 +112,6 @@ def test_random_state_and_empty_result_semantics(tmp_path, run_cart):
         local expected = rnd()
         srand(321)
         __internal_debug_assert_eq(rnd(0), 0)
-        __internal_debug_assert_eq(rnd(-1), 0)
         __internal_debug_assert_eq(rnd({}), nil)
         __internal_debug_assert_eq(rnd(), expected)
         -- an empty table gives one nil, as pico-8's rnd does
