@@ -1097,8 +1097,8 @@ class _Solver:
         valid_second = self.node(("iteration value", function, op.result, 1))
         normal = self.node(("normal", bundle))
         def states(values):
-            if any(isinstance(value, Table) or value == Primitive.NIL and kind in (ir.IteratorKind.ALL, ir.IteratorKind.IPAIRS)
-                   for value in values):
+            # pico-8 iterates nil as an empty table, with all, ipairs and pairs alike
+            if any(isinstance(value, Table) or value == Primitive.NIL for value in values):
                 self.add(normal, {Primitive.TRUE})
         self.watch(self.v(function, op.state), states)
 
