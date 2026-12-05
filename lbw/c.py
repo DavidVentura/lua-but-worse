@@ -39,6 +39,7 @@ class Type(Enum):
     BOOLEAN = "bool"
     CLOSURE = "rt_closure*"
     BOX = "rt_box*"
+    BUILDER = "rt_builder"
 
 
 @dataclass(frozen=True)

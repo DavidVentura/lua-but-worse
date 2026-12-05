@@ -434,3 +434,80 @@ def test_number_keys_write_present_elements_and_leave_the_rest_to_the_full_write
     ''', tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['10 20 40 5 2 4 0.5 2']
+
+
+def test_string_locals_built_by_appending_read_like_strings_at_every_point(tmp_path, run_cart):
+    run = run_cart('''
+    function title(e)
+        local n,up="",true
+        for i=1,#e do
+            local c=sub(e,i,i)
+            local o=ord(c)
+            if o>=97 and o<=122 and up then c=chr(o-32) end
+            n=n..c
+            up=c==" "
+        end
+        return n
+    end
+    function codes(t)
+        local s=""
+        for i=1,#t do s..=chr(t[i]) end
+        return s
+    end
+    local at=0
+    function read() at+=1 return 64+at end
+    function readstr(n)
+        local s=""
+        for i=1,n do s..=chr(read()) end
+        return s
+    end
+    function seen()
+        local s,log="x",{}
+        for i=1,3 do
+            add(log,s)
+            s,s2=s..i,s
+            add(log,s2)
+        end
+        return s.."|"..log[1]..log[2]..log[3]..log[4]..log[5]..log[6]
+    end
+    function doubled()
+        local s="ab"
+        for i=1,6 do s=s..s end
+        return #s.." "..sub(s,1,5)
+    end
+    function restarts()
+        local s,out="",{}
+        for i=1,40 do
+            s..="."..i
+            if i%10==0 then add(out,s) s="" end
+        end
+        return #out[1].." "..#out[4].." "..out[1]
+    end
+    local co=cocreate(function()
+        local s=""
+        for i=1,30 do s..=chr(97+i%26) yield() end
+        return s
+    end)
+    function main()
+        printh(title("the old library of babel"))
+        printh(codes({104,105,256+33}))
+        printh(readstr(20))
+        printh(seen())
+        printh(doubled())
+        printh(restarts())
+        local ok,s
+        repeat ok,s=coresume(co) until costatus(co)=="dead"
+        printh(s)
+        return 0
+    end
+    ''', tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == [
+        'The Old Library Of Babel',
+        'hi!',
+        'ABCDEFGHIJKLMNOPQRST',
+        'x123|xxx1x1x12x12',
+        '128 ababa',
+        '21 30 .1.2.3.4.5.6.7.8.9.10',
+        'bcdefghijklmnopqrstuvwxyzabcde',
+    ]

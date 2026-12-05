@@ -184,3 +184,22 @@ def test_scalar_result_storage_is_reused_between_statements():
     assert len(re.findall(r"rt_len\(&L\d+_v,", generated)) == 3
     assert not re.search(r"rt_len\(&r\[", generated)
     assert "rt_release(&L" not in generated
+
+
+def test_a_string_built_from_chr_codes_appends_bytes_and_makes_one_string_when_read():
+    c = compile_source('''
+    local at=0
+    function read() at+=1 return at end
+    function readstr(n)
+        local s=""
+        for i=1,n do s..=chr(read()) .. "-" .. i end
+        return s
+    end
+    function _init() printh(readstr(3)) end
+    ''')
+    body = c[c.index('// readstr'):]
+    body = body[:body.index('\n}\n')]
+    assert 'rt_builder_byte(' in body
+    assert body.count('rt_builder_append(') == 2
+    assert 'rt_bi_chr' not in body and 'rt_concat' not in body
+    assert body.count('rt_builder_string(') == 1

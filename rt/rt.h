@@ -336,6 +336,22 @@ static inline void rt_unm(rt_value* out, rt_value a) {
 }
 void rt_len(rt_value* out, rt_value a);
 void rt_concat(rt_value* out, const rt_value* parts, uint8_t n);
+// A string local that is built by appending: its bytes stay out of the intern table, and only a read of the local
+// makes them a string. They start in the frame and move to the heap once they outgrow it.
+typedef struct {
+    uint8_t* heap;
+    uint32_t cap;      // of heap
+    uint32_t len;
+    bool stale;        // a whole string was stored: its bytes are in str, not here
+    rt_value str;      // the string the local holds, kept until the next append
+    uint8_t place[16];
+} rt_builder;
+void rt_builder_set(rt_builder* b, rt_value s);
+void rt_builder_append(rt_builder* b, rt_value part);
+void rt_builder_byte(rt_builder* b, uint8_t c);
+rt_value rt_builder_string(rt_builder* b);   // borrowed from the builder until its next change
+void rt_builder_clear(rt_builder* b);
+void rt_builder_free(rt_builder* b);
 bool rt_eq(rt_value a, rt_value b);
 bool rt_lt(rt_value a, rt_value b);
 bool rt_le(rt_value a, rt_value b);
@@ -578,7 +594,7 @@ static inline int32_t rt_std_bnot(rt_value a) {
     X(rt_register_const_strs) X(rt_register_cart_strs) X(rt_str_new) X(rt_str_data) X(rt_str_len) \
     X(rt_table_new) X(rt_shape_begin) X(rt_array_begin) X(rt_array_trim) X(rt_get_num) X(rt_set_num) X(rt_shape_refs) X(rt_get_field) X(rt_set_field) X(rt_rawget) X(rt_rawset) X(rt_rawlen) X(rt_next) X(rt_setmetatable) X(rt_getmetatable) \
     X(rt_table_setlist) X(rt_closure_new) X(rt_closure_get) X(rt_closure_static) X(rt_call) X(rt_method_call) \
-    X(rt_return) X(rt_index) X(rt_get) X(rt_setindex) X(rt_register_sites) X(rt_get_site) X(rt_setindex_site) X(rt_arith) X(rt_unm_slow) X(rt_len) X(rt_concat) X(rt_eq) X(rt_lt) \
+    X(rt_return) X(rt_index) X(rt_get) X(rt_setindex) X(rt_register_sites) X(rt_get_site) X(rt_setindex_site) X(rt_arith) X(rt_unm_slow) X(rt_len) X(rt_concat) X(rt_builder_set) X(rt_builder_append) X(rt_builder_byte) X(rt_builder_string) X(rt_builder_clear) X(rt_builder_free) X(rt_eq) X(rt_lt) \
     X(rt_le) X(rt_tonumber_arith_slow) X(rt_for_number_slow) X(rt_bitop) X(rt_bnot) X(rt_tostring) X(rt_peek_op) \
     X(rt_arg_int_slow) X(rt_arg_opt_int_slow) X(rt_arg_opt_bool) \
     X(rt_npow) X(rt_expand_results) X(rt_expand_values) X(rt_expand_end) X(rt_frame_enter) X(rt_frame_leave) \

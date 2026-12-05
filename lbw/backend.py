@@ -9,7 +9,7 @@ from . import ir
 from .c import Declaration as CDeclaration, KindChecks, Locals as CLocals, Type as CType, argument_or_nil, arguments_from, \
     closure_signature, kinds, render_scratch
 from .effect_facts import Effects
-from .lattice import ANY, NIL, NONE, NUM, SCALAR, Body, only
+from .lattice import ANY, NIL, NONE, NUM, SCALAR, STR, Body, only
 from .liveness import color_locals, solve
 from .resolve import Binding, FunctionInfo, GlobalRef, LocalRef, UpvalueRef, Var, binding_order
 from .builtin_facts import NUMERIC, rnd_picks
@@ -98,6 +98,7 @@ class FunctionEmitter:
         self.nslots = 0
         self.free_slots: list[int] = []
         self.boxes: list[str] = []
+        self.builders: list[str] = []
         self.local_tables: dict[ir.FrameStorage, str] = {}
         self.resume_points = 0
         self.values: dict[ir.Value, Emitted] = {}
@@ -209,6 +210,7 @@ class FunctionEmitter:
                 marks.append(segment)
             self.segments[block.index] = marks + [segment]
         self.constructors = self.find_constructors()
+        self.find_appends()
         self.uses = self.find_uses()
         self.storage_uses = self.find_storage_uses()
         self.bundles = self.find_bundles()
@@ -245,10 +247,14 @@ class FunctionEmitter:
         return found
 
     def operation_inputs(self, op) -> list[ir.Value]:
+        if id(op) in self.folded:
+            return []
         match op:
             case ir.Load() | ir.Constant() | ir.Variadic() | ir.Line() | ir.Allocate():
                 return []
             case ir.Store(_, value):
+                if id(op) in self.appends:
+                    return [self.chr_bytes.get(part, part) for part in self.appends[id(op)]]
                 return [value]
             case ir.LoadIndex(_, owner, key, _):
                 return [owner, key]
@@ -337,6 +343,8 @@ class FunctionEmitter:
             t = self.flow.var_types.get(id(var), ANY)
             if var.boxed:
                 self.kinds[binding] = "box"
+            elif any(id(op) in self.appends for op in stored.get(binding, ())):
+                self.kinds[binding] = "builder"
             elif t == NUM:
                 self.kinds[binding] = "num"
             elif only(t, SCALAR):
@@ -404,6 +412,80 @@ class FunctionEmitter:
                 return [arguments]
         return []
 
+    def find_appends(self):
+        """`s = s .. parts` on a string local appends the parts to the local's bytes at the store, so building a string
+        a piece at a time doesn't make a string of every prefix; a chr only such a part uses appends its byte."""
+        self.appends: dict[int, tuple[ir.Value, ...]] = {}
+        self.chr_bytes: dict[ir.Value, ir.Value] = {}
+        self.folded: set[int] = set()
+        counts: dict[ir.Value, int] = {}
+        for block in self.function.blocks:
+            used = [v for op in block.operations for v in self.operation_inputs(op)]
+            used += [v for op in block.operations if isinstance(op, ir.Phi) for _, v in op.incoming]
+            for value in used + self.end_inputs(block.end):
+                counts[value] = counts.get(value, 0) + 1
+        for block in self.function.blocks:
+            for position, store in enumerate(block.operations):
+                if not isinstance(store, ir.Store) or not self.builds_string(store.binding):
+                    continue
+                found = self.definitions.get(store.value)
+                if found is None or counts.get(store.value) != 1:
+                    continue
+                at, joined, compute = found
+                if at != block.index or not isinstance(compute, ir.Compute) or compute.operator != ir.Operator.CONCATENATE:
+                    continue
+                if self.flow.operation_facts[operation_key(compute)].invokes:
+                    continue
+                head = self.definitions.get(compute.inputs[0])
+                if head is None or head[0] != block.index or counts.get(compute.inputs[0]) != 1:
+                    continue
+                if not isinstance(head[2], ir.Load) or head[2].binding != store.binding:
+                    continue
+                # the append happens at the store, so the local must hold what the head read until then
+                between = block.operations[head[1] + 1:position]
+                if any(isinstance(op, ir.Store) and op.binding == store.binding for op in between):
+                    continue
+                parts = self.append_parts(compute.inputs[1:], block.index, counts)
+                self.appends[id(store)] = parts
+                self.folded.add(id(compute))
+                for part in parts:
+                    self.find_chr_byte(part, counts)
+
+    def append_parts(self, inputs: tuple[ir.Value, ...], block: int, counts: dict) -> tuple[ir.Value, ...]:
+        # `s ..= a .. b` is `s = s .. (a .. b)`: joining strings and numbers is associative, so the inner join's
+        # parts are appended in its place
+        parts = []
+        for value in inputs:
+            found = self.definitions.get(value)
+            inner = found[2] if found is not None and found[0] == block else None
+            if not isinstance(inner, ir.Compute) or inner.operator != ir.Operator.CONCATENATE or counts.get(value) != 1 \
+                    or self.flow.operation_facts[operation_key(inner)].invokes:
+                parts.append(value)
+                continue
+            self.folded.add(id(inner))
+            parts += self.append_parts(inner.inputs, block, counts)
+        return tuple(parts)
+
+    def find_chr_byte(self, part: ir.Value, counts: dict):
+        pick = self.definitions_of(part)
+        if not isinstance(pick, ir.Pick) or pick.index != 0 or counts.get(part) != 1:
+            return
+        call = self.definitions_of(pick.bundle)
+        if not isinstance(call, ir.Call) or call.target != ir.Builtin("chr") or counts.get(pick.bundle) != 1:
+            return
+        # the code is either its one argument or the one result of a call in the tail
+        if self.flow.argument_count(call.arguments) != ResultCount(1) or self.flow.arguments(call.arguments, 1) != [NUM]:
+            return
+        self.chr_bytes[part] = call.arguments.values()[0]
+        self.folded |= {id(pick), id(call)}
+
+    def builds_string(self, binding) -> bool:
+        if not isinstance(binding, LocalRef) or not self.is_local_binding(binding):
+            return False
+        if binding.var.boxed or binding in self.function.params:
+            return False
+        return self.flow.var_types.get(id(binding.var), ANY) == STR
+
     def find_uses(self) -> dict[ir.Value, list[tuple[int, int]]]:
         uses: dict[ir.Value, list[tuple[int, int]]] = {}
         for block in self.function.blocks:
@@ -465,6 +547,8 @@ class FunctionEmitter:
             case ir.Load(result, binding) if self.is_local_binding(binding) and result in self.uses:
                 return {binding}
             case ir.Store(binding, _, False) if self.kinds.get(binding) == "box":
+                return {binding}
+            case ir.Store(binding, _, _) if id(op) in self.appends:
                 return {binding}
             case ir.Closure(_, captures, _):
                 return {c.binding for c in captures if isinstance(c, ir.CaptureCell) and self.is_local_binding(c.binding)}
@@ -662,6 +746,8 @@ class FunctionEmitter:
             self.emit(self.release_c(name, classify(t, Lifetime.MAY_BE_COUNTED)))
         elif kind == "box":
             self.emit(f"if ({name}) {{ rt_box_decref({name}); {name} = NULL; }}")
+        elif kind == "builder":
+            self.emit(f"rt_builder_clear(&{name});")
 
     def block_liveness(self, block: ir.Block, uses_at: list[set]) -> tuple[list[set], list[set]]:
         """What is live after each operation, and before it."""
@@ -888,6 +974,9 @@ class FunctionEmitter:
             self.declare(CType.VALUE, name, "RT_NIL_V")
         elif kind == "box":
             name = self.new_box()
+        elif kind == "builder":
+            name = self.c_locals.reference(f"sb{len(self.builders)}")
+            self.builders.append(name)
         elif kind == "element":
             name = ""
         else:
@@ -956,6 +1045,11 @@ class FunctionEmitter:
         from .codegen import CodegenError
         # reads and allocations nothing uses have no effect worth keeping
         if isinstance(op, (ir.Load, ir.Pick, ir.Alias, ir.Closure, ir.Constant)) and op.result not in self.uses:
+            return
+        if id(op) in self.folded:
+            return
+        if id(op) in self.appends:
+            self.append_string(op)
             return
         match op:
             case ir.Line(number):
@@ -1064,6 +1158,9 @@ class FunctionEmitter:
                 self.values[result] = Emitted(e.repr, e.c, validity=e.validity, source=e.source, pinned=e.pinned)
             elif kind == "box":
                 self.define(result, Repr.VALUE, CReference(f"{name}->v"), Validity.MUTABLE)
+            elif kind == "builder":
+                self.emit(f"rt_builder_string(&{name});")
+                self.define(result, Repr.VALUE, CReference(f"{name}.str"), Validity.BINDING, binding)
             else:
                 self.define(result, Repr.VALUE, CReference(name), Validity.BINDING, binding)
             return
@@ -1087,9 +1184,25 @@ class FunctionEmitter:
             case _:
                 raise AssertionError(f"unhandled binding {binding!r}")
 
+    def append_string(self, op: ir.Store):
+        if op.binding not in self.live_here:
+            return
+        _, name = self.binding_c(op.binding)
+        for part in self.appends[id(op)]:
+            if part in self.chr_bytes:
+                self.emit(f"rt_builder_byte(&{name}, (uint8_t)({self.code_c(self.chr_bytes[part])} >> 16));")
+            else:
+                self.emit(f"rt_builder_append(&{name}, {self.value_c(part)});")
+
+    def code_c(self, code: ir.Value) -> str:
+        if code not in self.bundles:
+            return self.number_c(code)
+        item = self.items(code)[0]
+        return item.c if item.repr == Repr.NUMBER else f"{item.c}.num.bits"
+
     def store(self, binding, value: ir.Value, fresh: bool):
         from .codegen import CodegenError
-        if self.is_local_binding(binding) and self.kinds.get(binding) in ("slot", "num", "scalar") \
+        if self.is_local_binding(binding) and self.kinds.get(binding) in ("slot", "num", "scalar", "builder") \
                 and binding not in self.live_here:
             # nothing reads the local again
             return
@@ -1101,6 +1214,8 @@ class FunctionEmitter:
                 self.emit(f"{name} = {self.value_c(value)};")
             elif kind == "element":
                 self.element_values[binding] = value
+            elif kind == "builder":
+                self.emit(f"rt_builder_set(&{name}, {self.value_c(value)});")
             elif kind == "box":
                 if fresh:
                     self.emit(f"if ({name}) rt_box_decref({name});")
@@ -1891,6 +2006,8 @@ class FunctionEmitter:
                 self.emit(f"for (uint16_t i = 0; i < {max(self.nslots, 1)}; i++) rt_check_empty({self.owned}[i], {self.where()});")
         for box in self.boxes:
             self.emit(f"if ({box}) rt_box_decref({box});")
+        for builder in self.builders:
+            self.emit(f"rt_builder_free(&{builder});")
         assert set(self.local_tables) == set(self.function.frame_storage)
         for name in self.local_tables.values():
             self.emit(f'if ({name}.table.tag != RT_NIL) rt_error("local table outlived its storage");')
@@ -1905,6 +2022,7 @@ class FunctionEmitter:
             return self.resumable_function(header, body)
         prologue = [f"    rt_value {self.owned}[{max(self.nslots, 1)}] = {{0}};"]
         prologue += [f"    rt_box* {box} = NULL;" for box in self.boxes]
+        prologue += [f"    rt_builder {builder} = {{0}};" for builder in self.builders]
         prologue += ["    " + line for line in self.hoisted]
         for target, name in self.local_tables.items():
             count = target.fields
@@ -1958,6 +2076,7 @@ class FunctionEmitter:
         frame = f"{self.c_name}_frame"
         fields = [CDeclaration(CType.VALUE, "r", str(max(self.nslots, 1)))]
         fields += [CDeclaration(CType.BOX, self.c_locals.raw(box)) for box in self.boxes]
+        fields += [CDeclaration(CType.BUILDER, self.c_locals.raw(builder)) for builder in self.builders]
         fields += self.c_locals.fields
         out = ["typedef struct {", "    rt_frame base;"] + [f"    {item.render()};" for item in fields] \
             + ["    " + line for line in render_scratch(self.c_locals.scratch)] + [f"}} {frame};", ""]
@@ -1965,6 +2084,7 @@ class FunctionEmitter:
                 f"    {frame}* F = ({frame}*)frame;",
                 f"    for (uint16_t i = 0; i < {max(self.nslots, 1)}; i++) rt_release(&F->r[i]);"]
         out += [f"    if ({box}) rt_box_decref({box});" for box in self.boxes]
+        out += [f"    rt_builder_free(&{builder});" for builder in self.builders]
         out += ["}", ""]
         prologue = [f"    {frame}* F = rt_frame_enter(sizeof({frame}), {self.c_name}, self, {self.c_name}_release);",
                     "    (void)self; (void)out; (void)nout; (void)args; (void)nargs;",

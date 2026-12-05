@@ -1973,43 +1973,99 @@ void rt_bnot(rt_value* out, rt_value a) {
     rt_move(out, RT_NUM_V(fix32_bnot(rt_tonumber_arith(a))));
 }
 
+static uint8_t* builder_bytes(rt_builder* b) {
+    return b->heap ? b->heap : b->place;
+}
+
+static void builder_reserve(rt_builder* b, uint32_t extra) {
+    uint32_t need = b->len + extra;
+    if (need > 0xFFFF) rt_error("string too long");
+    uint32_t cap = b->heap ? b->cap : sizeof b->place;
+    if (need <= cap) return;
+    while (cap < need) cap *= 2;
+    uint8_t* grown = b->heap ? realloc(b->heap, cap) : malloc(cap);
+    if (grown == NULL) rt_error("out of memory building a string");
+    if (!b->heap) memcpy(grown, b->place, b->len);
+    b->heap = grown;
+    b->cap = cap;
+}
+
+static void builder_put(rt_builder* b, const uint8_t* data, uint32_t n) {
+    builder_reserve(b, n);
+    if (n) memcpy(builder_bytes(b) + b->len, data, n);
+    b->len += n;
+}
+
 // appends the string form of a string or number, or returns false for other types
-static bool append_concat_part(uint8_t** buf, uint32_t* len, uint32_t* cap, rt_value v) {
-    char numbuf[MAX_STR_LEN_FIX32 + 1];
-    const uint8_t* data;
-    uint32_t n;
+static bool builder_put_value(rt_builder* b, rt_value v) {
     if (v.tag == RT_STR) {
-        data = rt_str_data(v);
-        n = rt_str_len(v);
-    } else if (v.tag == RT_NUM) {
+        builder_put(b, rt_str_data(v), rt_str_len(v));
+        return true;
+    }
+    if (v.tag == RT_NUM) {
+        char numbuf[MAX_STR_LEN_FIX32 + 1];
         print_fix32(v.num, numbuf);
-        data = (const uint8_t*)numbuf;
-        n = strlen(numbuf);
-    } else {
-        return false;
+        builder_put(b, (const uint8_t*)numbuf, strlen(numbuf));
+        return true;
     }
-    if (*len + n > *cap) {
-        while (*len + n > *cap) *cap = *cap ? *cap * 2 : 64;
-        *buf = realloc(*buf, *cap);
-        if (*buf == NULL) rt_error("out of memory concatenating");
+    return false;
+}
+
+// an append changes the string the local holds, so the one it held goes, after its bytes were copied
+static void builder_unshare(rt_builder* b) {
+    if (b->stale) {
+        b->len = 0;
+        b->stale = false;
+        builder_put(b, rt_str_data(b->str), rt_str_len(b->str));
     }
-    if (n) memcpy(*buf + *len, data, n);
-    *len += n;
-    return true;
+}
+
+void rt_builder_set(rt_builder* b, rt_value s) {
+    if (s.tag != RT_STR) rt_error("a string local was given a %s", rt_typename(s));
+    rt_store(&b->str, s);
+    b->stale = true;
+}
+
+void rt_builder_append(rt_builder* b, rt_value part) {
+    builder_unshare(b);
+    if (!builder_put_value(b, part)) rt_error("a string local was appended a %s", rt_typename(part));
+    rt_release(&b->str);
+}
+
+void rt_builder_byte(rt_builder* b, uint8_t c) {
+    builder_unshare(b);
+    builder_put(b, &c, 1);
+    rt_release(&b->str);
+}
+
+rt_value rt_builder_string(rt_builder* b) {
+    if (b->str.tag == RT_NIL) b->str = rt_str_new(builder_bytes(b), b->len);
+    return b->str;
+}
+
+void rt_builder_clear(rt_builder* b) {
+    rt_release(&b->str);
+    b->len = 0;
+    b->stale = false;
+}
+
+// a coroutine frame's release can come after its exit already freed it
+void rt_builder_free(rt_builder* b) {
+    rt_builder_clear(b);
+    free(b->heap);
+    b->heap = NULL;
 }
 
 void rt_concat(rt_value* out, const rt_value* parts, uint8_t n) {
     // one buffer for the whole chain, so no intermediate strings are created
-    static uint8_t* buf;
-    static uint32_t cap;
-    uint32_t len = 0;
+    static rt_builder joined;
+    joined.len = 0;
     for (uint8_t i = 0; i < n; i++) {
-        if (append_concat_part(&buf, &len, &cap, parts[i])) continue;
+        if (builder_put_value(&joined, parts[i])) continue;
         // a non-string operand: fall back to pairwise __concat from the left
         rt_value acc = RT_NIL_V;
-        if (len > 0 || i > 0) {
-            if (len > 0xFFFF) rt_error("string too long");
-            rt_move(&acc, rt_str_new(buf, len));
+        if (joined.len > 0 || i > 0) {
+            rt_move(&acc, rt_str_new(builder_bytes(&joined), joined.len));
         } else {
             rt_store(&acc, parts[0]);
             i = 1;
@@ -2035,8 +2091,7 @@ void rt_concat(rt_value* out, const rt_value* parts, uint8_t n) {
         rt_move(out, acc);
         return;
     }
-    if (len > 0xFFFF) rt_error("string too long");
-    rt_move(out, rt_str_new(buf, len));
+    rt_move(out, rt_str_new(builder_bytes(&joined), joined.len));
 }
 
 bool rt_eq(rt_value a, rt_value b) {
