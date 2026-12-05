@@ -1868,6 +1868,10 @@ static bool coerce_number(rt_value v, fix32_t* n) {
     return v.tag == RT_STR && rt_parse_number(rt_str_data(v), rt_str_len(v), n);
 }
 
+_Noreturn void rt_arith_fail(uint32_t tag) {
+    rt_error("attempt to perform arithmetic on a %s value", rt_typename((rt_value){.tag = tag}));
+}
+
 fix32_t rt_tonumber_arith_slow(rt_value v) {
     fix32_t n;
     if (coerce_number(v, &n)) return n;

@@ -364,6 +364,13 @@ fix32_t rt_tonumber_arith_slow(rt_value v);
 static inline __attribute__((always_inline)) fix32_t rt_tonumber_arith(rt_value v) {
     return v.tag == RT_NUM ? v.num : rt_tonumber_arith_slow(v);
 }
+// an operand that can't be a string has nothing to coerce, so anything but a number is an error; one shared call
+// that never returns, so the compiler can move every site's failure out of the way
+_Noreturn void rt_arith_fail(uint32_t tag);
+static inline __attribute__((always_inline)) fix32_t rt_arith_num(rt_value v) {
+    if (v.tag != RT_NUM) rt_arith_fail(v.tag);
+    return v.num;
+}
 // a numeric for's start, limit or step (`what`), which a string that spells a number may also be
 fix32_t rt_for_number_slow(rt_value v, const char* what);
 static inline fix32_t rt_for_number(rt_value v, const char* what) {
@@ -595,7 +602,7 @@ static inline int32_t rt_std_bnot(rt_value a) {
     X(rt_table_new) X(rt_shape_begin) X(rt_array_begin) X(rt_array_trim) X(rt_get_num) X(rt_set_num) X(rt_shape_refs) X(rt_get_field) X(rt_set_field) X(rt_rawget) X(rt_rawset) X(rt_rawlen) X(rt_next) X(rt_setmetatable) X(rt_getmetatable) \
     X(rt_table_setlist) X(rt_closure_new) X(rt_closure_get) X(rt_closure_static) X(rt_call) X(rt_method_call) \
     X(rt_return) X(rt_index) X(rt_get) X(rt_setindex) X(rt_register_sites) X(rt_get_site) X(rt_setindex_site) X(rt_arith) X(rt_unm_slow) X(rt_len) X(rt_concat) X(rt_builder_set) X(rt_builder_append) X(rt_builder_byte) X(rt_builder_string) X(rt_builder_clear) X(rt_builder_free) X(rt_eq) X(rt_lt) \
-    X(rt_le) X(rt_tonumber_arith_slow) X(rt_for_number_slow) X(rt_bitop) X(rt_bnot) X(rt_tostring) X(rt_peek_op) \
+    X(rt_le) X(rt_tonumber_arith_slow) X(rt_arith_fail) X(rt_for_number_slow) X(rt_bitop) X(rt_bnot) X(rt_tostring) X(rt_peek_op) \
     X(rt_arg_int_slow) X(rt_arg_opt_int_slow) X(rt_arg_opt_bool) \
     X(rt_npow) X(rt_expand_results) X(rt_expand_values) X(rt_expand_end) X(rt_frame_enter) X(rt_frame_leave) \
     X(rt_rcall) X(rt_rmethod_call) X(rt_rcall_static) X(rt_yield_point) \

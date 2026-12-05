@@ -203,3 +203,61 @@ def test_a_string_built_from_chr_codes_appends_bytes_and_makes_one_string_when_r
     assert body.count('rt_builder_append(') == 2
     assert 'rt_bi_chr' not in body and 'rt_concat' not in body
     assert body.count('rt_builder_string(') == 1
+
+
+def test_truthiness_tests_only_what_the_value_can_be(tmp_path, run_cart):
+    source = '''
+    function pick(i)
+        local b = i > 1
+        local maybe_b = nil if i > 2 then maybe_b = i > 3 end
+        local maybe_t = nil if i > 2 then maybe_t = {} end
+        local false_or_t = false if i > 2 then false_or_t = {} end
+        local bool_or_t = i > 4 if i > 2 then bool_or_t = {} end
+        local any = nil if i == 1 then any = false elseif i == 2 then any = {} end
+        local s = ""
+        if maybe_b then s ..= "a" end
+        if maybe_t then s ..= "b" end
+        if false_or_t then s ..= "c" end
+        if bool_or_t then s ..= "d" end
+        if any then s ..= "e" end
+        if b then s ..= "f" end
+        return s
+    end
+    function main()
+        for i = 1, 5 do printh(i..":"..pick(i)) end
+        return 0
+    end
+    '''
+    c = compile_source(source, test_hooks=True)
+    body = c[c.index('// pick'):]
+    body = body[:body.index('\n}\n')]
+    assert '.b != 0)' in body
+    assert '.tag != RT_NIL)' in body
+    assert '.tag != RT_BOOL)' in body
+    assert '.tag != RT_BOOL || ' in body
+    assert body.count('rt_truthy(') == 1
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['1:', '2:ef', '3:bcdf', '4:abcdf', '5:abcdf']
+
+
+def test_arithmetic_on_a_value_that_cant_be_a_string_fails_without_coercing(tmp_path, run_cart):
+    source = '''
+    function add(i)
+        local n = nil
+        if i > 1 then n = i end
+        return n + 1
+    end
+    function main()
+        printh(add(2))
+        printh(add(1))
+        return 0
+    end
+    '''
+    c = compile_source(source, test_hooks=True)
+    body = c[c.index('// add'):]
+    body = body[:body.index('\n}\n')]
+    assert 'rt_arith_num(' in body and 'rt_tonumber_arith(' not in body
+    run = run_cart(source, tmp_path)
+    assert run.returncode != 0
+    assert run.stdout.splitlines() == ['3', 'runtime error: attempt to perform arithmetic on a nil value']

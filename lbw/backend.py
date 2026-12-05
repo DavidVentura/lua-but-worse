@@ -9,7 +9,7 @@ from . import ir
 from .c import Declaration as CDeclaration, KindChecks, Locals as CLocals, Type as CType, argument_or_nil, arguments_from, \
     closure_signature, kinds, render_scratch
 from .effect_facts import Effects
-from .lattice import ANY, NIL, NONE, NUM, SCALAR, STR, Body, only
+from .lattice import ANY, BOOL, FALSE, FALSY, NIL, NONE, NUM, SCALAR, STR, TRUE, Body, only
 from .liveness import color_locals, solve
 from .resolve import Binding, FunctionInfo, GlobalRef, LocalRef, UpvalueRef, Var, binding_order
 from .builtin_facts import NUMERIC, rnd_picks
@@ -621,15 +621,33 @@ class FunctionEmitter:
         e = self.values[value]
         if e.repr == Repr.NUMBER:
             return e.c
-        if only(self.flow.get(value), NUM):
+        t = self.flow.get(value)
+        if only(t, NUM):
             return f"{e.c}.num.bits"
+        if t != NONE and not t & STR:
+            return f"rt_arith_num({self.value_c(value)}).bits"
         return f"rt_tonumber_arith({self.value_c(value)}).bits"
 
     def condition_c(self, value: ir.Value) -> str:
         e = self.values[value]
         if e.repr == Repr.BOOLEAN:
             return e.c
-        return f"rt_truthy({self.value_c(value)})"
+        t = self.flow.get(value)
+        if e.repr == Repr.NUMBER or t != NONE and not t & FALSY:
+            return "true"
+        if t != NONE and not t & ~FALSY:
+            return "false"
+        v = self.value_c(value)
+        if t == NONE:
+            return f"rt_truthy({v})"
+        if only(t, NIL | BOOL):
+            # nil's payload is zero wherever it's made, so the boolean's bit alone tells
+            return f"({v}.b != 0)"
+        if not t & FALSE:
+            return f"({v}.tag != RT_NIL)"
+        if not t & NIL:
+            return f"({v}.tag != RT_BOOL)" if not t & TRUE else f"({v}.tag != RT_BOOL || {v}.b)"
+        return f"rt_truthy({v})"
 
     def is_num(self, value: ir.Value) -> bool:
         return self.values[value].repr == Repr.NUMBER or only(self.flow.get(value), NUM)
