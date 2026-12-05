@@ -379,8 +379,10 @@ class _Solver:
         self.sets: list[int] = []
         self.index: dict[AbstractValue, int] = {}
         self.values: list[AbstractValue] = []
-        self.edges: list[set[int]] = []
-        self.watchers: list[list[Callable]] = []
+        # most nodes have no watcher and pass their values to one node, and a cart makes very many nodes: None
+        # until a node has any, and a lone target as itself rather than in a set
+        self.edges: list[None | int | set[int]] = []
+        self.watchers: list[None | list[Callable]] = []
         # nodes whose new values haven't reached their edges and watchers yet, each queued once with everything it
         # gained meanwhile, so a node passes on many values in one step rather than one step each
         self.pending: deque[int] = deque()
@@ -407,7 +409,13 @@ class _Solver:
         self.count_watchers: dict[tuple, list] = {}
         self.count_pending: deque[tuple] = deque()
         self.operation_points: dict[tuple, tuple] = {}
-        self.global_previous: dict[int, tuple[int, int, GlobalRef]] = {}
+        # a global's node after operations that can write it: the node before them, and what each wrote
+        self.global_previous: dict[int, tuple[int, list[int], GlobalRef]] = {}
+        # those nodes nothing has read yet, which the next such operation in the same block can add to
+        self.unread_globals: set[int] = set()
+        self.layouts: dict[int, tuple[dict, dict, dict]] = {}
+        # the argument bundles of calls of a table, kept until a __call of it can be called
+        self.table_calls: dict[tuple[tuple, int], list[list[int]]] = {}
 
     # ---- the graph ----
 
@@ -418,8 +426,8 @@ class _Solver:
             self.keys.append(key)
             self.sets.append(0)
             self.delta.append(0)
-            self.edges.append(set())
-            self.watchers.append([])
+            self.edges.append(None)
+            self.watchers.append(None)
         return index
 
     def bits(self, values: Iterable[AbstractValue]) -> int:
@@ -459,14 +467,28 @@ class _Solver:
             self.watch(source, lambda new: self.add(target, new - excluded))
 
     def edge(self, source: int, target: int):
-        if source == target or target in self.edges[source]:
+        if source == target:
             return
-        self.edges[source].add(target)
+        targets = self.edges[source]
+        if targets is None:
+            self.edges[source] = target
+        elif isinstance(targets, int):
+            if targets == target:
+                return
+            self.edges[source] = {targets, target}
+        elif target in targets:
+            return
+        else:
+            targets.add(target)
         self.add_bits(target, self.sets[source])
 
     def watch(self, node: int, react: Callable[[frozenset], None]):
         """Calls react with what node holds now, and again with every value it gains."""
-        self.watchers[node].append(react)
+        watchers = self.watchers[node]
+        if watchers is None:
+            self.watchers[node] = [react]
+        else:
+            watchers.append(react)
         # through the worklist rather than now: reactions add watchers of their own, and long chains of them would
         # otherwise nest as deep as the cart's longest path of values
         if self.sets[node]:
@@ -490,9 +512,13 @@ class _Solver:
                 continue
             node = self.pending.popleft()
             new, self.delta[node] = self.delta[node], 0
-            for target in tuple(self.edges[node]):
-                self.add_bits(target, new)
-            if self.watchers[node]:
+            targets = self.edges[node]
+            if isinstance(targets, int):
+                self.add_bits(targets, new)
+            elif targets is not None:
+                for target in tuple(targets):
+                    self.add_bits(target, new)
+            if self.watchers[node] is not None:
                 values = self.decode(new)
                 for react in tuple(self.watchers[node]):
                     react(values)
@@ -626,12 +652,14 @@ class _Solver:
         return targets
 
     def prepended(self, key: tuple, values: frozenset, args: list[int]) -> list[int]:
+        """values, then args; each bundle of args passed with the same key adds to the same positions."""
         targets = self.positions(("prepend",) + key)
-        self.watch_count(self.keys[args[0]][0], lambda count: self.add_count(("prepend",) + key, count.with_prefix(1)))
-        if self.once(("prepend",) + key):
-            self.add(targets[0], values)
-            for j in range(REST + 1):
-                self.edge(args[j], targets[REST if j == REST else min(j + 1, REST)])
+        source_bundle = self.keys[args[0]][0]
+        if self.once(("prepend count", key, source_bundle)):
+            self.watch_count(source_bundle, lambda count: self.add_count(("prepend",) + key, count.with_prefix(1)))
+        self.add(targets[0], values)
+        for j in range(REST + 1):
+            self.edge(args[j], targets[REST if j == REST else min(j + 1, REST)])
         return targets
 
     # ---- calls ----
@@ -665,13 +693,44 @@ class _Solver:
             self.add(self.node(("operation writes", *point)), names)
             self.add(self.node(("global writes", point[0])), names)
 
-    def invoke(self, key: tuple, callee: AbstractValue, args: list[int], result: tuple, through_value: bool = True):
-        shared_args = self.positions(("invoke args", key, callee))
+    def shared_args(self, key: tuple, callee: AbstractValue, args: list[int]) -> list[int]:
+        """The arguments of every call of callee by key, which can pass several bundles."""
+        shared = self.positions(("invoke args", key, callee))
         source_bundle = self.keys[args[0]][0]
         if self.once(("invoke count", key, callee, source_bundle)):
             self.watch_count(source_bundle, lambda count: self.add_count(("invoke args", key, callee), count))
-        for source, target in zip(args, shared_args):
+        for source, target in zip(args, shared):
             self.edge(source, target)
+        return shared
+
+    def invoke_table(self, key: tuple, callee: Table, args: list[int], result: tuple):
+        """A table is called through its metatables' __call, with itself first. The handlers of every table a call
+        reaches get the same arguments, as one call of each, which is how a function's arguments are merged too:
+        a call can reach hundreds of tables. A table joins in once one of its handlers can be called."""
+        calls = self.table_calls.get((key, callee.site))
+        if calls is None:
+            calls = self.table_calls[key, callee.site] = []
+
+            def react(new):
+                if any(_callable(value) for value in new) and self.once(("callable", key, callee.site)):
+                    for pending in calls:
+                        self.invoke_table(key, callee, pending, result)
+            self.watch(self.handlers(callee.site, b"__call"), react)
+        if ("callable", key, callee.site) not in self.done:
+            calls.append(args)
+            return
+        # a table with __call is called with itself first, including through another table's __call
+        prepended = self.prepended(key + ("__call",), frozenset({callee}), args)
+        handlers = self.node(("call handlers", key))
+        self.edge(self.handlers(callee.site, b"__call"), handlers)
+        if self.once(("call handlers", key)):
+            self.invoke_each(key, handlers, prepended, result, _callable)
+
+    def invoke(self, key: tuple, callee: AbstractValue, args: list[int], result: tuple, through_value: bool = True):
+        if isinstance(callee, Table):
+            self.invoke_table(key, callee, args, result)
+            return
+        shared_args = self.shared_args(key, callee, args)
         if not self.once(("invoke", key, callee)):
             return
         args = shared_args
@@ -724,10 +783,6 @@ class _Solver:
                     for t in new if isinstance(t, Table)])
                 for j in range(REST + 1):
                     self.add(self.pos(result, j), NIL_VALUE)
-            case Table(site):
-                # a table with __call is called with itself first, including through another table's __call
-                self.invoke_each(key, self.handlers(site, b"__call"),
-                                 self.prepended(key + (site,), frozenset({callee}), args), result, _callable)
 
     def invoke_each(self, key: tuple, callee: int, args: list[int], result: tuple,
                     accept: Callable[[AbstractValue], bool] = lambda value: True):
@@ -766,13 +821,19 @@ class _Solver:
         if not self.once(("compared", key)):
             return
         args = self.values_bundle(("eq",) + key, [values, values])
-        self.each_table(values, lambda site: self.invoke_each(("eq", site) + key, self.handlers(site, b"__eq"), args,
-                                                              ("eq result",) + key, _callable))
+        # every table's __eq gets the same arguments, so one call of each handler, whichever tables it serves
+        handlers = self.node(("eq handlers",) + key)
+        self.each_table(values, lambda site: self.edge(self.handlers(site, b"__eq"), handlers))
+        self.invoke_each(("eq",) + key, handlers, args, ("eq result",) + key, _callable)
 
     def stepped(self, site: int, key: tuple):
         """An all() or foreach step over site's tables, which compares the element it gave last with the one now at
         its position."""
-        self.compared(("step", site) + key, self.elements(site))
+        # one comparison for every table the step can walk: told apart, the calls of __eq would multiply with
+        # the tables it walks and the tables their elements can be
+        elements = self.node(("stepped", key))
+        self.edge(self.elements(site), elements)
+        self.compared(("step",) + key, elements)
 
     def metamethod(self, key: tuple, site: int, name: bytes, react: Callable[[AbstractValue], None]):
         """Calls react with each value that a metatable of site's tables holds under name."""
@@ -1066,6 +1127,9 @@ class _Solver:
         name = operator_metamethods(operator, len(inputs))[0].encode("latin1")
         args = self.values_bundle(("operands", function, op.result, step), inputs)
         bundle = ("operator", function, op.result, step)
+        # every operand's metamethod gets the same arguments, so one call of each, whichever tables it serves
+        handlers = self.node(("operator handlers",) + bundle)
+        self.invoke_each(bundle, handlers, args, bundle, _callable)
 
         def operand(_new):
             values = [self.held(node) for node in inputs]
@@ -1075,10 +1139,8 @@ class _Solver:
             if (operator in ("==", "~=", "!=") or operator == "#"
                     or all(any(not isinstance(value, Table) for value in group) for group in values)):
                 self.add(result, gives)
-            for group in values:
-                for value in group:
-                    if isinstance(value, Table):
-                        self.invoke_each(bundle, self.handlers(value.site, name), args, bundle, _callable)
+            for site in {value.site for group in values for value in group if isinstance(value, Table)}:
+                self.edge(self.handlers(site, name), handlers)
         for node in inputs:
             self.watch(node, operand)
         if operator in COMPARISON:
@@ -1249,8 +1311,17 @@ class _Solver:
                         bindings.add(binding)
                     if isinstance(binding, EnvRef) and isinstance(binding.env, LocalRef) and not binding.env.var.boxed:
                         bindings.add(binding.env)
+        predecessors = defaultdict(int)
+        for block in lowered.blocks:
+            for successor in set(ir.successors(block.end)):
+                predecessors[successor] += 1
+        entry_index = lowered.blocks[0].index
         for block in lowered.blocks:
             self.block_definitions[function, block.index] = block
+            # a block one other block leads to starts with what that one's variables held when it ended, which
+            # activate_edge hands it, so only blocks where paths meet need nodes of their own for every variable
+            if block.index != entry_index and predecessors[block.index] == 1:
+                continue
             self.block_bindings[function, block.index] = {
                 binding: self.node(("binding", function, block.index, binding)) for binding in bindings}
         entry = self.block_bindings[function, lowered.blocks[0].index]
@@ -1263,17 +1334,37 @@ class _Solver:
                 self.add(entry[binding], NIL_VALUE)
         self.activate(function, lowered.blocks[0].index)
 
+    def globals_written(self, written: frozenset, after: dict[Str, int]):
+        """An operation wrote the globals named in written, so each node after it in after can be what was written."""
+        if Primitive.STRING in written:
+            for name, target in after.items():
+                self.edge(self.field(GLOBALS, name.value), target)
+                self.edge(self.strings(GLOBALS), target)
+            return
+        for name in written:
+            target = after.get(name)
+            if target is not None:
+                self.edge(self.field(GLOBALS, name.value), target)
+
     def activate_edge(self, function: int, predecessor: int, target: int):
         if not self.once(("cfg edge", function, predecessor, target)):
             return
         block = self.block_definitions[function, target]
         previous = self.exit_bindings[function, predecessor]
+        # a block only this edge leads to takes the predecessor's nodes, and a node of its own only where the
+        # branch narrows a variable
+        shared = (function, target) not in self.block_bindings
+        if shared:
+            self.block_bindings[function, target] = {}
         incoming = self.block_bindings[function, target]
         restrictions = self.branch_restriction(function, predecessor, target)
         for binding, source in previous.items():
             restriction = restrictions.get(binding)
             if restriction is None:
-                self.edge(source, incoming[binding])
+                if shared:
+                    incoming[binding] = source
+                else:
+                    self.edge(source, incoming[binding])
                 continue
             original, allowed = restriction
             current = source
@@ -1282,11 +1373,16 @@ class _Solver:
                 prior, changed, owner = self.global_previous[current]
                 if owner != binding:
                     break
-                writes.append(changed)
+                writes.extend(changed)
                 current = prior
             if current != original:
-                self.edge(source, incoming[binding])
+                if shared:
+                    incoming[binding] = source
+                else:
+                    self.edge(source, incoming[binding])
                 continue
+            if shared:
+                incoming[binding] = self.node(("binding", function, target, binding))
             self.watch(original, lambda new, dest=incoming[binding], mask=allowed:
                        self.add(dest, {value for value in new if kind(value) & mask}))
             if isinstance(binding, GlobalRef):
@@ -1312,17 +1408,26 @@ class _Solver:
                         self.edge(self.v(function, value), self.v(function, op.result))
         self.reactions.append((lambda _: self.activate(function, target), self.bits({Primitive.TRUE})))
 
+    def function_layout(self, lowered: ir.Function):
+        """Each value's operation and block, and each block's predecessors, made once for every context of the
+        function and every branch in it."""
+        layout = self.layouts.get(lowered.index)
+        if layout is None:
+            definitions = {result: op for block in lowered.blocks for op in block.operations for result in ir.results(op)}
+            origins = {result: block.index for block in lowered.blocks for op in block.operations for result in ir.results(op)}
+            predecessors = {block.index: [] for block in lowered.blocks}
+            for block in lowered.blocks:
+                for successor in ir.successors(block.end):
+                    predecessors[successor].append(block.index)
+            layout = self.layouts[lowered.index] = (definitions, origins, predecessors)
+        return layout
+
     def branch_restriction(self, function: Context, predecessor: int, target: int):
         lowered = self.functions[function]
         end = self.block_definitions[function, predecessor].end
         if not isinstance(end, ir.Branch) or end.yes == end.no:
             return {}
-        definitions = {result: op for block in lowered.blocks for op in block.operations for result in ir.results(op)}
-        origins = {result: block.index for block in lowered.blocks for op in block.operations for result in ir.results(op)}
-        predecessors = {block.index: [] for block in lowered.blocks}
-        for block in lowered.blocks:
-            for successor in ir.successors(block.end):
-                predecessors[successor].append(block.index)
+        definitions, origins, predecessors = self.function_layout(lowered)
 
         def predicate(value, truth, condition=ir.Condition.TRUTHY):
             mask = ~(NIL if condition == ir.Condition.NON_NIL else NIL | FALSE) if truth else (
@@ -1428,18 +1533,26 @@ class _Solver:
                 point = (function, index, offset)
                 self.operation_points[function, marker] = point
                 writes = self.node(("operation writes", *point))
-                for binding, source in list(bindings.items()):
+                # reading or writing a variable runs no code, so only one through an _ENV table can change a global
+                runs_code = not isinstance(op, (ir.Load, ir.Store)) or isinstance(op.binding, EnvRef)
+                after: dict[Str, int] = {}
+                for binding, source in list(bindings.items()) if runs_code else ():
                     if not isinstance(binding, GlobalRef):
                         continue
+                    # nothing told the node after the last such operation apart from this one's, so it can be both
+                    if source in self.unread_globals:
+                        self.global_previous[source][1].append(writes)
+                        after[Str(p8scii.encode(binding.name))] = source
+                        continue
                     target = self.node(("global after", *point, binding))
-                    self.global_previous[target] = (source, writes, binding)
+                    self.global_previous[target] = (source, [writes], binding)
+                    self.unread_globals.add(target)
                     self.edge(source, target)
-                    name = Str(p8scii.encode(binding.name))
-                    self.watch(writes, lambda new, dest=target, name=name: self.edge(
-                        self.field(GLOBALS, name.value), dest) if name in new or Primitive.STRING in new else None)
-                    self.watch(writes, lambda new, dest=target: self.edge(self.strings(GLOBALS), dest)
-                               if Primitive.STRING in new else None)
+                    after[Str(p8scii.encode(binding.name))] = target
                     bindings[binding] = target
+                if after:
+                    # one watcher for every global here: a function can use hundreds, at each of its operations
+                    self.watch(writes, lambda new, after=after: self.globals_written(new, after))
             if isinstance(op, ir.Load) and isinstance(op.binding, EnvRef) and op.binding.env in bindings:
                 self.read(("env", function, op.result), bindings[op.binding.env],
                           self.constant_node(frozenset({Str(p8scii.encode(op.binding.name))})),
@@ -1453,6 +1566,7 @@ class _Solver:
                 suspend(self.node(("normal access", ("env", function, id(op)))))
                 return
             if isinstance(op, ir.Load) and op.binding in bindings:
+                self.unread_globals.discard(bindings[op.binding])
                 self.edge(bindings[op.binding], self.v(function, op.result))
                 self.load_bindings[function, op.result] = (op.binding, bindings[op.binding])
                 continue
@@ -1495,6 +1609,8 @@ class _Solver:
                 return
         self.points.add((function, index, len(block.operations)))
         self.exit_bindings[function, index] = bindings
+        # the blocks after this one start from these nodes, which their operations mustn't add to
+        self.unread_globals.difference_update(bindings.values())
         match block.end:
             case ir.Jump(target):
                 self.activate_edge(function, index, target)
