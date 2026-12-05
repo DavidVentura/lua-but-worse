@@ -197,7 +197,7 @@ def test_effectful_arguments_are_not_hidden_by_a_harmless_callee():
 @pytest.mark.parametrize("operation", [
     'change()',
     'rawset(_ENV, "shared", "changed")',
-    'rawset(_ENV, tostring(1), "changed")',
+    'rawset(_ENV, tostring(rnd()), "changed")',
     'local value = setmetatable({}, {__index=change}).x',
     'local value = setmetatable({}, {__add=change}) + 1',
 ])

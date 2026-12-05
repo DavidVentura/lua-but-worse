@@ -32,7 +32,7 @@ def test_numeric_builtin_symbols_are_reachable():
 def test_numeric_calls_use_primitive_signatures():
     generated = compile_source("""
     function scale(x, y) return sqrt(x * x + y * y) end
-    function main() local x = scale(3, 4) return x + sin(0.25) end
+    function main() local x = scale(3, 4) return x + sin(x) end
     """, test_hooks=True)
     assert re.search(r"static int32_t f\d+_scale_num\(int32_t a0, int32_t a1\)", generated)
     assert "fix32_sqrt(" in generated
@@ -48,7 +48,7 @@ def test_optional_arguments_and_escaping_functions_keep_generic_entries():
     function main()
         local a = optional()
         local b = callback(3)
-        return a + b + sin("0.25")
+        return a + b + sin(tostr(b))
     end
     """, test_hooks=True)
     # calls through the value reach a generic body; the call naming it passes a number to its own

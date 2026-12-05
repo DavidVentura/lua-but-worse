@@ -11,6 +11,8 @@ sys.path.insert(0, ".")
 
 from lbw.c import KindChecks  # noqa: E402
 from lbw.compile import compile_source  # noqa: E402
+from lbw.evaluate import evaluator_cache, load_evaluator  # noqa: E402
+from lbw.folding import Folder  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 ASAN_OPTIONS = "verify_asan_link_order=0:detect_leaks=0"
@@ -79,3 +81,7 @@ def runtime(tmp_path_factory, pytestconfig) -> Runtime:
 @pytest.fixture(scope="session")
 def run_cart(runtime: Runtime):
     return runtime.run_cart
+
+
+# these tests look at lowering itself: no builtin is worked out at compile time
+NO_FOLDING = Folder(load_evaluator(evaluator_cache()), {})

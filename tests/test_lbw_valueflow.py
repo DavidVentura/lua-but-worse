@@ -189,9 +189,11 @@ def test_builtins_handed_around_are_called_like_builtins():
 
 
 def test_split_of_a_constant_string_knows_its_pieces():
+    # through globals, which no call on constants folds away before the analysis
     flow, infos = solved('''
+    numbers, mixed, kept, chars = "1,2,0x3", "1;a", "1,2", "ab"
     function main()
-      local numbers, mixed, kept, chars = split("1,2,0x3"), split("1;a", ";"), split("1,2", ",", false), split("ab", "")
+      local numbers, mixed, kept, chars = split(numbers), split(mixed, ";"), split(kept, ",", false), split(chars, "")
       local n, m, k, c = numbers[1], mixed[1], kept[1], chars[1]
       return 0
     end
@@ -207,7 +209,7 @@ def test_split_of_a_constant_string_knows_its_pieces():
 def test_split_of_an_unknown_string_can_give_either():
     flow, infos = solved('''
     function main()
-      local n = split(sub("1,a", 1))[1]
+      local n = split(tostr(rnd()))[1]
       return 0
     end
     ''')

@@ -9,6 +9,7 @@ from lbw.lattice import ANY, BOOL, NIL, NUM, STR, TypeSummaries
 from test_lbw_types import analysis_of_first, analyze_function, infer
 from test_lbw_narrowing import reads
 from test_lbw_top5 import CONSOLE
+from conftest import NO_FOLDING
 
 
 def test_types_follow_ir_values_without_a_source_tree():
@@ -162,6 +163,6 @@ def test_direct_builtin_calls_take_the_type_of_the_entry_they_reach():
     summaries = replace(found, direct=direct_calls(CONSOLE[0], CONSOLE[3]))
     func = res.main.children[0]
     analysis = analyze_function(res, lambda name: True, summaries, known,
-        ir.lower(res, [(func, func.node.body)], known, lambda name: True)[id(func)])
+        ir.lower(res, [(func, func.node.body)], known, lambda name: True, NO_FOLDING)[id(func)])
     returned = func.node.body.stmts[-1].values
     assert [analysis.type_of(value) for value in returned] == [NUM, BOOL, NUM, NUM, NIL | BOOL | NUM]

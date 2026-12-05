@@ -4,6 +4,7 @@ from lbw import ir
 from lbw.parser import parse
 from lbw.parser import BINARY_PRECEDENCE, UNARY_OPS
 from lbw.resolve import resolve
+from conftest import NO_FOLDING
 
 
 @pytest.mark.parametrize('source', [
@@ -50,7 +51,7 @@ def test_lowered_retention_preserves_escaping_tables(source, tmp_path, run_cart)
 def test_indexed_compound_assignment_reuses_evaluated_owner_and_key():
     tree = parse('counts[key()] += value()')
     resolution = resolve(tree)
-    program = ir.lower(resolution, [(resolution.main, tree)], {}, lambda name: False)
+    program = ir.lower(resolution, [(resolution.main, tree)], {}, lambda name: False, NO_FOLDING)
     operations = [op for block in program[id(resolution.main)].blocks for op in block.operations]
     read = next(op for op in operations if isinstance(op, ir.LoadIndex))
     write = next(op for op in operations if isinstance(op, ir.StoreIndex))
@@ -61,7 +62,7 @@ def test_indexed_compound_assignment_reuses_evaluated_owner_and_key():
 def test_rawset_and_assignment_lower_to_key_and_value_stores():
     tree = parse('rawset(t,k,v) t[k]=v')
     resolution = resolve(tree)
-    program = ir.lower(resolution, [(resolution.main, tree)], {}, lambda name: name == 'rawset')
+    program = ir.lower(resolution, [(resolution.main, tree)], {}, lambda name: name == 'rawset', NO_FOLDING)
     stores = [op for block in program[id(resolution.main)].blocks for op in block.operations if isinstance(op, ir.StoreIndex)]
     assert [op.mode for op in stores] == [ir.IndexMode.RAW, ir.IndexMode.LUA]
 
@@ -118,7 +119,7 @@ def test_coroutine_goto_uses_labels_separate_from_frame_locals(tmp_path, run_car
 def test_ir_covers_every_binary_operator(operator):
     tree = parse('local value=1 ' + operator + ' 2')
     resolution = resolve(tree)
-    functions = ir.lower(resolution, [(resolution.main, tree)], {}, lambda name: False)
+    functions = ir.lower(resolution, [(resolution.main, tree)], {}, lambda name: False, NO_FOLDING)
     assert functions[id(resolution.main)].blocks
 
 
@@ -126,7 +127,7 @@ def test_ir_covers_every_binary_operator(operator):
 def test_ir_covers_every_unary_operator(operator):
     tree = parse('local value=' + operator + ' 1')
     resolution = resolve(tree)
-    functions = ir.lower(resolution, [(resolution.main, tree)], {}, lambda name: False)
+    functions = ir.lower(resolution, [(resolution.main, tree)], {}, lambda name: False, NO_FOLDING)
     operations = [op for block in functions[id(resolution.main)].blocks for op in block.operations]
     if operator in ('@', '%', '$'):
         assert len([op for op in operations if isinstance(op, ir.ReadMemory)]) == 1
@@ -135,7 +136,7 @@ def test_ir_covers_every_unary_operator(operator):
 def lowered_main(source: str, builtins=()) -> tuple[list, object, object]:
     tree = parse(source)
     resolution = resolve(tree)
-    program = ir.lower(resolution, [(resolution.main, tree)], {}, lambda name: name in builtins)
+    program = ir.lower(resolution, [(resolution.main, tree)], {}, lambda name: name in builtins, NO_FOLDING)
     return [op for block in program[id(resolution.main)].blocks for op in block.operations], resolution, tree
 
 

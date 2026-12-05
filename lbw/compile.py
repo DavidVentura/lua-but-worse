@@ -12,6 +12,7 @@ from .builtin_facts import BUILTINS
 from .codegen import RT_DIR, BuiltinFunction, Builtins, CartGen, api_functions, builtin_names, direct_calls
 from .parser import parse
 from .resolve import resolve
+from .evaluate import evaluator_cache, load_evaluator
 from .valueflow import CartNames
 
 
@@ -33,7 +34,7 @@ def builtins_from(apis: list[tuple[Path, str, str, str]]) -> Builtins:
             if name not in functions:
                 raise ValueError(f"{header}: {direct_macro} names {name}, which isn't a builtin")
             direct[name] = calls
-    return Builtins(functions, direct)
+    return Builtins(functions, direct, load_evaluator(evaluator_cache()))
 
 
 @dataclass(frozen=True)

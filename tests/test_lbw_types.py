@@ -7,6 +7,7 @@ from lbw.parser import parse
 from lbw.resolve import resolve
 from lbw.results import ResultCount
 from lbw.valueflow import EntryMode, ExplicitRoot, solve_roots
+from conftest import NO_FOLDING
 
 
 def infer(src: str):
@@ -62,7 +63,7 @@ def analysis_of_first(src: str, callers: Callers = Callers.REPRESENTATIVE) -> tu
     func = res.main.children[0]
     is_builtin = lambda name: name in found.facts and name not in res.assigned_globals
     bodies = [(res.main, tree)] + [(info, info.node.body) for info in res.functions.values()]
-    functions = ir.lower(res, bodies, known, is_builtin)
+    functions = ir.lower(res, bodies, known, is_builtin, NO_FOLDING)
     roots = (ExplicitRoot(id(res.main), (), EntryMode.DIRECT, ResultCount(0)),)
     flow = solve_roots(res, functions, is_builtin, found.direct, found.facts, roots, frozenset())
     summaries = replace(found, flow=flow)

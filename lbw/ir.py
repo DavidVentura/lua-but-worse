@@ -1,13 +1,15 @@
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from functools import cached_property
 from typing import Optional
 
 from . import ast
+from .evaluate import Folded, FoldedTable
 from .fix32 import ARITHMETIC, COMPARISON, Fix32, negate
+from .folding import Folder
 from .layout import MAX_KEYS
 from .lexer import GLYPH_GLOBALS
-from .resolve import Binding, EnvRef, GlobalRef, LocalRef, Resolution, UpvalueRef, is_constant_glyph
+from .resolve import Binding, EnvRef, GlobalRef, LocalRef, Resolution, UpvalueRef, Var, is_constant_glyph
 from .results import ResultCount
 
 
@@ -480,9 +482,16 @@ class _Block:
 
 
 class Lowerer:
-    def __init__(self, res: Resolution, info, known_globals, is_builtin, may_equal: bool):
+    def __init__(self, res: Resolution, info, known_globals, is_builtin, folder: Folder, may_equal: bool):
         self.res, self.info = res, info
         self.known_globals, self.is_builtin = known_globals, is_builtin
+        self.folder = folder
+        # a folded call's results, each a constant or a folded table, which whatever takes its results takes
+        self.spread: dict[Value, tuple[Value, ...]] = {}
+        # folded tables, made where their call was only if something other than another fold takes them
+        self.folded_tables: dict[Value, tuple[FoldedTable, Source, int, int]] = {}
+        # locals assigned a constant once and never again
+        self.local_constants: dict[Var, bytes | int | bool | None] = {}
         self.may_equal = may_equal
         self.blocks = [_Block(0)]
         self.current = self.blocks[0]
@@ -547,6 +556,8 @@ class Lowerer:
             result = self.value()
             self.emit(LoadIndex(result, owner, key, IndexMode.LUA))
             return result
+        if isinstance(binding, LocalRef) and binding.var in self.local_constants:
+            return self.constant(self.local_constants[binding.var])
         result = self.value()
         self.emit(Load(result, binding))
         return result
@@ -557,7 +568,10 @@ class Lowerer:
     def arguments(self, exprs, every: bool = True) -> Arguments:
         if exprs and isinstance(exprs[-1], (ast.Call, ast.MethodCall, ast.Vararg)):
             prefix = tuple(self.expr(e) for e in exprs[:-1])
-            return Arguments(prefix, self.every_result(exprs[-1]) if every else self.expression(exprs[-1]))
+            tail = self.every_result(exprs[-1]) if every else self.expression(exprs[-1])
+            if tail in self.spread:
+                return Arguments(prefix + self.spread[tail])
+            return Arguments(prefix, tail)
         return Arguments(tuple(self.expr(e) for e in exprs))
 
     def every_result(self, e) -> Value:
@@ -568,6 +582,8 @@ class Lowerer:
     def pick(self, args: Arguments, index: int) -> Value:
         if index < len(args.prefix):
             return args.prefix[index]
+        if args.tail in self.spread:
+            return self.pick(Arguments(args.prefix + self.spread[args.tail]), index)
         if args.tail is None:
             return self.constant()
         result = self.value()
@@ -616,8 +632,10 @@ class Lowerer:
                 elements = 0 < positional == len(fields) <= MAX_KEYS \
                     and not isinstance(fields[-1].value, (ast.Call, ast.MethodCall, ast.Vararg))
                 slotted = len(keys) if layout else positional if elements else 0
-                self.emit(Allocate(result, self.source(e), slotted, keys=tuple(keys) if layout else (),
-                                   array=0 if layout else positional, hash=0 if layout else len(fields) - positional))
+                allocate = Allocate(result, self.source(e), slotted, keys=tuple(keys) if layout else (),
+                                    array=0 if layout else positional, hash=0 if layout else len(fields) - positional)
+                allocated_in, allocated_at = self.current, len(self.current.operations)
+                self.emit(allocate)
                 position = 1
                 slots = iter(range(slotted)) if slotted else None
                 for i, item in enumerate(fields):
@@ -626,6 +644,11 @@ class Lowerer:
                     value = self.every_result(item.value) if expanded else self.expr(item.value)
                     if item.key is None:
                         position += 1
+                        if expanded and value in self.spread:
+                            for offset, spread in enumerate(self.spread[value]):
+                                self.emit(StoreIndex(result, self.constant((position - 1 + offset) << 16), spread, IndexMode.RAW))
+                            allocated_in.operations[allocated_at] = replace(allocate, array=positional - 1 + len(self.spread[value]))
+                            continue
                         if expanded:
                             self.emit(AppendResults(result, position - 1, value))
                             continue
@@ -713,6 +736,8 @@ class Lowerer:
         args = self.arguments(e.args)
         result = self.value()
         builtin = self.res.builtin_name(e.func, self.is_builtin)
+        if builtin is not None and self.fold(e, builtin, args, result):
+            return result
         action = BUILTIN_ACTIONS.get(builtin)
         # where every result counts, these give nothing back in cases an action's single result can't show:
         # rnd({}) and add() with no table, which the builtins themselves handle
@@ -754,6 +779,66 @@ class Lowerer:
             self.emit(Call(result, target, args, self.source(e)))
         return result
 
+    def fold(self, e: ast.Call, builtin: str, args: Arguments, result: Value) -> bool:
+        """Works the call out at compile time if every argument is a constant, giving result as a bundle of its
+        results; a table among the arguments is a folded call's own, which nothing else can have changed."""
+        if args.tail is not None:
+            return False
+        inputs: list[Folded] = []
+        for value in args.prefix:
+            if value in self.constants:
+                inputs.append(self.constants[value])
+            elif value in self.folded_tables:
+                inputs.append(self.folded_tables[value][0])
+            else:
+                return False
+        folded = self.folder.fold(builtin, tuple(inputs))
+        # a table within a table would be made apart from the one holding it
+        if folded is None or any(isinstance(item, FoldedTable) and any(isinstance(x, FoldedTable) for x in table_items(item))
+                                 for item in folded):
+            return False
+        values = []
+        for item in folded:
+            if isinstance(item, FoldedTable):
+                table = self.value()
+                self.folded_tables[table] = (item, self.source(e), self.current.index, len(self.current.operations))
+                values.append(table)
+            else:
+                values.append(self.constant(item))
+        self.spread[result] = tuple(values)
+        return True
+
+    def constructor(self, result: Value, source: Source, table: FoldedTable) -> list[Operation]:
+        """The operations of a constructor that makes a folded table, as the cart's own constructor of those
+        constants would be lowered."""
+        operations: list[Operation] = []
+
+        def constant(item) -> Value:
+            value = self.value()
+            operations.append(Constant(value, item))
+            return value
+
+        keys = [key for key, _ in table.hash]
+        layout = not table.array and 0 < len(keys) <= MAX_KEYS and all(type(key) is bytes for key in keys)
+        elements = 0 < len(table.array) <= MAX_KEYS and not table.hash
+        slotted = len(keys) if layout else len(table.array) if elements else 0
+        operations.append(Allocate(result, source, slotted, keys=tuple(keys) if layout else (),
+                                   array=0 if layout else len(table.array), hash=0 if layout else len(keys)))
+        slots = iter(range(slotted)) if slotted else None
+        entries = [((i + 1) << 16, item) for i, item in enumerate(table.array)] + list(table.hash)
+        for key, item in entries:
+            operations.append(StoreIndex(result, constant(key), constant(item), IndexMode.RAW, next(slots) if slots else None))
+        return operations
+
+    def make_folded_tables(self):
+        used = {value for block in self.blocks for item in list(block.operations) + ([block.end] if block.end else [])
+                for value in operands(item)}
+        made = [(index, position, table) for table, (_, _, index, position) in self.folded_tables.items() if table in used]
+        # from the end of each block, so the positions still to come stay where they were
+        for index, position, table in sorted(made, key=lambda m: (m[0], -m[1])):
+            folded, source, _, _ = self.folded_tables[table]
+            self.blocks[index].operations[position:position] = self.constructor(table, source, folded)
+
     def prepare(self, target):
         if isinstance(target, ast.Name):
             binding = self.res.binding(target)
@@ -779,7 +864,10 @@ class Lowerer:
                     for i, var in enumerate(self.res.declarations[id(stmt)]):
                         binding = LocalRef(var)
                         self.regions[binding] = self.region
-                        self.emit(Store(binding, self.pick(args, i), fresh=True))
+                        value = self.pick(args, i)
+                        self.emit(Store(binding, value, fresh=True))
+                        if value in self.constants and not var.reassigned:
+                            self.local_constants[var] = self.constants[value]
                 case ast.LocalFunction(_, _, function):
                     binding = LocalRef(self.res.declarations[id(stmt)][0])
                     self.regions[binding] = self.region
@@ -942,6 +1030,7 @@ class Lowerer:
 
     def lower(self, body) -> Function:
         self.statements(body)
+        self.make_folded_tables()
         reachable, pending = set(), [0]
         while pending:
             index = pending.pop()
@@ -956,5 +1045,10 @@ class Lowerer:
                         tuple(b for b in all_blocks if b.index not in reachable))
 
 
-def lower(res, functions, known_globals, is_builtin, may_equal=True) -> dict[int, Function]:
-    return {id(info): Lowerer(res, info, known_globals, is_builtin, may_equal).lower(body) for info, body in functions}
+def table_items(table: FoldedTable) -> list[Folded]:
+    return list(table.array) + [x for pair in table.hash for x in pair]
+
+
+def lower(res, functions, known_globals, is_builtin, folder: Folder, may_equal=True) -> dict[int, Function]:
+    return {id(info): Lowerer(res, info, known_globals, is_builtin, folder, may_equal).lower(body)
+            for info, body in functions}

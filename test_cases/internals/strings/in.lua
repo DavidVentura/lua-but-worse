@@ -1,7 +1,7 @@
-function _inner_dyn()
+function _inner_dyn(n)
 	__internal_debug_assert_eq(__internal_debug_str_used(), 3)
 	local a = "hi"
-	local b = tostring(3)
+	local b = tostring(n)
 	__internal_debug_assert_eq(__internal_debug_str_used(), 4)
 	local c = a..b
 	__internal_debug_assert_eq(__internal_debug_str_used(), 5)
@@ -25,7 +25,7 @@ function main()
 	_inner()
 	__internal_debug_assert_eq(__internal_debug_str_used(), 3)
 	-- this is testing that local variables get collected once they fall out of scope
-	_inner_dyn()
+	_inner_dyn(3)
 	__internal_debug_assert_eq(__internal_debug_str_used(), 3)
 	return 0
 end

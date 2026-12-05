@@ -493,6 +493,10 @@ class FunctionEmitter:
                 where = (block.index, i)
                 if id(op) in self.constructors:
                     where = self.constructor_ends[self.constructors[id(op)][0]]
+                    # the table only exists once its last store builds it: a table nothing reads after that dies
+                    # there, not at its Allocate
+                    if where == (block.index, i):
+                        uses.setdefault(op.owner, []).append(where)
                 for value in self.operation_inputs(op):
                     uses.setdefault(value, []).append(where)
                 if isinstance(op, ir.Phi):

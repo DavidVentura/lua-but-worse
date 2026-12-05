@@ -18,7 +18,9 @@ from typing import Optional
 from . import ast
 from .allocation import plan_allocations
 from .fix32 import decimal_bits
-from .builtin_facts import NUMERIC, Builtin, Calls, Retains
+from .builtin_facts import BUILTINS, NUMERIC, Builtin, Calls, Retains
+from .evaluate import Evaluator
+from .folding import Folder
 from .c import KindChecks, closure_signature
 from .api import Identifier, Invocation, Number, ParseError, flags, identifier, natural, read_macro
 from .lattice import ANY, BOOL, NIL, NONE, NUM, SCALAR, STR, TAB, Body, only
@@ -188,6 +190,7 @@ class BuiltinFunction:
 class Builtins:
     functions: dict[str, BuiltinFunction]           # pico-8 name -> its generic entry and facts
     direct: dict[str, tuple[DirectCall, ...]]       # pico-8 name -> its direct entries, in order of preference
+    evaluator: Evaluator                            # the runtime's builtins, run at compile time
 
 
 DIRECT_RESULTS = {"NONE": ReturnKind.NONE, "NUMBER": ReturnKind.NUMBER, "BOOLEAN": ReturnKind.BOOLEAN,
@@ -265,7 +268,11 @@ class CartGen:
         entry_points = ENTRY_POINTS + ("main",) if test_hooks else ENTRY_POINTS
         escaping = escaping_functions(res, chunk, self.known_globals, entry_points, self.uses_env)
         self.escaping = escaping
-        self.lowered_functions = lower_functions(self.res, self.function_bodies(), self.known_globals, self.is_builtin)
+        # only the runtime's own builtins are in the evaluator; the engine's aren't
+        folder = Folder(builtins.evaluator, {name: (function.symbol, function.facts)
+                                             for name, function in builtins.functions.items() if name in BUILTINS})
+        self.lowered_functions = lower_functions(self.res, self.function_bodies(), self.known_globals, self.is_builtin,
+                                                 folder)
         flow = valueflow.solve(res, self.lowered_functions, self.is_builtin, self.direct, self.facts, entry_points,
                                defined.get("_init"))
         self.lowered_functions = {fid: executable(function, flow) for fid, function in self.lowered_functions.items()}

@@ -247,7 +247,9 @@ void rt_frame_end(void) {
 // errors
 // ======================================================================
 
-_Noreturn void rt_error(const char* fmt, ...) {
+// weak: the compiler links the runtime with an rt_error of its own, which gives up on working out a call at compile
+// time where this one would end the cart
+__attribute__((weak)) _Noreturn void rt_error(const char* fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
     printf("runtime error: ");
