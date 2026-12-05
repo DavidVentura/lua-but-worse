@@ -45,6 +45,12 @@ def test_constructors_with_the_same_keys_share_a_layout_holding_what_either_hold
     assert layouts[(b"x",)].kinds == (SlotKind.STRING,)
 
 
+def test_a_table_counts_its_boxed_slots_and_then_its_handles_as_its_references():
+    layout = arrange((b"f", b"n", b"held", b"t", b"alive"),
+                     (SlotKind.FUNCTION, SlotKind.NUMBER, SlotKind.BOXED, SlotKind.TABLE, SlotKind.TRUTH))
+    assert [layout.reference(layout.slots[i]) for i in (2, 3, 0)] == [0, 1, 2]
+
+
 def test_a_table_only_compiled_code_reaches_keeps_each_kind_unboxed(tmp_path, run_cart):
     source = '''
     function greet() return "hi" end
@@ -74,23 +80,26 @@ def test_a_table_only_compiled_code_reaches_keeps_each_kind_unboxed(tmp_path, ru
     assert run.stdout.splitlines() == ['1 2 p1 11 hi false', '2 [nil] [nil] 12 hi [nil]', '3 6 p3 13 hi true']
 
 
-@pytest.mark.parametrize('reach', [
-    'for k,v in pairs(p) do printh(k) end',
-    'printh(rawget(p,"x"))',
-    'local k="x" printh(p[k])',
-    'setmetatable(p,{})',
-    'printh(p:size())',
+@pytest.mark.parametrize('reach, printed', [
+    ('for k,v in pairs(p) do printh(k.." "..tostr(v)) end', ['x 1', 'size [function]']),
+    ('local k=chr(120+flr(rnd(1))) printh(rawget(p,k)) rawset(p,k,3) printh(p.x)', ['1', '3']),
+    ('local k=chr(120+flr(rnd(1))) printh(p[k]) p[k]=p[k]+1 printh(p.x)', ['1', '2']),
+    ('setmetatable(p,{__index=function() return 5 end}) printh(p.y)', ['5']),
+    ('printh(p:size())', ['1']),
 ])
-def test_a_table_the_runtime_reaches_into_by_key_stays_boxed(reach, tmp_path, run_cart):
+def test_the_runtime_reaching_into_a_table_by_key_finds_its_unboxed_fields(reach, printed, tmp_path, run_cart):
+    # built elsewhere from a value rnd keeps unknown, so every read goes to the table
     source = '''
+    function make(x) return {x=x,size=function(self) return self.x end} end
     function main()
-        local p={x=1,size=function(self) return self.x end}
+        local p=make(flr(rnd(1))+1)
         printh(p.x)
         ''' + reach + '''
         return 0
     end
     '''
     generated = compile_source(EVALUATOR, source, test_hooks=True)
-    assert "rt_get_number(" not in generated
+    assert "rt_get_number(" in generated
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['1'] + printed

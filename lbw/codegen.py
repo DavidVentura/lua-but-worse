@@ -34,7 +34,7 @@ from .ir import lower as lower_functions
 from . import valueflow
 from .backend import FunctionEmitter
 from .layout import layout
-from .slots import Layout, SlotKind, arrangements, boxed_sites
+from .slots import Layout, SlotKind, arrangements, frame_built
 from .resumable import resumable_functions
 from .results import ResultCount, VARYING
 from .resolve import FunctionInfo, GlobalRef, Resolution
@@ -421,7 +421,8 @@ class CartGen:
                 f"static const uint16_t LK{n}[] = {{{', '.join(map(str, kidx))}}};",
                 f"static const uint8_t LI{n}[] = {{{', '.join(map(str, index))}}};",
                 f"static const rt_layout LAYOUT{n} = {{{cap}, {0x8001 + n}, {len(keys)}, "
-                f"{arranged.count(SlotKind.BOXED)}, {arranged.count(SlotKind.STRING)}, {arranged.count(SlotKind.TABLE)}, "
+                f"{arranged.count(SlotKind.BOXED)}, {arranged.count(SlotKind.MAYBE_NUMBER)}, {arranged.count(SlotKind.NUMBER)}, "
+                f"{arranged.count(SlotKind.STRING)}, {arranged.count(SlotKind.TABLE)}, "
                 f"{arranged.count(SlotKind.FUNCTION)}, {arranged.bytes_c(SlotKind.TRUTH)}, "
                 f"{arranged.bytes_c(SlotKind.STRING)}, LK{n}, LI{n}}};",
             ]
@@ -496,9 +497,13 @@ class CartGen:
         main_name = "cart_main"
         self.function_names[id(self.res.main)] = main_name
         emitted = self.emitted_bodies()
-        boxed = boxed_sites([(id(info), function, self.analyses.body(id(info), role)) for info, function, role in emitted],
-                            self.flow, self.facts)
-        self.arranged = arrangements(self.type_summaries.shape_keys, self.slot_contents, boxed)
+        # a table built in a frame's storage is a pointer, which a table handle can't hold
+        framed = frame_built((id(info), function) for info, function, _ in emitted)
+        shape_keys = self.type_summaries.shape_keys
+        boxed = frozenset((site, name) for site, keys in shape_keys.items() for name in keys
+                          if any(isinstance(value, valueflow.Table) and value.site in framed
+                                 for value in self.flow.field(site, name) | self.flow.string_writes(site)))
+        self.arranged = arrangements(shape_keys, self.slot_contents, boxed)
         bodies = [FunctionEmitter(self, info, self.function_name(info), function, role).generate()
                   for info, function, role in emitted]
         # before the constants are counted: the _ENV table names every global by a cart string

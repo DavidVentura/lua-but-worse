@@ -1310,7 +1310,8 @@ class FunctionEmitter:
         shaped = self.flow.shaped_field(owner, key)
         if shaped is not None:
             n, arranged = self.cart.layout(self.cart.type_summaries.shape_keys[shaped[0]])
-            place = arranged.place(arranged.slots[shaped[1]])
+            slot = arranged.slots[shaped[1]]
+            place = arranged.place(slot)
             layout = f"&LAYOUT{n}"
             match place.kind:
                 case SlotKind.BOXED:
@@ -1318,11 +1319,11 @@ class FunctionEmitter:
                 case SlotKind.NUMBER:
                     repr, read = Repr.NUMBER, f"rt_get_number({o}, {layout}, {place.offset})"
                 case SlotKind.MAYBE_NUMBER:
-                    repr, read = Repr.SCALAR, f"rt_get_maybe_number({o}, {layout}, {place.offset}, {place.bit})"
+                    repr, read = Repr.SCALAR, f"rt_get_maybe_number({o}, {layout}, {slot}, {place.offset}, {place.bit})"
                 case SlotKind.TRUTH:
-                    repr, read = Repr.SCALAR, f"rt_get_truth({o}, {layout}, {place.offset})"
+                    repr, read = Repr.SCALAR, f"rt_get_truth({o}, {layout}, {slot}, {place.offset})"
                 case handle:
-                    repr, read = Repr.VALUE, f"rt_get_handle({o}, {layout}, {place.offset}, {HANDLE_TAGS[handle]})"
+                    repr, read = Repr.VALUE, f"rt_get_handle({o}, {layout}, {slot}, {place.offset}, {HANDLE_TAGS[handle]})"
             self.define(result, repr, CExpression(read), Validity.MUTABLE)
             return
         site = self.site(key)
@@ -1338,19 +1339,20 @@ class FunctionEmitter:
         shaped = self.flow.shaped_field(owner, key)
         if shaped is not None:
             n, arranged = self.cart.layout(self.cart.type_summaries.shape_keys[shaped[0]])
-            place = arranged.place(arranged.slots[shaped[1]])
-            target = f"{self.value_c(owner)}, &LAYOUT{n}, {place.offset}"
+            slot = arranged.slots[shaped[1]]
+            place = arranged.place(slot)
+            table = f"{self.value_c(owner)}, &LAYOUT{n}"
             match place.kind:
                 case SlotKind.BOXED:
-                    self.emit(f"rt_set_field({target}, {self.value_c(value)});")
+                    self.emit(f"rt_set_field({table}, {place.offset}, {self.value_c(value)});")
                 case SlotKind.NUMBER:
-                    self.emit(f"rt_set_number({target}, {self.number_c(value)});")
+                    self.emit(f"rt_set_number({table}, {place.offset}, {self.number_c(value)});")
                 case SlotKind.MAYBE_NUMBER:
-                    self.emit(f"rt_set_maybe_number({target}, {place.bit}, {self.value_c(value)});")
+                    self.emit(f"rt_set_maybe_number({table}, {slot}, {place.offset}, {place.bit}, {self.value_c(value)});")
                 case SlotKind.TRUTH:
-                    self.emit(f"rt_set_truth({target}, {self.value_c(value)});")
+                    self.emit(f"rt_set_truth({table}, {slot}, {place.offset}, {self.value_c(value)});")
                 case handle:
-                    self.emit(f"rt_set_handle({target}, {HANDLE_TAGS[handle]}, {self.value_c(value)});")
+                    self.emit(f"rt_set_handle({table}, {slot}, {place.offset}, {HANDLE_TAGS[handle]}, {self.value_c(value)});")
             return
         site = self.site(key)
         if site is not None:
@@ -1372,11 +1374,9 @@ class FunctionEmitter:
         n, arranged = self.cart.layout(allocate.keys + allocate.grown)
         boxed = arranged.count(SlotKind.BOXED)
         refs = "NULL"
-        # an unboxed handle takes its reference where it's written; the boxed values take theirs after
-        handled = [i for i in checked if arranged.slots[i] >= boxed]
-        checked = [i for i in checked if arranged.slots[i] < boxed]
+        # numbers and truths hold no reference, so a checked value is in a boxed or a handle slot
         if checked:
-            plan = tuple(sorted(arranged.slots[i] for i in checked))
+            plan = tuple(sorted(arranged.reference(arranged.slots[i]) for i in checked))
             if plan not in self.cart.constructor_refs:
                 p = len(self.cart.constructor_refs)
                 self.cart.constructor_refs[plan] = p
@@ -1403,8 +1403,6 @@ class FunctionEmitter:
             if field < boxed:
                 self.emit(f"{fields}[{field}] = RT_NIL_V;")
             start = field + 1
-        for i in handled:
-            self.emit(f"rt_incref({self.value_c(values[i])});")
         # rt_shape_begin zeroed the unboxed values, which is nil in every kind
         for field in range(boxed, len(by_slot)):
             value = by_slot[field]
@@ -1415,7 +1413,7 @@ class FunctionEmitter:
                 case SlotKind.NUMBER:
                     self.emit(f"RT_SLOT({fields}, int32_t, {place.offset}) = {self.number_c(value)};")
                 case SlotKind.MAYBE_NUMBER:
-                    self.emit(f"rt_shape_maybe_number({fields}, &LAYOUT{n}, {place.offset}, {place.bit}, {self.value_c(value)});")
+                    self.emit(f"rt_shape_maybe_number({fields}, {place.offset}, {place.bit}, {self.value_c(value)});")
                 case SlotKind.TRUTH:
                     self.emit(f"RT_SLOT({fields}, uint8_t, {place.offset}) = rt_shape_truth({self.value_c(value)});")
                 case handle:

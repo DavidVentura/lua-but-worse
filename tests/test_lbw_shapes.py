@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 
 import pytest
@@ -156,9 +157,11 @@ def test_constructor_ownership_checks_only_unproven_values(tmp_path: Path, run_c
     end
     '''
     generated = compile_source(EVALUATOR, source, test_hooks=True)
-    # x, callback and child, the values not proven to need no reference, are handles kept unboxed (lbw/slots.py)
+    # x, callback and child, the values not proven to need no reference, are handles kept unboxed (lbw/slots.py),
+    # which take their references in the one call
     make = generated[generated.index("_make_value(rt_table_storage* table_storage, rt_value a0) {"):]
     make = make[make.index("rt_shape_begin("):make.index("\n}\n")]
-    assert "rt_shape_refs(" not in make and make.count("rt_incref(") == 3 and make.count("rt_shape_handle(") == 3
+    assert make.count("rt_shape_handle(") == 3 and "rt_incref(" not in make
+    assert re.search(r"rt_shape_refs\(\w+\[\d+\], LR\d+, 3\);", make)
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr

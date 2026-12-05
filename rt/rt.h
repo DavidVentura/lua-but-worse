@@ -206,21 +206,26 @@ rt_value rt_table_new(uint16_t narr, uint16_t nhash);
 
 // A constructor whose keys are all constant strings, laid out by the compiler (lbw/layout.py): the shared
 // index has `cap` entries, each holding a value-slot index plus one, or zero for an empty slot.
-// Its slots are sorted by what each can hold (lbw/slots.py): the first `boxed` are rt_values, and the rest keep their
-// values unboxed, `bytes` of values in all: the presence bitmap of the maybe-number slots, those and the number
-// slots as fix32, then from `handles` the string, table and function handles, each its index plus one or 0 for nil,
-// then a byte for each truth slot (0 nil, 1 false, 2 true). Zeroed, every unboxed slot is nil.
+// Its slots are sorted by what each can hold (lbw/slots.py), and their counts say where each slot is: the first
+// `boxed` are rt_values, and the rest keep their values unboxed, `bytes` of values in all. The maybe-number slots
+// come in groups of 32 after a word whose bits say which of them hold a number, so a slot's word is found from its
+// offset and bit alone; then the number slots, both as fix32; then from `handles` the string, table and function
+// handles, each its index plus one or 0 for nil; then a byte for each truth slot (0 nil, 1 false, 2 true). Zeroed,
+// every unboxed slot is nil.
 typedef struct {
     uint16_t cap;
     uint16_t id;
     uint8_t n;
     uint8_t boxed;
-    uint8_t strings, tables, functions;
+    uint8_t maybe_numbers, numbers, strings, tables, functions;
     uint16_t bytes;
     uint16_t handles;
     const uint16_t* keys;
     const uint8_t* index;
 } rt_layout;
+// what a slot holds, in the order a layout keeps them (lbw/slots.py SlotKind)
+typedef enum { RT_SLOT_BOXED, RT_SLOT_MAYBE_NUMBER, RT_SLOT_NUMBER, RT_SLOT_STRING, RT_SLOT_TABLE, RT_SLOT_FUNCTION,
+               RT_SLOT_TRUTH } rt_slot_kind;
 typedef struct rt_entry rt_entry;
 typedef struct rt_table_storage rt_table_storage;
 typedef struct {
@@ -266,19 +271,36 @@ rt_value* rt_shape_begin(const rt_layout* layout, rt_table_storage* storage, rt_
 rt_value* rt_array_begin(uint16_t n, rt_table_storage* storage, rt_value* table);
 // an unboxed slot of a table's values, at an offset in bytes the compiler worked out from its layout
 #define RT_SLOT(values, type, offset) (*(type*)((uint8_t*)(values) + (offset)))
-// a constructor's value for an unboxed slot, into values rt_shape_begin zeroed: the handle as the slot keeps it
-uint16_t rt_shape_handle(rt_value value, rt_tag tag);
-uint8_t rt_shape_truth(rt_value value);
-void rt_shape_maybe_number(rt_value* values, const rt_layout* layout, uint16_t offset, uint8_t bit, rt_value value);
-// a heap table's unboxed fields, checked against the layout as rt_get_field checks; handles come back borrowed
+// a constructor's value for an unboxed slot, into values rt_shape_begin zeroed: the handle as the slot keeps it, with
+// its reference taken by rt_shape_refs; a value of a kind the slot doesn't keep means the compiler's proof was wrong
+static inline uint16_t rt_shape_handle(rt_value value, rt_tag tag) {
+    if (value.tag == RT_NIL) return 0;
+    if (value.tag != tag) rt_error("a %s value in a field kept for another kind", rt_typename(value));
+    return (uint16_t)(value.idx + 1);
+}
+static inline uint8_t rt_shape_truth(rt_value value) {
+    if (value.tag == RT_NIL) return 0;
+    if (value.tag != RT_BOOL) rt_error("a %s value in a field kept for booleans", rt_typename(value));
+    return value.b ? 2 : 1;
+}
+// a maybe-number's presence bits are the word before the group of 32 it is in
+#define RT_PRESENCE(values, offset, bit) RT_SLOT(values, uint32_t, (offset) - ((bit) % 32u) * 4u - 4u)
+static inline void rt_shape_maybe_number(rt_value* values, uint16_t offset, uint8_t bit, rt_value value) {
+    if (value.tag == RT_NIL) return;
+    if (value.tag != RT_NUM) rt_error("a %s value in a field kept for numbers", rt_typename(value));
+    RT_SLOT(values, int32_t, offset) = value.num.bits;
+    RT_PRESENCE(values, offset, bit) |= 1u << (bit % 32u);
+}
+// a table's unboxed fields, checked against the layout as rt_get_field checks, with the slot only for asking
+// __index and __newindex about an absent one; handles come back borrowed
 int32_t rt_get_number(rt_value t, const rt_layout* layout, uint16_t offset);
 void rt_set_number(rt_value t, const rt_layout* layout, uint16_t offset, int32_t bits);
-rt_value rt_get_maybe_number(rt_value t, const rt_layout* layout, uint16_t offset, uint8_t bit);
-void rt_set_maybe_number(rt_value t, const rt_layout* layout, uint16_t offset, uint8_t bit, rt_value value);
-rt_value rt_get_handle(rt_value t, const rt_layout* layout, uint16_t offset, rt_tag tag);
-void rt_set_handle(rt_value t, const rt_layout* layout, uint16_t offset, rt_tag tag, rt_value value);
-rt_value rt_get_truth(rt_value t, const rt_layout* layout, uint16_t offset);
-void rt_set_truth(rt_value t, const rt_layout* layout, uint16_t offset, rt_value value);
+rt_value rt_get_maybe_number(rt_value t, const rt_layout* layout, uint8_t slot, uint16_t offset, uint8_t bit);
+void rt_set_maybe_number(rt_value t, const rt_layout* layout, uint8_t slot, uint16_t offset, uint8_t bit, rt_value value);
+rt_value rt_get_handle(rt_value t, const rt_layout* layout, uint8_t slot, uint16_t offset, rt_tag tag);
+void rt_set_handle(rt_value t, const rt_layout* layout, uint8_t slot, uint16_t offset, rt_tag tag, rt_value value);
+rt_value rt_get_truth(rt_value t, const rt_layout* layout, uint8_t slot, uint16_t offset);
+void rt_set_truth(rt_value t, const rt_layout* layout, uint8_t slot, uint16_t offset, rt_value value);
 // a constructor's numbers, kept as fix32 words in the cart's data, written into the values it starts with
 void rt_values_from_nums(rt_value* values, const int32_t* nums, uint16_t n);
 // and its strings, kept as the handles of the cart's constants
@@ -340,7 +362,10 @@ typedef struct {
     // the string handle of the field the site reads or sets, which the compiler fills in
     uint16_t key;
     uint16_t cap;
+    // a hash slot, a boxed field's slot, or for an unboxed field its kind in the high byte, a maybe-number's bit in
+    // the low one and where it is in `offset`, so a hit needs nothing of the table but its values
     uint16_t slot;
+    uint16_t offset;
 } rt_icache;
 // A cart's field access sites, numbered by the compiler: site n reads or sets field sites[n].key through the
 // cache beside it. The cart registers its sites before it runs, so each site in its code passes only its
@@ -630,7 +655,7 @@ static inline int32_t rt_std_bnot(rt_value a) {
 #define RT_EXPORTS(X) \
     X(rt_incref_obj) X(rt_decref_obj) X(rt_box_new) X(rt_box_incref) X(rt_box_decref) X(rt_error) X(rt_typename) X(rt_check_kind) X(rt_check_empty) \
     X(rt_register_const_strs) X(rt_register_cart_strs) X(rt_str_new) X(rt_str_data) X(rt_str_len) \
-    X(rt_table_new) X(rt_shape_begin) X(rt_array_begin) X(rt_values_from_nums) X(rt_values_from_strs) X(rt_array_trim) X(rt_get_num) X(rt_set_num) X(rt_shape_refs) X(rt_shape_handle) X(rt_shape_truth) X(rt_shape_maybe_number) X(rt_get_number) X(rt_set_number) X(rt_get_maybe_number) X(rt_set_maybe_number) X(rt_get_handle) X(rt_set_handle) X(rt_get_truth) X(rt_set_truth) X(rt_get_field) X(rt_set_field) X(rt_rawget) X(rt_rawset) X(rt_rawlen) X(rt_next) X(rt_setmetatable) X(rt_getmetatable) \
+    X(rt_table_new) X(rt_shape_begin) X(rt_array_begin) X(rt_values_from_nums) X(rt_values_from_strs) X(rt_array_trim) X(rt_get_num) X(rt_set_num) X(rt_shape_refs) X(rt_get_number) X(rt_set_number) X(rt_get_maybe_number) X(rt_set_maybe_number) X(rt_get_handle) X(rt_set_handle) X(rt_get_truth) X(rt_set_truth) X(rt_get_field) X(rt_set_field) X(rt_rawget) X(rt_rawset) X(rt_rawlen) X(rt_next) X(rt_setmetatable) X(rt_getmetatable) \
     X(rt_table_setlist) X(rt_closure_new) X(rt_closure_get) X(rt_closure_static) X(rt_call) X(rt_method_call) \
     X(rt_return) X(rt_index) X(rt_get) X(rt_setindex) X(rt_register_sites) X(rt_get_site) X(rt_setindex_site) X(rt_arith) X(rt_unm_slow) X(rt_len) X(rt_concat) X(rt_builder_set) X(rt_builder_append) X(rt_builder_byte) X(rt_builder_string) X(rt_builder_clear) X(rt_builder_free) X(rt_eq) X(rt_lt) \
     X(rt_le) X(rt_tonumber_arith_slow) X(rt_arith_fail) X(rt_for_number_slow) X(rt_bitop) X(rt_bnot) X(rt_tostring) X(rt_peek_op) \

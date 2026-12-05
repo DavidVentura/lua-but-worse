@@ -9,6 +9,14 @@ def function_body(generated: str, name: str) -> str:
     return generated[start:generated.index("\n}\n", start)]
 
 
+def shaped_reads(body: str) -> int:
+    return len(re.findall(r"\brt_get_(?:field|number|maybe_number|handle|truth)\(", body))
+
+
+def shaped_writes(body: str) -> int:
+    return len(re.findall(r"\brt_set_(?:field|number|maybe_number|handle|truth)\(", body))
+
+
 def test_read_of_a_constructed_table_uses_its_slot(tmp_path, run_cart):
     source = '''
     function vec(x,y) return {x=x,y=y} end
@@ -19,7 +27,7 @@ def test_read_of_a_constructed_table_uses_its_slot(tmp_path, run_cart):
     end
     '''
     main = function_body(compile_source(EVALUATOR, source, test_hooks=True), "main")
-    assert "rt_get_field(" in main and "rt_get_site(" not in main
+    assert shaped_reads(main) and "rt_get_site(" not in main
     assert "rt_tonumber_arith" not in main
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
@@ -54,7 +62,7 @@ def test_nil_slot_still_asks_index(tmp_path, run_cart):
         return 0
     end
     '''
-    assert "rt_get_field(" in function_body(compile_source(EVALUATOR, source, test_hooks=True), "main")
+    assert shaped_reads(function_body(compile_source(EVALUATOR, source, test_hooks=True), "main"))
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['7', '2']
@@ -72,7 +80,7 @@ def test_distinct_callers_use_each_known_shape_slot(tmp_path, run_cart):
         return 0
     end
     '''
-    assert function_body(compile_source(EVALUATOR, source, test_hooks=True), "main").count("rt_get_field(") == 2
+    assert shaped_reads(function_body(compile_source(EVALUATOR, source, test_hooks=True), "main")) == 2
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['1', '2']
@@ -91,7 +99,7 @@ def test_later_writes_by_name_widen_a_shaped_field(tmp_path, run_cart):
     end
     '''
     main = function_body(compile_source(EVALUATOR, source, test_hooks=True), "main")
-    assert "rt_get_field(" in main and "rt_tonumber_arith" in main
+    assert shaped_reads(main) and "rt_tonumber_arith" in main
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['6']
@@ -163,7 +171,7 @@ def test_unknown_element_writes_keep_reads_by_name(tmp_path, run_cart):
     keep=put
     '''
     main = function_body(compile_source(EVALUATOR, source, test_hooks=True), "main")
-    assert "rt_get_field(" not in main
+    assert shaped_reads(main) == 0
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['1', '7']
@@ -181,7 +189,7 @@ def test_index_metamethods_keep_element_reads_by_name(tmp_path, run_cart):
     end
     '''
     main = function_body(compile_source(EVALUATOR, source, test_hooks=True), "main")
-    assert main.count("rt_get_field(") == 1
+    assert shaped_reads(main) == 1
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['1', '9', '1']
@@ -203,10 +211,10 @@ def test_keys_written_after_construction_get_a_slot(tmp_path, run_cart):
     '''
     generated = compile_source(EVALUATOR, source, test_hooks=True)
     main = function_body(generated, "main")
-    assert "rt_set_field(" in main and "rt_setindex_site(" not in main
+    assert shaped_writes(main) and "rt_setindex_site(" not in main
     # read where nothing is known of the table, so the read goes to its slot
     read = function_body(generated, "c")
-    assert "rt_get_field(" in read and "rt_get_site(" not in read
+    assert shaped_reads(read) and "rt_get_site(" not in read
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     # the slot holds nil until written, which pairs doesn't see
@@ -261,7 +269,7 @@ def test_table_index_metamethod_preserves_raw_shapes_and_widens_lua_reads(tmp_pa
     '''
     main = function_body(compile_source(EVALUATOR, source, test_hooks=True), "main")
     # all(), rawget and ipairs read raw and keep the shape; only points[2] goes through __index
-    assert main.count("rt_get_field(") == 3
+    assert shaped_reads(main) == 3
     assert main.count("rt_get_site(") == 1
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
@@ -279,7 +287,7 @@ def test_a_table_that_may_be_nil_still_reads_its_slot(tmp_path, run_cart):
         return 0
     end
     '''
-    assert "rt_get_field(" in function_body(compile_source(EVALUATOR, source, test_hooks=True), "main")
+    assert shaped_reads(function_body(compile_source(EVALUATOR, source, test_hooks=True), "main"))
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['3']
@@ -318,7 +326,7 @@ def test_an_empty_constructor_filled_by_name_reads_its_slots(tmp_path, run_cart)
     end
     '''
     main = function_body(compile_source(EVALUATOR, source, test_hooks=True), "main")
-    assert main.count("rt_get_field(") == 2 and "rt_get_site(" not in main
+    assert shaped_reads(main) == 2 and "rt_get_site(" not in main
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['3']

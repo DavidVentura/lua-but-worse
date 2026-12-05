@@ -667,9 +667,24 @@ static inline void mark_release(uint32_t* slots, uint16_t slot, rt_value key, rt
 
 static rt_value table_new(uint16_t narr, uint16_t nhash, uint16_t inline_bytes);
 
+// A shaped table's references are its boxed slots and then its handles, numbered in that order, so release_slots
+// says which of the first 32 hold one whatever their kind.
+static rt_value ref_load(const rt_layout* layout, rt_value* values, uint16_t ref) {
+    if (ref < layout->boxed) return values[ref];
+    uint16_t nth = ref - layout->boxed;
+    uint16_t handle = RT_SLOT(values, uint16_t, layout->handles + nth * 2u);
+    if (!handle) return RT_NIL_V;
+    rt_tag tag = nth < layout->strings ? RT_STR : nth < layout->strings + layout->tables ? RT_TAB : RT_FUN;
+    return (rt_value){.tag = tag, .idx = handle - 1u};
+}
+
+static uint16_t ref_count(const rt_layout* layout) {
+    return layout->boxed + layout->strings + layout->tables + layout->functions;
+}
+
 
 rt_value* rt_shape_begin(const rt_layout* layout, rt_table_storage* storage, rt_value* table) {
-    if (storage && (storage->table.tag != RT_NIL || storage->capacity < layout->n || layout->boxed < layout->n)) {
+    if (storage && (storage->table.tag != RT_NIL || storage->capacity < layout->n)) {
         rt_error("invalid local table storage");
     }
     rt_value tv = storage ? (rt_value){.tag = RT_LOCAL_TAB, .local = storage} : table_new(0, 0, layout->bytes);
@@ -732,13 +747,13 @@ void rt_array_trim(rt_value tv) {
     while (parts->arr_len > 0 && parts->arr[parts->arr_len - 1].tag == RT_NIL) parts->arr_len--;
 }
 
-void rt_shape_refs(rt_value tv, const uint8_t* checked_slots, uint8_t nchecked) {
+void rt_shape_refs(rt_value tv, const uint8_t* checked_refs, uint8_t nchecked) {
     rt_table* t = tab(tv);
     rt_value* fields = table_values(t);
     // constant keys are pinned, so they need no reference
     for (uint8_t j = 0; j < nchecked; j++) {
-        uint8_t i = checked_slots[j];
-        rt_value value = fields[i];
+        uint8_t i = checked_refs[j];
+        rt_value value = ref_load(t->shaped.layout, fields, i);
         if (value.tag < RT_STR || pinned(value)) continue;
         rt_incref_obj(value);
         if (i < RELEASE_SLOTS) t->shaped.release_slots |= 1u << i;
@@ -797,19 +812,13 @@ static void table_destroy(rt_table* t) {
     bool direct = t->kind == TABLE_SHAPED && t->shaped.local && t->shaped.local->table.tag == RT_LOCAL_TAB;
     if (t->kind == TABLE_SHAPED) {
         const rt_layout* layout = t->shaped.layout;
-        if (layout->boxed > RELEASE_SLOTS) {
-            for (uint16_t i = 0; i < layout->boxed; i++) field_decref(table_values(t)[i]);
+        rt_value* values = table_values(t);
+        uint16_t refs = ref_count(layout);
+        if (refs > RELEASE_SLOTS) {
+            for (uint16_t ref = 0; ref < refs; ref++) field_decref(ref_load(layout, values, ref));
         } else {
             for (uint32_t slots = t->shaped.release_slots; slots; slots &= slots - 1) {
-                field_decref(table_values(t)[__builtin_ctz(slots)]);
-            }
-        }
-        const uint16_t* handles = &RT_SLOT(table_values(t), uint16_t, layout->handles);
-        const struct { rt_tag tag; uint8_t count; } groups[] = {
-            {RT_STR, layout->strings}, {RT_TAB, layout->tables}, {RT_FUN, layout->functions}};
-        for (uint8_t g = 0; g < 3; g++) {
-            for (uint8_t i = 0; i < groups[g].count; i++, handles++) {
-                if (*handles) field_decref((rt_value){.tag = groups[g].tag, .idx = *handles - 1u});
+                field_decref(ref_load(layout, values, __builtin_ctz(slots)));
             }
         }
         if (t->shaped.local) t->shaped.local->table = RT_NIL_V;
@@ -862,10 +871,95 @@ static uint16_t shape_find(const rt_layout* shape, rt_value key) {
     for (uint16_t slot = hash_value(key) & mask;; slot = (slot + 1) & mask) {
         uint8_t index = shape->index[slot];
         if (index == 0) return UINT16_MAX;
-        if (shape->keys[index - 1] != key.idx) continue;
-        // the compiler keeps a table's slots boxed when anything can reach into it by key (lbw/slots.py)
-        if (index - 1 >= shape->boxed) rt_error("a field kept unboxed reached by key");
-        return index - 1;
+        if (shape->keys[index - 1] == key.idx) return index - 1;
+    }
+}
+
+// Where a slot of a layout is and what it holds. For a boxed slot, offset is its index among the values.
+typedef struct {
+    rt_slot_kind kind;
+    uint8_t bit;
+    uint16_t offset;
+} slot_place;
+
+static slot_place place_of(const rt_layout* layout, uint16_t slot) {
+    if (slot < layout->boxed) return (slot_place){RT_SLOT_BOXED, 0, slot};
+    uint16_t nth = slot - layout->boxed;
+    uint16_t at = layout->boxed * sizeof(rt_value);
+    if (nth < layout->maybe_numbers) {
+        return (slot_place){RT_SLOT_MAYBE_NUMBER, nth, at + (nth / 32u) * 33u * 4u + 4u + (nth % 32u) * 4u};
+    }
+    nth -= layout->maybe_numbers;
+    at += ((layout->maybe_numbers + 31u) / 32u) * 4u + layout->maybe_numbers * 4u;
+    if (nth < layout->numbers) return (slot_place){RT_SLOT_NUMBER, 0, at + nth * 4u};
+    nth -= layout->numbers;
+    at = layout->handles;
+    const uint8_t counts[] = {layout->strings, layout->tables, layout->functions};
+    for (rt_slot_kind kind = RT_SLOT_STRING; kind <= RT_SLOT_FUNCTION; kind++) {
+        uint8_t count = counts[kind - RT_SLOT_STRING];
+        if (nth < count) return (slot_place){kind, 0, at + nth * 2u};
+        nth -= count;
+        at += count * 2u;
+    }
+    return (slot_place){RT_SLOT_TRUTH, 0, at + nth};
+}
+
+static const rt_tag handle_tags[] = {[RT_SLOT_STRING] = RT_STR, [RT_SLOT_TABLE] = RT_TAB, [RT_SLOT_FUNCTION] = RT_FUN};
+
+
+// what a slot holds, boxed; a handle comes back borrowed
+static rt_value slot_load(rt_value* values, slot_place place) {
+    switch (place.kind) {
+        case RT_SLOT_BOXED:
+            return values[place.offset];
+        case RT_SLOT_MAYBE_NUMBER:
+            if (!(RT_PRESENCE(values, place.offset, place.bit) >> (place.bit % 32u) & 1)) return RT_NIL_V;
+            return RT_NUM_BITS(RT_SLOT(values, int32_t, place.offset));
+        case RT_SLOT_NUMBER:
+            return RT_NUM_BITS(RT_SLOT(values, int32_t, place.offset));
+        case RT_SLOT_TRUTH: {
+            uint8_t truth = RT_SLOT(values, uint8_t, place.offset);
+            return truth ? (rt_value){.tag = RT_BOOL, .b = truth - 1u} : RT_NIL_V;
+        }
+        default: {
+            uint16_t handle = RT_SLOT(values, uint16_t, place.offset);
+            return handle ? (rt_value){.tag = handle_tags[place.kind], .idx = handle - 1u} : RT_NIL_V;
+        }
+    }
+}
+
+// stores a borrowed value into a slot, taking its reference and releasing what the slot held; a value of a kind
+// the slot doesn't keep means the compiler's proof was wrong
+static void slot_store(rt_table* t, rt_value* values, slot_place place, rt_value value) {
+    switch (place.kind) {
+        case RT_SLOT_BOXED:
+            rt_store(&values[place.offset], value);
+            mark_release(&t->shaped.release_slots, place.offset, RT_NIL_V, value);
+            return;
+        case RT_SLOT_MAYBE_NUMBER:
+            if (value.tag == RT_NIL) {
+                RT_PRESENCE(values, place.offset, place.bit) &= ~(1u << (place.bit % 32u));
+                return;
+            }
+            rt_shape_maybe_number(values, place.offset, place.bit, value);
+            return;
+        case RT_SLOT_NUMBER:
+            if (value.tag != RT_NUM) rt_error("a %s value in a field kept for numbers", rt_typename(value));
+            RT_SLOT(values, int32_t, place.offset) = value.num.bits;
+            return;
+        case RT_SLOT_TRUTH:
+            RT_SLOT(values, uint8_t, place.offset) = rt_shape_truth(value);
+            return;
+        default: {
+            uint16_t* slot = &RT_SLOT(values, uint16_t, place.offset);
+            uint16_t old = *slot;
+            *slot = rt_shape_handle(value, handle_tags[place.kind]);
+            field_incref(value);
+            const rt_layout* layout = t->shaped.layout;
+            mark_release(&t->shaped.release_slots, layout->boxed + (place.offset - layout->handles) / 2u, RT_NIL_V, value);
+            if (old) field_decref((rt_value){.tag = handle_tags[place.kind], .idx = old - 1u});
+            return;
+        }
     }
 }
 
@@ -968,7 +1062,7 @@ void rt_rawget(rt_value* out, rt_value tv, rt_value key) {
     }
     uint16_t field = shape_find(table_layout(t), key);
     if (field != UINT16_MAX) {
-        rt_store(out, table_values(t)[field]);
+        rt_store(out, slot_load(table_values(t), place_of(table_layout(t), field)));
         return;
     }
     rt_entry* e = hash_find(t, key);
@@ -980,7 +1074,7 @@ static rt_value rawget_borrowed(rt_table* t, rt_value key) {
     uint16_t ak = array_key(key);
     if (ak && ak <= parts->arr_len) return parts->arr[ak - 1];
     uint16_t field = shape_find(table_layout(t), key);
-    if (field != UINT16_MAX) return table_values(t)[field];
+    if (field != UINT16_MAX) return slot_load(table_values(t), place_of(table_layout(t), field));
     rt_entry* e = hash_find(t, key);
     return e ? e->value : RT_NIL_V;
 }
@@ -1032,8 +1126,7 @@ void rt_rawset(rt_value tv, rt_value key, rt_value value) {
     rt_table* t = tab(tv);
     uint16_t field = shape_find(table_layout(t), key);
     if (field != UINT16_MAX) {
-        rt_store(&table_values(t)[field], value);
-        mark_release(&t->shaped.release_slots, field, RT_NIL_V, value);
+        slot_store(t, table_values(t), place_of(table_layout(t), field), value);
         return;
     }
     const rt_table_parts* read = table_read_parts(t);
@@ -1103,10 +1196,10 @@ bool rt_next(rt_value tv, rt_value key, rt_value* out_key, rt_value* out_value) 
     }
     for (; pos < parts->arr_len + nfields; pos++) {
         uint16_t field = pos - parts->arr_len;
-        if (field >= table_layout(t)->boxed) rt_error("a field kept unboxed reached by next");
-        if (table_values(t)[field].tag == RT_NIL) continue;
+        rt_value value = slot_load(table_values(t), place_of(table_layout(t), field));
+        if (value.tag == RT_NIL) continue;
         rt_store(out_key, RT_STR_V(table_layout(t)->keys[field]));
-        rt_store(out_value, table_values(t)[field]);
+        rt_store(out_value, value);
         return true;
     }
     for (uint32_t i = pos - parts->arr_len - nfields; i < parts->hash_cap; i++) {
@@ -1130,8 +1223,6 @@ void rt_setmetatable(rt_value tv, rt_value meta) {
     if (meta.tag == RT_LOCAL_TAB) rt_error("local table used as a metatable");
     if (meta.tag != RT_TAB && meta.tag != RT_NIL) rt_error("metatable must be a table or nil");
     rt_table* t = tab(tv);
-    // an unboxed field's read takes nil as absent without asking __index (lbw/slots.py)
-    if (table_layout(t) && table_layout(t)->boxed < table_layout(t)->n) rt_error("setmetatable on a table with unboxed fields");
     rt_value old = t->meta ? (rt_value){.tag = RT_TAB, .idx = t->meta - 1u} : RT_NIL_V;
     rt_incref(meta);
     t->meta = meta.tag == RT_TAB ? meta.idx + 1 : 0;
@@ -1783,50 +1874,65 @@ void rt_index(rt_value* out, rt_value obj, rt_value key) {
     rt_error("loop in gettable");
 }
 
-// the entry `key` lives in, if the site's cache still points at it
-static rt_value* icache_hit(rt_value obj, rt_value key, const rt_icache* ic) {
+// What a site's cache finds in a table: the values of a shaped table whose layout it names, or a hash entry.
+typedef struct {
+    rt_value* values;
+    rt_value* entry;
+} cached;
+
+static slot_place cached_place(const rt_icache* ic) {
+    rt_slot_kind kind = ic->slot >> 8;
+    return kind == RT_SLOT_BOXED ? (slot_place){RT_SLOT_BOXED, 0, ic->slot} : (slot_place){kind, ic->slot & 0xFF, ic->offset};
+}
+
+// where `key` lives, if the site's cache still points at it
+static cached icache_hit(rt_value obj, rt_value key, const rt_icache* ic) {
     if (obj.tag == RT_LOCAL_TAB) {
         rt_table* t = &obj.local->header;
         if (ic->cap > 0x8000) {
-            return t->kind == TABLE_SHAPED && t->shaped.layout->id == ic->cap ? &obj.local->fields[ic->slot] : NULL;
+            bool same = t->kind == TABLE_SHAPED && t->shaped.layout->id == ic->cap;
+            return (cached){same ? obj.local->fields : NULL, NULL};
         }
         const rt_table_parts* parts = table_read_parts(t);
-        if (ic->cap == 0 || parts->hash_cap != ic->cap) return NULL;
+        if (ic->cap == 0 || parts->hash_cap != ic->cap) return (cached){NULL, NULL};
         rt_entry* e = &parts->hash[ic->slot];
-        return key_eq(e->key, key) ? &e->value : NULL;
+        return (cached){NULL, key_eq(e->key, key) ? &e->value : NULL};
     }
     uint16_t idx = obj.idx;
     // a shaped hit never touches the table struct
-    if (ic->cap > 0x8000) return table_shape[idx] == ic->cap ? &table_fields[idx][ic->slot] : NULL;
+    if (ic->cap > 0x8000) return (cached){table_shape[idx] == ic->cap ? table_fields[idx] : NULL, NULL};
     rt_table* t = tables.items[idx];
     const rt_table_parts* parts = table_read_parts(t);
-    if (ic->cap == 0 || parts->hash_cap != ic->cap) return NULL;
+    if (ic->cap == 0 || parts->hash_cap != ic->cap) return (cached){NULL, NULL};
     rt_entry* e = &parts->hash[ic->slot];
-    return key_eq(e->key, key) ? &e->value : NULL;
+    return (cached){NULL, key_eq(e->key, key) ? &e->value : NULL};
 }
 
 // a miss costs the one lookup an uncached access would make, and teaches the site where the key was
-static rt_value* icache_find(rt_table* t, rt_value key, rt_icache* ic) {
+static cached icache_find(rt_table* t, rt_value key, rt_icache* ic) {
     const rt_table_parts* parts = table_read_parts(t);
     uint16_t field = shape_find(table_layout(t), key);
     if (field != UINT16_MAX) {
+        slot_place place = place_of(table_layout(t), field);
         ic->cap = table_layout(t)->id;
-        ic->slot = field;
-        return &table_values(t)[field];
+        ic->slot = place.kind == RT_SLOT_BOXED ? field : (uint16_t)(place.kind << 8 | place.bit);
+        ic->offset = place.offset;
+        return (cached){table_values(t), NULL};
     }
     rt_entry* e = parts->hash_cap ? hash_find(t, key) : NULL;
-    if (e == NULL || e->value.tag == RT_NIL) return NULL;
+    if (e == NULL || e->value.tag == RT_NIL) return (cached){NULL, NULL};
     ic->cap = parts->hash_cap;
     ic->slot = e - parts->hash;
-    return &e->value;
+    return (cached){NULL, &e->value};
 }
 
 // inlined into rt_get_site: a call level costs every field access a windowed call and return
 static inline __attribute__((always_inline)) rt_value get_cached(rt_value obj, rt_value key, rt_icache* ic) {
     if (rt_is_table(obj)) {
-        rt_value* value = icache_hit(obj, key, ic);
-        if (value == NULL) value = icache_find(tab(obj), key, ic);
-        if (value != NULL && value->tag != RT_NIL) return *value;
+        cached found = icache_hit(obj, key, ic);
+        if (found.values == NULL && found.entry == NULL) found = icache_find(tab(obj), key, ic);
+        rt_value value = found.values ? slot_load(found.values, cached_place(ic)) : found.entry ? *found.entry : RT_NIL_V;
+        if (value.tag != RT_NIL) return value;
     }
     // absent keys, __index and everything that isn't a table
     return rt_get(obj, key);
@@ -1835,17 +1941,16 @@ static inline __attribute__((always_inline)) rt_value get_cached(rt_value obj, r
 // inlined into rt_setindex_site
 static inline __attribute__((always_inline)) void set_cached(rt_value obj, rt_value key, rt_value value, rt_icache* ic) {
     if (rt_is_table(obj)) {
-        rt_value* slot = icache_hit(obj, key, ic);
-        if (slot == NULL) slot = icache_find(tab(obj), key, ic);
+        cached found = icache_hit(obj, key, ic);
+        if (found.values == NULL && found.entry == NULL) found = icache_find(tab(obj), key, ic);
         // a present key never involves __newindex
-        if (slot != NULL && slot->tag != RT_NIL) {
-            rt_store(slot, value);
-            rt_table* t = tab(obj);
-            if (ic->cap > 0x8000) {
-                mark_release(&t->shaped.release_slots, ic->slot, RT_NIL_V, value);
-            } else {
-                mark_release(&table_write_parts(t)->release_slots, ic->slot, key, value);
-            }
+        if (found.values != NULL && slot_load(found.values, cached_place(ic)).tag != RT_NIL) {
+            slot_store(tab(obj), found.values, cached_place(ic), value);
+            return;
+        }
+        if (found.entry != NULL && found.entry->tag != RT_NIL) {
+            rt_store(found.entry, value);
+            mark_release(&table_write_parts(tab(obj))->release_slots, ic->slot, key, value);
             return;
         }
     }
@@ -1898,35 +2003,32 @@ void rt_set_field(rt_value obj, const rt_layout* layout, uint8_t slot, rt_value 
     mark_release(&t->shaped.release_slots, slot, RT_NIL_V, value);
 }
 
-uint16_t rt_shape_handle(rt_value value, rt_tag tag) {
-    if (value.tag == RT_NIL) return 0;
-    if (value.tag != tag) rt_error("a %s value in a field kept for another kind", rt_typename(value));
-    if (value.idx >= UINT16_MAX) rt_error("handle too large for an unboxed field");
-    return (uint16_t)(value.idx + 1);
-}
-
-uint8_t rt_shape_truth(rt_value value) {
-    if (value.tag == RT_NIL) return 0;
-    if (value.tag != RT_BOOL) rt_error("a %s value in a field kept for booleans", rt_typename(value));
-    return value.b ? 2 : 1;
-}
-
-static uint32_t* presence_word(rt_value* values, const rt_layout* layout, uint8_t bit) {
-    return &RT_SLOT(values + layout->boxed, uint32_t, (bit / 32u) * sizeof(uint32_t));
-}
-
-void rt_shape_maybe_number(rt_value* values, const rt_layout* layout, uint16_t offset, uint8_t bit, rt_value value) {
-    if (value.tag == RT_NIL) return;
-    if (value.tag != RT_NUM) rt_error("a %s value in a field kept for numbers", rt_typename(value));
-    RT_SLOT(values, int32_t, offset) = value.num.bits;
-    *presence_word(values, layout, bit) |= 1u << (bit % 32u);
-}
-
-// the compiler's proof is checked as rt_get_field checks it; tables with unboxed fields are always on the heap
-static rt_value* unboxed_values(rt_value obj, const rt_layout* layout) {
+// the compiler's proof is checked as rt_get_field checks it
+static inline rt_value* unboxed_values(rt_value obj, const rt_layout* layout) {
+    if (obj.tag == RT_LOCAL_TAB) {
+        const rt_table* t = &obj.local->header;
+        if (t->kind != TABLE_SHAPED || t->shaped.layout->id != layout->id) rt_error("unboxed field access to a table of another shape");
+        return obj.local->fields;
+    }
     if (obj.tag != RT_TAB) rt_error("unboxed field access to a %s value", rt_typename(obj));
     if (table_shape[obj.idx] != layout->id) rt_error("unboxed field access to a table of another shape");
     return table_fields[obj.idx];
+}
+
+// an absent field asks __index like any other read; without a metatable there is none to ask
+static rt_value absent_read(rt_value obj, const rt_layout* layout, uint8_t slot) {
+    if (!tab(obj)->meta) return RT_NIL_V;
+    return rt_get(obj, RT_STR_V(layout->keys[slot]));
+}
+
+// and an absent one written asks __newindex
+static void unboxed_write(rt_value obj, const rt_layout* layout, uint8_t slot, slot_place place, rt_value value) {
+    rt_value* values = unboxed_values(obj, layout);
+    if (tab(obj)->meta && slot_load(values, place).tag == RT_NIL) {
+        rt_setindex(obj, RT_STR_V(layout->keys[slot]), value);
+        return;
+    }
+    slot_store(tab(obj), values, place, value);
 }
 
 int32_t rt_get_number(rt_value t, const rt_layout* layout, uint16_t offset) {
@@ -1937,41 +2039,38 @@ void rt_set_number(rt_value t, const rt_layout* layout, uint16_t offset, int32_t
     RT_SLOT(unboxed_values(t, layout), int32_t, offset) = bits;
 }
 
-rt_value rt_get_maybe_number(rt_value t, const rt_layout* layout, uint16_t offset, uint8_t bit) {
+rt_value rt_get_maybe_number(rt_value t, const rt_layout* layout, uint8_t slot, uint16_t offset, uint8_t bit) {
     rt_value* values = unboxed_values(t, layout);
-    if (!(*presence_word(values, layout, bit) >> (bit % 32u) & 1)) return RT_NIL_V;
-    return RT_NUM_BITS(RT_SLOT(values, int32_t, offset));
+    if (RT_PRESENCE(values, offset, bit) >> (bit % 32u) & 1) return RT_NUM_BITS(RT_SLOT(values, int32_t, offset));
+    return absent_read(t, layout, slot);
 }
 
-void rt_set_maybe_number(rt_value t, const rt_layout* layout, uint16_t offset, uint8_t bit, rt_value value) {
-    rt_value* values = unboxed_values(t, layout);
-    if (value.tag == RT_NIL) {
-        *presence_word(values, layout, bit) &= ~(1u << (bit % 32u));
-        return;
-    }
-    rt_shape_maybe_number(values, layout, offset, bit, value);
+void rt_set_maybe_number(rt_value t, const rt_layout* layout, uint8_t slot, uint16_t offset, uint8_t bit, rt_value value) {
+    unboxed_write(t, layout, slot, (slot_place){RT_SLOT_MAYBE_NUMBER, bit, offset}, value);
 }
 
-rt_value rt_get_handle(rt_value t, const rt_layout* layout, uint16_t offset, rt_tag tag) {
+static rt_slot_kind handle_kind(rt_tag tag) {
+    return tag == RT_STR ? RT_SLOT_STRING : tag == RT_TAB ? RT_SLOT_TABLE : RT_SLOT_FUNCTION;
+}
+
+rt_value rt_get_handle(rt_value t, const rt_layout* layout, uint8_t slot, uint16_t offset, rt_tag tag) {
     uint16_t handle = RT_SLOT(unboxed_values(t, layout), uint16_t, offset);
-    return handle ? (rt_value){.tag = tag, .idx = handle - 1u} : RT_NIL_V;
+    if (handle) return (rt_value){.tag = tag, .idx = handle - 1u};
+    return absent_read(t, layout, slot);
 }
 
-void rt_set_handle(rt_value t, const rt_layout* layout, uint16_t offset, rt_tag tag, rt_value value) {
-    uint16_t* slot = &RT_SLOT(unboxed_values(t, layout), uint16_t, offset);
-    uint16_t old = *slot;
-    *slot = rt_shape_handle(value, tag);
-    rt_incref(value);
-    if (old) field_decref((rt_value){.tag = tag, .idx = old - 1u});
+void rt_set_handle(rt_value t, const rt_layout* layout, uint8_t slot, uint16_t offset, rt_tag tag, rt_value value) {
+    unboxed_write(t, layout, slot, (slot_place){handle_kind(tag), 0, offset}, value);
 }
 
-rt_value rt_get_truth(rt_value t, const rt_layout* layout, uint16_t offset) {
+rt_value rt_get_truth(rt_value t, const rt_layout* layout, uint8_t slot, uint16_t offset) {
     uint8_t truth = RT_SLOT(unboxed_values(t, layout), uint8_t, offset);
-    return truth ? (rt_value){.tag = RT_BOOL, .b = truth - 1u} : RT_NIL_V;
+    if (truth) return (rt_value){.tag = RT_BOOL, .b = truth - 1u};
+    return absent_read(t, layout, slot);
 }
 
-void rt_set_truth(rt_value t, const rt_layout* layout, uint16_t offset, rt_value value) {
-    RT_SLOT(unboxed_values(t, layout), uint8_t, offset) = rt_shape_truth(value);
+void rt_set_truth(rt_value t, const rt_layout* layout, uint8_t slot, uint16_t offset, rt_value value) {
+    unboxed_write(t, layout, slot, (slot_place){RT_SLOT_TRUTH, 0, offset}, value);
 }
 
 rt_value rt_get_site(rt_value obj, uint16_t site) {
