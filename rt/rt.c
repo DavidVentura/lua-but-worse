@@ -676,6 +676,14 @@ rt_value* rt_array_begin(uint16_t n, rt_table_storage* storage, rt_value* table)
     return storage->fields;
 }
 
+void rt_values_from_nums(rt_value* values, const int32_t* nums, uint16_t n) {
+    for (uint16_t i = 0; i < n; i++) values[i] = RT_NUM_BITS(nums[i]);
+}
+
+void rt_values_from_strs(rt_value* values, const uint16_t* strs, uint16_t n) {
+    for (uint16_t i = 0; i < n; i++) values[i] = RT_STR_V(strs[i]);
+}
+
 void rt_array_trim(rt_value tv) {
     rt_table_parts* parts = table_write_parts(tab(tv));
     // a nil at the end shrinks the sequence, so # stays a border

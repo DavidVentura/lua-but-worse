@@ -6,6 +6,7 @@ from . import ir
 from .builtin_facts import Builtin, Retains
 from .calls import Callees
 from .flow_facts import FunctionFacts, operation_key
+from .layout import MAX_KEYS
 from .resolve import LocalRef
 
 
@@ -249,7 +250,8 @@ class _Function:
                 self.put(result, frozenset({VARIADIC}))
             case ir.Allocate(result, source, fields):
                 origin = Allocation(source.expression)
-                self.result.objects[origin] = Object(source.expression, source.region, fields)
+                # frame and caller storage hold at most MAX_KEYS fields: a bigger table is the heap's
+                self.result.objects[origin] = Object(source.expression, source.region, fields if fields <= MAX_KEYS else 0)
                 self.put(result, frozenset({origin}))
                 if source.repeated:
                     self.retain(frozenset({origin}))

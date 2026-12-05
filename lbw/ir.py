@@ -7,7 +7,7 @@ from . import ast
 from .evaluate import Folded, FoldedTable
 from .fix32 import ARITHMETIC, COMPARISON, Fix32, negate
 from .folding import Folder
-from .layout import MAX_KEYS
+from .layout import MAX_ELEMENTS, MAX_KEYS
 from .lexer import GLYPH_GLOBALS
 from .resolve import Binding, EnvRef, GlobalRef, LocalRef, Resolution, UpvalueRef, Var, is_constant_glyph
 from .results import ResultCount
@@ -629,7 +629,7 @@ class Lowerer:
                 layout = keys and len(keys) == len(fields) and len(set(keys)) == len(keys) and len(keys) <= MAX_KEYS
                 positional = sum(1 for f in fields if f.key is None)
                 # every element stored as it is, which a trailing call or ... expanding into several would not be
-                elements = 0 < positional == len(fields) <= MAX_KEYS \
+                elements = 0 < positional == len(fields) <= MAX_ELEMENTS \
                     and not isinstance(fields[-1].value, (ast.Call, ast.MethodCall, ast.Vararg))
                 slotted = len(keys) if layout else positional if elements else 0
                 allocate = Allocate(result, self.source(e), slotted, keys=tuple(keys) if layout else (),
@@ -820,7 +820,7 @@ class Lowerer:
 
         keys = [key for key, _ in table.hash]
         layout = not table.array and 0 < len(keys) <= MAX_KEYS and all(type(key) is bytes for key in keys)
-        elements = 0 < len(table.array) <= MAX_KEYS and not table.hash
+        elements = 0 < len(table.array) <= MAX_ELEMENTS and not table.hash
         slotted = len(keys) if layout else len(table.array) if elements else 0
         operations.append(Allocate(result, source, slotted, keys=tuple(keys) if layout else (),
                                    array=0 if layout else len(table.array), hash=0 if layout else len(keys)))

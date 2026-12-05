@@ -67,6 +67,9 @@ class Bundle:
 ARITH_C = {"+": "add", "-": "sub", "*": "mul", "/": "div", "\\": "idiv", "%": "mod", "^": "pow"}
 BITWISE_C = {"&": "&", "|": "|", "^^": "^", "<<": "<", ">>": ">", ">>>": "l", "<<>": "L", ">><": "R"}
 COMPARE = {"<", "<=", ">", ">=", "==", "!="}
+# from this many constant values a constructor copies them from data: below it, storing each takes less code than
+# the copy's call and the data together
+CONSTANT_DATA_LEAST = 4
 
 
 class FunctionEmitter:
@@ -1353,13 +1356,31 @@ class FunctionEmitter:
         # the fields are written where the table keeps them, rather than gathered for the runtime to copy
         fields = self.new_label("f")
         self.declare(CType.VALUES, fields, f"rt_shape_begin(&LAYOUT{n}, {storage}, &{target})")
-        for i, value in enumerate(values):
-            self.emit(f"{fields}[{i}] = {self.value_c(value)};")
+        self.write_fields(fields, values)
         for i in range(len(values), len(values) + len(allocate.grown)):
             self.emit(f"{fields}[{i}] = RT_NIL_V;")
         if checked:
             self.emit(f"rt_shape_refs({target}, {refs}, {len(checked)});")
         self.values[result] = Emitted(Repr.VALUE, target, owned=slot)
+
+    def write_fields(self, fields: str, values: list[ir.Value]):
+        """Writes a constructor's values into the fields it starts with: constants all copied from the cart's
+        data, numbers alone as their fix32 words and strings alone as their handles."""
+        constants = [self.flow.constants[value] for value in values if value in self.flow.constants]
+        if len(values) < CONSTANT_DATA_LEAST or len(constants) < len(values):
+            for i, value in enumerate(values):
+                self.emit(f"{fields}[{i}] = {self.value_c(value)};")
+            return
+        if all(type(c) is int for c in constants):
+            data = self.cart.static_data("int32_t", tuple(f"(int32_t)0x{c & 0xFFFFFFFF:08x}" for c in constants))
+            self.emit(f"rt_values_from_nums({fields}, {data}, {len(values)});")
+            return
+        if all(type(c) is bytes for c in constants):
+            data = self.cart.static_data("uint16_t", tuple(str(self.cart.const_str(c)) for c in constants))
+            self.emit(f"rt_values_from_strs({fields}, {data}, {len(values)});")
+            return
+        data = self.cart.static_data("rt_value", tuple(self.value_c(value) for value in values))
+        self.emit(f"memcpy({fields}, {data}, sizeof({data}));")
 
     def construct_array(self, result: ir.Value, allocate: ir.Allocate, values: list[ir.Value], checked: list[int]):
         storage = self.storage_target(allocate.storage) or "NULL"
@@ -1368,8 +1389,7 @@ class FunctionEmitter:
         self.expect_empty(target)
         elements = self.new_label("f")
         self.declare(CType.VALUES, elements, f"rt_array_begin({len(values)}, {storage}, &{target})")
-        for i, value in enumerate(values):
-            self.emit(f"{elements}[{i}] = {self.value_c(value)};")
+        self.write_fields(elements, values)
         for i in checked:
             self.emit(f"rt_incref({elements}[{i}]);")
         last = self.flow.get(values[-1])
@@ -1838,10 +1858,28 @@ class FunctionEmitter:
                     args += [array, str(len(rest))]
                 else:
                     args += ["NULL", "0"]
+            elif entry.words is not None:
+                args += self.words(arguments, len(entry.params), entry.words)
         call = f"{symbol}({', '.join(args)})"
         result = self.native_result(entry.result, call, op.result)
         self.finish_tail(op, arguments)
         return result
+
+    def words(self, arguments: ir.Arguments, first: int, default: int) -> list[str]:
+        """The array and count of the arguments from `first` on as fix32 words, as rt_num_value reads each: a
+        constant is read now, and when all of them are, the words are data rather than an array built here."""
+        items = [self.number_c(value) if value not in self.flow.constants
+                 else f"(int32_t)0x{self.cart.evaluator.number(self.flow.constants[value], default) & 0xFFFFFFFF:08x}"
+                 for value in arguments.prefix[first:]]
+        if arguments.tail is not None:
+            items += [item.c if item.repr == Repr.NUMBER else f"{self.value_of(item)}.num.bits"
+                      for item in self.items(arguments.tail)[max(first - len(arguments.prefix), 0):]]
+        if not items:
+            return ["NULL", "0"]
+        if arguments.tail is None and all(value in self.flow.constants for value in arguments.prefix[first:]):
+            return [self.cart.static_data("int32_t", tuple(items)), str(len(items))]
+        # only the call reads it, so it needs no name and no place in a resumable frame
+        return [f"(const int32_t[]){{{', '.join(items)}}}", str(len(items))]
 
     def argument_count(self, arguments: ir.Arguments) -> ResultCount:
         return arguments.count(self.flow.count(arguments.tail) if arguments.tail is not None else ResultCount(0))

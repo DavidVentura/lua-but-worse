@@ -1659,7 +1659,8 @@ class _Solver:
             if arity_found is None or any(not self.sets[node] for node in tracked_args):
                 return
             types = [kinds(self.held(node)) for node in tracked_args]
-            entry = next((entry for entry in entries if entry.fits(arity_found, types)), None)
+            # an entry taking words is only for builtins whose results don't vary (builtins_from)
+            entry = next((entry for entry in entries if entry.fits(arity_found, types, [False] * len(types))), None)
             self.add_count(result, VARYING if entry is None else ResultCount(int(entry.entry.result.name != "NONE")))
         self.watch(normal, publish_count)
         self.watch_count(self.keys[args[0]][0], publish_count)

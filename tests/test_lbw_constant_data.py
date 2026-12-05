@@ -1,0 +1,110 @@
+import re
+
+import pytest
+
+from lbw.codegen import direct_calls
+from lbw.compile import builtins_from, compile_source
+from lbw.results import ResultCount
+from lbw.valueflow import NUM, STR
+from conftest import EVALUATOR
+
+
+def test_constructors_of_constant_numbers_copy_their_fix32_words_from_data(tmp_path, run_cart):
+    numbers = ",".join(str(i) for i in range(300))
+    src = f'''
+    function big() local t = split"{numbers}" return t[300] + #t end
+    function small() local t = {{1, 2, 0x0.8, -3}} return t[3] + t[4] + #t end
+    function main() printh(big()) printh(small()) return 0 end
+    '''
+    generated = compile_source(EVALUATOR, src, test_hooks=True)
+    assert re.search(r"static const int32_t D\d+\[300\] = \{\(int32_t\)0x00000000, \(int32_t\)0x00010000,", generated)
+    assert re.search(r"static const int32_t D\d+\[4\] = \{\(int32_t\)0x00010000, \(int32_t\)0x00020000, "
+                     r"\(int32_t\)0x00008000, \(int32_t\)0xfffd0000\}", generated)
+    assert generated.count("rt_values_from_nums(") == 2
+    # past what frame storage holds, the table is the heap's, still written in place
+    assert "rt_array_begin(300, NULL," in generated and "rt_rawset" not in generated
+    run = run_cart(src, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ["599", "1.5"]
+
+
+def test_constructors_of_mixed_constants_copy_their_values_from_data(tmp_path, run_cart):
+    src = '''
+    function mixed() local t = {1, "a", true, "b", nil} return #t .. t[2] .. t[4] .. tostr(t[3]) end
+    function same() local t = {1, "a", true, "b", nil} return #t end
+    function stored(x) local t = {1, "a", true, x} return #t end
+    function main() printh(mixed()) printh(same()) printh(stored(4)) return 0 end
+    '''
+    generated = compile_source(EVALUATOR, src, test_hooks=True)
+    # the same constants are one array in the cart's data however many constructors copy them
+    assert len(re.findall(r"static const rt_value D\d+\[5\] = \{RT_NUM_BITS\(\(\(int32_t\)0x00010000\)\), RT_STR_V\(\d+\), RT_TRUE_V, "
+                          r"RT_STR_V\(\d+\), RT_NIL_V\};", generated)) == 1
+    assert generated.count("memcpy(") == 2
+    run = run_cart(src, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ["4abtrue", "4", "4"]
+
+
+def test_constructors_of_constant_strings_copy_their_handles_from_data(tmp_path, run_cart):
+    src = 'function main() local t = split"ab,c,,d" printh(#t .. t[1] .. t[2] .. t[4]) return 0 end'
+    generated = compile_source(EVALUATOR, src, test_hooks=True)
+    assert re.search(r"static const uint16_t D\d+\[4\] = \{\d+, \d+, \d+, \d+\};", generated)
+    assert "rt_values_from_strs(" in generated
+    run = run_cart(src, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ["4abcd"]
+
+
+def test_a_few_constants_are_stored_one_by_one():
+    generated = compile_source(EVALUATOR, 'function main() local t = {1, "a", 3} return #t end', test_hooks=True)
+    assert "static const rt_value D" not in generated and "memcpy(" not in generated
+
+
+WORDS_API = """
+#define API(X) X(poke4, 0, NONE, NONE)
+#define DIRECT(X) X(poke4, p8_poke4_words, NONE, 0, MANY, NUM(0), NUMS(0.5))
+"""
+
+
+@pytest.fixture
+def words_api(tmp_path):
+    header = tmp_path / "api.h"
+    header.write_text(WORDS_API)
+    return [(header, "API", "p8_", "DIRECT")]
+
+
+def test_nums_take_the_arguments_past_the_parameters_as_words(words_api):
+    call, = direct_calls(words_api[0][0], "DIRECT")["poke4"]
+    assert call.entry.words == 0x8000 and call.most is None
+    # a constant fits, read as a number when compiling; an argument of unknown kind or count doesn't
+    assert call.fits(ResultCount(3), [NUM, NUM, STR], [True, False, True])
+    assert not call.fits(ResultCount(3), [NUM, NUM, STR], [True, False, False])
+    assert not call.fits(ResultCount(None), [NUM], [False])
+
+
+def test_constant_words_are_read_as_the_runtime_reads_them_and_kept_as_data(words_api):
+    generated = compile_source(EVALUATOR, '''
+    function main()
+      poke4(unpack(split"0x5600,1,,0x1.8,abc"))
+      poke4(0x5000, nil, "0x10")
+      local x = rnd(3)
+      poke4(0x5000, x, 2)
+      poke4(0x5000, tostr(x))
+      return 0
+    end
+    ''', words_api, test_hooks=True)
+    assert re.search(r"static const int32_t D\d+\[4\] = \{\(int32_t\)0x00010000, \(int32_t\)0x00000000, "
+                     r"\(int32_t\)0x00018000, \(int32_t\)0x00000000\};", generated)
+    # nil is the entry's default; a string spelling a number is that number
+    assert re.search(r"static const int32_t D\d+\[2\] = \{\(int32_t\)0x00008000, \(int32_t\)0x00100000\};", generated)
+    assert re.search(r"p8_poke4_words\(\w+, \(const int32_t\[\]\)\{\w+, \(int32_t\)0x00020000\}, 2\);", generated)
+    # a string the compiler can't read stays with the generic entry
+    assert generated.count("p8_poke4_words(") == 3 and "p8_poke4(NULL" in generated
+
+
+def test_an_entry_taking_words_must_give_a_fixed_number_of_results(tmp_path):
+    header = tmp_path / "api.h"
+    header.write_text("#define API(X) X(peek, VARIES, NUMBER, NONE)\n"
+                      "#define DIRECT(X) X(peek, p8_peek_words, NUMBER, 0, MANY, NUM(0), NUMS(0))\n")
+    with pytest.raises(ValueError, match="varying number of results"):
+        builtins_from(EVALUATOR, [(header, "API", "p8_", "DIRECT")])

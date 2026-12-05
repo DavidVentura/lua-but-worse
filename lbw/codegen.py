@@ -139,6 +139,9 @@ class NativeEntry:
     defaults: tuple[int, ...] = ()
     # its result is built in storage the caller passes first, or on the heap when that is NULL
     storage: bool = False
+    # the arguments past its parameters, as fix32 words each read the way rt_num_value reads a number with this
+    # default; None: it takes no such words
+    words: Optional[int] = None
 
     def signature(self, name: str) -> str:
         args = list(STORAGE_PARAMETER if self.storage else ()) + (["rt_closure* self"] if self.captures else [])
@@ -171,13 +174,17 @@ class DirectCall:
     most: Optional[int]     # None: any number of arguments
     entry: NativeEntry
 
-    def fits(self, arity: ResultCount, types: list[int]) -> bool:
-        """Whether a call passing `arity` arguments, of these types, can call it."""
+    def fits(self, arity: ResultCount, types: list[int], constant: list[bool]) -> bool:
+        """Whether a call passing `arity` arguments, of these types, which of them constants, can call it."""
         if not arity.fits(self.fewest, self.most):
             return False
         if arity.value is None:
-            return NUM not in self.entry.params
-        return all(types[i] == NUM for i, t in enumerate(self.entry.params[:arity.value]) if t == NUM)
+            return NUM not in self.entry.params and self.entry.words is None
+        if not all(types[i] == NUM for i, t in enumerate(self.entry.params[:arity.value]) if t == NUM):
+            return False
+        # a constant is read as a number when the cart is compiled, as the runtime would read it
+        return self.entry.words is None or all(types[i] == NUM or constant[i]
+                                               for i in range(len(self.entry.params), arity.value))
 
 
 @dataclass(frozen=True)
@@ -202,6 +209,16 @@ def native_layout(info: FunctionInfo, params: tuple[int, ...], extra: tuple[str,
     return ArgumentLayout.PACKED if words > MAX_NATIVE_ARG_WORDS else ArgumentLayout.POSITIONAL
 
 
+def numeric_default(header: Path, symbol: str, param: Invocation) -> int:
+    """The fix32 bits of NUM(default) or NUMS(default)."""
+    if len(param.arguments) != 1 or not isinstance(param.arguments[0], Number):
+        raise ParseError(f"{header}: {symbol}'s {param.name} takes one number")
+    bits = decimal_bits(Fraction(param.arguments[0].value))
+    if not -(1 << 31) <= bits < (1 << 31):
+        raise ParseError(f"{header}: {symbol} has an out-of-range numeric default")
+    return bits
+
+
 def direct_calls(header: Path, macro: str) -> dict[str, tuple[DirectCall, ...]]:
     """The entries of an `#define MACRO(X) X(name, function, result, fewest, most, parameters...) ...` list."""
     calls: dict[str, list[DirectCall]] = {}
@@ -219,20 +236,22 @@ def direct_calls(header: Path, macro: str) -> dict[str, tuple[DirectCall, ...]]:
         if params == [Identifier("ARGS")]:
             entry = NativeEntry(DIRECT_RESULTS[result], (), layout=ArgumentLayout.PACKED)
         else:
-            types, defaults = [], []
+            types, defaults, words = [], [], None
+            if params and isinstance(params[-1], Invocation) and params[-1].name == "NUMS":
+                words = numeric_default(header, symbol, params[-1])
+                params = params[:-1]
+                if most is not None:
+                    raise ParseError(f"{header}: {symbol} takes words past its parameters, so its most is MANY")
             for param in params:
-                if isinstance(param, Invocation) and param.name == "NUM" and len(param.arguments) == 1 and isinstance(param.arguments[0], Number):
-                    bits = decimal_bits(Fraction(param.arguments[0].value))
-                    if not -(1 << 31) <= bits < (1 << 31):
-                        raise ParseError(f"{header}: {symbol} has an out-of-range numeric default")
+                if isinstance(param, Invocation) and param.name == "NUM":
                     types.append(NUM)
-                    defaults.append(bits)
+                    defaults.append(numeric_default(header, symbol, param))
                 elif param == Identifier("VALUE") and not defaults:
                     types.append(ANY)
                 else:
                     # defaults are kept for the trailing parameters, so a VALUE can't follow a NUM
                     raise ValueError(f"{header}: {symbol} has an unsupported parameter {param}")
-            entry = NativeEntry(DIRECT_RESULTS[result], tuple(types), defaults=tuple(defaults))
+            entry = NativeEntry(DIRECT_RESULTS[result], tuple(types), defaults=tuple(defaults), words=words)
         call = DirectCall(symbol, fewest, most, entry)
         calls.setdefault(name, []).append(call)
     return {name: tuple(entries) for name, entries in calls.items()}
@@ -256,6 +275,9 @@ class CartGen:
         self.used_wrappers: set[str] = set()
         self.site_keys: list[int] = []      # access sites with a constant string key: each one's key, by site
         self.layouts: list[str] = []        # file-scope definitions of constructor layouts
+        self.evaluator = builtins.evaluator
+        # file-scope constant arrays by type and contents, each defined once however many places use it
+        self.data: dict[tuple[str, tuple[str, ...]], str] = {}
         self.shapes: dict[tuple[int, ...], int] = {}
         self.constructor_refs: dict[tuple[int, ...], int] = {}
         self.functions_out: list[list[str]] = []
@@ -403,6 +425,10 @@ class CartGen:
             self.consts[value] = len(self.consts)
         return self.consts[value]
 
+    def static_data(self, ctype: str, items: tuple[str, ...]) -> str:
+        """The name of a file-scope constant array of `ctype` holding these C constant expressions."""
+        return self.data.setdefault((ctype, items), f"D{len(self.data)}")
+
     def global_index(self, name: str) -> int:
         if name not in self.globals:
             self.globals[name] = len(self.globals)
@@ -474,6 +500,8 @@ class CartGen:
             out.append("static rt_value ENV, ENV_REST;")
         out.append(f"static rt_icache IC[{max(len(self.site_keys), 1)}] = {{{', '.join(f'{{.key = {k}}}' for k in self.site_keys) or '{0}'}}};")
         out += self.layouts
+        out += [f"static const {ctype} D{i}[{len(items)}] = {{{', '.join(items)}}};"
+                for i, ((ctype, items), _) in enumerate(self.data.items())]
         out.append(f"static const rt_const_str K_SRC[{max(len(consts), 1)}] = {{")
         for value, _ in consts:
             out.append(f"    {{{self.c_string(value)}, {len(value)}}},")

@@ -51,8 +51,11 @@ class FlowQueries:
     def direct_entry(self, name, args):
         """The first of a builtin's direct entries that a call to it fits, if any does."""
         calls = self.direct[name]
-        inputs = self.arguments(args, max(len(c.entry.params) for c in calls))
-        return next((c for c in calls if c.fits(self.argument_count(args), inputs)), None)
+        count = self.argument_count(args)
+        width = max([len(c.entry.params) for c in calls] + [count.value or 0])
+        inputs = self.arguments(args, width)
+        constant = [i < len(args.prefix) and args.prefix[i] in self.constants for i in range(width)]
+        return next((c for c in calls if c.fits(count, inputs, constant)), None)
 
     def shaped_field(self, owner, key):
         name = self.constants.get(key)

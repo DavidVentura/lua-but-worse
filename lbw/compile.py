@@ -9,6 +9,7 @@ from pathlib import Path
 
 from .c import KindChecks
 from .builtin_facts import BUILTINS
+from .results import VARYING
 from .codegen import RT_DIR, BuiltinFunction, Builtins, CartGen, api_functions, builtin_names, direct_calls
 from .parser import parse
 from .resolve import resolve
@@ -33,6 +34,10 @@ def builtins_from(evaluator: Evaluator, apis: list[tuple[Path, str, str, str]]) 
         for name, calls in direct_calls(header, direct_macro).items():
             if name not in functions:
                 raise ValueError(f"{header}: {direct_macro} names {name}, which isn't a builtin")
+            # which entry a call takes decides how many results it gives only where they vary, and that choice is
+            # made before the constants a words entry reads are known
+            if functions[name].facts.results == VARYING and any(call.entry.words is not None for call in calls):
+                raise ValueError(f"{header}: {name} gives a varying number of results, so no entry of it takes words")
             direct[name] = calls
     return Builtins(functions, direct, evaluator)
 

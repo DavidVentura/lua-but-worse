@@ -10,6 +10,8 @@ into its slot. tests/test_lbw_layout.py checks the result against the runtime's 
 RT_STR = 3   # the runtime's tag for strings, which the hash mixes in
 # rt_layout counts its keys and indexes its slots with uint8_t
 MAX_KEYS = 192
+# rt_array_begin counts a constructor's elements with uint16_t
+MAX_ELEMENTS = 0xFFFF
 
 
 def handle_hash(handle: int) -> int:

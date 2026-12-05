@@ -76,6 +76,8 @@ class Evaluator:
         library.rt_array_begin.restype = ctypes.POINTER(_Value)
         library.rt_array_begin.argtypes = [ctypes.c_uint16, ctypes.c_void_p, ctypes.POINTER(_Value)]
         library.rt_setindex.argtypes = [_Value, _Value, _Value]
+        library.rt_num_slow.restype = ctypes.c_int32
+        library.rt_num_slow.argtypes = [_Value, ctypes.c_int32]
 
     def call(self, symbol: str, args: tuple[Folded, ...]) -> tuple[Folded, ...] | None:
         """Every result of the builtin with C symbol `symbol` on `args`, or None when the call errors or gives
@@ -95,6 +97,15 @@ class Evaluator:
         finally:
             for value in results:
                 self.lib.lbw_drop(value)
+
+    def number(self, constant: None | bool | int | bytes, default: int) -> int:
+        """The fix32 bits a builtin reads for a number argument given `constant`: rt_num_value with `default`."""
+        if type(constant) is int:
+            return constant
+        value = self.make(constant)
+        bits = self.lib.rt_num_slow(value, default)
+        self.lib.lbw_drop(value)
+        return bits
 
     def evaluate(self, symbol: str, values, count: int) -> list[_Value] | None:
         # the results are held apart from the runtime's buffer, which reading a table calls into again

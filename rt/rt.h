@@ -255,6 +255,10 @@ rt_value* rt_shape_begin(const rt_layout* layout, rt_table_storage* storage, rt_
 // nothing): the cart then writes every one of the returned n elements, each with its reference, before anything
 // reads the table, and calls rt_array_trim after them if the last can be nil
 rt_value* rt_array_begin(uint16_t n, rt_table_storage* storage, rt_value* table);
+// a constructor's numbers, kept as fix32 words in the cart's data, written into the values it starts with
+void rt_values_from_nums(rt_value* values, const int32_t* nums, uint16_t n);
+// and its strings, kept as the handles of the cart's constants
+void rt_values_from_strs(rt_value* values, const uint16_t* strs, uint16_t n);
 void rt_array_trim(rt_value t);
 // takes the references the fields at checked_slots hold, once the cart has written them
 void rt_shape_refs(rt_value t, const uint8_t* checked_slots, uint8_t nchecked);
@@ -599,7 +603,7 @@ static inline int32_t rt_std_bnot(rt_value a) {
 #define RT_EXPORTS(X) \
     X(rt_incref_obj) X(rt_decref_obj) X(rt_box_new) X(rt_box_incref) X(rt_box_decref) X(rt_error) X(rt_typename) X(rt_check_kind) X(rt_check_empty) \
     X(rt_register_const_strs) X(rt_register_cart_strs) X(rt_str_new) X(rt_str_data) X(rt_str_len) \
-    X(rt_table_new) X(rt_shape_begin) X(rt_array_begin) X(rt_array_trim) X(rt_get_num) X(rt_set_num) X(rt_shape_refs) X(rt_get_field) X(rt_set_field) X(rt_rawget) X(rt_rawset) X(rt_rawlen) X(rt_next) X(rt_setmetatable) X(rt_getmetatable) \
+    X(rt_table_new) X(rt_shape_begin) X(rt_array_begin) X(rt_values_from_nums) X(rt_values_from_strs) X(rt_array_trim) X(rt_get_num) X(rt_set_num) X(rt_shape_refs) X(rt_get_field) X(rt_set_field) X(rt_rawget) X(rt_rawset) X(rt_rawlen) X(rt_next) X(rt_setmetatable) X(rt_getmetatable) \
     X(rt_table_setlist) X(rt_closure_new) X(rt_closure_get) X(rt_closure_static) X(rt_call) X(rt_method_call) \
     X(rt_return) X(rt_index) X(rt_get) X(rt_setindex) X(rt_register_sites) X(rt_get_site) X(rt_setindex_site) X(rt_arith) X(rt_unm_slow) X(rt_len) X(rt_concat) X(rt_builder_set) X(rt_builder_append) X(rt_builder_byte) X(rt_builder_string) X(rt_builder_clear) X(rt_builder_free) X(rt_eq) X(rt_lt) \
     X(rt_le) X(rt_tonumber_arith_slow) X(rt_arith_fail) X(rt_for_number_slow) X(rt_bitop) X(rt_bnot) X(rt_tostring) X(rt_peek_op) \
