@@ -704,3 +704,20 @@ def test_global_guard_survives_pure_operations_and_respects_later_writes():
     ''')
     assert flow.variable(variable(infos, "probe", "before")) == {Primitive.NUMBER}
     assert Str(b"changed") in flow.variable(variable(infos, "probe", "after"))
+
+
+def test_a_field_set_after_a_closure_captured_the_table_keeps_nil(tmp_path, run_cart):
+    source = '''
+    function main()
+        local v={}
+        local f=function() return v.x end
+        printh(f())
+        v.x=1
+        printh(f())
+        kept=v
+        return 0
+    end
+    '''
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['[nil]', '1']

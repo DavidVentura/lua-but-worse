@@ -365,7 +365,7 @@ def operands(item) -> tuple[Value, ...]:
                 walk(y)
         elif isinstance(x, Arguments):
             walk(x.values())
-        elif isinstance(x, Indirect):
+        elif isinstance(x, (Indirect, CaptureValue)):
             walk(x.value)
 
     for name in item.__dataclass_fields__:
