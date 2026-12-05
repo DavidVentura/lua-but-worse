@@ -141,7 +141,7 @@ def test_elements_of_tables_held_by_globals_keep_their_shape(tmp_path, run_cart)
     '''
     main = function_body(compile_source(EVALUATOR, source, test_hooks=True), "main")
     # pts[2] may be nil, which a shaped read raises on like any index of nil
-    assert main.count("rt_get_site(") == 0 and main.count("rt_get_field(") == 4
+    assert main.count("rt_get_site(") == 0 and main.count("rt_get_number(") == 4
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['44']
@@ -297,7 +297,7 @@ def test_a_closure_reads_the_slots_of_a_captured_table(tmp_path, run_cart):
     generated = compile_source(EVALUATOR, source, test_hooks=True)
     closure = generated[re.search(r"_anon_\w+\(rt_closure\* self\) \{", generated).start():]
     closure = closure[:closure.index("\n}\n")]
-    assert closure.count("rt_get_field(") == 2 and "rt_get_site(" not in closure
+    assert closure.count("rt_get_number(") == 2 and "rt_get_site(" not in closure
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['3']
@@ -338,7 +338,7 @@ def test_a_foreach_callback_reads_the_slots_of_the_elements(tmp_path, run_cart):
     generated = compile_source(EVALUATOR, source, test_hooks=True)
     callback = generated[generated.index("_anon_direct(rt_closure* self, rt_value a0) {"):]
     callback = callback[:callback.index("\n}\n")]
-    assert callback.count("rt_get_field(") == 2 and "rt_get_site(" not in callback
+    assert callback.count("rt_get_number(") == 2 and "rt_get_site(" not in callback
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['9']

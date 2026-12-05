@@ -125,7 +125,7 @@ static int probe_shaped_tables(int local) {
     static const uint16_t strings_offsets[]={0,1,2,7};
     static const uint16_t keys[]={0,1};
     static const uint8_t indices[]={1,2,0,0};
-    static const rt_layout layout={4,0x8001,2,keys,indices};
+    static const rt_layout layout={4,0x8001,2,2,0,0,0,2*sizeof(rt_value),2*sizeof(rt_value),keys,indices};
     uint16_t ids[3];
     rt_register_cart_strs("xyextra",strings_offsets,3,ids);
     rt_value initial[]={RT_INT(7),RT_INT(8)},fields[2];
@@ -169,7 +169,7 @@ static int probe_shaped_release(int local) {
     static const uint16_t strings_offsets[]={0,1,2,8};
     static const uint16_t keys[]={0,1};
     static const uint8_t indices[]={1,2,0,0};
-    static const rt_layout layout={4,0x8001,2,keys,indices};
+    static const rt_layout layout={4,0x8001,2,2,0,0,0,2*sizeof(rt_value),2*sizeof(rt_value),keys,indices};
     uint16_t ids[3];
     rt_register_cart_strs("xypinned",strings_offsets,3,ids);
     for (unsigned mode=0;mode<3;mode++) {
@@ -219,7 +219,7 @@ static int probe_local_values(int variant) {
     static const uint16_t strings_offsets[]={0,1,2};
     static const uint16_t keys[]={0,1};
     static const uint8_t indices[]={1,2,0,0};
-    static const rt_layout layout={4,0x8001,2,keys,indices};
+    static const rt_layout layout={4,0x8001,2,2,0,0,0,2*sizeof(rt_value),2*sizeof(rt_value),keys,indices};
     uint16_t ids[2];
     rt_register_cart_strs("xy",strings_offsets,2,ids);
     rt_icache sites[]={{.key=0}};
@@ -267,7 +267,7 @@ static int probe_abandoned_sidecars(int variant) {
     static const uint16_t strings_offsets[]={0,1,2,7};
     static const uint16_t keys[]={0,1};
     static const uint8_t indices[]={1,2,0,0};
-    static const rt_layout layout={4,0x8001,2,keys,indices};
+    static const rt_layout layout={4,0x8001,2,2,0,0,0,2*sizeof(rt_value),2*sizeof(rt_value),keys,indices};
     for(unsigned pass=0;pass<3;pass++) {
         uint16_t ids[3];
         rt_register_cart_strs("xyextra",strings_offsets,3,ids);

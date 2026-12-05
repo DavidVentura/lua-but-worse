@@ -15,7 +15,7 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Optional
 
-from . import ast
+from . import ast, ir
 from .allocation import plan_allocations
 from .fix32 import decimal_bits
 from .builtin_facts import BUILTINS, NUMERIC, Builtin, Calls, Retains
@@ -34,7 +34,7 @@ from .ir import lower as lower_functions
 from . import valueflow
 from .backend import FunctionEmitter
 from .layout import layout
-from .slots import Layout, arrangements
+from .slots import Layout, SlotKind, arrangements, boxed_sites
 from .resumable import resumable_functions
 from .results import ResultCount, VARYING
 from .resolve import FunctionInfo, GlobalRef, Resolution
@@ -308,8 +308,8 @@ class CartGen:
             self.lowered_functions = grow_constructors(self.lowered_functions, grown)
             self.type_summaries = replace(self.type_summaries, shape_keys=constructor_keys(self.lowered_functions))
             self.analyses = FunctionAnalyses(res, self.lowered_functions, self.type_summaries)
-        shape_keys = self.type_summaries.shape_keys
-        self.arranged = arrangements(shape_keys, valueflow.slot_contents(flow, shape_keys))
+        self.flow = flow
+        self.slot_contents = valueflow.slot_contents(flow, self.type_summaries.shape_keys)
         # functions no call reaches keep only their closures, which can still be stored, compared and printed
         self.unreached = frozenset(fid for fid in self.lowered_functions if fid != id(res.main) and fid not in flow.invoked)
         records, self.effects = infer_effects(self.lowered_functions, self.analyses)
@@ -420,7 +420,10 @@ class CartGen:
             self.layouts += [
                 f"static const uint16_t LK{n}[] = {{{', '.join(map(str, kidx))}}};",
                 f"static const uint8_t LI{n}[] = {{{', '.join(map(str, index))}}};",
-                f"static const rt_layout LAYOUT{n} = {{{cap}, {0x8001 + n}, {len(keys)}, LK{n}, LI{n}}};",
+                f"static const rt_layout LAYOUT{n} = {{{cap}, {0x8001 + n}, {len(keys)}, "
+                f"{arranged.count(SlotKind.BOXED)}, {arranged.count(SlotKind.STRING)}, {arranged.count(SlotKind.TABLE)}, "
+                f"{arranged.count(SlotKind.FUNCTION)}, {arranged.bytes_c(SlotKind.TRUTH)}, "
+                f"{arranged.bytes_c(SlotKind.STRING)}, LK{n}, LI{n}}};",
             ]
         return self.shapes[keys], arranged
 
@@ -469,11 +472,9 @@ class CartGen:
             self.function_names[key] = f"f{len(self.function_names)}_{self.global_safe(base.replace('.', '_').replace(':', '_'))}"
         return self.function_names[key]
 
-    def generate(self, entry_c_name: str) -> str:
-        bodies = []
+    def emitted_bodies(self) -> list[tuple[FunctionInfo, ir.Function, Body]]:
+        emitted = []
         pending = [self.res.main]
-        main_name = "cart_main"
-        self.function_names[id(self.res.main)] = main_name
         while pending:
             info = pending.pop()
             if id(info) in self.unreached:
@@ -485,11 +486,21 @@ class CartGen:
             # entry has a body of its own, which builds it on the heap
             native = plan.caller or plan.normal
             if id(info) in self.specialized:
-                bodies.append(FunctionEmitter(self, info, self.function_name(info), plan.normal, Body.GENERIC).generate())
-                bodies.append(FunctionEmitter(self, info, self.function_name(info), native, Body.DIRECT).generate())
+                emitted += [(info, plan.normal, Body.GENERIC), (info, native, Body.DIRECT)]
             else:
-                bodies.append(FunctionEmitter(self, info, self.function_name(info), native, Body.GENERIC).generate())
+                emitted.append((info, native, Body.GENERIC))
             pending.extend(info.children)
+        return emitted
+
+    def generate(self, entry_c_name: str) -> str:
+        main_name = "cart_main"
+        self.function_names[id(self.res.main)] = main_name
+        emitted = self.emitted_bodies()
+        boxed = boxed_sites([(id(info), function, self.analyses.body(id(info), role)) for info, function, role in emitted],
+                            self.flow, self.facts)
+        self.arranged = arrangements(self.type_summaries.shape_keys, self.slot_contents, boxed)
+        bodies = [FunctionEmitter(self, info, self.function_name(info), function, role).generate()
+                  for info, function, role in emitted]
         # before the constants are counted: the _ENV table names every global by a cart string
         env_lines = self.env_support() if self.uses_env else []
         # before the declarations are written: the entry code may need builtin wrappers too
