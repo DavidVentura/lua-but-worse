@@ -423,7 +423,10 @@ static uint16_t str_intern(const uint8_t* data, uint16_t len, string_mode mode) 
     }
     s->len = len;
     s->hash = hash;
-    s->refs = mode == STRING_OWNED ? 1 : PINNED;
+    // A one-character string stays once made: carts take strings apart a character at a time with sub and chr,
+    // and each such string, dropped as soon as it's used, would leave the intern table and be put back the next
+    // time that character comes up. There are at most 256 of them.
+    s->refs = mode == STRING_OWNED && len != 1 ? 1 : PINNED;
     intern_insert(id);
     return id;
 }
