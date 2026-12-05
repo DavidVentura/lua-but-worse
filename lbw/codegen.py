@@ -125,9 +125,11 @@ class NativeEntry:
     vararg: bool = False
     layout: ArgumentLayout = ArgumentLayout.POSITIONAL
     defaults: tuple[int, ...] = ()
+    # its result is built in storage the caller passes first, or on the heap when that is NULL
+    storage: bool = False
 
-    def signature(self, name: str, extra: tuple[str, ...] = ()) -> str:
-        args = list(extra) + (["rt_closure* self"] if self.captures else [])
+    def signature(self, name: str) -> str:
+        args = list(STORAGE_PARAMETER if self.storage else ()) + (["rt_closure* self"] if self.captures else [])
         if self.layout == ArgumentLayout.PACKED:
             args += ["const rt_value* args", "uint16_t nargs"]
         else:
@@ -299,17 +301,20 @@ class CartGen:
         self.borrowed_loops = frozenset().union(*(
             borrowed_loops(self.table_writes, function)
             for fid, function in self.lowered_functions.items()))
-        self.storage_entries: dict[int, NativeEntry] = {}
-        self.used_storage_entries: set[int] = set()
+        # a function whose one result is always a table it builds takes storage for it from each direct call,
+        # which passes its own frame's or none, so one body serves both
         for info, _ in self.function_bodies():
             summary = self.storage.function_id(id(info))
             if info.node is None or not summary.result_fields or self.type_summaries.functions[id(info)].result_count != ResultCount(1):
                 continue
             params = self.entry_params(info, self.direct_body(id(info)))
             layout = native_layout(info, params, STORAGE_PARAMETER)
-            self.storage_entries[id(info)] = NativeEntry(ReturnKind.VALUE, params, bool(info.upvalues), info.node.is_vararg, layout)
+            assert id(info) not in self.native_functions or self.native_functions[id(info)].result == ReturnKind.VALUE
+            self.native_functions[id(info)] = NativeEntry(ReturnKind.VALUE, params, bool(info.upvalues), info.node.is_vararg,
+                                                          layout, storage=True)
         summaries = {fid: self.storage.function_id(fid) for fid in self.lowered_functions}
-        self.allocations = plan_allocations(self.lowered_functions, summaries, frozenset(self.storage_entries))
+        self.allocations = plan_allocations(self.lowered_functions, summaries, frozenset(
+            fid for fid, entry in self.native_functions.items() if entry.storage))
         self.function_infos = {id(info): info for info, _ in self.function_bodies()}
         self.captured_functions = frozenset(fid for fid, info in self.function_infos.items() if info.upvalues)
         self.function_globals = {id(info): name for name, info in self.known_globals.items()}
@@ -423,22 +428,16 @@ class CartGen:
                 # what it nests is only created by its body, so nothing reaches that either
                 assert all(id(child) in self.unreached for child in info.children)
                 continue
-            function = self.allocations[id(info)].normal
-            bodies.append(FunctionEmitter(self, info, self.function_name(info), function, Body.GENERIC).generate())
+            plan = self.allocations[id(info)]
+            # the native entry's body builds its result where the caller says; a specialized function's closure
+            # entry has a body of its own, which builds it on the heap
+            native = plan.caller or plan.normal
             if id(info) in self.specialized:
-                bodies.append(FunctionEmitter(self, info, self.function_name(info), function, Body.DIRECT).generate())
+                bodies.append(FunctionEmitter(self, info, self.function_name(info), plan.normal, Body.GENERIC).generate())
+                bodies.append(FunctionEmitter(self, info, self.function_name(info), native, Body.DIRECT).generate())
+            else:
+                bodies.append(FunctionEmitter(self, info, self.function_name(info), native, Body.GENERIC).generate())
             pending.extend(info.children)
-        completed = set()
-        # in the cart's function order, not by id(): addresses differ between runs and would reorder the output
-        while self.used_storage_entries - completed:
-            for info, _ in self.function_bodies():
-                if id(info) not in self.used_storage_entries or id(info) in completed:
-                    continue
-                function = self.allocations[id(info)].caller
-                assert function is not None
-                gen = FunctionEmitter(self, info, self.function_name(info) + "_local", function, self.direct_body(id(info)))
-                bodies.append(gen.generate())
-                completed.add(id(info))
         # before the constants are counted: the _ENV table names every global by a cart string
         env_lines = self.env_support() if self.uses_env else []
         # before the declarations are written: the entry code may need builtin wrappers too
@@ -466,8 +465,6 @@ class CartGen:
             out.append(closure_signature(name) + ";")
             if info_id in self.native_functions:
                 out.append(self.native_functions[info_id].signature(name) + ";")
-            if info_id in self.used_storage_entries:
-                out.append(self.storage_entries[info_id].signature(name + "_local", STORAGE_PARAMETER) + ";")
         if self.unreached & self.function_names.keys():
             out.append(closure_signature(UNREACHABLE)
                        + ' { (void)self; (void)out; (void)nout; (void)args; (void)nargs; rt_error("called a function proven never called"); }')

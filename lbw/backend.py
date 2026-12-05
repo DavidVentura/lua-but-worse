@@ -83,12 +83,11 @@ class FunctionEmitter:
         self.body = body
         # a specialized function's generic body is its closure entry alone; its direct body is the native entry
         self.specialized = id(info) in cart.specialized
-        if function.result_storage is not None:
-            self.native_entry = cart.storage_entries.get(id(info))
-        elif self.specialized and body == Body.GENERIC:
+        if self.specialized and body == Body.GENERIC:
             self.native_entry = None
         else:
             self.native_entry = cart.native_functions.get(id(info))
+        assert (function.result_storage is not None) == (self.native_entry is not None and self.native_entry.storage)
         self.positional_entry = self.native_entry is not None and self.native_entry.layout == ArgumentLayout.POSITIONAL
         self.numeric_entry = self.native_entry is not None and self.native_entry.result == ReturnKind.NUMBER
         self.lines: list[str] = []
@@ -1626,14 +1625,11 @@ class FunctionEmitter:
         match op.target:
             case ir.Direct(function):
                 storage = self.storage_target(op.result_storage)
-                entry = (self.cart.storage_entries if storage else self.cart.native_functions).get(function)
+                entry = self.cart.native_functions.get(function)
                 if entry is None:
+                    assert storage is None, "planned storage call has no native entry"
                     return None
-                name = self.cart.function_name(self.res_function(function))
-                if storage:
-                    self.cart.used_storage_entries.add(function)
-                    name += "_local"
-                symbol = name + "_" + entry.result.value[1]
+                symbol = self.cart.function_name(self.res_function(function)) + "_" + entry.result.value[1]
             case ir.Builtin(name) if name in self.cart.direct:
                 direct = self.flow.direct_entry(name, arguments)
                 if direct is None:
@@ -1660,7 +1656,7 @@ class FunctionEmitter:
                 elif input_types[i] != NUM:
                     assert storage is None, "planned storage call has an unproven numeric argument"
                     return None
-        args = [storage] if storage else []
+        args = [storage or "NULL"] if entry.storage else []
         if entry.captures:
             args.append(f"rt_closure_get(G[{self.cart.global_index(self.cart.function_globals[op.target.function])}])")
         if entry.layout == ArgumentLayout.PACKED or (count.value is None and not forward_varargs):
@@ -1904,8 +1900,7 @@ class FunctionEmitter:
         body = lines + epilogue
         header = [closure_signature(self.c_name) + " {"]
         if self.native_entry:
-            extra = ("rt_table_storage* " + self.result_storage,) if self.result_storage else ()
-            header[0] = self.native_entry.signature(self.c_name, extra) + " {"
+            header[0] = self.native_entry.signature(self.c_name) + " {"
         if node is not None and node.name:
             header[0] = f"// {node.name} (line {node.line})\n" + header[0]
         if self.resumable:
@@ -1924,12 +1919,12 @@ class FunctionEmitter:
             elif entry.result in (ReturnKind.VALUE, ReturnKind.SCALAR):
                 prologue.append("    rt_value result = RT_NIL_V;")
             prologue.append("    (void)self;" if entry.captures else "")
-            if self.result_storage:
-                return header + prologue + body + ["    return result;", "}", ""]
             ending = "    return;" if entry.result == ReturnKind.NONE else "    return result;"
             if self.specialized:
                 return header + prologue + body + [ending, "}", ""]
-            wrapped = ["self"] if entry.captures else []
+            # a call through a value has nowhere of its own to put the result
+            wrapped = ["NULL"] if entry.storage else []
+            wrapped += ["self"] if entry.captures else []
             if entry.layout == ArgumentLayout.PACKED:
                 wrapped += ["args", "nargs"]
             else:

@@ -133,13 +133,14 @@ def test_c_generation_only_renders_the_completed_allocation_plan(monkeypatch):
         pytest.fail('C generation consulted escape analysis')
     monkeypatch.setattr(compiler.storage, 'function_id', unexpected_analysis)
     generated = compiler.generate('cart_exports')
-    assert '_make_local_value(rt_table_storage*' in generated
+    assert '_make_value(rt_table_storage* table_storage' in generated and '_make_local' not in generated
 
 
 def test_zero_frame_budget_is_a_planner_decision():
     compiler = cart('function main() local p={x=1} printh(p.x) end')
     compiler.allocations = plan_allocations(compiler.lowered_functions, compiler.storage.summaries,
-                                           frozenset(compiler.storage_entries), FrameBudget(limit=0))
+                                           frozenset(fid for fid, entry in compiler.native_functions.items() if entry.storage),
+                                           FrameBudget(limit=0))
     main = next(info for info in compiler.res.functions.values() if info.node is not None and info.node.name == 'main')
     assert set(targets(compiler.allocations[id(main)].normal)) == {ir.HEAP_STORAGE}
 
