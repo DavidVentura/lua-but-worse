@@ -171,13 +171,19 @@ class Parser:
             self.expect("::", "to close the label")
             return ast.Label(line, name)
         if self.check("?"):
-            return self.print_shorthand()
+            call = self.print_shorthand()
+            return ast.CallStmt(call.line, call)
         return self.expr_stmt()
 
-    def print_shorthand(self) -> ast.CallStmt:
+    def print_shorthand(self) -> ast.Call:
+        # pico-8 rewrites `?` to `print(` and closes it at the end of the line, so the shorthand is also an
+        # expression, `w = ?s, 0, -100` takes print's result, and nothing may follow its arguments on the line
         line = self.advance().line
         args = tuple(self.expr_list())
-        return ast.CallStmt(line, ast.Call(line, ast.Name(line, "print"), args))
+        if not (self.tok.newline_before or self.tok.kind == Kind.EOF):
+            raise ParseError(f"unexpected {self._describe(self.tok)} after the '?' print shorthand's arguments",
+                             self.tok.line)
+        return ast.Call(line, ast.Name(line, "print"), args)
 
     def if_stmt(self) -> ast.If:
         if_tok = self.advance()
@@ -368,6 +374,8 @@ class Parser:
             return ast.Vararg(line)
         if self.check("{"):
             return self.table()
+        if self.check("?"):
+            return self.print_shorthand()
         return self.suffixed_expr()
 
     def primary_expr(self) -> ast.Expr:

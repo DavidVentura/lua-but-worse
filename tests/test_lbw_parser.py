@@ -127,6 +127,10 @@ def test_shorthand_if_needs_parens():
 
 @pytest.mark.parametrize("src, expected", [
     ("?\"hi\", 1, 2", "(call print 'hi' 1 2)"),
+    ("?a\nprinth(a)", "(call print a) (call printh a)"),
+    ("local w = ?\"hi\", 0, -100", "(local w (call print 'hi' 0 (-u 100)))"),
+    ("w = 1 + ?\"hi\", 0, -100 -- the shorthand's arguments run to the end of the line",
+     "(= w : (+ 1 (call print 'hi' 0 (-u 100))))"),
     ("x += 1", "(+= x 1)"),
     ("t.n ..= \"s\"", "(..= (idx t 'n') 's')"),
     ("a, b = b, a", "(= a b : b a)"),
@@ -146,6 +150,12 @@ def test_shorthand_if_needs_parens():
 ])
 def test_statements(src, expected):
     assert p(src) == expected
+
+
+@pytest.mark.parametrize("src", ["?\"hi\" x = 1", "w = (?\"hi\")", "t = {?\"hi\"}"])
+def test_print_shorthand_ends_its_line(src):
+    with pytest.raises(ParseError):
+        parse(src)
 
 
 def test_return_must_end_block():
