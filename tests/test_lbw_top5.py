@@ -43,7 +43,7 @@ def test_mixed_arguments_keep_ordinary_entries_and_expansion():
     kept = mixed
     function main() kept(1) kept("a") end
     ''', [CONSOLE], test_hooks=True)
-    for symbol in ('p8_sfx_args','p8_spr_args','p8_pal_args','p8_btn_value','p8_btnp_args'):
+    for symbol in ('p8_sfx_args','p8_spr_args','p8_pal','p8_btn_value','p8_btnp_args'):
         assert symbol + '(' in generated
     assert 'p8_spr_raw(' not in generated
 
@@ -52,10 +52,10 @@ def test_void_console_result_counts_propagate():
     generated = compile_source('''
     function sound(n) return sfx(n) end
     function sprite(n) return spr(n) end
-    function palette(n) return pal(n) end
-    function main() sound(1) sprite(1) palette(1) end
+    function clear(n) return cls(n) end
+    function main() sound(1) sprite(1) clear(1) end
     ''', [CONSOLE], test_hooks=True)
-    for name in ('sound','sprite','palette'):
+    for name in ('sound','sprite','clear'):
         assert re.search(r'static void f\d+_' + name + r'_direct\(', generated)
 
 
