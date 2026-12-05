@@ -33,6 +33,8 @@ def arguments_from(base: int) -> tuple[str, str]:
 class Type(Enum):
     VALUE = "rt_value"
     VALUES = "rt_value*"
+    # an array part's elements of an unboxed kind
+    ELEMENTS = "void*"
     NUMBER = "int32_t"
     COUNTER = "int64_t"
     COUNT = "uint16_t"

@@ -1099,8 +1099,10 @@ class FunctionEmitter:
                     # only slots that start nil: nothing to wait for
                     self.pending_constructors[result] = []
                     self.construct(result)
-                else:
+                elif (elements := self.cart.elements_of(op.source.expression)) == SlotKind.BOXED:
                     self.define_owned(result, f"rt_table_new({array}, {hash})")
+                else:
+                    self.define_owned(result, f"rt_table_new_typed({array}, {hash}, RT_SLOT_{elements.name})")
             case ir.LoadIndex(result, owner, key, mode):
                 self.load_index(result, owner, key, mode)
             case ir.StoreIndex(owner, key, value, mode):
@@ -1441,16 +1443,48 @@ class FunctionEmitter:
         data = self.cart.static_data("rt_value", tuple(self.value_c(value) for value in values))
         self.emit(f"memcpy({fields}, {data}, sizeof({data}));")
 
+    def write_elements(self, elements: str, kind: SlotKind, values: list[ir.Value]):
+        """Writes a positional constructor's values as an array part of an unboxed kind keeps them, constants all
+        copied from the cart's data."""
+        constants = [self.flow.constants[value] for value in values if value in self.flow.constants]
+        if len(values) >= CONSTANT_DATA_LEAST and len(constants) == len(values):
+            if kind == SlotKind.NUMBER:
+                data = self.cart.static_data("int32_t", tuple(f"(int32_t)0x{c & 0xFFFFFFFF:08x}" for c in constants))
+                self.emit(f"memcpy({elements}, {data}, sizeof({data}));")
+                return
+            if kind == SlotKind.STRING:
+                # a handle is its string's index plus one
+                data = self.cart.static_data("uint16_t", tuple(str(self.cart.const_str(c) + 1) for c in constants))
+                self.emit(f"memcpy({elements}, {data}, sizeof({data}));")
+                return
+        for i, value in enumerate(values):
+            match kind:
+                case SlotKind.NUMBER:
+                    self.emit(f"RT_SLOT({elements}, int32_t, {4 * i}) = {self.number_c(value)};")
+                case SlotKind.TRUTH:
+                    self.emit(f"RT_SLOT({elements}, uint8_t, {i}) = rt_shape_truth({self.value_c(value)});")
+                case handle:
+                    self.emit(f"RT_SLOT({elements}, uint16_t, {2 * i}) = rt_shape_handle({self.value_c(value)}, {HANDLE_TAGS[handle]});")
+
     def construct_array(self, result: ir.Value, allocate: ir.Allocate, values: list[ir.Value], checked: list[int]):
         storage = self.storage_target(allocate.storage) or "NULL"
         slot = self.slot()
         target = self.slot_ref(slot)
         self.expect_empty(target)
         elements = self.new_label("f")
-        self.declare(CType.VALUES, elements, f"rt_array_begin({len(values)}, {storage}, &{target})")
-        self.write_fields(elements, values)
-        for i in checked:
-            self.emit(f"rt_incref({elements}[{i}]);")
+        kind = self.cart.elements_of(allocate.source.expression)
+        begin = f"rt_array_begin({len(values)}, RT_SLOT_{kind.name}, {storage}, &{target})"
+        if kind == SlotKind.BOXED:
+            self.declare(CType.VALUES, elements, f"(rt_value*){begin}")
+            self.write_fields(elements, values)
+            for i in checked:
+                self.emit(f"rt_incref({elements}[{i}]);")
+        else:
+            self.declare(CType.ELEMENTS, elements, begin)
+            self.write_elements(elements, kind, values)
+            if kind in HANDLE_TAGS:
+                for i in checked:
+                    self.emit(f"rt_incref({self.value_c(values[i])});")
         last = self.flow.get(values[-1])
         if last == NONE or last & NIL:
             self.emit(f"rt_array_trim({target});")

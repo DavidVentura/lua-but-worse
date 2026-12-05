@@ -20,9 +20,11 @@ def test_constructors_of_constant_numbers_copy_their_fix32_words_from_data(tmp_p
     assert re.search(r"static const int32_t D\d+\[300\] = \{\(int32_t\)0x00000000, \(int32_t\)0x00010000,", generated)
     assert re.search(r"static const int32_t D\d+\[4\] = \{\(int32_t\)0x00010000, \(int32_t\)0x00020000, "
                      r"\(int32_t\)0x00008000, \(int32_t\)0xfffd0000\}", generated)
-    assert generated.count("rt_values_from_nums(") == 2
+    # an array of numbers keeps their words, so the data is copied in as it is
+    assert len(re.findall(r"rt_array_begin\(\d+, RT_SLOT_NUMBER, ", generated)) == 2
+    assert len(re.findall(r"memcpy\(\w+, D\d+, sizeof\(D\d+\)\);", generated)) == 2
     # past what frame storage holds, the table is the heap's, still written in place
-    assert "rt_array_begin(300, NULL," in generated and "rt_rawset" not in generated
+    assert "rt_array_begin(300, RT_SLOT_NUMBER, NULL," in generated and "rt_rawset" not in generated
     run = run_cart(src, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ["599", "1.5"]
@@ -48,8 +50,9 @@ def test_constructors_of_mixed_constants_copy_their_values_from_data(tmp_path, r
 def test_constructors_of_constant_strings_copy_their_handles_from_data(tmp_path, run_cart):
     src = 'function main() local t = split"ab,c,,d" printh(#t .. t[1] .. t[2] .. t[4]) return 0 end'
     generated = compile_source(EVALUATOR, src, test_hooks=True)
+    # an array of strings keeps their handles, each a string's index plus one
     assert re.search(r"static const uint16_t D\d+\[4\] = \{\d+, \d+, \d+, \d+\};", generated)
-    assert "rt_values_from_strs(" in generated
+    assert re.search(r"rt_array_begin\(4, RT_SLOT_STRING, &?\w+, &r\[\d+\]\);\n *memcpy\(", generated)
     run = run_cart(src, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ["4abcd"]

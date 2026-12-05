@@ -6,9 +6,7 @@ sorted order only where it writes C.
 from collections import Counter
 from dataclasses import dataclass
 from enum import Enum
-from typing import Iterable
 
-from . import ir
 from .lattice import BOOL, FUN, NIL, NUM, STR, TAB
 
 
@@ -42,6 +40,13 @@ def slot_kind(kinds: int) -> SlotKind:
     return SlotKind.BOXED
 
 
+def element_kind(kinds: int) -> SlotKind:
+    """The kind an array part keeps elements of these kinds as: a field's, except that a number array has no
+    presence bits, so numbers that can be nil stay boxed."""
+    kind = slot_kind(kinds)
+    return SlotKind.BOXED if kind == SlotKind.MAYBE_NUMBER else kind
+
+
 # bytes a slot of each unboxed kind takes
 _SIZES = {SlotKind.MAYBE_NUMBER: 4, SlotKind.NUMBER: 4, SlotKind.STRING: 2, SlotKind.TABLE: 2, SlotKind.FUNCTION: 2,
           SlotKind.TRUTH: 1}
@@ -63,6 +68,8 @@ class Layout:
     kinds: tuple[SlotKind, ...]
     # the slot of each key, by its index in the constructor's keys
     slots: tuple[int, ...]
+    # what the array parts of its tables keep their elements as
+    elements: SlotKind
 
     def count(self, kind: SlotKind) -> int:
         return Counter(self.kinds)[kind]
@@ -113,40 +120,35 @@ class Layout:
         return Placement(kind, f"{boxed} * sizeof(rt_value) + {extra}" if boxed else str(extra), nth)
 
 
-def arrange(keys: tuple[bytes, ...], kinds: tuple[SlotKind, ...]) -> Layout:
+def arrange(keys: tuple[bytes, ...], kinds: tuple[SlotKind, ...], elements: SlotKind) -> Layout:
     """The constructor's keys, with each one's slot kind, sorted into slots; keys of one kind keep their order."""
     order = sorted(range(len(keys)), key=lambda i: kinds[i].value)
     slots = [0] * len(keys)
     for slot, i in enumerate(order):
         slots[i] = slot
-    return Layout(tuple(keys[i] for i in order), tuple(kinds[i] for i in order), tuple(slots))
+    return Layout(tuple(keys[i] for i in order), tuple(kinds[i] for i in order), tuple(slots), elements)
 
 
 def arrangements(shape_keys: dict[int, tuple[bytes, ...]], contents: dict[int, tuple[int, ...]],
-                 boxed: frozenset[tuple[int, bytes]]) -> dict[tuple[bytes, ...], Layout]:
+                 boxed: frozenset[tuple[int, bytes]], elements: dict[int, int],
+                 boxed_elements: frozenset[int]) -> dict[tuple[bytes, ...], Layout]:
     """Each set of constructor keys arranged into slots. Constructors with the same keys share a layout, so one
     shaped access serves them all: each slot holds what that key holds at any of them, and stays boxed if it must
-    at any of them."""
+    at any of them, and so do their array parts' elements."""
     joined: dict[tuple[bytes, ...], list[int]] = {}
+    joined_elements: dict[tuple[bytes, ...], int] = {}
     kept: set[tuple[tuple[bytes, ...], bytes]] = set()
+    kept_elements: set[tuple[bytes, ...]] = set()
     for site, keys in shape_keys.items():
         kinds = joined.setdefault(keys, [0] * len(keys))
         for i, held in enumerate(contents[site]):
             kinds[i] |= held
         kept |= {(keys, name) for name in keys if (site, name) in boxed}
+        joined_elements[keys] = joined_elements.get(keys, 0) | elements.get(site, 0)
+        if site in boxed_elements:
+            kept_elements.add(keys)
     return {keys: arrange(keys, tuple(SlotKind.BOXED if (keys, name) in kept else slot_kind(held)
-                                      for name, held in zip(keys, kinds)))
+                                      for name, held in zip(keys, kinds)),
+                          SlotKind.BOXED if keys in kept_elements else element_kind(joined_elements[keys]))
             for keys, kinds in joined.items()}
 
-
-def frame_built(functions: Iterable[tuple[int, ir.Function]]) -> frozenset[int]:
-    """The constructor sites whose tables can be built in a frame's storage: those whose own frame keeps them, and
-    those built where the caller says when some call passes a frame's."""
-    functions = list(functions)
-    framing = {op.target.function for _, function in functions for block in function.blocks for op in block.operations
-               if isinstance(op, ir.Call) and isinstance(op.target, ir.Direct)
-               and not isinstance(op.result_storage, ir.HeapStorage)}
-    return frozenset(op.source.expression for fid, function in functions for block in function.blocks
-                     for op in block.operations
-                     if isinstance(op, ir.Allocate) and (isinstance(op.storage, ir.FrameStorage)
-                                                         or isinstance(op.storage, ir.CallerStorage) and fid in framing))

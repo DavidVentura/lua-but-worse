@@ -4,7 +4,7 @@ from conftest import EVALUATOR
 from lbw.compile import compile_source
 
 from lbw.lattice import FALSE, FUN, NIL, NONE, NUM, STR, TAB, THREAD, TRUE
-from lbw.slots import SlotKind, arrange, arrangements, slot_kind
+from lbw.slots import SlotKind, arrange, arrangements, element_kind, slot_kind
 
 
 @pytest.mark.parametrize('kinds, expected', [
@@ -27,11 +27,21 @@ def test_a_slot_kind_follows_from_what_its_key_can_hold(kinds, expected):
     assert slot_kind(kinds) == expected
 
 
+@pytest.mark.parametrize('kinds, expected', [
+    (NUM, SlotKind.NUMBER),
+    (NUM | NIL, SlotKind.BOXED),
+    (TAB | NIL, SlotKind.TABLE),
+    (FALSE | TRUE, SlotKind.TRUTH),
+])
+def test_an_array_keeps_numbers_unboxed_only_when_none_can_be_nil(kinds, expected):
+    assert element_kind(kinds) == expected
+
+
 def test_slots_are_sorted_by_kind_keeping_the_order_of_keys_of_one_kind():
     keys = (b"name", b"x", b"y", b"held", b"alive", b"timer")
     kinds = (SlotKind.STRING, SlotKind.NUMBER, SlotKind.NUMBER, SlotKind.BOXED, SlotKind.TRUTH,
              SlotKind.MAYBE_NUMBER)
-    layout = arrange(keys, kinds)
+    layout = arrange(keys, kinds, SlotKind.BOXED)
     assert layout.keys == (b"held", b"timer", b"x", b"y", b"name", b"alive")
     assert layout.kinds == (SlotKind.BOXED, SlotKind.MAYBE_NUMBER, SlotKind.NUMBER, SlotKind.NUMBER,
                             SlotKind.STRING, SlotKind.TRUTH)
@@ -40,14 +50,17 @@ def test_slots_are_sorted_by_kind_keeping_the_order_of_keys_of_one_kind():
 
 def test_constructors_with_the_same_keys_share_a_layout_holding_what_either_holds():
     keys = (b"x", b"label")
-    layouts = arrangements({1: keys, 2: keys, 3: (b"x",)}, {1: (NUM, STR), 2: (NUM | NIL, STR), 3: (STR,)}, frozenset())
+    layouts = arrangements({1: keys, 2: keys, 3: (b"x",)}, {1: (NUM, STR), 2: (NUM | NIL, STR), 3: (STR,)}, frozenset(),
+                           {1: TAB, 2: TAB | NIL, 3: NUM}, frozenset())
     assert layouts[keys].kinds == (SlotKind.MAYBE_NUMBER, SlotKind.STRING)
+    assert layouts[keys].elements == SlotKind.TABLE
     assert layouts[(b"x",)].kinds == (SlotKind.STRING,)
+    assert layouts[(b"x",)].elements == SlotKind.NUMBER
 
 
 def test_a_table_counts_its_boxed_slots_and_then_its_handles_as_its_references():
     layout = arrange((b"f", b"n", b"held", b"t", b"alive"),
-                     (SlotKind.FUNCTION, SlotKind.NUMBER, SlotKind.BOXED, SlotKind.TABLE, SlotKind.TRUTH))
+                     (SlotKind.FUNCTION, SlotKind.NUMBER, SlotKind.BOXED, SlotKind.TABLE, SlotKind.TRUTH), SlotKind.BOXED)
     assert [layout.reference(layout.slots[i]) for i in (2, 3, 0)] == [0, 1, 2]
 
 
@@ -103,3 +116,37 @@ def test_the_runtime_reaching_into_a_table_by_key_finds_its_unboxed_fields(reach
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['1'] + printed
+
+
+def test_arrays_keep_their_elements_unboxed_through_every_generic_path(tmp_path, run_cart):
+    source = '''
+    function main()
+        -- a global's elements outlive main, so they are the heap's tables, which a handle can hold
+        local nums, names, flags = {}, {}, {}
+        objs = {}
+        for i=1,6 do
+            add(nums, i*2) add(names, "n"..i) add(objs, {i}) add(flags, i%2==0)
+        end
+        del(nums, 4) deli(names, 1) add(objs, {9}, 2) deli(flags)
+        names[#names] = nil
+        nums[9] = 99 nums[8] = 98 nums[7] = 97 nums[6] = 96
+        local s = ""
+        for v in all(nums) do s = s..v.." " end
+        printh(s..#nums.." "..count(nums, 12))
+        foreach(names, function(v) printh(v) end)
+        for i, o in ipairs(objs) do s = i == 1 and "" or s s = s..o[1] end
+        printh(s)
+        local n = 0
+        for k, v in pairs(flags) do n += k + (v and 10 or 0) end
+        printh(n.." "..#flags)
+        printh(tostr(select(2, unpack(flags))).." "..unpack(nums, 2, 2))
+        return 0
+    end
+    '''
+    generated = compile_source(EVALUATOR, source, test_hooks=True)
+    for kind in ("NUMBER", "STRING", "TABLE", "TRUTH"):
+        assert f"rt_table_new_typed(0, 0, RT_SLOT_{kind})" in generated, kind
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['2 6 8 10 12 96 97 98 99 9 1', 'n2', 'n3', 'n4', 'n5', '1923456', '35 5',
+                                       'true 6']

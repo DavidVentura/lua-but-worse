@@ -328,7 +328,7 @@ def test_runtime_reset_after_local_storage_frame_unwinds(tmp_path, runtime):
     static const uint16_t keys[]={0};
     static const uint8_t index_slots[]={1,0,0,0};
     static const uint8_t checked[]={0};
-    static const rt_layout shape={4,0x8001,1,1,0,0,0,0,0,sizeof(rt_value),sizeof(rt_value),keys,index_slots};
+    static const rt_layout shape={4,0x8001,1,1,0,0,0,0,0,RT_SLOT_BOXED,sizeof(rt_value),sizeof(rt_value),keys,index_slots};
     uint8_t rt_peek(uint16_t addr) { return 0; }
     static void create_and_unwind(void) {
         rt_value fields[1];

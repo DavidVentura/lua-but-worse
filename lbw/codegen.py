@@ -13,7 +13,7 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from fractions import Fraction
 from pathlib import Path
-from typing import Optional
+from typing import Iterable, Optional
 
 from . import ast, ir
 from .allocation import plan_allocations
@@ -34,7 +34,7 @@ from .ir import lower as lower_functions
 from . import valueflow
 from .backend import FunctionEmitter
 from .layout import layout
-from .slots import Layout, SlotKind, arrangements, frame_built
+from .slots import Layout, SlotKind, arrangements, element_kind
 from .resumable import resumable_functions
 from .results import ResultCount, VARYING
 from .resolve import FunctionInfo, GlobalRef, Resolution
@@ -258,6 +258,19 @@ def direct_calls(header: Path, macro: str) -> dict[str, tuple[DirectCall, ...]]:
     return {name: tuple(entries) for name, entries in calls.items()}
 
 
+def frame_built(functions: Iterable[tuple[int, ir.Function]]) -> frozenset[int]:
+    """The constructor sites whose tables can be built in a frame's storage: those whose own frame keeps them, and
+    those built where the caller says when some call passes a frame's."""
+    functions = list(functions)
+    framing = {op.target.function for _, function in functions for block in function.blocks for op in block.operations
+               if isinstance(op, ir.Call) and isinstance(op.target, ir.Direct)
+               and not isinstance(op.result_storage, ir.HeapStorage)}
+    return frozenset(op.source.expression for fid, function in functions for block in function.blocks
+                     for op in block.operations
+                     if isinstance(op, ir.Allocate) and (isinstance(op.storage, ir.FrameStorage)
+                                                         or isinstance(op.storage, ir.CallerStorage) and fid in framing))
+
+
 class CartGen:
     def __init__(self, chunk: ast.Block, res: Resolution, builtins: Builtins, extra_headers: list[str],
                  source_name: str, test_hooks: bool, kind_checks: KindChecks = KindChecks.TRUSTED):
@@ -423,10 +436,15 @@ class CartGen:
                 f"static const rt_layout LAYOUT{n} = {{{cap}, {0x8001 + n}, {len(keys)}, "
                 f"{arranged.count(SlotKind.BOXED)}, {arranged.count(SlotKind.MAYBE_NUMBER)}, {arranged.count(SlotKind.NUMBER)}, "
                 f"{arranged.count(SlotKind.STRING)}, {arranged.count(SlotKind.TABLE)}, "
-                f"{arranged.count(SlotKind.FUNCTION)}, {arranged.bytes_c(SlotKind.TRUTH)}, "
+                f"{arranged.count(SlotKind.FUNCTION)}, RT_SLOT_{arranged.elements.name}, {arranged.bytes_c(SlotKind.TRUTH)}, "
                 f"{arranged.bytes_c(SlotKind.STRING)}, LK{n}, LI{n}}};",
             ]
         return self.shapes[keys], arranged
+
+    def elements_of(self, site: int) -> SlotKind:
+        """What the array part of the tables a constructor without keys builds keeps its elements as; a site nothing
+        writes a number key to keeps none."""
+        return self.element_kinds.get(site, SlotKind.BOXED)
 
     def const_str(self, value: bytes) -> int:
         if value not in self.consts:
@@ -503,7 +521,13 @@ class CartGen:
         boxed = frozenset((site, name) for site, keys in shape_keys.items() for name in keys
                           if any(isinstance(value, valueflow.Table) and value.site in framed
                                  for value in self.flow.field(site, name) | self.flow.string_writes(site)))
-        self.arranged = arrangements(shape_keys, self.slot_contents, boxed)
+        elements = valueflow.element_contents(self.flow)
+        boxed_elements = frozenset(site for site in elements
+                                   if any(isinstance(value, valueflow.Table) and value.site in framed
+                                          for value in self.flow.elements(site)))
+        self.arranged = arrangements(shape_keys, self.slot_contents, boxed, elements, boxed_elements)
+        self.element_kinds = {site: SlotKind.BOXED if site in boxed_elements else element_kind(held)
+                              for site, held in elements.items()}
         bodies = [FunctionEmitter(self, info, self.function_name(info), function, role).generate()
                   for info, function, role in emitted]
         # before the constants are counted: the _ENV table names every global by a cart string

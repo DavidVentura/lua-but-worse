@@ -2015,6 +2015,11 @@ def slot_contents(flow: ValueFlow, shape_keys: dict[int, tuple[bytes, ...]]) -> 
             for site, keys in shape_keys.items()}
 
 
+def element_contents(flow: ValueFlow) -> dict[int, int]:
+    """For each table site, the kinds (lattice bits) the values its number keys are written can have."""
+    return {key[1]: kinds(flow._get(key)) for key in flow.bits if key[0] == "elem"}
+
+
 def type_summaries(flow: ValueFlow, res: Resolution, functions: dict[int, ir.Function],
                    direct: dict, facts: dict[str, Builtin]) -> TypeSummaries:
     """The solved sets in the form the per-function flow and the backend read. They are coarser than the sets

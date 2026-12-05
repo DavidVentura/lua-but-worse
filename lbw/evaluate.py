@@ -9,6 +9,8 @@ from enum import IntEnum
 from pathlib import Path
 from typing import Union
 
+from .slots import SlotKind
+
 ROOT = Path(__file__).resolve().parent.parent
 SOURCES = (ROOT / "rt" / "rt.c", ROOT / "rt" / "builtins.c", ROOT / "fix32.c", Path(__file__).with_name("evaluate.c"))
 HEADERS = (ROOT / "rt" / "rt.h", ROOT / "rt" / "builtins.h", ROOT / "rt" / "cart.h", ROOT / "fix32.h")
@@ -74,7 +76,7 @@ class Evaluator:
         library.rt_str_len.restype = ctypes.c_uint16
         library.rt_str_len.argtypes = [_Value]
         library.rt_array_begin.restype = ctypes.POINTER(_Value)
-        library.rt_array_begin.argtypes = [ctypes.c_uint16, ctypes.c_void_p, ctypes.POINTER(_Value)]
+        library.rt_array_begin.argtypes = [ctypes.c_uint16, ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(_Value)]
         library.rt_setindex.argtypes = [_Value, _Value, _Value]
         library.rt_num_slow.restype = ctypes.c_int32
         library.rt_num_slow.argtypes = [_Value, ctypes.c_int32]
@@ -136,7 +138,7 @@ class Evaluator:
         if type(folded) is bytes:
             return self.lib.rt_str_new(folded, len(folded))
         assert isinstance(folded, FoldedTable), folded
-        elements = self.lib.rt_array_begin(len(folded.array), None, ctypes.byref(value))
+        elements = self.lib.rt_array_begin(len(folded.array), SlotKind.BOXED.value, None, ctypes.byref(value))
         # the table takes the references made for its elements
         for i, element in enumerate(folded.array):
             elements[i] = self.make(element)
