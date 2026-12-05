@@ -7,6 +7,7 @@ from lbw.compile import builtins_from
 from lbw.parser import parse
 from lbw.resolve import resolve
 from lbw.storage import FunctionStorage
+from conftest import EVALUATOR
 
 
 
@@ -29,7 +30,7 @@ def targets(function):
 def cart(source):
     tree = parse(source)
     res = resolve(tree)
-    return CartGen(tree, res, builtins_from([]), [], 'allocation.lua', True)
+    return CartGen(tree, res, builtins_from(EVALUATOR, []), [], 'allocation.lua', True)
 
 
 def test_planning_assigns_buffers_before_emission_without_changing_logical_ir():

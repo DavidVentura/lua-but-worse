@@ -7,7 +7,7 @@ from lbw.parser import parse
 from lbw.resolve import resolve
 from lbw.results import ResultCount
 from lbw.valueflow import EntryMode, ExplicitRoot, solve_roots
-from conftest import NO_FOLDING
+from conftest import EVALUATOR, NO_FOLDING
 
 
 def infer(src: str):
@@ -17,7 +17,7 @@ def infer(src: str):
     from test_lbw_call_coverage import CONSOLE
     tree = parse(src)
     res = resolve(tree)
-    cart = CartGen(tree, res, builtins_from([CONSOLE]), [], "cart.lua", False)
+    cart = CartGen(tree, res, builtins_from(EVALUATOR, [CONSOLE]), [], "cart.lua", False)
     return tree, res, cart.type_summaries, cart.known_globals, cart.escaping
 
 

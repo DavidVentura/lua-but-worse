@@ -7,6 +7,7 @@ from lbw.parser import parse
 from lbw.resolve import resolve
 from lbw.valueflow import Primitive, Str, Table
 from test_lbw_cases import ROOT
+from conftest import EVALUATOR
 
 
 # the console's API, for the builtins carts call on it, as pico-8 has them (load, reload)
@@ -16,7 +17,7 @@ CONSOLE = (ROOT.parent / "src" / "console_api.h", "CONSOLE_API", "p8_", "CONSOLE
 def solved(src: str, apis: tuple = ()):
     tree = parse(src)
     res = resolve(tree)
-    cart = CartGen(tree, res, builtins_from(list(apis)), [], "cart.lua", True)
+    cart = CartGen(tree, res, builtins_from(EVALUATOR, list(apis)), [], "cart.lua", True)
     flow = valueflow.solve(res, cart.lowered_functions, cart.is_builtin, cart.direct, cart.facts, ENTRY_POINTS + ("main",),
                            cart.constant_functions.get("_init"))
     return flow, valueflow._infos(res)

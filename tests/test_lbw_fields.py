@@ -4,13 +4,14 @@ from lbw.codegen import CartGen
 from lbw.compile import builtins_from
 from lbw.parser import parse
 from lbw.resolve import resolve
+from conftest import EVALUATOR
 
 
 def field_reads(source: str, function: str = "f") -> int:
     """How many reads of a field the named function still makes."""
     tree = parse(source)
     res = resolve(tree)
-    cart = CartGen(tree, res, builtins_from([]), [], "fields.lua", True)
+    cart = CartGen(tree, res, builtins_from(EVALUATOR, []), [], "fields.lua", True)
     info = next(info for info in res.functions.values() if info.node is not None and info.node.name == function)
     return sum(isinstance(op, ir.LoadIndex) for block in cart.lowered_functions[id(info)].blocks
                for op in block.operations)

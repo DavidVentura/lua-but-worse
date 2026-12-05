@@ -62,7 +62,7 @@ class Runtime:
     def run_cart(self, src: str, directory: Path) -> subprocess.CompletedProcess:
         """Compiles `src`, builds it with the test runner and runs its main()."""
         c = directory / "cart.c"
-        c.write_text(compile_source(src, test_hooks=True, kind_checks=KindChecks.CHECKED))
+        c.write_text(compile_source(EVALUATOR, src, test_hooks=True, kind_checks=KindChecks.CHECKED))
         return self.run(self.build([c, self.runner], directory / "cart"))
 
 
@@ -83,5 +83,6 @@ def run_cart(runtime: Runtime):
     return runtime.run_cart
 
 
+EVALUATOR = load_evaluator(evaluator_cache())
 # these tests look at lowering itself: no builtin is worked out at compile time
-NO_FOLDING = Folder(load_evaluator(evaluator_cache()), {})
+NO_FOLDING = Folder(EVALUATOR, {})

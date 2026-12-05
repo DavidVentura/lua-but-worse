@@ -10,6 +10,7 @@ from lbw.parser import parse
 from lbw.resolve import resolve
 from conftest import Runtime, Sanitizers
 from test_lbw_cases import ROOT
+from conftest import EVALUATOR
 
 
 # a shaped table built the way compiled carts build one
@@ -387,7 +388,7 @@ def test_sequential_coroutine_scratch_does_not_grow_with_statement_count(tmp_pat
     '''
     tree = parse(source)
     resolution = resolve(tree)
-    cart = CartGen(tree, resolution, builtins_from([]), [], 'memory.lua', True)
+    cart = CartGen(tree, resolution, builtins_from(EVALUATOR, []), [], 'memory.lua', True)
     generated = cart.generate('cart_exports')
     worker = next(info for info in resolution.functions.values() if info.node.name == 'worker')
     frame = cart.function_name(worker) + '_frame'

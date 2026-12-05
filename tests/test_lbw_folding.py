@@ -5,12 +5,13 @@ from lbw.codegen import CartGen
 from lbw.compile import builtins_from
 from lbw.parser import parse
 from lbw.resolve import resolve
+from conftest import EVALUATOR
 
 
 def lowered(src: str, name: str = "main") -> list:
     tree = parse(src)
     res = resolve(tree)
-    cart = CartGen(tree, res, builtins_from([]), [], "cart.lua", True)
+    cart = CartGen(tree, res, builtins_from(EVALUATOR, []), [], "cart.lua", True)
     info = next(info for info in valueflow._infos(res).values() if info.node is not None and info.node.name == name)
     return [op for block in cart.lowered_functions[id(info)].blocks for op in block.operations]
 

@@ -5,6 +5,7 @@ from lbw.resolve import resolve
 from lbw.results import Position, ResultCount, VARYING, project
 from lbw.codegen import CartGen
 from lbw.compile import builtins_from
+from conftest import EVALUATOR
 
 
 @pytest.mark.parametrize("tail,prefix,expected", [
@@ -43,7 +44,7 @@ def test_reachable_ir_preserves_zero_and_unknown_tails():
     function prefix() return 1, empty() end
     function spread() return 1, unpack({}) end
     function main() prefix() spread() end''')
-    cart = CartGen(tree, resolve(tree), builtins_from([]), [], 'counts.lua', True)
+    cart = CartGen(tree, resolve(tree), builtins_from(EVALUATOR, []), [], 'counts.lua', True)
     counts = {name: cart.type_summaries.functions[id(info)].result_count
               for name, info in cart.known_globals.items()}
     assert counts['prefix'] == ResultCount(1)

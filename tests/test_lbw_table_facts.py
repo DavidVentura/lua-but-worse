@@ -8,6 +8,7 @@ from lbw.parser import parse
 from lbw.resolve import resolve
 from lbw.table_facts import Access, TableFacts
 from lbw.valueflow import Fn, Primitive, Str, Table
+from conftest import EVALUATOR
 
 
 class Flow:
@@ -27,7 +28,7 @@ class Flow:
 
 def reads(source):
     tree = parse(source)
-    cart = CartGen(tree, resolve(tree), builtins_from([]), [], 'table_facts.lua', True)
+    cart = CartGen(tree, resolve(tree), builtins_from(EVALUATOR, []), [], 'table_facts.lua', True)
     main = next(info for info in cart.function_infos.values() if info.node is not None and info.node.name == 'main')
     return sum(isinstance(op, ir.LoadIndex) for block in cart.lowered_functions[id(main)].blocks
                for op in block.operations)

@@ -4,6 +4,7 @@ from lbw.compile import builtins_from
 from lbw.lattice import NUM, STR, Body
 from lbw.parser import parse
 from lbw.resolve import resolve
+from conftest import EVALUATOR
 
 
 def test_matched_call_contexts_preserve_each_result(monkeypatch):
@@ -25,7 +26,7 @@ def test_matched_call_contexts_preserve_each_result(monkeypatch):
         printh(text)
     end
     ''')
-    cart = CartGen(tree, resolve(tree), builtins_from([]), [], 'refinement.lua', True)
+    cart = CartGen(tree, resolve(tree), builtins_from(EVALUATOR, []), [], 'refinement.lua', True)
     main = next(info for info in cart.function_infos.values() if info.node is not None and info.node.name == 'main')
     identity = cart.known_globals['identity']
     calls = [op for block in cart.lowered_functions[id(main)].blocks for op in block.operations
@@ -40,5 +41,5 @@ def test_unexecuted_branch_does_not_publish_a_global_write():
     if false then shared="dead" end
     function main() printh(shared) end
     ''')
-    cart = CartGen(tree, resolve(tree), builtins_from([]), [], 'refinement.lua', True)
+    cart = CartGen(tree, resolve(tree), builtins_from(EVALUATOR, []), [], 'refinement.lua', True)
     assert cart.type_summaries.globals['shared'] == NUM

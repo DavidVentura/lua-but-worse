@@ -3,12 +3,13 @@ from lbw.compile import builtins_from
 from lbw.parser import parse
 from lbw.resolve import resolve
 from lbw.results import ResultCount, VARYING
+from conftest import EVALUATOR
 
 
 def counts(src: str) -> dict[str, ResultCount | None]:
     tree = parse(src)
     res = resolve(tree)
-    cart = CartGen(tree, res, builtins_from([]), [], 'counts.lua', True)
+    cart = CartGen(tree, res, builtins_from(EVALUATOR, []), [], 'counts.lua', True)
     return {name: cart.type_summaries.functions[id(info)].result_count
             for name, info in cart.known_globals.items() if name != 'main'}
 

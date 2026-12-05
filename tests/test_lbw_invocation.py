@@ -7,11 +7,12 @@ from lbw.invocation import Invocations
 from lbw.lattice import ANY_SHAPE, NIL, NUM, TAB
 from lbw.parser import parse
 from lbw.resolve import resolve
+from conftest import EVALUATOR
 
 
 def cart_for(source):
     tree = parse(source)
-    return CartGen(tree, resolve(tree), builtins_from([]), [], 'invocation.lua', True)
+    return CartGen(tree, resolve(tree), builtins_from(EVALUATOR, []), [], 'invocation.lua', True)
 
 
 @pytest.mark.parametrize('operation', [

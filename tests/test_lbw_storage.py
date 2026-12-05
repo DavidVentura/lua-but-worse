@@ -5,6 +5,7 @@ from lbw.codegen import CartGen
 from lbw.compile import builtins_from
 from lbw.parser import parse
 from lbw.resolve import resolve
+from conftest import EVALUATOR
 
 
 def emitted_plans(source: str) -> tuple[CartGen, dict[int, list[ir.Function]]]:
@@ -12,7 +13,7 @@ def emitted_plans(source: str) -> tuple[CartGen, dict[int, list[ir.Function]]]:
     result into a caller's storage once a call emitted with one passes it storage."""
     tree = parse(source)
     res = resolve(tree)
-    cart = CartGen(tree, res, builtins_from([]), [], 'storage.lua', True)
+    cart = CartGen(tree, res, builtins_from(EVALUATOR, []), [], 'storage.lua', True)
     emitted = {fid: [plan.normal] for fid, plan in cart.allocations.items() if fid not in cart.unreached}
     pending = [planned for plans in emitted.values() for planned in plans]
     while pending:
@@ -301,7 +302,7 @@ def test_tables_a_callee_retains_are_one_foreign_value_at_every_depth_of_calls(t
     end
     '''
     tree = parse(source)
-    cart = CartGen(tree, resolve(tree), builtins_from([]), [], 'storage.lua', True)
+    cart = CartGen(tree, resolve(tree), builtins_from(EVALUATOR, []), [], 'storage.lua', True)
     assert max(len(summary.objects) for summary in cart.storage.summaries.values()) <= 2
     assert len(local_tables(source, "main")) == 2
     run = run_cart(source.replace(f"f{levels - 1}(holder)", "f3(holder)"), tmp_path)

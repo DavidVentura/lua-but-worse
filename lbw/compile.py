@@ -12,11 +12,11 @@ from .builtin_facts import BUILTINS
 from .codegen import RT_DIR, BuiltinFunction, Builtins, CartGen, api_functions, builtin_names, direct_calls
 from .parser import parse
 from .resolve import resolve
-from .evaluate import evaluator_cache, load_evaluator
+from .evaluate import Evaluator, evaluator_cache, load_evaluator
 from .valueflow import CartNames
 
 
-def builtins_from(apis: list[tuple[Path, str, str, str]]) -> Builtins:
+def builtins_from(evaluator: Evaluator, apis: list[tuple[Path, str, str, str]]) -> Builtins:
     """The runtime's builtins plus each engine-provided API: a header, its X-macro list of functions named
     <prefix><name>, and its list of direct entries."""
     names = builtin_names(RT_DIR / "builtins.h", "RT_BUILTINS")
@@ -34,7 +34,7 @@ def builtins_from(apis: list[tuple[Path, str, str, str]]) -> Builtins:
             if name not in functions:
                 raise ValueError(f"{header}: {direct_macro} names {name}, which isn't a builtin")
             direct[name] = calls
-    return Builtins(functions, direct, load_evaluator(evaluator_cache()))
+    return Builtins(functions, direct, evaluator)
 
 
 @dataclass(frozen=True)
@@ -44,20 +44,20 @@ class CompiledCart:
     cart_names: CartNames
 
 
-def compile_cart(src: str, apis: list[tuple[Path, str, str, str]] = (), entry: str = "cart_exports",
+def compile_cart(evaluator: Evaluator, src: str, apis: list[tuple[Path, str, str, str]] = (), entry: str = "cart_exports",
                  source_name: str = "cart.lua", test_hooks: bool = False,
                  kind_checks: KindChecks = KindChecks.TRUSTED) -> CompiledCart:
     tree = parse(src)
     res = resolve(tree)
     headers = [h.name for h, _, _, _ in apis]
-    cart = CartGen(tree, res, builtins_from(list(apis)), headers, source_name, test_hooks, kind_checks)
+    cart = CartGen(tree, res, builtins_from(evaluator, list(apis)), headers, source_name, test_hooks, kind_checks)
     return CompiledCart(cart.generate(entry), cart.type_summaries.flow.cart_names)
 
 
-def compile_source(src: str, apis: list[tuple[Path, str, str, str]] = (), entry: str = "cart_exports",
+def compile_source(evaluator: Evaluator, src: str, apis: list[tuple[Path, str, str, str]] = (), entry: str = "cart_exports",
                    source_name: str = "cart.lua", test_hooks: bool = False,
                    kind_checks: KindChecks = KindChecks.TRUSTED) -> str:
-    return compile_cart(src, apis, entry, source_name, test_hooks, kind_checks).c
+    return compile_cart(evaluator, src, apis, entry, source_name, test_hooks, kind_checks).c
 
 
 def main():
@@ -69,12 +69,14 @@ def main():
     p.add_argument("--entry", default="cart_exports", help="name of the generated entry function")
     p.add_argument("--test-hooks", action="store_true", help="also let the host call any global function by name")
     p.add_argument("--checked-kinds", action="store_true", help="test at runtime every kind the compiler relies on")
+    p.add_argument("--cache", type=Path, default=evaluator_cache(),
+                   help="where the runtime the compiler runs builtins in is built and kept")
     args = p.parse_args()
     apis = []
     for spec in args.api:
         header, macro, prefix, direct = spec.split(":")
         apis.append((Path(header), macro, prefix, direct))
-    sys.stdout.write(compile_source(args.source.read_text(encoding="utf-8"), apis, args.entry, args.source.name, args.test_hooks,
+    sys.stdout.write(compile_source(load_evaluator(args.cache), args.source.read_text(encoding="utf-8"), apis, args.entry, args.source.name, args.test_hooks,
                                     KindChecks.CHECKED if args.checked_kinds else KindChecks.TRUSTED))
 
 

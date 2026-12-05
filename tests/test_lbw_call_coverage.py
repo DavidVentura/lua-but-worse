@@ -7,6 +7,7 @@ from lbw.resolve import resolve
 from lbw.results import ResultCount, VARYING
 from lbw.lattice import NUM, TAB
 from test_lbw_cases import ROOT
+from conftest import EVALUATOR
 
 
 CONSOLE = (ROOT.parent / 'src' / 'console_api.h', 'CONSOLE_API', 'p8_', 'CONSOLE_DIRECT_API')
@@ -26,7 +27,7 @@ def test_result_facts_propagate_through_cart_helpers():
     end
     ''')
     res = resolve(tree)
-    cart = CartGen(tree, res, builtins_from([CONSOLE]), [], 'cart.lua', True)
+    cart = CartGen(tree, res, builtins_from(EVALUATOR, [CONSOLE]), [], 'cart.lua', True)
     randomize = cart.known_globals['randomize']
     assert cart.type_summaries.functions[id(randomize)].result_count == ResultCount(1)
     assert cart.type_summaries.functions[id(randomize)].result.types == NUM
@@ -45,12 +46,12 @@ def test_rnd_of_a_table_gives_one_result():
     function main() return pick({}) end
     ''')
     res = resolve(tree)
-    cart = CartGen(tree, res, builtins_from([]), [], 'cart.lua', True)
+    cart = CartGen(tree, res, builtins_from(EVALUATOR, []), [], 'cart.lua', True)
     info = cart.known_globals['pick']
     assert cart.type_summaries.functions[id(info)].direct.types == (TAB,)
     # an empty table gives one nil
     assert cart.type_summaries.functions[id(info)].result_count == ResultCount(1)
-    generated = compile_source('''
+    generated = compile_source(EVALUATOR, '''
     function sample(t) local v = rnd(t) return v end
     function tail(t) return rnd(t) end
     keep_sample = sample
@@ -63,7 +64,7 @@ def test_rnd_of_a_table_gives_one_result():
 
 
 def test_rnd_numeric_and_add_calls_skip_output_protocol():
-    generated = compile_source('''
+    generated = compile_source(EVALUATOR, '''
     function main()
         local a = rnd(3)
         local b = rnd()
@@ -82,7 +83,7 @@ def test_rnd_numeric_and_add_calls_skip_output_protocol():
 
 
 def test_print_arity_uses_matched_variadic_return_count():
-    generated = compile_source('''
+    generated = compile_source(EVALUATOR, '''
     function unknown(...) return ... end
     function main()
         print("cursor")

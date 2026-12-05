@@ -7,6 +7,7 @@ from lbw.lattice import NUM
 from lbw.parser import parse
 from lbw.resolve import resolve
 from lbw.table_writes import ANY_KEY, NUMBER_KEYS, KeyClass, overlaps
+from conftest import EVALUATOR
 
 
 @pytest.mark.parametrize('left,right,expected', [
@@ -35,7 +36,7 @@ def test_resolved_indirect_calls_share_effects_and_preserve_narrowing(tmp_path, 
     function main() printh(probe({x=2},read)) return 0 end
     '''
     tree = parse(source)
-    cart = CartGen(tree, resolve(tree), builtins_from([]), [], 'mutation.lua', True)
+    cart = CartGen(tree, resolve(tree), builtins_from(EVALUATOR, []), [], 'mutation.lua', True)
     probe = cart.known_globals['probe']
     function = cart.lowered_functions[id(probe)]
     effects = cart.type_summaries.functions[id(probe)].effect
@@ -58,7 +59,7 @@ def test_resolved_read_only_callback_allows_borrowed_iteration(tmp_path, run_car
     end
     function main() visit({{n=1},{n=2}}, read) return 0 end
     '''
-    assert 'rt_all_next_borrowed(' in compile_source(source, test_hooks=True)
+    assert 'rt_all_next_borrowed(' in compile_source(EVALUATOR, source, test_hooks=True)
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['1', '2']
@@ -75,7 +76,7 @@ def test_string_writes_on_the_walked_table_preserve_element_borrows(tmp_path, ru
         return 0
     end
     '''
-    assert 'rt_all_next_borrowed(' in compile_source(source, test_hooks=True)
+    assert 'rt_all_next_borrowed(' in compile_source(EVALUATOR, source, test_hooks=True)
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['1', '2']

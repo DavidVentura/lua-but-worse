@@ -6,12 +6,13 @@ from lbw.effect_facts import CapturedTable, GlobalTable, Parameter, Reached, UNK
 from lbw.parser import parse
 from lbw.resolve import GlobalRef, resolve
 from lbw.lattice import NUM
+from conftest import EVALUATOR
 
 
 def summaries(source: str):
     tree = parse(source)
     res = resolve(tree)
-    cart = CartGen(tree, res, builtins_from([]), [], "test.lua", True)
+    cart = CartGen(tree, res, builtins_from(EVALUATOR, []), [], "test.lua", True)
     functions = {info.node.name: info for info, _ in cart.function_bodies() if info.node is not None}
     effects = {name: cart.type_summaries.functions[id(info)].effect for name, info in functions.items()}
     return effects, cart, functions
@@ -156,7 +157,7 @@ def test_callback_builtins_keep_arguments_owned(tmp_path, run_cart):
         del(list, obj)
     end
     """
-    generated = compile_source(source, test_hooks=True)
+    generated = compile_source(EVALUATOR, source, test_hooks=True)
     assert "rt_bi_del(NULL, 0," in generated
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr

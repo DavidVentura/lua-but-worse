@@ -4,6 +4,7 @@ import pytest
 
 
 from lbw.compile import compile_source
+from conftest import EVALUATOR
 
 
 @pytest.mark.parametrize("source", [
@@ -154,7 +155,7 @@ def test_constructor_ownership_checks_only_unproven_values(tmp_path: Path, run_c
         return 0
     end
     '''
-    generated = compile_source(source, test_hooks=True)
+    generated = compile_source(EVALUATOR, source, test_hooks=True)
     assert '[] = {0, 4, 5};' in generated
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr

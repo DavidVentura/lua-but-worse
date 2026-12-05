@@ -8,6 +8,7 @@ from lbw.resolve import FunctionInfo, LocalRef, Resolution, Var
 from lbw.results import ResultCount
 from lbw.types import FunctionAnalyses
 from lbw.valueflow import EntryMode, ExplicitRoot, Primitive, Str, solve_roots
+from conftest import EVALUATOR
 
 
 @pytest.fixture
@@ -127,7 +128,7 @@ def test_constructor_growth_keeps_the_one_value_flow(monkeypatch):
     solves = []
     original = valueflow.solve
     monkeypatch.setattr(valueflow, 'solve', lambda *args, **kwargs: solves.append(1) or original(*args, **kwargs))
-    c = compile_source('''
+    c = compile_source(EVALUATOR, '''
     function _update()
         local p = {x = 1}
         p.y = 2

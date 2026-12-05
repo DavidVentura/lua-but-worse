@@ -6,6 +6,7 @@ from lbw.compile import compile_source
 from lbw.builtin_facts import NUMERIC
 from lbw.codegen import NATIVE_BUILTINS, builtin_names, RT_DIR
 from test_lbw_cases import ROOT
+from conftest import EVALUATOR
 
 
 def inline_symbols() -> set[str]:
@@ -30,7 +31,7 @@ def test_numeric_builtin_symbols_are_reachable():
 
 
 def test_numeric_calls_use_primitive_signatures():
-    generated = compile_source("""
+    generated = compile_source(EVALUATOR, """
     function scale(x, y) return sqrt(x * x + y * y) end
     function main() local x = scale(3, 4) return x + sin(x) end
     """, test_hooks=True)
@@ -41,7 +42,7 @@ def test_numeric_calls_use_primitive_signatures():
 
 
 def test_optional_arguments_and_escaping_functions_keep_generic_entries():
-    generated = compile_source("""
+    generated = compile_source(EVALUATOR, """
     function optional(x) return abs(x) end
     function callback(x) return abs(x) end
     kept = callback
@@ -59,7 +60,7 @@ def test_optional_arguments_and_escaping_functions_keep_generic_entries():
 
 
 def test_expanding_and_extra_arguments_use_tagged_numeric_entries():
-    generated = compile_source("""
+    generated = compile_source(EVALUATOR, """
     function pair() return 1, 2 end
     function main()
         local x = sin(pair())
@@ -93,7 +94,7 @@ def test_normal_stdlib_symbols_are_reachable():
 
 
 def test_normal_calls_cover_values_void_captures_and_varargs():
-    generated = compile_source("""
+    generated = compile_source(EVALUATOR, """
     local captured = {}
     function object(x) return x or captured end
     function consume(x, ...) local a = ... captured.value = a end
@@ -227,7 +228,7 @@ def test_argument_lifetimes_and_return_ownership(tmp_path, run_cart):
 
 
 def test_varargs_forward_directly_to_normal_entries():
-    generated = compile_source("""
+    generated = compile_source(EVALUATOR, """
     function collect(x, ...) local t = pack(...) return t end
     function forward(x, ...) return collect(x, ...) end
     function main() return forward(1, 2, 3) end
@@ -249,7 +250,7 @@ def test_typed_normal_entries_run_with_inferred_parameters(tmp_path, runtime):
     end
     main()
     """
-    generated = compile_source(source)
+    generated = compile_source(EVALUATOR, source)
     assert re.search(r"calc_num\(rt_closure\* self, int32_t a0, int32_t a1\)", generated)
     assert re.search(r"wide_num\(const rt_value\* args, uint16_t nargs\)", generated)
     harness = """
@@ -278,7 +279,7 @@ def test_normal_stdlib_errors_match_generic_calls(tmp_path, name, args, run_cart
 
 
 def test_tagged_numeric_calls_have_no_result_slots():
-    generated = compile_source("""
+    generated = compile_source(EVALUATOR, """
     function probe(x) return sin(x) + cos(x) + abs(x) + min(x, nil) end
     kept = probe
     function main() return probe("0.25") end
@@ -377,7 +378,7 @@ def test_packed_calls_expansions_and_result_ownership(tmp_path, run_cart):
 
 
 def test_dynamic_expansion_uses_direct_scalar_return():
-    generated = compile_source("""
+    generated = compile_source(EVALUATOR, """
     function unknown(...) if rnd(2)>1 then return ... end end
     function main() return sin(unknown("0.25")) end
     """, test_hooks=True)
@@ -389,7 +390,7 @@ def test_dynamic_expansion_uses_direct_scalar_return():
 
 def test_console_clock_has_scalar_and_generic_entries():
     header = ROOT.parent / "src" / "console_api.h"
-    generated = compile_source("""
+    generated = compile_source(EVALUATOR, """
     function main() return time() + t(1) end
     """, [(header, "CONSOLE_API", "p8_", "CONSOLE_DIRECT_API")], test_hooks=True)
     assert generated.count("= p8_time_value();") == 2
@@ -397,7 +398,7 @@ def test_console_clock_has_scalar_and_generic_entries():
 
 
 def test_packed_scalar_results_keep_ownership_separate():
-    generated = compile_source("""
+    generated = compile_source(EVALUATOR, """
     function number(a,b,c,d) return abs(a) end
     function scalar(a,b,c,d) return a == b end
     function none(a,b,c,d) end

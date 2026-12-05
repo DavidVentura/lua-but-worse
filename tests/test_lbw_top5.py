@@ -4,12 +4,13 @@ import pytest
 
 from lbw.compile import compile_source
 from test_lbw_cases import ROOT
+from conftest import EVALUATOR
 
 CONSOLE = (ROOT.parent / 'src' / 'console_api.h', 'CONSOLE_API', 'p8_', 'CONSOLE_DIRECT_API')
 
 
 def test_console_calls_use_raw_defaults_and_boolean_results():
-    generated = compile_source('''
+    generated = compile_source(EVALUATOR, '''
     function main()
         sfx(3)
         spr(1, 2, 3)
@@ -30,7 +31,7 @@ def test_console_calls_use_raw_defaults_and_boolean_results():
 
 
 def test_mixed_arguments_keep_ordinary_entries_and_expansion():
-    generated = compile_source('''
+    generated = compile_source(EVALUATOR, '''
     function unknown(...) if rnd(2)>1 then return ... end end
     function mixed(x)
         sfx(x)
@@ -49,7 +50,7 @@ def test_mixed_arguments_keep_ordinary_entries_and_expansion():
 
 
 def test_void_console_result_counts_propagate():
-    generated = compile_source('''
+    generated = compile_source(EVALUATOR, '''
     function sound(n) return sfx(n) end
     function sprite(n) return spr(n) end
     function clear(n) return cls(n) end
@@ -60,7 +61,7 @@ def test_void_console_result_counts_propagate():
 
 
 def test_all_loop_has_no_iterator_closure_or_dynamic_step():
-    generated = compile_source('''
+    generated = compile_source(EVALUATOR, '''
     function main()
         local n = 0
         for a,b in all({1,2,3}) do n += a end

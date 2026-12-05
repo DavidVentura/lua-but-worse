@@ -1,6 +1,7 @@
 import re
 
 from lbw.compile import compile_source
+from conftest import EVALUATOR
 
 
 def function_body(generated: str, name: str) -> str:
@@ -17,7 +18,7 @@ def test_read_of_a_constructed_table_uses_its_slot(tmp_path, run_cart):
         return 0
     end
     '''
-    main = function_body(compile_source(source, test_hooks=True), "main")
+    main = function_body(compile_source(EVALUATOR, source, test_hooks=True), "main")
     assert "rt_get_field(" in main and "rt_get_site(" not in main
     assert "rt_tonumber_arith" not in main
     run = run_cart(source, tmp_path)
@@ -37,7 +38,7 @@ def test_nil_slot_still_asks_index(tmp_path, run_cart):
         return 0
     end
     '''
-    assert "rt_get_field(" in function_body(compile_source(source, test_hooks=True), "main")
+    assert "rt_get_field(" in function_body(compile_source(EVALUATOR, source, test_hooks=True), "main")
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['7', '2']
@@ -55,7 +56,7 @@ def test_distinct_callers_use_each_known_shape_slot(tmp_path, run_cart):
         return 0
     end
     '''
-    assert function_body(compile_source(source, test_hooks=True), "main").count("rt_get_field(") == 2
+    assert function_body(compile_source(EVALUATOR, source, test_hooks=True), "main").count("rt_get_field(") == 2
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['1', '2']
@@ -73,7 +74,7 @@ def test_later_writes_by_name_widen_a_shaped_field(tmp_path, run_cart):
         return 0
     end
     '''
-    main = function_body(compile_source(source, test_hooks=True), "main")
+    main = function_body(compile_source(EVALUATOR, source, test_hooks=True), "main")
     assert "rt_get_field(" in main and "rt_tonumber_arith" in main
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
@@ -93,7 +94,7 @@ def test_a_function_also_called_through_a_value_has_one_body_for_every_caller(tm
         return 0
     end
     '''
-    generated = compile_source(source, test_hooks=True)
+    generated = compile_source(EVALUATOR, source, test_hooks=True)
     bodies = re.findall(r"// add_vec \(line \d+\)\n(static .*?)\n}\n", generated, re.S)
     # the call through other.plus is followed like the named one, so the closure entry only converts for it
     assert len([b for b in bodies if re.match(r"static \w+ f\d+_add_vec_value\(", b)]) == 1
@@ -122,7 +123,7 @@ def test_elements_of_tables_held_by_globals_keep_their_shape(tmp_path, run_cart)
         return 0
     end
     '''
-    main = function_body(compile_source(source, test_hooks=True), "main")
+    main = function_body(compile_source(EVALUATOR, source, test_hooks=True), "main")
     # pts[2] may be nil, which a shaped read raises on like any index of nil
     assert main.count("rt_get_site(") == 0 and main.count("rt_get_field(") == 4
     run = run_cart(source, tmp_path)
@@ -145,7 +146,7 @@ def test_unknown_element_writes_keep_reads_by_name(tmp_path, run_cart):
     end
     keep=put
     '''
-    main = function_body(compile_source(source, test_hooks=True), "main")
+    main = function_body(compile_source(EVALUATOR, source, test_hooks=True), "main")
     assert "rt_get_field(" not in main
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
@@ -163,7 +164,7 @@ def test_index_metamethods_keep_element_reads_by_name(tmp_path, run_cart):
         return 0
     end
     '''
-    main = function_body(compile_source(source, test_hooks=True), "main")
+    main = function_body(compile_source(EVALUATOR, source, test_hooks=True), "main")
     assert main.count("rt_get_field(") == 1
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
@@ -184,7 +185,7 @@ def test_keys_written_after_construction_get_a_slot(tmp_path, run_cart):
         return 0
     end
     '''
-    generated = compile_source(source, test_hooks=True)
+    generated = compile_source(EVALUATOR, source, test_hooks=True)
     main = function_body(generated, "main")
     assert "rt_set_field(" in main and "rt_setindex_site(" not in main
     # read where nothing is known of the table, so the read goes to its slot
@@ -242,7 +243,7 @@ def test_table_index_metamethod_preserves_raw_shapes_and_widens_lua_reads(tmp_pa
         return 0
     end
     '''
-    main = function_body(compile_source(source, test_hooks=True), "main")
+    main = function_body(compile_source(EVALUATOR, source, test_hooks=True), "main")
     # all(), rawget and ipairs read raw and keep the shape; only points[2] goes through __index
     assert main.count("rt_get_field(") == 3
     assert main.count("rt_get_site(") == 1
@@ -262,7 +263,7 @@ def test_a_table_that_may_be_nil_still_reads_its_slot(tmp_path, run_cart):
         return 0
     end
     '''
-    assert "rt_get_field(" in function_body(compile_source(source, test_hooks=True), "main")
+    assert "rt_get_field(" in function_body(compile_source(EVALUATOR, source, test_hooks=True), "main")
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['3']
@@ -277,7 +278,7 @@ def test_a_closure_reads_the_slots_of_a_captured_table(tmp_path, run_cart):
         return 0
     end
     '''
-    generated = compile_source(source, test_hooks=True)
+    generated = compile_source(EVALUATOR, source, test_hooks=True)
     closure = generated[re.search(r"_anon_\w+\(rt_closure\* self\) \{", generated).start():]
     closure = closure[:closure.index("\n}\n")]
     assert closure.count("rt_get_field(") == 2 and "rt_get_site(" not in closure
@@ -300,7 +301,7 @@ def test_an_empty_constructor_filled_by_name_reads_its_slots(tmp_path, run_cart)
         return 0
     end
     '''
-    main = function_body(compile_source(source, test_hooks=True), "main")
+    main = function_body(compile_source(EVALUATOR, source, test_hooks=True), "main")
     assert main.count("rt_get_field(") == 2 and "rt_get_site(" not in main
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
@@ -318,7 +319,7 @@ def test_a_foreach_callback_reads_the_slots_of_the_elements(tmp_path, run_cart):
         return 0
     end
     '''
-    generated = compile_source(source, test_hooks=True)
+    generated = compile_source(EVALUATOR, source, test_hooks=True)
     callback = generated[generated.index("_anon_direct(rt_closure* self, rt_value a0) {"):]
     callback = callback[:callback.index("\n}\n")]
     assert callback.count("rt_get_field(") == 2 and "rt_get_site(" not in callback

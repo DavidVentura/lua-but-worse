@@ -6,6 +6,7 @@ from lbw.codegen import CartGen
 from lbw.compile import builtins_from, compile_source
 from lbw.parser import parse
 from lbw.resolve import resolve
+from conftest import EVALUATOR
 
 
 @pytest.mark.parametrize('initial,expected', [
@@ -138,7 +139,7 @@ def test_forwarded_scalar_keeps_coroutine_storage_until_constructor_finishes(tmp
 
 
 def test_scalar_call_and_operator_results_do_not_use_owned_slots():
-    generated = compile_source("""
+    generated = compile_source(EVALUATOR, """
     function scalar(x) local y = abs(x) return y end
     kept = scalar
     function main()
@@ -156,7 +157,7 @@ def test_scalar_call_and_operator_results_do_not_use_owned_slots():
 
 
 def test_reference_and_multiple_results_still_use_owned_slots():
-    generated = compile_source("""
+    generated = compile_source(EVALUATOR, """
     function object() return {} end
     function pair() return 1, {} end
     function main()
@@ -170,7 +171,7 @@ def test_reference_and_multiple_results_still_use_owned_slots():
 
 
 def test_scalar_result_storage_is_reused_between_statements():
-    generated = compile_source("""
+    generated = compile_source(EVALUATOR, """
     function sample(x)
         local a = #x
         local b = #x
@@ -187,7 +188,7 @@ def test_scalar_result_storage_is_reused_between_statements():
 
 
 def test_a_string_built_from_chr_codes_appends_bytes_and_makes_one_string_when_read():
-    c = compile_source('''
+    c = compile_source(EVALUATOR, '''
     local at=0
     function read() at+=1 return at end
     function readstr(n)
@@ -228,7 +229,7 @@ def test_truthiness_tests_only_what_the_value_can_be(tmp_path, run_cart):
         return 0
     end
     '''
-    c = compile_source(source, test_hooks=True)
+    c = compile_source(EVALUATOR, source, test_hooks=True)
     body = c[c.index('// pick'):]
     body = body[:body.index('\n}\n')]
     assert '.b != 0)' in body
@@ -254,7 +255,7 @@ def test_arithmetic_on_a_value_that_cant_be_a_string_fails_without_coercing(tmp_
         return 0
     end
     '''
-    c = compile_source(source, test_hooks=True)
+    c = compile_source(EVALUATOR, source, test_hooks=True)
     body = c[c.index('// add'):]
     body = body[:body.index('\n}\n')]
     assert 'rt_arith_num(' in body and 'rt_tonumber_arith(' not in body
