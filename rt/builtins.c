@@ -32,11 +32,13 @@ static rt_value get(rt_value t, int16_t i) {
 
 // closures and strings the builtins make once and reuse; their handles belong to one runtime lifetime
 static uint32_t next_cache;
+static uint32_t empty_cache;
 static uint32_t iter_cache;
 static uint16_t n_id;
 
 void rt_builtins_reset(void) {
     next_cache = 0;
+    empty_cache = 0;
     iter_cache = 0;
     n_id = 0;
 }
@@ -372,7 +374,6 @@ static void empty_iter(rt_closure* self, rt_value* out, uint8_t nout, const rt_v
 rt_value rt_std_all(rt_value t) {
     rt_all_check(t);
     if (t.tag == RT_NIL) {
-        static uint32_t empty_cache;
         rt_value f = RT_NIL_V;
         rt_closure_static(&f, empty_iter, &empty_cache);
         return f;
@@ -410,7 +411,12 @@ static void next_closure(rt_closure* self, rt_value* out, uint8_t nout, const rt
 void rt_bi_pairs(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
     if (rt_iteration_mm(out, nout, rt_arg(args, nargs, 0), RT_ITERATE_PAIRS)) return;
     rt_value results[3] = {RT_NIL_V, rt_arg(args, nargs, 0), RT_NIL_V};
-    rt_closure_static(&results[0], next_closure, &next_cache);
+    // pico-8's pairs(nil) gives an iterator that ends at once, which isn't next: next(nil) is an error
+    if (results[1].tag == RT_NIL) {
+        rt_closure_static(&results[0], empty_iter, &empty_cache);
+    } else {
+        rt_closure_static(&results[0], next_closure, &next_cache);
+    }
     rt_return(out, nout, results, 3);
     rt_release(&results[0]);
 }
@@ -594,7 +600,13 @@ void rt_bi_sub(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs
 }
 
 void rt_bi_chr(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
-    // chr(unpack(codes)) decodes whole strings
+    // Carts call chr a character at a time, often thousands of times at startup, so that case builds its byte in
+    // place; chr(unpack(codes)) decodes whole strings, which take a block of their own.
+    if (nargs == 1) {
+        uint8_t c = (uint8_t)rt_arg_int(args, nargs, 0, "chr");
+        ret1_owned(out, nout, rt_str_new(&c, 1));
+        return;
+    }
     uint8_t* buf = malloc(nargs > 0 ? nargs : 1);
     if (buf == NULL) rt_error("out of memory for chr");
     for (uint16_t i = 0; i < nargs; i++) {

@@ -411,7 +411,9 @@ static uint16_t str_intern(const uint8_t* data, uint16_t len, string_mode mode) 
     if (mode == STRING_BORROWED) {
         s->data = data;
     } else {
-        uint8_t* owned = xmalloc(len ? len : 1);
+        // from the pools tables use: carts build strings a piece at a time, each piece a new string dropped soon
+        // after, and the heap takes a lock for every block
+        uint8_t* owned = pool_take(len ? len : 1);
         // the empty string may come from a NULL pointer, which memcpy must not be given
         if (len) memcpy(owned, data, len);
         s->data = owned;
@@ -460,7 +462,7 @@ static void str_decref(uint16_t id) {
     if (s->refs == 0) rt_error("string %u released more times than referenced", id);
     if (--s->refs > 0) return;
     intern_remove(id);
-    free((void*)s->data);
+    pool_release((void*)s->data, s->len ? s->len : 1);
     s->data = NULL;
     strings_owned[id / 32] &= ~(1u << (id % 32));
     slots_drop(&string_slots, id);
@@ -2367,7 +2369,7 @@ void rt_reset(void) {
     arena_clear(&coroutines, release_coroutine);
     arena_clear(&boxes, free);
     for (uint16_t i = 0; i < string_slots.cap; i++) {
-        if (strings_owned[i / 32] & (1u << (i % 32))) free((void*)strs[i].data);
+        if (strings_owned[i / 32] & (1u << (i % 32))) pool_release((void*)strs[i].data, strs[i].len ? strs[i].len : 1);
     }
     free(strs);
     free(strings_owned);
