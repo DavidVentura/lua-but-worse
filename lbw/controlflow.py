@@ -34,10 +34,32 @@ def executable(function: ir.Function, flow: ValueFlow, body: Body = Body.GENERIC
         blocks.append(replace(block, operations=operations, end=end))
     if not blocks:
         blocks = [ir.Block(function.blocks[0].index, (), ir.Unreachable())]
+    blocks = reverse_postorder(blocks)
     results = {value for block in blocks for op in block.operations for value in ir.results(op)}
     return replace(function, blocks=tuple(blocks), unreachable=(),
                    calls={source: call for source, call in function.calls.items() if call.result in results},
                    expressions={source: value for source, value in function.expressions.items() if value in results})
+
+
+def reverse_postorder(blocks: list[ir.Block]) -> list[ir.Block]:
+    """The blocks with each after every block that dominates it. Code is emitted in this order, and once paths
+    that never run are gone, a block can be dominated by one the lowering made after it: the arm of an `if` whose
+    other arm always fails dominates the code after the `if`."""
+    by_index = {block.index: block for block in blocks}
+    order = []
+    visited = {blocks[0].index}
+    stack = [(blocks[0].index, iter(ir.successors(blocks[0].end)))]
+    while stack:
+        index, successors = stack[-1]
+        successor = next((s for s in successors if s not in visited), None)
+        if successor is None:
+            stack.pop()
+            order.append(by_index[index])
+            continue
+        visited.add(successor)
+        stack.append((successor, iter(ir.successors(by_index[successor].end))))
+    assert len(order) == len(blocks), "a block that runs is reached from the entry"
+    return order[::-1]
 
 
 Fields = dict[tuple[ir.Value, bytes | int, ir.IndexMode], ir.Value]
