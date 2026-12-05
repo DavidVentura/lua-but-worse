@@ -1656,13 +1656,33 @@ rt_value rt_get(rt_value obj, rt_value key) {
     rt_error("loop in gettable");
 }
 
-rt_value rt_get_int(rt_value obj, uint16_t k) {
+// the array element a number key names, if the array holds one there
+static rt_value* present_element(const rt_table_parts* parts, int32_t key) {
+    uint32_t k = (uint32_t)key >> 16;
+    if ((key & 0xFFFF) != 0 || key <= 0 || k > parts->arr_len || parts->arr[k - 1].tag == RT_NIL) return NULL;
+    return &parts->arr[k - 1];
+}
+
+rt_value rt_get_num(rt_value obj, int32_t key) {
     if (rt_is_table(obj)) {
-        const rt_table_parts* parts = table_read_parts(tab(obj));
         // a present element is found before any metatable would be asked
-        if (k <= parts->arr_len && parts->arr[k - 1].tag != RT_NIL) return parts->arr[k - 1];
+        rt_value* element = present_element(table_read_parts(tab(obj)), key);
+        if (element) return *element;
     }
-    return rt_get(obj, RT_INT(k));
+    return rt_get(obj, RT_NUM_BITS(key));
+}
+
+void rt_set_num(rt_value obj, int32_t key, rt_value value) {
+    // a nil shrinks the array when it lands at its end, which the full write does
+    if (rt_is_table(obj) && value.tag != RT_NIL) {
+        rt_table* t = tab(obj);
+        // a present element never asks __newindex
+        if (present_element(table_read_parts(t), key)) {
+            rt_store(present_element(table_write_parts(t), key), value);
+            return;
+        }
+    }
+    rt_setindex(obj, RT_NUM_BITS(key), value);
 }
 
 void rt_index(rt_value* out, rt_value obj, rt_value key) {

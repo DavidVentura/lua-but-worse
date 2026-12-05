@@ -1170,11 +1170,10 @@ class FunctionEmitter:
             self.define(result, Repr.VALUE, CExpression(f"rt_get_field({o}, &LAYOUT{n}, {shaped[1]})"), Validity.MUTABLE)
             return
         site = self.site(key)
-        element = self.flow.constants.get(key)
         if site is not None:
             read = f"rt_get_site({o}, {site})"
-        elif type(element) is int and element & 0xFFFF == 0 and 0 < element >> 16 <= 0x7FFF:
-            read = f"rt_get_int({o}, {element >> 16})"
+        elif self.is_num(key):
+            read = f"rt_get_num({o}, {self.number_c(key)})"
         else:
             read = f"rt_get({o}, {k})"
         self.define(result, Repr.VALUE, CExpression(read), Validity.MUTABLE)
@@ -1188,6 +1187,8 @@ class FunctionEmitter:
         site = self.site(key)
         if site is not None:
             self.emit(f"rt_setindex_site({self.value_c(owner)}, {site}, {self.value_c(value)});")
+        elif self.is_num(key):
+            self.emit(f"rt_set_num({self.value_c(owner)}, {self.number_c(key)}, {self.value_c(value)});")
         else:
             self.emit(f"rt_setindex({self.value_c(owner)}, {self.value_c(key)}, {self.value_c(value)});")
 

@@ -262,8 +262,11 @@ void rt_shape_refs(rt_value t, const uint8_t* checked_slots, uint8_t nchecked);
 rt_value rt_get_field(rt_value t, const rt_layout* layout, uint8_t slot);
 // value borrowed; for a write the compiler proved lands on a table of this layout
 void rt_set_field(rt_value t, const rt_layout* layout, uint8_t slot, rt_value value);
-// borrowed; obj[k] for an integer key the compiler knows, whose array element answers without asking anything else
-rt_value rt_get_int(rt_value obj, uint16_t k);
+// borrowed; obj[key] for a key the compiler proved is a number, which a present array element answers without
+// asking anything else
+rt_value rt_get_num(rt_value obj, int32_t key);
+// value borrowed; obj[key] = value for a key the compiler proved is a number
+void rt_set_num(rt_value obj, int32_t key, rt_value value);
 void rt_rawget(rt_value* out, rt_value t, rt_value key);
 void rt_rawset(rt_value t, rt_value key, rt_value value);
 uint16_t rt_rawlen(rt_value t);
@@ -556,7 +559,7 @@ static inline int32_t rt_std_bnot(rt_value a) {
 #define RT_EXPORTS(X) \
     X(rt_incref_obj) X(rt_decref_obj) X(rt_box_new) X(rt_box_incref) X(rt_box_decref) X(rt_error) X(rt_typename) X(rt_check_kind) X(rt_check_empty) \
     X(rt_register_const_strs) X(rt_register_cart_strs) X(rt_str_new) X(rt_str_data) X(rt_str_len) \
-    X(rt_table_new) X(rt_shape_begin) X(rt_array_begin) X(rt_array_trim) X(rt_get_int) X(rt_shape_refs) X(rt_get_field) X(rt_set_field) X(rt_rawget) X(rt_rawset) X(rt_rawlen) X(rt_next) X(rt_setmetatable) X(rt_getmetatable) \
+    X(rt_table_new) X(rt_shape_begin) X(rt_array_begin) X(rt_array_trim) X(rt_get_num) X(rt_set_num) X(rt_shape_refs) X(rt_get_field) X(rt_set_field) X(rt_rawget) X(rt_rawset) X(rt_rawlen) X(rt_next) X(rt_setmetatable) X(rt_getmetatable) \
     X(rt_table_setlist) X(rt_closure_new) X(rt_closure_get) X(rt_closure_static) X(rt_call) X(rt_method_call) \
     X(rt_return) X(rt_index) X(rt_get) X(rt_setindex) X(rt_register_sites) X(rt_get_site) X(rt_setindex_site) X(rt_arith) X(rt_unm_slow) X(rt_len) X(rt_concat) X(rt_eq) X(rt_lt) \
     X(rt_le) X(rt_tonumber_arith_slow) X(rt_for_number_slow) X(rt_bitop) X(rt_bnot) X(rt_tostring) X(rt_peek_op) \

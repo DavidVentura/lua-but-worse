@@ -294,12 +294,12 @@ static void local_arrays_frame(rt_value child, unsigned grow) {
     slots[1]=child;
     rt_incref(child);
     assert(table.tag==RT_LOCAL_TAB && tab(table)->storage_array && rt_rawlen(table)==2);
-    assert(rt_get_int(table,2).idx==child.idx && rt_get_int(table,3).tag==RT_NIL);
+    assert(rt_get_num(table,2<<16).idx==child.idx && rt_get_num(table,3<<16).tag==RT_NIL);
     if (grow) {
         // past the storage's two elements, then into a hash part
         rt_rawset(table,RT_INT(3),child);
         assert(!tab(table)->storage_array && local_parts!=NULL && rt_rawlen(table)==3);
-        assert(rt_get_int(table,1).num.i==7 && rt_get_int(table,3).idx==child.idx);
+        assert(rt_get_num(table,1<<16).num.i==7 && rt_get_num(table,3<<16).idx==child.idx);
         rt_rawset(table,RT_STR_V(0),child);
     }
     if (grow==2) return;
@@ -416,3 +416,21 @@ def test_positional_tables_built_in_place_read_write_grow_and_trim(tmp_path, run
     ''', tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['3 2 3 30 50 c', '7 200', '60']
+
+
+def test_number_keys_write_present_elements_and_leave_the_rest_to_the_full_write(tmp_path, run_cart):
+    run = run_cart('''
+    function main()
+        local log={}
+        local t=setmetatable({1,2,3},{__newindex=function(t,k,v) add(log,k) rawset(t,k,v) end})
+        for i=1,3 do t[i]=t[i]*10 end
+        t[4]=40 t[0.5]=5
+        t[3]=nil
+        local s={1,2,3,4}
+        for i=4,3,-1 do s[i]=nil end
+        printh(t[1].." "..t[2].." "..t[4].." "..t[0.5].." "..#log.." "..log[1].." "..log[2].." "..#s)
+        return 0
+    end
+    ''', tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['10 20 40 5 2 4 0.5 2']
