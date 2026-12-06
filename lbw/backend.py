@@ -9,7 +9,7 @@ from . import ir
 from .c import Declaration as CDeclaration, KindChecks, Locals as CLocals, Type as CType, argument_or_nil, arguments_from, \
     closure_signature, kinds, render_scratch
 from .effect_facts import Effects
-from .lattice import ANY, BOOL, FALSE, FALSY, NIL, NONE, NUM, SCALAR, STR, TAB, TRUE, Body, only
+from .lattice import ANY, BOOL, FALSE, FALSY, FUN, NIL, NONE, NUM, SCALAR, STR, TAB, TRUE, Body, only
 from .liveness import color_locals, solve
 from .resolve import Binding, FunctionInfo, GlobalRef, LocalRef, UpvalueRef, Var, binding_order
 from .builtin_facts import NUMERIC, rnd_picks
@@ -18,7 +18,7 @@ from .ownership import Lifetime, Ownership, classify, lifetime_of
 from .flow_facts import operation_key
 from .controlflow import executable
 from .valueflow import kind as value_kind
-from .slots import SlotKind
+from .slots import Placement, SlotKind
 
 if TYPE_CHECKING:
     from .codegen import CartGen, NativeEntry
@@ -33,6 +33,17 @@ class Repr(Enum):
 
 # the tag of the values an unboxed handle slot holds
 HANDLE_TAGS = {SlotKind.STRING: "RT_STR", SlotKind.TABLE: "RT_TAB", SlotKind.FUNCTION: "RT_FUN"}
+HANDLE_KINDS = {SlotKind.STRING: STR, SlotKind.TABLE: TAB, SlotKind.FUNCTION: FUN}
+# the C type an unboxed slot or element of each kind is
+UNBOXED_TYPES = {SlotKind.MAYBE_NUMBER: "int32_t", SlotKind.NUMBER: "int32_t", SlotKind.STRING: "uint16_t",
+                 SlotKind.TABLE: "uint16_t", SlotKind.FUNCTION: "uint16_t", SlotKind.TRUTH: "uint8_t"}
+
+
+class Proof(Enum):
+    """What the compiler knows of a value going into an unboxed slot or element."""
+    PRESENT = auto()    # of the slot's kind and not nil, so its stored form is written directly
+    ABSENT = auto()     # nil, which every kind keeps as zero
+    UNPROVEN = auto()   # converted, and checked, by the runtime
 
 
 class Validity(Enum):
@@ -1368,9 +1379,13 @@ class FunctionEmitter:
                 case SlotKind.BOXED:
                     self.emit(f"rt_set_field({table}, {place.offset}, {self.value_c(value)});")
                 case SlotKind.NUMBER:
-                    self.emit(f"rt_set_number({table}, {place.offset}, {self.number_c(value)});")
+                    self.emit(f"rt_set_number({table}, {place.offset}, {self.stored_number(value)});")
                 case SlotKind.MAYBE_NUMBER:
-                    self.emit(f"rt_set_maybe_number({table}, {slot}, {place.offset}, {place.bit}, {self.value_c(value)});")
+                    proof, c = self.proof(place.kind, value)
+                    if proof == Proof.PRESENT:
+                        self.emit(f"rt_set_maybe_number_bits({table}, {slot}, {place.offset}, {place.bit}, {c});")
+                    else:
+                        self.emit(f"rt_set_maybe_number({table}, {slot}, {place.offset}, {place.bit}, {self.value_c(value)});")
                 case SlotKind.TRUTH:
                     self.emit(f"rt_set_truth({table}, {slot}, {place.offset}, {self.value_c(value)});")
                 case handle:
@@ -1387,15 +1402,61 @@ class FunctionEmitter:
                 case SlotKind.BOXED:
                     self.emit(f"rt_set_element_boxed({o}, {k}, {self.value_c(value)});")
                 case SlotKind.NUMBER:
-                    # the array keeps what every write to it puts there, so this value is a number
-                    assert self.is_num(value), "a write to an array proven to keep numbers that isn't a number"
-                    self.emit(f"rt_set_element_number({o}, {k}, {self.number_c(value)});")
+                    self.emit(f"rt_set_element_number({o}, {k}, {self.stored_number(value)});")
                 case SlotKind.TRUTH:
                     self.emit(f"rt_set_element_truth({o}, {k}, {self.value_c(value)});")
                 case handle:
                     self.emit(f"rt_set_element_handle({o}, {k}, {HANDLE_TAGS[handle]}, {self.value_c(value)});")
         else:
             self.emit(f"rt_setindex({self.value_c(owner)}, {self.value_c(key)}, {self.value_c(value)});")
+
+    def proof(self, kind: SlotKind, value: ir.Value) -> tuple[Proof, str]:
+        """How a value goes into an unboxed slot or element of a kind: its stored form when the compiler proved it
+        has that kind, or the value itself for the runtime to convert."""
+        e, t = self.values[value], self.flow.get(value)
+        if t == NIL:
+            return Proof.ABSENT, ""
+        match kind:
+            case SlotKind.NUMBER | SlotKind.MAYBE_NUMBER if self.is_num(value):
+                return Proof.PRESENT, self.number_c(value)
+            case SlotKind.TRUTH if e.repr == Repr.BOOLEAN:
+                return Proof.PRESENT, f"(uint8_t)(({e.c}) ? 2 : 1)"
+            case SlotKind.TRUTH if t in (TRUE, FALSE):
+                return Proof.PRESENT, "2" if t == TRUE else "1"
+            case SlotKind.TRUTH if only(t, BOOL):
+                return Proof.PRESENT, f"(uint8_t)({self.value_c(value)}.b + 1)"
+            # a table built in a frame's storage never reaches a handle slot (codegen.frame_built), so a table
+            # here is the heap's and its handle is its index
+            case SlotKind.STRING | SlotKind.TABLE | SlotKind.FUNCTION if only(t, HANDLE_KINDS[kind]):
+                return Proof.PRESENT, f"(uint16_t)({self.value_c(value)}.idx + 1)"
+        return Proof.UNPROVEN, self.value_c(value)
+
+    def store_unboxed(self, values_c: str, place: Placement, value: ir.Value) -> Proof:
+        """Writes a value into an unboxed slot or element of memory the runtime zeroed, but for a present
+        maybe-number's presence bit, which the caller sets with the others in its word."""
+        slot = f"RT_SLOT({values_c}, {UNBOXED_TYPES[place.kind]}, {place.offset})"
+        if place.kind == SlotKind.NUMBER:
+            self.emit(f"{slot} = {self.stored_number(value)};")
+            return Proof.PRESENT
+        proof, c = self.proof(place.kind, value)
+        match proof, place.kind:
+            case Proof.ABSENT, _:
+                pass
+            case Proof.PRESENT, _:
+                self.emit(f"{slot} = {c};")
+            case Proof.UNPROVEN, SlotKind.MAYBE_NUMBER:
+                self.emit(f"rt_shape_maybe_number({values_c}, {place.offset}, {place.bit}, {c});")
+            case Proof.UNPROVEN, SlotKind.TRUTH:
+                self.emit(f"{slot} = rt_shape_truth({c});")
+            case Proof.UNPROVEN, handle:
+                self.emit(f"{slot} = rt_shape_handle({c}, {HANDLE_TAGS[handle]});")
+        return proof
+
+    def stored_number(self, value: ir.Value) -> str:
+        """The fix32 a slot or element that keeps only numbers stores for a value, checked unless proven."""
+        proof, c = self.proof(SlotKind.NUMBER, value)
+        assert proof != Proof.ABSENT, "a nil going where only numbers are kept"
+        return c if proof == Proof.PRESENT else f"rt_shape_number({c})"
 
     def construct(self, result: ir.Value):
         from .codegen import CodegenError
@@ -1438,21 +1499,19 @@ class FunctionEmitter:
             if field < boxed:
                 self.emit(f"{fields}[{field}] = RT_NIL_V;")
             start = field + 1
-        # rt_shape_begin zeroed the unboxed values, which is nil in every kind
+        # rt_shape_begin zeroed the unboxed values, which is nil in every kind; the presence bits of the
+        # maybe-numbers known present are set a word at a time, named by any slot in that word's group
+        presence: dict[int, tuple[Placement, int]] = {}
         for field in range(boxed, len(by_slot)):
             value = by_slot[field]
             if value is None:
                 continue
             place = arranged.place(field)
-            match place.kind:
-                case SlotKind.NUMBER:
-                    self.emit(f"RT_SLOT({fields}, int32_t, {place.offset}) = {self.number_c(value)};")
-                case SlotKind.MAYBE_NUMBER:
-                    self.emit(f"rt_shape_maybe_number({fields}, {place.offset}, {place.bit}, {self.value_c(value)});")
-                case SlotKind.TRUTH:
-                    self.emit(f"RT_SLOT({fields}, uint8_t, {place.offset}) = rt_shape_truth({self.value_c(value)});")
-                case handle:
-                    self.emit(f"RT_SLOT({fields}, uint16_t, {place.offset}) = rt_shape_handle({self.value_c(value)}, {HANDLE_TAGS[handle]});")
+            if self.store_unboxed(fields, place, value) == Proof.PRESENT and place.kind == SlotKind.MAYBE_NUMBER:
+                named, mask = presence.get(place.bit // 32, (place, 0))
+                presence[place.bit // 32] = (named, mask | 1 << place.bit % 32)
+        for named, mask in presence.values():
+            self.emit(f"RT_PRESENCE({fields}, {named.offset}, {named.bit}) |= 0x{mask:08x}u;")
         if checked:
             self.emit(f"rt_shape_refs({target}, {refs}, {len(checked)});")
         self.values[result] = Emitted(Repr.VALUE, target, owned=slot)
@@ -1490,14 +1549,9 @@ class FunctionEmitter:
                 data = self.cart.static_data("uint16_t", tuple(str(self.cart.const_str(c) + 1) for c in constants))
                 self.emit(f"memcpy({elements}, {data}, sizeof({data}));")
                 return
+        size = {"int32_t": 4, "uint16_t": 2, "uint8_t": 1}[UNBOXED_TYPES[kind]]
         for i, value in enumerate(values):
-            match kind:
-                case SlotKind.NUMBER:
-                    self.emit(f"RT_SLOT({elements}, int32_t, {4 * i}) = {self.number_c(value)};")
-                case SlotKind.TRUTH:
-                    self.emit(f"RT_SLOT({elements}, uint8_t, {i}) = rt_shape_truth({self.value_c(value)});")
-                case handle:
-                    self.emit(f"RT_SLOT({elements}, uint16_t, {2 * i}) = rt_shape_handle({self.value_c(value)}, {HANDLE_TAGS[handle]});")
+            self.store_unboxed(elements, Placement(kind, str(size * i), 0), value)
 
     def construct_array(self, result: ir.Value, allocate: ir.Allocate, values: list[ir.Value], checked: list[int]):
         storage = self.storage_target(allocate.storage) or "NULL"

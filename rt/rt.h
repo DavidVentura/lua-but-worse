@@ -286,6 +286,10 @@ static inline uint16_t rt_shape_handle(rt_value value, rt_tag tag) {
     if (value.tag != tag) rt_error("a %s value in a field kept for another kind", rt_typename(value));
     return (uint16_t)(value.idx + 1);
 }
+static inline int32_t rt_shape_number(rt_value value) {
+    if (value.tag != RT_NUM) rt_error("a %s value in a field kept for numbers", rt_typename(value));
+    return value.num.bits;
+}
 static inline uint8_t rt_shape_truth(rt_value value) {
     if (value.tag == RT_NIL) return 0;
     if (value.tag != RT_BOOL) rt_error("a %s value in a field kept for booleans", rt_typename(value));
@@ -305,6 +309,8 @@ int32_t rt_get_number(rt_value t, const rt_layout* layout, uint16_t offset);
 void rt_set_number(rt_value t, const rt_layout* layout, uint16_t offset, int32_t bits);
 rt_value rt_get_maybe_number(rt_value t, const rt_layout* layout, uint8_t slot, uint16_t offset, uint8_t bit);
 void rt_set_maybe_number(rt_value t, const rt_layout* layout, uint8_t slot, uint16_t offset, uint8_t bit, rt_value value);
+// rt_set_maybe_number for a value the compiler proved is a number
+void rt_set_maybe_number_bits(rt_value t, const rt_layout* layout, uint8_t slot, uint16_t offset, uint8_t bit, int32_t bits);
 rt_value rt_get_handle(rt_value t, const rt_layout* layout, uint8_t slot, uint16_t offset, rt_tag tag);
 void rt_set_handle(rt_value t, const rt_layout* layout, uint8_t slot, uint16_t offset, rt_tag tag, rt_value value);
 rt_value rt_get_truth(rt_value t, const rt_layout* layout, uint8_t slot, uint16_t offset);
@@ -689,7 +695,7 @@ static inline int32_t rt_std_bnot(rt_value a) {
 #define RT_EXPORTS(X) \
     X(rt_incref_obj) X(rt_decref_obj) X(rt_box_new) X(rt_box_incref) X(rt_box_decref) X(rt_error) X(rt_typename) X(rt_check_kind) X(rt_check_empty) \
     X(rt_register_const_strs) X(rt_register_cart_strs) X(rt_str_new) X(rt_str_data) X(rt_str_len) \
-    X(rt_table_new) X(rt_table_new_typed) X(rt_shape_begin) X(rt_array_begin) X(rt_values_from_nums) X(rt_values_from_strs) X(rt_array_trim) X(rt_get_num) X(rt_set_num) X(rt_get_element_boxed) X(rt_get_element_number) X(rt_get_element_handle) X(rt_get_element_truth) X(rt_set_element_boxed) X(rt_set_element_number) X(rt_set_element_handle) X(rt_set_element_truth) X(rt_all_next_borrowed_boxed) X(rt_all_next_borrowed_number) X(rt_all_next_borrowed_handle) X(rt_all_next_borrowed_truth) X(rt_all_next_boxed) X(rt_all_next_number) X(rt_all_next_handle) X(rt_all_next_truth) X(rt_array_values) X(rt_array_remove) X(rt_shape_refs) X(rt_get_number) X(rt_set_number) X(rt_get_maybe_number) X(rt_set_maybe_number) X(rt_get_handle) X(rt_set_handle) X(rt_get_truth) X(rt_set_truth) X(rt_get_field) X(rt_set_field) X(rt_rawget) X(rt_rawset) X(rt_rawlen) X(rt_next) X(rt_setmetatable) X(rt_getmetatable) \
+    X(rt_table_new) X(rt_table_new_typed) X(rt_shape_begin) X(rt_array_begin) X(rt_values_from_nums) X(rt_values_from_strs) X(rt_array_trim) X(rt_get_num) X(rt_set_num) X(rt_get_element_boxed) X(rt_get_element_number) X(rt_get_element_handle) X(rt_get_element_truth) X(rt_set_element_boxed) X(rt_set_element_number) X(rt_set_element_handle) X(rt_set_element_truth) X(rt_all_next_borrowed_boxed) X(rt_all_next_borrowed_number) X(rt_all_next_borrowed_handle) X(rt_all_next_borrowed_truth) X(rt_all_next_boxed) X(rt_all_next_number) X(rt_all_next_handle) X(rt_all_next_truth) X(rt_array_values) X(rt_array_remove) X(rt_shape_refs) X(rt_get_number) X(rt_set_number) X(rt_get_maybe_number) X(rt_set_maybe_number) X(rt_set_maybe_number_bits) X(rt_get_handle) X(rt_set_handle) X(rt_get_truth) X(rt_set_truth) X(rt_get_field) X(rt_set_field) X(rt_rawget) X(rt_rawset) X(rt_rawlen) X(rt_next) X(rt_setmetatable) X(rt_getmetatable) \
     X(rt_table_setlist) X(rt_closure_new) X(rt_closure_get) X(rt_closure_static) X(rt_call) X(rt_method_call) \
     X(rt_return) X(rt_index) X(rt_get) X(rt_setindex) X(rt_register_sites) X(rt_get_site) X(rt_setindex_site) X(rt_arith) X(rt_unm_slow) X(rt_len) X(rt_concat) X(rt_builder_set) X(rt_builder_append) X(rt_builder_byte) X(rt_builder_string) X(rt_builder_clear) X(rt_builder_free) X(rt_eq) X(rt_lt) \
     X(rt_le) X(rt_tonumber_arith_slow) X(rt_arith_fail) X(rt_for_number_slow) X(rt_bitop) X(rt_bnot) X(rt_tostring) X(rt_peek_op) \

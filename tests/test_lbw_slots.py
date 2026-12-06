@@ -1,3 +1,4 @@
+import re
 import pytest
 
 from conftest import EVALUATOR
@@ -85,9 +86,11 @@ def test_a_table_only_compiled_code_reaches_keeps_each_kind_unboxed(tmp_path, ru
     end
     '''
     generated = compile_source(EVALUATOR, source, test_hooks=True)
-    for access in ("rt_get_number(", "rt_get_maybe_number(", "rt_set_maybe_number(", "rt_get_handle(",
-                   "rt_set_handle(", "rt_get_truth(", "rt_set_truth(", "rt_shape_handle("):
+    for access in ("rt_get_number(", "rt_get_maybe_number(", "rt_set_maybe_number(", "rt_set_maybe_number_bits(",
+                   "rt_get_handle(", "rt_set_handle(", "rt_get_truth(", "rt_set_truth("):
         assert access in generated, access
+    # the constructor's values are all proven of their slots' kinds, so none goes through a checked conversion
+    assert re.search(r"= \(uint16_t\)\(", generated) and "rt_shape_handle(" not in generated
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['1 2 p1 11 hi false', '2 [nil] [nil] 12 hi [nil]', '3 6 p3 13 hi true']
@@ -203,3 +206,24 @@ def test_writes_and_all_loops_on_arrays_of_a_known_kind_take_their_kind_s_path(t
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['1 20 3 40 |zc|x3|truefalsefalse 4 60']
+
+
+def test_a_value_that_can_be_nil_goes_into_its_unboxed_slot_through_the_checked_conversion(tmp_path, run_cart):
+    source = '''
+    function make(i)
+        return {name=i>1 and "p"..i or nil, timer=i>2 and i*2 or nil, alive=i>1 or nil, n=i}
+    end
+    function main()
+        for i=1,3 do
+            local p=make(i)
+            printh(tostr(p.name).." "..tostr(p.timer).." "..tostr(p.alive).." "..p.n)
+        end
+        return 0
+    end
+    '''
+    generated = compile_source(EVALUATOR, source, test_hooks=True)
+    for conversion in ("rt_shape_handle(", "rt_shape_maybe_number(", "rt_shape_truth("):
+        assert conversion in generated, conversion
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['[nil] [nil] [nil] 1', 'p2 [nil] true 2', 'p3 6 true 3']

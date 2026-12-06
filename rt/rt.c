@@ -2418,6 +2418,19 @@ void rt_set_maybe_number(rt_value t, const rt_layout* layout, uint8_t slot, uint
     unboxed_write(t, layout, slot, (slot_place){RT_SLOT_MAYBE_NUMBER, bit, offset}, value);
 }
 
+void rt_set_maybe_number_bits(rt_value t, const rt_layout* layout, uint8_t slot, uint16_t offset, uint8_t bit, int32_t bits) {
+    rt_value* values = unboxed_values(t, layout);
+    uint32_t* presence = &RT_PRESENCE(values, offset, bit);
+    uint32_t mask = 1u << (bit % 32u);
+    // writing over an absent field asks __newindex, as any write does
+    if (!(*presence & mask) && tab(t)->meta) {
+        rt_setindex(t, RT_STR_V(layout->keys[slot]), RT_NUM_BITS(bits));
+        return;
+    }
+    RT_SLOT(values, int32_t, offset) = bits;
+    *presence |= mask;
+}
+
 static rt_slot_kind handle_kind(rt_tag tag) {
     return tag == RT_STR ? RT_SLOT_STRING : tag == RT_TAB ? RT_SLOT_TABLE : RT_SLOT_FUNCTION;
 }

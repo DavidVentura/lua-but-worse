@@ -14,7 +14,7 @@ def shaped_reads(body: str) -> int:
 
 
 def shaped_writes(body: str) -> int:
-    return len(re.findall(r"\brt_set_(?:field|number|maybe_number|handle|truth)\(", body))
+    return len(re.findall(r"\brt_set_(?:field|number|maybe_number(?:_bits)?|handle|truth)\(", body))
 
 
 def test_read_of_a_constructed_table_uses_its_slot(tmp_path, run_cart):
