@@ -301,6 +301,11 @@ rt_value* rt_shape_begin(const rt_layout* layout, rt_table_storage* storage, rt_
 void* rt_array_begin(uint16_t n, rt_slot_kind elements, rt_table_storage* storage, rt_value* table);
 // a table whose array part keeps its elements as `elements`; rt_table_new's keeps values
 rt_value rt_table_new_typed(uint16_t narr, uint16_t nhash, rt_slot_kind elements);
+// Tables whose every entry the compiler worked out, built from the bytes it wrote for them (lbw/tabledata.py):
+// their shapes' layouts, the storages they are built in and the tables they hold that the cart had already, as the
+// data names them; the tables it names as handed out go to outputs, each owned
+void rt_tables_from_data(const uint8_t* data, const rt_layout* const* layouts, rt_table_storage* const* storages,
+                         const rt_value* inputs, rt_value* outputs);
 // an unboxed slot of a table's values, at an offset in bytes the compiler worked out from its layout
 #define RT_SLOT(values, type, offset) (*(type*)((uint8_t*)(values) + (offset)))
 // a constructor's value for an unboxed slot: the handle as the slot keeps it, with
@@ -722,7 +727,7 @@ static inline int32_t rt_std_bnot(rt_value a) {
     X(rt_incref_obj) X(rt_decref_obj) X(rt_box_new) X(rt_box_incref) X(rt_box_decref) X(rt_error) X(rt_typename) X(rt_check_kind) X(rt_check_empty) \
     X(rt_register_const_strs) X(rt_register_cart_strs) X(rt_str_new) X(rt_str_data) X(rt_str_len) \
     X(rt_arena_now) X(rt_arena_rewind) X(rt_arena_take) X(rt_arena_storage) \
-    X(rt_table_new) X(rt_table_new_typed) X(rt_shape_begin) X(rt_array_begin) X(rt_values_from_nums) X(rt_values_from_strs) X(rt_array_trim) X(rt_get_num) X(rt_set_num) X(rt_get_element_boxed) X(rt_get_element_number) X(rt_get_element_handle) X(rt_get_element_truth) X(rt_set_element_boxed) X(rt_set_element_number) X(rt_set_element_handle) X(rt_set_element_truth) X(rt_all_next_borrowed_boxed) X(rt_all_next_borrowed_number) X(rt_all_next_borrowed_handle) X(rt_all_next_borrowed_truth) X(rt_all_next_boxed) X(rt_all_next_number) X(rt_all_next_handle) X(rt_all_next_truth) X(rt_array_values) X(rt_array_remove) X(rt_shape_refs) X(rt_get_number) X(rt_set_number) X(rt_get_maybe_number) X(rt_set_maybe_number) X(rt_set_maybe_number_bits) X(rt_get_handle) X(rt_set_handle) X(rt_get_truth) X(rt_set_truth) X(rt_get_field) X(rt_set_field) X(rt_rawget) X(rt_rawset) X(rt_rawlen) X(rt_next) X(rt_setmetatable) X(rt_getmetatable) \
+    X(rt_table_new) X(rt_table_new_typed) X(rt_tables_from_data) X(rt_shape_begin) X(rt_array_begin) X(rt_values_from_nums) X(rt_values_from_strs) X(rt_array_trim) X(rt_get_num) X(rt_set_num) X(rt_get_element_boxed) X(rt_get_element_number) X(rt_get_element_handle) X(rt_get_element_truth) X(rt_set_element_boxed) X(rt_set_element_number) X(rt_set_element_handle) X(rt_set_element_truth) X(rt_all_next_borrowed_boxed) X(rt_all_next_borrowed_number) X(rt_all_next_borrowed_handle) X(rt_all_next_borrowed_truth) X(rt_all_next_boxed) X(rt_all_next_number) X(rt_all_next_handle) X(rt_all_next_truth) X(rt_array_values) X(rt_array_remove) X(rt_shape_refs) X(rt_get_number) X(rt_set_number) X(rt_get_maybe_number) X(rt_set_maybe_number) X(rt_set_maybe_number_bits) X(rt_get_handle) X(rt_set_handle) X(rt_get_truth) X(rt_set_truth) X(rt_get_field) X(rt_set_field) X(rt_rawget) X(rt_rawset) X(rt_rawlen) X(rt_next) X(rt_setmetatable) X(rt_getmetatable) \
     X(rt_table_setlist) X(rt_closure_new) X(rt_closure_get) X(rt_closure_static) X(rt_call) X(rt_method_call) \
     X(rt_return) X(rt_index) X(rt_get) X(rt_setindex) X(rt_register_sites) X(rt_get_site) X(rt_setindex_site) X(rt_arith) X(rt_unm_slow) X(rt_len) X(rt_concat) X(rt_builder_set) X(rt_builder_append) X(rt_builder_byte) X(rt_builder_string) X(rt_builder_clear) X(rt_builder_free) X(rt_eq) X(rt_lt) \
     X(rt_le) X(rt_tonumber_arith_slow) X(rt_arith_fail) X(rt_for_number_slow) X(rt_bitop) X(rt_bnot) X(rt_tostring) X(rt_peek_op) \

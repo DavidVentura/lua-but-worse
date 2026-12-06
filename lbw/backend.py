@@ -20,6 +20,7 @@ from .flow_facts import operation_key
 from .controlflow import executable
 from .valueflow import kind as value_kind
 from .slots import Placement, SlotKind
+from .tabledata import Dictionary, Item, Positional, Run, Shaped, StringConstant, TableData, TableRef, encode
 
 if TYPE_CHECKING:
     from .codegen import CartGen, NativeEntry
@@ -74,11 +75,43 @@ class Emitted:
     pinned: bool = False                 # a cart constant: no reference to count
 
 
+@dataclass(frozen=True)
+class DataRun:
+    """Tables built once whose stores, right after them, give constants and each other (ir.Construction.DATA),
+    built from the cart's data where the first of them is."""
+    tables: tuple[ir.Allocate, ...]
+    # each table's stores, in order
+    stores: dict[ir.Value, tuple[ir.StoreIndex, ...]]
+    # what its stores give that the run doesn't make: tables built before it
+    inputs: tuple[ir.Value, ...]
+
+
 @dataclass
 class Bundle:
     picks: int = 0                      # how many leading results are picked
     consumer: Optional[object] = None   # the operation taking every result as its trailing arguments
     fixed: int = 0                      # how many values that consumer puts before them
+
+
+def holders_last(tables: list[ir.Allocate], stores: dict[ir.Value, list[ir.StoreIndex]]) -> tuple[ir.Allocate, ...]:
+    """The tables each after the tables it holds, which a constructor makes after its own Allocate."""
+    allocates = {table.result: table for table in tables}
+    ordered: list[ir.Allocate] = []
+    placed: set[ir.Value] = set()
+
+    def place(table: ir.Allocate, holding: frozenset[ir.Value]):
+        assert table.result not in holding, "a folded table within itself"
+        if table.result in placed:
+            return
+        for store in stores[table.result]:
+            if store.value in allocates:
+                place(allocates[store.value], holding | {table.result})
+        placed.add(table.result)
+        ordered.append(table)
+
+    for table in tables:
+        place(table, frozenset())
+    return tuple(ordered)
 
 
 ARITH_C = {"+": "add", "-": "sub", "*": "mul", "/": "div", "\\": "idiv", "%": "mod", "^": "pow"}
@@ -232,6 +265,9 @@ class FunctionEmitter:
                 marks.append(segment)
             self.segments[block.index] = marks + [segment]
         self.constructors = self.find_constructors()
+        # operations whose work another one does, which write no code of their own
+        self.folded: set[int] = set()
+        self.find_data_runs()
         self.find_appends()
         self.uses = self.find_uses()
         self.storage_uses = self.find_storage_uses()
@@ -271,6 +307,8 @@ class FunctionEmitter:
     def operation_inputs(self, op) -> list[ir.Value]:
         if id(op) in self.folded:
             return []
+        if id(op) in self.data_runs:
+            return list(self.data_runs[id(op)].inputs)
         match op:
             case ir.Load() | ir.Constant() | ir.Variadic() | ir.Line() | ir.Allocate():
                 return []
@@ -434,12 +472,63 @@ class FunctionEmitter:
                 return [arguments]
         return []
 
+    def find_data_runs(self):
+        """Each run of ir.Construction.DATA tables, by the id of its first Allocate, which builds them all: their
+        operations are folded into it but for the constants, which the backend writes no code for."""
+        self.data_runs: dict[int, DataRun] = {}
+        built = {op.result for block in self.function.blocks for op in block.operations
+                 if isinstance(op, ir.Allocate) and op.construction == ir.Construction.DATA}
+        in_runs: set[int] = set()
+        for block in self.function.blocks:
+            start = 0
+            while start < len(block.operations):
+                head = block.operations[start]
+                if not (isinstance(head, ir.Allocate) and head.result in built):
+                    start += 1
+                    continue
+                run, end = self.data_run(block, start, built)
+                self.data_runs[id(head)] = run
+                building = {id(op) for op in block.operations[start:end + 1] if not isinstance(op, ir.Constant)}
+                self.folded |= building - {id(head)}
+                in_runs |= building
+                start = end + 1
+        # a store into one of these tables anywhere else would find nothing to store into
+        assert all(id(op) in in_runs for block in self.function.blocks for op in block.operations
+                   if isinstance(op, ir.StoreIndex) and op.owner in built), "a folded table's stores are apart from it"
+
+    def data_run(self, block: ir.Block, start: int, built: set[ir.Value]) -> tuple[DataRun, int]:
+        """The run of folded tables whose first Allocate is at `start`, and where its last operation is: the
+        constants among its operations are the only others it takes in."""
+        tables: list[ir.Allocate] = []
+        stores: dict[ir.Value, list[ir.StoreIndex]] = {}
+        end = start
+        for position in range(start, len(block.operations)):
+            op = block.operations[position]
+            if isinstance(op, ir.Allocate) and op.result in built:
+                tables.append(op)
+                stores[op.result] = []
+            elif isinstance(op, ir.StoreIndex) and op.owner in stores:
+                stores[op.owner].append(op)
+            elif not isinstance(op, ir.Constant):
+                break
+            if not isinstance(op, ir.Constant):
+                end = position
+        inputs: list[ir.Value] = []
+        for op in (store for held in stores.values() for store in held):
+            assert op.key in self.flow.constants, f"a folded table's key isn't a constant: {op!r}"
+            if op.value in stores or op.value in self.flow.constants or op.value in inputs:
+                continue
+            defined_in, defined_at, _ = self.definitions[op.value]
+            assert defined_in != block.index or defined_at < start, "a folded table holds what comes after it"
+            inputs.append(op.value)
+        return DataRun(holders_last(tables, stores), {table: tuple(ops) for table, ops in stores.items()},
+                       tuple(inputs)), end
+
     def find_appends(self):
         """`s = s .. parts` on a string local appends the parts to the local's bytes at the store, so building a string
         a piece at a time doesn't make a string of every prefix; a chr only such a part uses appends its byte."""
         self.appends: dict[int, tuple[ir.Value, ...]] = {}
         self.chr_bytes: dict[ir.Value, ir.Value] = {}
-        self.folded: set[int] = set()
         counts: dict[ir.Value, int] = {}
         for block in self.function.blocks:
             used = [v for op in block.operations for v in self.operation_inputs(op)]
@@ -513,6 +602,8 @@ class FunctionEmitter:
         for block in self.function.blocks:
             for i, op in enumerate(block.operations):
                 where = (block.index, i)
+                if id(op) in self.folded:
+                    continue
                 if id(op) in self.constructors:
                     where = self.constructor_ends[self.constructors[id(op)][0]]
                     # the table only exists once its last store builds it: a table nothing reads after that dies
@@ -1090,6 +1181,9 @@ class FunctionEmitter:
         # reads and allocations nothing uses have no effect worth keeping
         if isinstance(op, (ir.Load, ir.Pick, ir.Alias, ir.Closure, ir.Constant)) and op.result not in self.uses:
             return
+        if id(op) in self.data_runs:
+            self.build_data_run(self.data_runs[id(op)])
+            return
         if id(op) in self.folded:
             return
         if id(op) in self.appends:
@@ -1468,6 +1562,78 @@ class FunctionEmitter:
         proof, c = self.proof(SlotKind.NUMBER, value)
         assert proof != Proof.ABSENT, "a nil going where only numbers are kept"
         return c if proof == Proof.PRESENT else f"rt_shape_number({c})"
+
+    def build_data_run(self, run: DataRun):
+        """Builds a run of folded tables from the data tabledata.py writes for them, as the analysis laid each out;
+        those something after the run reads come out owned, in slots of their own."""
+        made = {table.result: TableRef(i) for i, table in enumerate(run.tables)}
+        given = {value: TableRef(len(run.tables) + i) for i, value in enumerate(run.inputs)}
+        layouts: dict[int, int] = {}
+        storages: list[str] = []
+
+        def item(value: ir.Value) -> Item:
+            if value in made:
+                return made[value]
+            if value in given:
+                return given[value]
+            constant = self.flow.constants[value]
+            return StringConstant(self.cart.const_str(constant)) if type(constant) is bytes else constant
+
+        tables = []
+        for allocate in run.tables:
+            stores = run.stores[allocate.result]
+            target = self.storage_target(allocate.storage)
+            storage = None
+            if target is not None:
+                storage = len(storages)
+                storages.append(target)
+            site = allocate.source.expression
+            slotted = {store.slot: store.value for store in stores if store.slot is not None}
+            entries = [store for store in stores if store.slot is None]
+            if allocate.positional:
+                assert not entries and sorted(slotted) == list(range(allocate.fields))
+                begin = Positional(self.cart.elements_of(site), tuple(item(slotted[i]) for i in range(allocate.fields)))
+            elif allocate.keys or allocate.grown:
+                n, arranged = self.cart.layout(allocate.keys + allocate.grown)
+                assert sorted(slotted) == list(range(len(allocate.keys)))
+                # a grown key's slot starts nil
+                values: list[Item] = [None] * len(arranged.kinds)
+                for i, value in slotted.items():
+                    values[arranged.slots[i]] = item(value)
+                begin = Shaped(layouts.setdefault(n, len(layouts)), arranged, tuple(values))
+            else:
+                assert not slotted
+                # the entries from 1 up go straight into the array part, as rawset would have put them
+                elements: list[Item] = []
+                for store in entries:
+                    if len(elements) == allocate.array or self.flow.constants[store.key] != (len(elements) + 1) << 16 \
+                            or item(store.value) is None:
+                        break
+                    elements.append(item(store.value))
+                entries = entries[len(elements):]
+                begin = Dictionary(self.cart.elements_of(site), allocate.array, allocate.hash, tuple(elements))
+            tables.append(TableData(begin, storage, tuple((item(store.key), item(store.value)) for store in entries)))
+        outputs = tuple(i for i, table in enumerate(run.tables) if table.result in self.uses)
+        data = self.cart.static_data("uint8_t", tuple(map(str, encode(Run(tuple(tables), len(run.inputs), outputs)))))
+        layouts_c = self.cart.static_data("rt_layout* const", tuple(f"&LAYOUT{n}" for n in layouts)) if layouts else "NULL"
+        storages_c = "NULL"
+        if storages:
+            assert not self.resumable, "a frame that can suspend keeps no storage"
+            storages_c = self.new_label("s")
+            self.emit(f"rt_table_storage* {storages_c}[{len(storages)}] = {{{', '.join(storages)}}};")
+        inputs_c = "NULL"
+        if run.inputs:
+            inputs_c = self.new_label("in")
+            self.array(inputs_c, str(len(run.inputs)), tuple(self.value_c(value) for value in run.inputs))
+        # side by side, for the runtime to write them as one array
+        first = self.nslots
+        self.nslots += len(outputs)
+        for j, i in enumerate(outputs):
+            assert self.ownership[run.tables[i].result] != Ownership.SCALAR
+            self.expect_empty(self.slot_ref(first + j))
+            self.values[run.tables[i].result] = Emitted(Repr.VALUE, self.slot_ref(first + j), owned=first + j)
+        outputs_c = f"&{self.slot_ref(first)}" if outputs else "NULL"
+        self.emit(f"rt_tables_from_data({data}, {layouts_c}, {storages_c}, {inputs_c}, {outputs_c});")
 
     def construct(self, result: ir.Value):
         from .codegen import CodegenError

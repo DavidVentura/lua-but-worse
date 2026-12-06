@@ -2,7 +2,7 @@ import re
 
 from lbw import ir, valueflow
 from lbw.codegen import CartGen, folding_cart
-from lbw.compile import builtins_from
+from lbw.compile import builtins_from, compile_source
 from lbw.parser import parse
 from lbw.resolve import GlobalRef, resolve
 from conftest import EVALUATOR, Runner
@@ -409,3 +409,100 @@ def test_a_call_at_the_start_reading_the_console_or_assigning_a_function_is_left
     function _init() pressed() define() end
     '''
     assert len(direct_calls(lowered(src, "_init", apis=[CONSOLE]))) == 2
+
+
+def test_the_tables_a_call_at_the_start_left_are_built_from_data_as_the_cart_lays_them_out(tmp_path, run_cart):
+    src = '''
+    base = {n = 7}
+    function loaddata()
+      local shared = {name = "s", n = 2}
+      kinds = {
+        {name = "a", n = 1, maybe = 3, flag = true, nested = shared, mixed = 1, held = base},
+        {name = "b", n = 2.5, flag = false, nested = {name = "c", n = 3}, mixed = "x"},
+      }
+      rows = {shared, shared, {name = "d", n = 4}}
+      nums = {1, -2, 3.25, 32767, -32768, -0.5}
+      words = {"p", "q"}
+      truths = {true, false, true}
+      mixed = {1, "two", shared, true}
+      dict = {10, 20, 30, name = "dict", [0] = -1, [-3] = 0.5, [2.5] = shared, [true] = "yes"}
+      nested = {{1, 2}, {3, 4}, inner = {5}}
+    end
+    function _init() loaddata() end
+    function main()
+      local a, b = kinds[1], kinds[2]
+      printh(a.name .. a.n .. a.maybe .. tostr(a.flag) .. a.nested.name .. a.mixed .. a.held.n)
+      printh(b.name .. b.n .. tostr(b.maybe) .. tostr(b.flag) .. b.nested.name .. b.mixed)
+      printh(tostr(rows[1] == rows[2]) .. tostr(rows[1] == a.nested) .. tostr(mixed[3] == rows[1])
+             .. tostr(dict[2.5] == rows[1]) .. tostr(a.held == base))
+      printh(#rows .. #nums .. #words .. #truths .. #mixed .. #dict .. #nested)
+      printh(nums[1] .. nums[2] .. nums[3] .. nums[4] .. nums[5] .. nums[6] .. words[1] .. words[2]
+             .. tostr(truths[2]) .. mixed[2] .. tostr(mixed[4]))
+      printh(dict[1] + dict[2] + dict[3] .. dict.name .. dict[0] .. dict[-3] .. dict[true] .. nested[2][1]
+             .. nested.inner[1])
+      -- what the dropped tables held lives on where something else holds it
+      kinds, rows, mixed, dict = nil, nil, nil, nil
+      base.n += 1
+      printh(base.n .. nested[1][2])
+      return 0
+    end
+    '''
+    c = compile_source(EVALUATOR, src, test_hooks=True)
+    init = c[c.index("_init_direct(void) {"):]
+    init = init[:init.index("\n}\n")]
+    assert init.count("rt_tables_from_data(") == 1
+    assert "rt_rawset" not in init and "rt_shape_begin" not in init and "rt_array_begin" not in init
+    run = run_cart(src, tmp_path, Runner.INIT)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ["a13trues17", "b2.5[nil]falsecx", "truetruetruetruetrue", "3623432",
+                                       "1-23.2532767-32768-0.5pqfalsetwotrue", "60dict-10.5yes35", "82"]
+
+
+def test_tables_a_folded_call_gives_where_the_main_chunk_runs_once_are_built_from_data(tmp_path, run_cart):
+    src = '''
+    function grid(n)
+      local rows = {}
+      for y = 1, n do
+        local row = {}
+        for x = 1, n do add(row, {x = x, y = y}) end
+        add(rows, row)
+      end
+      return rows
+    end
+    cells = grid(3)
+    function main()
+      for i = 1, 2 do local again = grid(2) printh(again[2][1].y) end
+      printh(#cells .. cells[2][3].x .. cells[3][1].y)
+      return 0
+    end
+    '''
+    c = compile_source(EVALUATOR, src, test_hooks=True)
+    chunk = c[c.index("static void cart_main(rt_closure* self, rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {"):]
+    assert chunk[:chunk.index("\n}\n")].count("rt_tables_from_data(") == 1
+    # a folded call that may run again builds its tables as code, as fast as it can
+    assert c.count("rt_tables_from_data(") == 1
+    run = run_cart(src, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ["2", "2", "333"]
+
+
+def test_folded_tables_built_from_data_take_the_frame_storage_the_analysis_gave_them(tmp_path, run_cart):
+    src = '''
+    function grid(n)
+      local rows = {}
+      for y = 1, n do
+        local row = {}
+        for x = 1, n do add(row, {x = x, y = y}) end
+        add(rows, row)
+      end
+      return rows
+    end
+    local g = grid(2)
+    printh(g[2][1].y + #g .. g[1][2].x)
+    function main() return 0 end
+    '''
+    c = compile_source(EVALUATOR, src, test_hooks=True)
+    assert re.search(r"rt_tables_from_data\(D\d+, D\d+, L\d+_s, NULL, ", c)
+    run = run_cart(src, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ["42"]

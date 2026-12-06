@@ -161,6 +161,14 @@ StorageTarget = HeapStorage | FrameStorage | CallerStorage | ArenaStorage
 HEAP_STORAGE = HeapStorage()
 
 
+class Construction(Enum):
+    # its stores written out as code, for a constructor that may run often
+    CODE = auto()
+    # a folded table built once, whose stores right after it give constants and other such tables: the backend
+    # builds a run of these from the cart's data (tabledata.py)
+    DATA = auto()
+
+
 @dataclass(frozen=True)
 class Allocate:
     result: Value
@@ -175,6 +183,7 @@ class Allocate:
     # keys written after construction to every table this constructor builds, given slots after its own keys
     # that start nil, so those writes and the reads after them use the slot instead of a hash part
     grown: tuple[bytes, ...] = ()
+    construction: Construction = Construction.CODE
 
     @property
     def positional(self) -> bool:
@@ -875,15 +884,19 @@ class Lowerer:
                 self.emit(LoadIndex(inner, value, self.constant(key), IndexMode.RAW))
                 value = inner
             built[id(table)] = value
-        # new is in the order tables finish, so a table held in several places is built before what holds it
+        # new is in the order tables finish, so a table is built before what holds it; all of them before anything
+        # takes one, a run the backend builds from data
         for table in new:
-            if held[id(table)] > 1:
-                built[id(table)] = self.built_table(table, built)
+            value = self.value()
+            source = Source(self.folder.nested_site(), self.region, self.repeated)
+            for op in self.constructor(value, source, table, Construction.DATA, built):
+                self.emit(op)
+            built[id(table)] = value
 
         def value_of(item: Folded) -> Value:
             if not isinstance(item, FoldedTable):
                 return self.constant(item)
-            return built[id(item)] if id(item) in built else self.built_table(item, built)
+            return built[id(item)]
 
         for name, console_args in start.evaluation.console:
             source = Source(self.folder.nested_site(), self.region, self.repeated)
@@ -895,13 +908,7 @@ class Lowerer:
             self.emit(Store(GlobalRef(name), value_of(item)))
         self.spread[result] = tuple(value_of(item) for item in start.evaluation.results)
 
-    def built_table(self, table: FoldedTable, built: dict[int, Value]) -> Value:
-        value = self.value()
-        for op in self.constructor(value, Source(self.folder.nested_site(), self.region, self.repeated), table, built):
-            self.emit(op)
-        return value
-
-    def constructor(self, result: Value, source: Source, table: FoldedTable,
+    def constructor(self, result: Value, source: Source, table: FoldedTable, construction: Construction,
                     built: Optional[dict[int, Value]] = None) -> list[Operation]:
         """The operations of a constructor that makes a folded table, as the cart's own constructor of those
         constants would be lowered; a table within it that is in `built` is the value there."""
@@ -914,7 +921,7 @@ class Lowerer:
             if isinstance(item, FoldedTable):
                 # made just before the table holding it, a constructor of its own
                 nested = Source(self.folder.nested_site(), source.region, source.repeated)
-                operations.extend(self.constructor(value, nested, item, built))
+                operations.extend(self.constructor(value, nested, item, construction, built))
             else:
                 operations.append(Constant(value, item))
             return value
@@ -924,7 +931,8 @@ class Lowerer:
         elements = 0 < len(table.array) <= MAX_ELEMENTS and not table.hash
         slotted = len(keys) if layout else len(table.array) if elements else 0
         operations.append(Allocate(result, source, slotted, keys=tuple(keys) if layout else (),
-                                   array=0 if layout else len(table.array), hash=0 if layout else len(keys)))
+                                   array=0 if layout else len(table.array), hash=0 if layout else len(keys),
+                                   construction=construction))
         slots = iter(range(slotted)) if slotted else None
         entries = [((i + 1) << 16, item) for i, item in enumerate(table.array)] + list(table.hash)
         for key, item in entries:
@@ -938,7 +946,9 @@ class Lowerer:
         # from the end of each block, so the positions still to come stay where they were
         for index, position, table in sorted(made, key=lambda m: (m[0], -m[1])):
             folded, source, _, _ = self.folded_tables[table]
-            self.blocks[index].operations[position:position] = self.constructor(table, source, folded)
+            # the main chunk runs once, but for its loops
+            construction = Construction.DATA if self.info.node is None and not source.repeated else Construction.CODE
+            self.blocks[index].operations[position:position] = self.constructor(table, source, folded, construction)
 
     def prepare(self, target):
         if isinstance(target, ast.Name):

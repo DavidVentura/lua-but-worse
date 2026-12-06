@@ -987,6 +987,182 @@ rt_value rt_table_new_typed(uint16_t narr, uint16_t nhash, rt_slot_kind elements
     return table_new(narr, nhash, 0, elements);
 }
 
+// ---- tables from the cart's data (lbw/tabledata.py) ----
+enum { DATA_SHAPED, DATA_POSITIONAL, DATA_DICTIONARY };
+#define DATA_BEGIN 3
+#define DATA_IN_STORAGE (1 << 2)
+#define DATA_WITH_ENTRIES (1 << 3)
+#define DATA_ELEMENTS_SHIFT 4
+enum { DATA_NIL, DATA_FALSE, DATA_TRUE, DATA_NUMBER, DATA_STRING, DATA_TABLE };
+
+static uint64_t data_count64(const uint8_t** at) {
+    uint64_t value = 0;
+    for (uint8_t shift = 0;; shift += 7) {
+        uint8_t byte = *(*at)++;
+        value |= (uint64_t)(byte & 0x7f) << shift;
+        if (!(byte & 0x80)) return value;
+    }
+}
+
+static uint32_t data_count(const uint8_t** at) {
+    return (uint32_t)data_count64(at);
+}
+
+// a number's integer part when the low bit is clear, else its bits, either zigzagged
+static int32_t data_number_code(uint64_t code) {
+    uint32_t zigzag = (uint32_t)(code >> 1);
+    int32_t n = (int32_t)(zigzag >> 1) ^ -(int32_t)(zigzag & 1);
+    return code & 1 ? n : (int32_t)((uint32_t)n << 16);
+}
+
+// borrowed: a table is the run's own reference to it
+static rt_value data_item(const uint8_t** at, const rt_value* refs) {
+    switch (*(*at)++) {
+        case DATA_NIL:
+            return RT_NIL_V;
+        case DATA_FALSE:
+            return RT_FALSE_V;
+        case DATA_TRUE:
+            return RT_TRUE_V;
+        case DATA_NUMBER:
+            return RT_NUM_BITS(data_number_code(data_count64(at)));
+        case DATA_STRING:
+            return RT_STR_V(data_count(at));
+        case DATA_TABLE:
+            return refs[data_count(at)];
+    }
+    rt_error("invalid table data");
+}
+
+// a handle slot's value as the data has it, plus one: a cart's constant string is pinned, so it takes no reference,
+// and a table is the run's reference plus one, made its handle plus one with its reference taken
+static uint16_t data_handle(const uint8_t** at, uint8_t kind, const rt_value* refs) {
+    uint32_t data = data_count(at);
+    if (!data || kind == RT_SLOT_STRING) return (uint16_t)data;
+    rt_value value = refs[data - 1];
+    if (kind != RT_SLOT_TABLE || value.tag != RT_TAB) rt_error("a %s value in a field kept for tables", rt_typename(value));
+    field_incref(value);
+    return (uint16_t)(value.idx + 1u);
+}
+
+// n elements kept as `elements` into an array part that holds nothing yet, each with its reference
+static void data_elements(const uint8_t** at, uint8_t elements, void* arr, uint16_t n, const rt_value* refs) {
+    for (uint16_t i = 0; i < n; i++) {
+        switch (elements) {
+            case RT_SLOT_BOXED: {
+                rt_value value = data_item(at, refs);
+                field_incref(value);
+                ((rt_value*)arr)[i] = value;
+                break;
+            }
+            case RT_SLOT_NUMBER:
+                ((int32_t*)arr)[i] = data_number_code(data_count64(at));
+                break;
+            case RT_SLOT_TRUTH:
+                ((uint8_t*)arr)[i] = *(*at)++;
+                break;
+            default:
+                ((uint16_t*)arr)[i] = data_handle(at, elements, refs);
+        }
+    }
+}
+
+// every slot of a layout, in the order of their kinds, so each unboxed one is written as the cart's constructors
+// write them
+static void data_slots(const uint8_t** at, rt_value tv, rt_value* fields, const rt_layout* layout, const rt_value* refs) {
+    rt_table* t = tab(tv);
+    uint16_t ref = 0;
+    for (; ref < layout->boxed; ref++) {
+        rt_value value = data_item(at, refs);
+        fields[ref] = value;
+        if (value.tag < RT_COUNTED_FIRST || pinned(value)) continue;
+        rt_incref_obj(value);
+        if (ref < RELEASE_SLOTS) t->shaped.release_slots |= 1u << ref;
+    }
+    uint8_t* unboxed = (uint8_t*)(fields + layout->boxed);
+    // each 32 maybe-numbers after the word of their presence bits
+    for (uint8_t i = 0; i < layout->maybe_numbers; i++) {
+        uint8_t* group = unboxed + (i / 32u) * 33u * 4u;
+        if (i % 32u == 0) RT_SLOT(group, uint32_t, 0) = 0;
+        uint64_t code = data_count64(at);
+        RT_SLOT(group, int32_t, 4u + (i % 32u) * 4u) = code ? data_number_code(code - 1) : 0;
+        if (code) RT_SLOT(group, uint32_t, 0) |= 1u << (i % 32u);
+    }
+    int32_t* numbers = &RT_SLOT(fields, int32_t, layout->handles - layout->numbers * 4u);
+    for (uint8_t i = 0; i < layout->numbers; i++) numbers[i] = data_number_code(data_count64(at));
+    uint16_t* handles = &RT_SLOT(fields, uint16_t, layout->handles);
+    uint16_t nhandles = layout->strings + layout->tables + layout->functions;
+    for (uint16_t i = 0; i < nhandles; i++, ref++) {
+        uint8_t kind = i < layout->strings ? RT_SLOT_STRING : i < layout->strings + layout->tables ? RT_SLOT_TABLE
+                                                                                                   : RT_SLOT_FUNCTION;
+        handles[i] = data_handle(at, kind, refs);
+        if (kind != RT_SLOT_STRING && handles[i] && ref < RELEASE_SLOTS) t->shaped.release_slots |= 1u << ref;
+    }
+    uint8_t* truths = (uint8_t*)(handles + nhandles);
+    uint8_t ntruths = layout->n - layout->boxed - layout->maybe_numbers - layout->numbers - nhandles;
+    memcpy(truths, *at, ntruths);
+    *at += ntruths;
+}
+
+void rt_tables_from_data(const uint8_t* data, const rt_layout* const* layouts, rt_table_storage* const* storages,
+                         const rt_value* inputs, rt_value* outputs) {
+    const uint8_t* at = data;
+    uint32_t ntables = data_count(&at), ninputs = data_count(&at), noutputs = data_count(&at);
+    const uint8_t* named = at;
+    for (uint32_t j = 0; j < noutputs; j++) data_count(&at);
+    // the run's tables and then what it was given, each table holding the reference it was made with
+    size_t bytes = (ntables + ninputs) * sizeof(rt_value);
+    rt_value* refs = pool_alloc(bytes);
+    if (ninputs) memcpy(refs + ntables, inputs, ninputs * sizeof(rt_value));
+    for (uint32_t i = 0; i < ntables; i++) {
+        uint8_t first = *at++;
+        uint8_t elements = first >> DATA_ELEMENTS_SHIFT;
+        rt_value tv;
+        switch (first & DATA_BEGIN) {
+            case DATA_SHAPED: {
+                const rt_layout* layout = layouts[data_count(&at)];
+                rt_table_storage* storage = first & DATA_IN_STORAGE ? storages[data_count(&at)] : NULL;
+                rt_value* fields = rt_shape_begin(layout, storage, &tv);
+                data_slots(&at, tv, fields, layout, refs);
+                break;
+            }
+            case DATA_POSITIONAL: {
+                uint16_t n = (uint16_t)data_count(&at);
+                rt_table_storage* storage = first & DATA_IN_STORAGE ? storages[data_count(&at)] : NULL;
+                void* arr = rt_array_begin(n, elements, storage, &tv);
+                data_elements(&at, elements, arr, n, refs);
+                break;
+            }
+            case DATA_DICTIONARY: {
+                uint16_t narr = (uint16_t)data_count(&at), nhash = (uint16_t)data_count(&at);
+                uint16_t n = (uint16_t)data_count(&at);
+                tv = table_new(narr, nhash, 0, elements);
+                rt_table_parts* parts = &tab(tv)->dictionary;
+                data_elements(&at, elements, parts->arr, n, refs);
+                parts->arr_len = n;
+                break;
+            }
+            default:
+                rt_error("invalid table data");
+        }
+        refs[i] = tv;
+        if (!(first & DATA_WITH_ENTRIES)) continue;
+        for (uint32_t entries = data_count(&at); entries; entries--) {
+            rt_value key = data_item(&at, refs);
+            rt_value value = data_item(&at, refs);
+            rt_rawset(tv, key, value);
+        }
+    }
+    for (uint32_t j = 0; j < noutputs; j++) {
+        uint32_t i = data_count(&named);
+        outputs[j] = refs[i];
+        refs[i] = RT_NIL_V;
+    }
+    // what the run doesn't hand out lives on in the tables holding it
+    for (uint32_t i = 0; i < ntables; i++) rt_decref(refs[i]);
+    pool_release(refs, bytes);
+}
+
 static void table_parts_free(uint8_t elements, const rt_table_parts* parts) {
     // numbers and truths hold no references
     if (elements != RT_SLOT_NUMBER && elements != RT_SLOT_TRUTH) {
