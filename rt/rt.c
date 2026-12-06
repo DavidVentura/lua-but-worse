@@ -1578,7 +1578,7 @@ void rt_rawset(rt_value tv, rt_value key, rt_value value) {
         array_reserve(t, ak);
         rt_table_parts* parts = table_write_parts(t);
         element_init(t->elements, parts, parts->arr_len++, value);
-        array_absorb_from_hash(t);
+        if (parts->hash_cap) array_absorb_from_hash(t);
         return;
     }
     rt_entry* e = hash_find(t, key);
@@ -2512,6 +2512,39 @@ static rt_table* typed_table(rt_value obj, rt_slot_kind elements) {
     return t;
 }
 
+// A write of a value of an array's kind, not nil, one past the array part's last element, as rt_rawset appends it,
+// when the array has room for it; false, with nothing done, when it must grow first, which rt_rawset does. A key one
+// past the array can't be in the hash part, but those after it there continue the sequence once it is written.
+static inline __attribute__((always_inline)) bool append_element(rt_table* t, rt_slot_kind kind, rt_value value) {
+    const rt_table_parts* read = table_read_parts(t);
+    if (read->arr_len >= read->arr_cap) return false;
+    rt_table_parts* parts = table_write_parts(t);
+    uint16_t i = parts->arr_len++;
+    switch (kind) {
+        case RT_SLOT_BOXED:
+            field_incref(value);
+            ((rt_value*)parts->arr)[i] = value;
+            break;
+        case RT_SLOT_NUMBER:
+            ((int32_t*)parts->arr)[i] = value.num.bits;
+            break;
+        case RT_SLOT_TRUTH:
+            ((uint8_t*)parts->arr)[i] = rt_shape_truth(value);
+            break;
+        default:
+            ((uint16_t*)parts->arr)[i] = rt_shape_handle(value, handle_tags[kind]);
+            field_incref(value);
+            break;
+    }
+    if (parts->hash_cap) array_absorb_from_hash(t);
+    return true;
+}
+
+// t[key] = value appends when key is one past the array part and no metatable could take the write instead
+static inline bool appends_at(const rt_table* t, int32_t key) {
+    return t->meta == 0 && key > 0 && (key & 0xFFFF) == 0 && ((uint32_t)key >> 16) == table_read_parts(t)->arr_len + 1u;
+}
+
 void rt_set_element_boxed(rt_value obj, int32_t key, rt_value value) {
     if (rt_is_table(obj) && value.tag != RT_NIL) {
         rt_table* t = typed_table(obj, RT_SLOT_BOXED);
@@ -2524,26 +2557,31 @@ void rt_set_element_boxed(rt_value obj, int32_t key, rt_value value) {
             field_decref(old);
             return;
         }
+        if (appends_at(t, key) && append_element(t, RT_SLOT_BOXED, value)) return;
     }
     rt_setindex(obj, RT_NUM_BITS(key), value);
 }
 
 void rt_set_element_number(rt_value obj, int32_t key, int32_t bits) {
     if (rt_is_table(obj)) {
-        rt_table_parts* parts = table_write_parts(typed_table(obj, RT_SLOT_NUMBER));
+        rt_table* t = typed_table(obj, RT_SLOT_NUMBER);
+        rt_table_parts* parts = table_write_parts(t);
         uint16_t i;
         // a number array holds no nil, so every element within it is present
         if (element_index(parts, key, &i)) {
             ((int32_t*)parts->arr)[i] = bits;
             return;
         }
+        if (appends_at(t, key) && append_element(t, RT_SLOT_NUMBER, RT_NUM_BITS(bits))) return;
     }
     rt_setindex(obj, RT_NUM_BITS(key), RT_NUM_BITS(bits));
 }
 
 void rt_set_element_handle(rt_value obj, int32_t key, rt_tag tag, rt_value value) {
     if (rt_is_table(obj) && value.tag != RT_NIL) {
-        rt_table_parts* parts = table_write_parts(typed_table(obj, handle_kind(tag)));
+        rt_slot_kind kind = handle_kind(tag);
+        rt_table* t = typed_table(obj, kind);
+        rt_table_parts* parts = table_write_parts(t);
         uint16_t i;
         if (element_index(parts, key, &i) && ((uint16_t*)parts->arr)[i]) {
             uint16_t* slot = &((uint16_t*)parts->arr)[i];
@@ -2553,20 +2591,46 @@ void rt_set_element_handle(rt_value obj, int32_t key, rt_tag tag, rt_value value
             field_decref(old);
             return;
         }
+        if (appends_at(t, key) && append_element(t, kind, value)) return;
     }
     rt_setindex(obj, RT_NUM_BITS(key), value);
 }
 
 void rt_set_element_truth(rt_value obj, int32_t key, rt_value value) {
     if (rt_is_table(obj) && value.tag != RT_NIL) {
-        rt_table_parts* parts = table_write_parts(typed_table(obj, RT_SLOT_TRUTH));
+        rt_table* t = typed_table(obj, RT_SLOT_TRUTH);
+        rt_table_parts* parts = table_write_parts(t);
         uint16_t i;
         if (element_index(parts, key, &i) && ((uint8_t*)parts->arr)[i]) {
             ((uint8_t*)parts->arr)[i] = rt_shape_truth(value);
             return;
         }
+        if (appends_at(t, key) && append_element(t, RT_SLOT_TRUTH, value)) return;
     }
     rt_setindex(obj, RT_NUM_BITS(key), value);
+}
+
+// add(t, v) is raw in pico-8, so no __newindex takes it. A nil v adds nothing, as nothing is at that key to clear, and
+// a nil t is quietly ignored, as rt_std_add does; growing the array is left to it.
+void rt_append_boxed(rt_value t, rt_value value) {
+    if (t.tag == RT_NIL || value.tag == RT_NIL) return;
+    if (!append_element(typed_table(t, RT_SLOT_BOXED), RT_SLOT_BOXED, value)) (void)rt_std_add(t, value);
+}
+
+void rt_append_number(rt_value t, int32_t bits) {
+    if (t.tag == RT_NIL) return;
+    if (!append_element(typed_table(t, RT_SLOT_NUMBER), RT_SLOT_NUMBER, RT_NUM_BITS(bits))) (void)rt_std_add(t, RT_NUM_BITS(bits));
+}
+
+void rt_append_handle(rt_value t, rt_tag tag, rt_value value) {
+    if (t.tag == RT_NIL || value.tag == RT_NIL) return;
+    rt_slot_kind kind = handle_kind(tag);
+    if (!append_element(typed_table(t, kind), kind, value)) (void)rt_std_add(t, value);
+}
+
+void rt_append_truth(rt_value t, rt_value value) {
+    if (t.tag == RT_NIL || value.tag == RT_NIL) return;
+    if (!append_element(typed_table(t, RT_SLOT_TRUTH), RT_SLOT_TRUTH, value)) (void)rt_std_add(t, value);
 }
 
 // t[i] for an all() step over an array of a kind every caller passes as a constant, so only its case is compiled

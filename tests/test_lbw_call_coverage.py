@@ -70,12 +70,14 @@ def test_rnd_numeric_and_add_calls_skip_output_protocol():
         local b = rnd()
         local c = add({}, 4)
         local d = add({}, 5, nil)
-        return a,b,c,d
+        local e = add({}, 6, 1)
+        return a,b,c,d,e
     end
     ''', test_hooks=True)
     assert 'rt_rnd_limit(' in generated
     assert 'rt_std_rnd_number(' in generated
-    assert 'rt_std_add(' in generated
+    # a nil position adds at the end, straight into the array as add does
+    assert generated.count('rt_append_number(') == 2
     assert 'rt_std_insert(' in generated
     assert 'rt_bi_rnd(' not in generated
     assert 'rt_bi_add(' not in generated

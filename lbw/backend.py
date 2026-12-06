@@ -1960,10 +1960,25 @@ class FunctionEmitter:
             array = self.arguments_array(op.arguments)
             self.emit(f"(void)rt_std_add_args({array}, {self.arguments_count(op.arguments)});")
             self.finish_tail(op, op.arguments)
-        elif count.value >= 3:
+        elif count.value >= 3 and self.flow.get(op.position) != NIL:
             self.emit(f"(void)rt_std_insert({self.value_c(op.owner)}, {self.value_c(op.value)}, {self.value_c(op.position)});")
         else:
-            self.emit(f"(void)rt_std_add({self.value_c(op.owner)}, {self.value_c(op.value)});")
+            self.append_value(op.owner, op.value)
+
+    def append_value(self, owner: ir.Value, value: ir.Value):
+        """add(owner, value), straight into the array part when every table owner can be keeps one kind there."""
+        o = self.value_c(owner)
+        match self.elements(owner):
+            case None:
+                self.emit(f"(void)rt_std_add({o}, {self.value_c(value)});")
+            case SlotKind.BOXED:
+                self.emit(f"rt_append_boxed({o}, {self.value_c(value)});")
+            case SlotKind.NUMBER:
+                self.emit(f"rt_append_number({o}, {self.stored_number(value)});")
+            case SlotKind.TRUTH:
+                self.emit(f"rt_append_truth({o}, {self.value_c(value)});")
+            case handle:
+                self.emit(f"rt_append_handle({o}, {HANDLE_TAGS[handle]}, {self.value_c(value)});")
 
     def append_results(self, owner: ir.Value, start: int, bundle: ir.Value):
         if isinstance(self.definitions_of(bundle), ir.Variadic) and self.flow.count(bundle).value is None:
