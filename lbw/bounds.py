@@ -30,6 +30,32 @@ class Edge:
 
 
 @dataclass(frozen=True)
+class Range:
+    """A bound's keys as they are of whichever table it's of: its ends are integers, plus that table's length
+    where of_length, which is all within() needs, so accesses of different tables can share one."""
+    low: int
+    low_of_length: bool
+    high: int
+    high_of_length: bool
+    stride: int
+    from_high: bool
+
+    def within(self, length: Optional[int]) -> bool:
+        """Whether every key in the range is in 1..length; None for a length that isn't known, which only a range
+        holding at every length passes: one starting at a constant of at least 1 and ending at most at the length."""
+        if length is None:
+            return not self.low_of_length and self.low >= 1 and self.high_of_length and self.high <= 0
+        low = self.low + (length if self.low_of_length else 0)
+        high = self.high + (length if self.high_of_length else 0)
+        if low > high:
+            return True
+        # the keys the stride reaches, which end short of the far end when it falls between them
+        span = (high - low) // self.stride * self.stride
+        first, last = (high - span, high) if self.from_high else (low, low + span)
+        return 1 <= first and last <= length
+
+
+@dataclass(frozen=True)
 class Bound:
     """The integers from low to high, both included, every stride-th one counted from low, or from high when
     from_high: a loop's variable steps from its start. As an access's bound, its length ends are of the table it
@@ -42,15 +68,11 @@ class Bound:
     def within(self, length: Optional[int]) -> bool:
         """Whether every key in the range is in 1..length; None for a length that isn't known, which only a bound
         holding at every length passes: one starting at a constant of at least 1 and ending at most at the length."""
-        if length is None:
-            return self.low.of is None and self.low.offset >= 1 and self.high.of is not None and self.high.offset <= 0
-        low, high = self.low.at(length), self.high.at(length)
-        if low > high:
-            return True
-        # the keys the stride reaches, which end short of the far end when it falls between them
-        span = (high - low) // self.stride * self.stride
-        first, last = (high - span, high) if self.from_high else (low, low + span)
-        return 1 <= first and last <= length
+        return self.range().within(length)
+
+    def range(self) -> "Range":
+        return Range(self.low.offset, self.low.of is not None, self.high.offset, self.high.of is not None,
+                     self.stride, self.from_high)
 
     def constant(self) -> bool:
         return self.low.of is None and self.high.of is None

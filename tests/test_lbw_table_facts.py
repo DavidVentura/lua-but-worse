@@ -25,6 +25,10 @@ class Flow:
     def string_writes(self, site):
         return frozenset()
 
+    def handlers(self, sites, names):
+        return frozenset(handler for site in sites for meta in self.metatable(site) if isinstance(meta, Table)
+                         for name in names for handler in self.field(meta.site, name.encode('latin1')))
+
 
 def reads(source):
     tree = parse(source)

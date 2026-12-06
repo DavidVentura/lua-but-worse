@@ -182,9 +182,15 @@ class StorageAnalysis:
         # one object for each origin: the same objects named again at each call and each round are found in sets
         # by identity, without comparing their fields
         self.origins: dict[Origin, Origin] = {}
+        self.sets: dict[Origins, Origins] = {}
 
     def origin(self, origin: Origin) -> Origin:
         return self.origins.setdefault(origin, origin)
+
+    def interned(self, origins: Origins) -> Origins:
+        """One object for each set of origins a field holds: the summaries of functions that reach the same
+        objects hold the same sets in many fields, and a copy in each would take memory with their product."""
+        return self.sets.setdefault(origins, origins)
 
     def function_id(self, ident: int) -> FunctionStorage:
         if ident in self.summaries:
@@ -374,7 +380,7 @@ class _Function:
                     contents = self.result.contents.setdefault(owner, {})
                     held = contents.get(key, EMPTY)
                     if not projected <= held:
-                        contents[key] = held | projected
+                        contents[key] = self.analysis.interned(held | projected)
                         self.grow(owner)
         found = frozenset(values)
         self.reads[owners, key] = found, self.clock
@@ -407,7 +413,7 @@ class _Function:
             if values <= held:
                 continue
             new = values - held
-            fields[key] = held | new
+            fields[key] = self.analysis.interned(held | new)
             self.grow(owner)
             if owner == EXTERNAL:
                 self.retain(new)

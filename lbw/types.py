@@ -1,3 +1,4 @@
+from collections import defaultdict
 """Type inference for a function's locals: the set of Lua types each one can hold.
 
 A type is a set of the runtime's tags (nil, boolean, number, ...), as a bitmask; the empty set is "nothing
@@ -84,12 +85,28 @@ class _StartOrder:
         self.cache: dict[int, tuple[frozenset[str], frozenset[str]]] = {}
         self.written: set[str] = set()
         self.nonreturning: set[int] = set()
+        # an operation is asked again on every pass over its function, and an operator a cart's degenerate values
+        # reach can run every builtin as its metamethod
+        self.builtin_runs: dict[str, bool] = {}
+        self.unknowns: dict[tuple[int, int], bool] = {}
+        # each function's own part of reads_of, which every function that reaches it shares
+        self.own: dict[int, tuple[frozenset[str], frozenset[int]]] = {}
 
     def runs_builtin_code(self, name):
-        effect = builtin_effects(name, self.summaries)
-        return effect.callbacks or effect.unknown
+        runs = self.builtin_runs.get(name)
+        if runs is None:
+            effect = builtin_effects(name, self.summaries)
+            runs = self.builtin_runs[name] = effect.callbacks or effect.unknown
+        return runs
 
     def unknown(self, fid, op):
+        key = (fid, id(op))
+        found = self.unknowns.get(key)
+        if found is None:
+            found = self.unknowns[key] = self.runs_unknown(fid, op)
+        return found
+
+    def runs_unknown(self, fid, op):
         if isinstance(op, ir.Call):
             if isinstance(op.target, (ir.Indirect, ir.Method)):
                 # a table's __call handlers are among what the call reached, so the table itself runs nothing
@@ -119,6 +136,21 @@ class _StartOrder:
             return [callee.function for callee in self.callees.get((fid, op.result), ()) if isinstance(callee, Fn)]
         return []
 
+    def own_reads(self, fid) -> tuple[frozenset[str], frozenset[int]]:
+        """The globals fid's own operations can read, and the functions they call."""
+        found = self.own.get(fid)
+        if found is None:
+            reads, calls = set(), set()
+            for block in self.functions[fid].blocks:
+                for op in block.operations:
+                    if self.unknown(fid, op):
+                        reads |= self.tracked
+                    if isinstance(op, ir.Load) and isinstance(op.binding, GlobalRef):
+                        reads.add(op.binding.name)
+                    calls.update(self.called(fid, op))
+            found = self.own[fid] = (frozenset(reads), frozenset(calls))
+        return found
+
     def reads_of(self, fid):
         if fid not in self.local_reads:
             pending, seen, reads = [fid], set(), set()
@@ -127,13 +159,9 @@ class _StartOrder:
                 if current in seen:
                     continue
                 seen.add(current)
-                for block in self.functions[current].blocks:
-                    for op in block.operations:
-                        if self.unknown(current, op):
-                            reads |= self.tracked
-                        if isinstance(op, ir.Load) and isinstance(op.binding, GlobalRef):
-                            reads.add(op.binding.name)
-                        pending.extend(self.called(current, op))
+                own, calls = self.own_reads(current)
+                reads |= own
+                pending.extend(calls)
             self.local_reads[fid] = reads
         return self.local_reads[fid]
 
@@ -148,6 +176,24 @@ class _StartOrder:
         self.read |= reads - initial
         return initial | writes
 
+    def call_all(self, called: list[int], initial: set[str]) -> set[str]:
+        """What surely holds after one of called, each as call() takes it: what each of them reads goes from
+        initial once, and what all of them write joins it once, as a call can reach hundreds of functions."""
+        reads: set[str] = set()
+        writes: Optional[frozenset[str]] = None
+        for fid in called:
+            if fid in self.active:
+                reads |= self.reads_of(fid)
+                writes = frozenset()
+                continue
+            summary = self.cache.get(fid)
+            if summary is None:
+                summary = self.cache[fid] = self.summarize(fid)
+            reads |= summary[1]
+            writes = summary[0] if writes is None else writes & summary[0]
+        self.read |= reads - initial
+        return initial | writes
+
     def summarize(self, fid) -> tuple[frozenset[str], frozenset[str]]:
         """The globals a call of fid surely assigns, and those it reads before it assigns them, from a start
         where none are. What a call starts with only adds to the first and takes from the second, so one summary
@@ -157,11 +203,20 @@ class _StartOrder:
         self.active.add(fid)
         initial = set()
         edges, exits = {}, {}
+        # by block, the edges into it
+        entering: dict[int, list[tuple[int, int]]] = defaultdict(list)
+        for block in self.functions[fid].blocks:
+            match block.end:
+                case ir.Jump(target):
+                    entering[target].append((block.index, target))
+                case ir.Branch(_, yes, no):
+                    entering[yes].append((block.index, yes))
+                    entering[no].append((block.index, no))
         changed = True
         while changed:
             previous = dict(edges), dict(exits)
             for block in self.functions[fid].blocks:
-                paths = [done for (pred, target), done in edges.items() if target == block.index]
+                paths = [edges[edge] for edge in entering[block.index] if edge in edges]
                 if block.index == 0:
                     paths.append(initial)
                 if not paths:
@@ -177,7 +232,7 @@ class _StartOrder:
                         self.written.add(op.binding.name)
                     called = self.called(fid, op)
                     if called:
-                        done = set.intersection(*(self.call(callee, done) for callee in called))
+                        done = self.call_all(called, done)
                 match block.end:
                     case ir.Jump(target):
                         edges[block.index, target] = done

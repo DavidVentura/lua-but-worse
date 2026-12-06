@@ -26,10 +26,7 @@ class TableFacts:
     def handlers(self, shapes: Shapes, names: tuple[str, ...]) -> Optional[frozenset[AbstractValue]]:
         if self.flow is None or shapes.unknown or not shapes.sites:
             return None
-        return frozenset(handler for site in shapes.sites
-                         for meta in self.flow.metatable(site) if isinstance(meta, Table)
-                         for name in names for handler in self.flow.field(meta.site, name.encode('latin1'))
-                         | self.flow.string_writes(meta.site))
+        return self.flow.handlers(shapes.sites, names)
 
     def indexing(self, shapes: Shapes, mode: ir.IndexMode, key: bytes | int | None = None,
                  access: Access = Access.READ) -> Indexing:
