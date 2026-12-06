@@ -169,26 +169,16 @@ class StorageAnalysis:
         self.invocations = invocations
         self.callees = callees
         self.summaries: dict[int, FunctionStorage] = {}
-        self.active: list[int] = []
-        # A call back into a function still being analysed takes what that function was last found to do, starting
-        # from nothing, and the function is analysed again until that stops changing. What the functions between
-        # found meanwhile rests on it, so they are only kept once it settles: by each, the lowest position on the
-        # stack of a function it rests on.
+        # The functions that call each other, directly or through others, are analysed together: a call between
+        # them takes what the callee was last found to do, starting from nothing, and all of them are analysed
+        # again until none of that changes. Each one's summary is what it does whichever of them is called first,
+        # which analysing each call of one by what the others were found to do with it on the stack can't give
+        # without going through every order of their calls.
+        self.components = _components(functions, callees, metamethod_calls)
         self.provisional: dict[int, FunctionStorage] = {}
-        self.resting: dict[int, int] = {}
         # one object for each origin: the same objects named again at each call and each round are found in sets
         # by identity, without comparing their fields
         self.origins: dict[Origin, Origin] = {}
-        # what a function that rests on one being analysed was found to do, by the stack it was analysed on and with
-        # the lowest position on it that it rests on. It holds until a function's provisional summary changes, so the
-        # function's other calls in the same round take it rather than analysing it again, and their callees again
-        # in turn, which grows with the depth of the calls within a recursion.
-        self.unsettled: dict[tuple[int, ...], tuple[FunctionStorage, int]] = {}
-
-    def rest(self, position: int):
-        """Each function on the stack above `position` rests on the one there."""
-        for above in self.active[position + 1:]:
-            self.resting[above] = min(self.resting.get(above, position), position)
 
     def origin(self, origin: Origin) -> Origin:
         return self.origins.setdefault(origin, origin)
@@ -196,38 +186,82 @@ class StorageAnalysis:
     def function_id(self, ident: int) -> FunctionStorage:
         if ident in self.summaries:
             return self.summaries[ident]
-        if ident in self.active:
-            self.rest(self.active.index(ident))
-            self.provisional.setdefault(ident, FunctionStorage(retained=EMPTY))
+        if ident in self.provisional:
             return self.provisional[ident]
-        stack = (*self.active, ident)
-        if stack in self.unsettled:
-            result, resting = self.unsettled[stack]
-            self.rest(resting)
-            return result
-        function = self.functions[ident]
-        position = len(self.active)
-        self.active.append(ident)
+        component = self.components[ident]
+        for member in component:
+            self.provisional[member] = FunctionStorage(retained=EMPTY)
         for rounds in range(100):
-            result = _Function(self, function).analyze()
-            if ident not in self.provisional:
-                break
-            previous = self.provisional[ident]
-            self.provisional[ident] = result
-            self.unsettled.clear()
-            if (previous.results, previous.retained, previous.contents) == (result.results, result.retained, result.contents):
+            changed = False
+            for member in component:
+                result = _Function(self, self.functions[member]).analyze()
+                previous = self.provisional[member]
+                self.provisional[member] = result
+                changed |= (previous.results, previous.retained, previous.contents) != \
+                    (result.results, result.retained, result.contents)
+            if not changed:
                 break
         else:
-            raise AssertionError(f"storage of recursive function {function.index} never settled")
-        self.active.pop()
-        if self.provisional.pop(ident, None) is not None:
-            self.unsettled.clear()
-        resting = self.resting.pop(ident, position)
-        if resting < position:
-            self.unsettled[stack] = result, resting
-            return result
-        self.summaries[ident] = result
-        return result
+            raise AssertionError(f"storage of recursive functions {sorted(self.functions[m].index for m in component)} "
+                                 f"never settled")
+        for member in component:
+            self.summaries[member] = self.provisional.pop(member)
+        return self.summaries[ident]
+
+
+def _components(functions: dict[int, ir.Function], callees: dict[int, dict[ir.Value, Callees]],
+                metamethod_calls: dict[int, dict[ir.Value, int]]) -> dict[int, tuple[int, ...]]:
+    """The strongly connected components of the call graph (Tarjan's), by each function in them, in the order of
+    the functions."""
+    position = {function: index for index, function in enumerate(functions)}
+    calls = {function: sorted({*(callee for found in callees.get(function, {}).values() for callee in found.functions),
+                               *metamethod_calls.get(function, {}).values()} & functions.keys(),
+                              key=position.__getitem__)
+             for function in functions}
+    order: dict[int, int] = {}
+    low: dict[int, int] = {}
+    stack: list[int] = []
+    on_stack: set[int] = set()
+    found: dict[int, tuple[int, ...]] = {}
+    for root in functions:
+        if root in order:
+            continue
+        order[root] = low[root] = len(order)
+        stack.append(root)
+        on_stack.add(root)
+        work = [(root, iter(calls[root]))]
+        while work:
+            function, pending = work[-1]
+            descended = False
+            for callee in pending:
+                if callee not in order:
+                    order[callee] = low[callee] = len(order)
+                    stack.append(callee)
+                    on_stack.add(callee)
+                    work.append((callee, iter(calls[callee])))
+                    descended = True
+                    break
+                if callee in on_stack:
+                    low[function] = min(low[function], order[callee])
+            if descended:
+                continue
+            work.pop()
+            if work:
+                caller = work[-1][0]
+                low[caller] = min(low[caller], low[function])
+            if low[function] != order[function]:
+                continue
+            component = []
+            while True:
+                member = stack.pop()
+                on_stack.discard(member)
+                component.append(member)
+                if member == function:
+                    break
+            members = tuple(sorted(component, key=position.__getitem__))
+            for member in members:
+                found[member] = members
+    return found
 
 
 class _Function:
@@ -522,7 +556,7 @@ class _Function:
         imported = {}
         # a call back into a function still being analysed builds its objects at a depth of calls no storage here
         # can follow, and naming them by the call would grow their paths at every round, so they are foreign
-        recursive = function in self.analysis.active
+        recursive = function in self.analysis.provisional
         for origin in () if recursive else visible:
             # what the callee retains is foreign to every caller as well: a copy of it at each call would multiply
             # with the depth of the calls that reach it, and could only be retained in turn

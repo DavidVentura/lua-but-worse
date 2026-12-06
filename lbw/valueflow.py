@@ -2291,8 +2291,8 @@ def _finish(solver: _Solver) -> ValueFlow:
                      frozenset(key[1] for key in solver.done if key[0] == "function"),
                      frozenset((key[1], key[2], key[3]) for key in solver.done if key[0] == "cfg edge"),
                      frozenset(solver.points), solver.counts, frozenset(solver.bundles), frozenset(solver.metatabled))
-    # the reactions close over the solver, so it would wait for a full collection, which compile_cart makes rare,
-    # to free all it built: without them it goes as soon as it's done
+    # the reactions close over the solver, so it would wait for a collection, which compile_cart pauses, to free all
+    # it built: without them it goes as soon as it's done
     solver.watchers = solver.count_watchers = None
     return flow
 

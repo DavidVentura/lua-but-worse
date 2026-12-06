@@ -45,20 +45,18 @@ def builtins_from(evaluator: Evaluator, apis: list[tuple[Path, str, str, str]]) 
     return Builtins(functions, direct, evaluator)
 
 
-# a full collection walks every object the analyses keep, millions for a large cart, and at Python's default the
-# heap growing by a quarter starts one, so they come again and again as the value flow grows. What the analyses
-# leave is freed as they finish, without waiting for one.
-FULL_COLLECTION_THRESHOLD = 1000
-
-
+# the analyses keep millions of objects for a large cart, and each collection of the older generations walks them
+# all, again and again as the value flow grows, while what a compile leaves to collect is freed by reference counting
+# as soon as it's done: no structure it builds is a cycle that holds much
 @contextmanager
-def full_collections_rare():
-    thresholds = gc.get_threshold()
-    gc.set_threshold(thresholds[0], thresholds[1], FULL_COLLECTION_THRESHOLD)
+def collections_paused():
+    enabled = gc.isenabled()
+    gc.disable()
     try:
         yield
     finally:
-        gc.set_threshold(*thresholds)
+        if enabled:
+            gc.enable()
 
 
 @dataclass(frozen=True)
@@ -72,7 +70,7 @@ def compile_cart(evaluator: Evaluator, src: str, apis: list[tuple[Path, str, str
                  source_name: str = "cart.lua", test_hooks: bool = False,
                  kind_checks: KindChecks = KindChecks.TRUSTED,
                  folding: Folding = Folding.BUILTINS_AND_FUNCTIONS) -> CompiledCart:
-    with full_collections_rare():
+    with collections_paused():
         tree = parse(src)
         res = resolve(tree)
         headers = [h.name for h, _, _, _ in apis]

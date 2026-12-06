@@ -730,3 +730,29 @@ def test_cyclic_objects_are_those_what_they_hold_leads_back_to():
     assert storage.cyclic((a, b, c, d, e)) == {a, b, c}
     # the parameter is on the cycle too, but only the candidates asked about are given
     assert storage.cyclic((d, e)) == set()
+
+
+def test_functions_that_all_call_each_other_are_analysed_together(tmp_path, run_cart):
+    # each of them calls every other one: analysing one with the calls that reach it on the stack would go through
+    # every order of those calls
+    names = [f"f{i}" for i in range(8)]
+    functions = "\n".join(f'''
+    function {name}(n,t)
+        local own={{v=n}}
+        if n<=0 then return t end
+        {" ".join(f"if n%8=={j} then {other}(n-1,t) end" for j, other in enumerate(names) if other != name)}
+        add(t,own.v)
+        return t
+    end''' for name in names)
+    source = f'''{functions}
+    function main()
+        local t=f0(20,{{}})
+        printh(#t)
+        printh(t[1])
+        printh(t[#t])
+        return 0
+    end
+    '''
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['20', '1', '20']
