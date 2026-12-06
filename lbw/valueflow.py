@@ -2393,12 +2393,12 @@ def solve(res: Resolution, functions: dict[int, ir.Function], is_builtin: Callab
     strings."""
     infos = _infos(res)
     solver = _Solver(res, functions, infos, is_builtin, direct, facts, set(res.assigned_globals))
-    nothing = solver.values_bundle(("engine",), [])
-    solver.invoke(("main",), Fn(id(res.main)), nothing, ("main result",), through_value=False)
     built = Counter(op.source.expression for function in functions.values() for block in function.blocks
                     for op in block.operations if isinstance(op, ir.Allocate))
     solver.single_sites = {op.source.expression for op in _loop_free_allocations(functions[id(res.main)])
                            if built[op.source.expression] == 1}
+    nothing = solver.values_bundle(("engine",), [])
+    solver.invoke(("main",), Fn(id(res.main)), nothing, ("main result",), through_value=False)
     entries = tuple(entry_points)
     hosted = tuple(host_calls)
 
