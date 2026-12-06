@@ -1042,6 +1042,12 @@ class FunctionEmitter:
                     self.binding_c(op.binding)
         for block in self.function.blocks:
             self.label(f"B{block.index}")
+            # a block's own temporaries are used only within it, so scoping them to it lets the C compiler give
+            # the same stack to those of blocks that never run at once: a recursive function's frame is only
+            # as big as its biggest block needs, rather than the sum of them
+            scoped = not self.resumable
+            if scoped:
+                self.emit("{")
             uses_at = self.block_uses(block)
             self.c_locals.begin_statement()
             for (i, op), (live_after, live_before) in zip(enumerate(block.operations),
@@ -1059,6 +1065,8 @@ class FunctionEmitter:
                 self.release_after(op, live_after, uses_at[i])
             self.terminator(block, uses_at[len(block.operations)])
             self.c_locals.end_statement()
+            if scoped:
+                self.emit("}")
         return self.assemble(node, ReturnKind)
 
     def check_kinds(self, values):
@@ -2268,20 +2276,18 @@ class FunctionEmitter:
         match op.target:
             case ir.Method(name):
                 key = f"RT_STR_V({self.cart.const_str(name)})"
-                rest = ir.Arguments(op.arguments.prefix[1:], op.arguments.tail)
+                # the receiver goes first in the arguments, which are then the method's own
                 if op.arguments.tail is not None and op.arguments.tail in self.expanded:
                     array, count, fixed = self.expanded[op.arguments.tail]
-                    # the receiver is passed on its own, so the array is offset past it
-                    for i, value in enumerate(op.arguments.prefix[1:]):
-                        self.emit(f"{array}[{i + 1}] = {self.value_c(value)};")
-                    args, n = f"{array} + 1", f"{count} - 1"
+                    for i, value in enumerate(op.arguments.prefix):
+                        self.emit(f"{array}[{i}] = {self.value_c(value)};")
+                    args, n = array, count
                 else:
-                    args, n = self.arguments_array(rest), self.arguments_count(rest)
-                receiver = self.value_c(op.arguments.prefix[0])
+                    args, n = self.arguments_array(op.arguments), self.arguments_count(op.arguments)
                 if self.resumable:
-                    self.suspension_point(f"rt_rmethod_call({out}, {nout}, {receiver}, {key}, {args}, {n})")
+                    self.suspension_point(f"rt_rmethod_call({out}, {nout}, {key}, {args}, {n})")
                 else:
-                    self.emit(f"rt_method_call({out}, {nout}, {receiver}, {key}, {args}, {n});")
+                    self.emit(f"rt_method_call({out}, {nout}, {key}, {args}, {n});")
             case ir.Builtin("yield"):
                 assert self.resumable
                 args, n = self.arguments_array(op.arguments), self.arguments_count(op.arguments)

@@ -101,7 +101,8 @@ typedef struct rt_frame {
 void* rt_frame_enter(size_t size, rt_fn fn, rt_closure* self, void (*release)(rt_frame*));
 void rt_frame_leave(void* frame);
 bool rt_rcall(rt_value* out, uint8_t nout, rt_value f, const rt_value* args, uint16_t nargs);
-bool rt_rmethod_call(rt_value* out, uint8_t nout, rt_value obj, rt_value name, const rt_value* args, uint16_t nargs);
+// a method call, whose receiver is the first of its arguments
+bool rt_rmethod_call(rt_value* out, uint8_t nout, rt_value name, const rt_value* args, uint16_t nargs);
 bool rt_rcall_static(rt_fn fn, rt_closure* self, rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs);
 // yield() in a resumable function: suspends and returns true, or, when resumed, writes the resume values
 bool rt_yield_point(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs);
@@ -420,7 +421,8 @@ rt_closure* rt_closure_get(rt_value f);
 // a closure without upvalues is created once per function and never freed
 void rt_closure_static(rt_value* out, rt_fn fn, uint32_t* cache);
 void rt_call(rt_value* out, uint8_t nout, rt_value f, const rt_value* args, uint16_t nargs);
-void rt_method_call(rt_value* out, uint8_t nout, rt_value obj, rt_value name, const rt_value* args, uint16_t nargs);
+// a method call, whose receiver is the first of its arguments
+void rt_method_call(rt_value* out, uint8_t nout, rt_value name, const rt_value* args, uint16_t nargs);
 
 // Arrays of values whose length is only known at runtime: `inline_buf` holds `inline_cap` values on the caller's
 // stack and serves any request that fits; larger ones come from the heap. rt_scratch_free takes the same buffer.
@@ -766,7 +768,7 @@ static inline int32_t rt_std_bnot(rt_value a) {
 
 // Bumped whenever what carts and the firmware pass between them changes without changing the names below (a
 // value's layout, how it's passed): carts built for another number would load and then misbehave.
-#define RT_ABI 4
+#define RT_ABI 5
 
 // Every out-of-line symbol compiled carts may reference: the ELF loader resolves carts against this list,
 // so a function added above but missing here fails to load instead of linking against garbage.

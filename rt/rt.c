@@ -2089,13 +2089,10 @@ static bool co_pending_resumable;
 
 static void call_mm(rt_value* out, uint8_t nout, rt_value handler, const rt_value* args, uint16_t nargs);
 
-void rt_call(rt_value* out, uint8_t nout, rt_value f, const rt_value* args, uint16_t nargs) {
-    co_pending_resumable = false;
-    if (f.tag == RT_FUN) {
-        rt_closure* c = rt_closure_get(f);
-        c->fn(c, out, nout, args, nargs);
-        return;
-    }
+// a call of what isn't a function, kept out of rt_call: the room its arguments take with the value in front would
+// otherwise be in the frame of every call between the cart's functions, a recursive one's at every level
+static __attribute__((noinline)) void call_through_metamethod(rt_value* out, uint8_t nout, rt_value f,
+                                                              const rt_value* args, uint16_t nargs) {
     rt_value handler = metamethod(f, "__call", &mm_call);
     if (handler.tag == RT_NIL) rt_error("attempt to call a %s value", rt_typename(f));
     rt_value inline_buf[RT_EXPAND_INLINE + 1];
@@ -2106,18 +2103,23 @@ void rt_call(rt_value* out, uint8_t nout, rt_value f, const rt_value* args, uint
     rt_scratch_free(with_self, inline_buf);
 }
 
-void rt_method_call(rt_value* out, uint8_t nout, rt_value obj, rt_value name, const rt_value* args, uint16_t nargs) {
+void rt_call(rt_value* out, uint8_t nout, rt_value f, const rt_value* args, uint16_t nargs) {
+    co_pending_resumable = false;
+    if (f.tag != RT_FUN) {
+        call_through_metamethod(out, nout, f, args, nargs);
+        return;
+    }
+    rt_closure* c = rt_closure_get(f);
+    c->fn(c, out, nout, args, nargs);
+}
+
+void rt_method_call(rt_value* out, uint8_t nout, rt_value name, const rt_value* args, uint16_t nargs) {
     rt_value method = RT_NIL_V;
-    rt_index(&method, obj, name);
+    rt_index(&method, args[0], name);
     if (method.tag == RT_NIL) {
         rt_error("attempt to call method '%.*s' (a nil value)", rt_str_len(name), rt_str_data(name));
     }
-    rt_value inline_buf[RT_EXPAND_INLINE + 1];
-    rt_value* with_self = rt_scratch(inline_buf, RT_EXPAND_INLINE + 1, (uint32_t)nargs + 1);
-    with_self[0] = obj;
-    if (nargs) memcpy(with_self + 1, args, nargs * sizeof(rt_value));
-    rt_call(out, nout, method, with_self, nargs + 1);
-    rt_scratch_free(with_self, inline_buf);
+    rt_call(out, nout, method, args, nargs);
     rt_release(&method);
 }
 
@@ -2216,19 +2218,14 @@ bool rt_rcall(rt_value* out, uint8_t nout, rt_value f, const rt_value* args, uin
     return co_suspended();
 }
 
-bool rt_rmethod_call(rt_value* out, uint8_t nout, rt_value obj, rt_value name, const rt_value* args, uint16_t nargs) {
+bool rt_rmethod_call(rt_value* out, uint8_t nout, rt_value name, const rt_value* args, uint16_t nargs) {
     if (co_current != NULL && co_current->resuming) return co_resume_callee(out, nout);
     rt_value method = RT_NIL_V;
-    rt_index(&method, obj, name);
+    rt_index(&method, args[0], name);
     if (method.tag == RT_NIL) {
         rt_error("attempt to call method '%.*s' (a nil value)", rt_str_len(name), rt_str_data(name));
     }
-    rt_value inline_buf[RT_EXPAND_INLINE + 1];
-    rt_value* with_self = rt_scratch(inline_buf, RT_EXPAND_INLINE + 1, (uint32_t)nargs + 1);
-    with_self[0] = obj;
-    if (nargs) memcpy(with_self + 1, args, nargs * sizeof(rt_value));
-    bool suspended = rt_rcall(out, nout, method, with_self, nargs + 1);
-    rt_scratch_free(with_self, inline_buf);
+    bool suspended = rt_rcall(out, nout, method, args, nargs);
     rt_release(&method);
     return suspended;
 }
