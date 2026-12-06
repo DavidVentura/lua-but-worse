@@ -753,6 +753,18 @@ static uint16_t* table_refs;
 static uint16_t* table_shape;       // the layout id of a shaped table, 0 for any other
 static rt_value** table_fields;     // a shaped table's field values
 static uint16_t table_hot_cap;
+// the running cart's copy of where these are, which its compiled accesses read
+static rt_tables_view* cart_view;
+
+static void view_publish(void) {
+    if (cart_view == NULL) return;
+    *cart_view = (rt_tables_view){table_shape, table_fields, (rt_table* const*)tables.items};
+}
+
+void rt_register_tables(rt_tables_view* view) {
+    cart_view = view;
+    view_publish();
+}
 
 static void table_hot_grow(void) {
     if (table_hot_cap >= tables.slots.cap) return;
@@ -761,6 +773,8 @@ static void table_hot_grow(void) {
     table_fields = hot_realloc(table_fields, tables.slots.cap * sizeof(rt_value*));
     if (table_refs == NULL || table_shape == NULL || table_fields == NULL) rt_error("out of memory for tables");
     table_hot_cap = tables.slots.cap;
+    // tables.items grew with them
+    view_publish();
 }
 
 // A shaped table that owns its fields is one pool block: its struct, then the values. Other handled tables' structs
@@ -2129,14 +2143,26 @@ void rt_call(rt_value* out, uint8_t nout, rt_value f, const rt_value* args, uint
     c->fn(c, out, nout, args, nargs);
 }
 
-void rt_method_call(rt_value* out, uint8_t nout, rt_value name, const rt_value* args, uint16_t nargs) {
-    rt_value method = RT_NIL_V;
-    rt_index(&method, args[0], name);
+// calls an owned method with the arguments, the receiver first, and releases it
+static void call_owned_method(rt_value* out, uint8_t nout, rt_value method, rt_value name, const rt_value* args,
+                              uint16_t nargs) {
     if (method.tag == RT_NIL) {
         rt_error("attempt to call method '%.*s' (a nil value)", rt_str_len(name), rt_str_data(name));
     }
     rt_call(out, nout, method, args, nargs);
     rt_release(&method);
+}
+
+void rt_method_call(rt_value* out, uint8_t nout, rt_value name, const rt_value* args, uint16_t nargs) {
+    rt_value method = RT_NIL_V;
+    rt_index(&method, args[0], name);
+    call_owned_method(out, nout, method, name, args, nargs);
+}
+
+void rt_call_method(rt_value* out, uint8_t nout, rt_value method, uint16_t name, const rt_value* args, uint16_t nargs) {
+    // the method may replace itself in its receiver while it runs
+    rt_incref(method);
+    call_owned_method(out, nout, method, RT_STR_V(name), args, nargs);
 }
 
 // ======================================================================
@@ -2963,6 +2989,8 @@ static inline __attribute__((always_inline)) rt_value get_cached(rt_value obj, r
         if (found.values == NULL && found.entry == NULL) found = icache_find(tab(obj), key, ic);
         rt_value value = found.values ? slot_load(found.values, cached_place(ic)) : found.entry ? *found.entry : RT_NIL_V;
         if (value.tag != RT_NIL) return value;
+        // the site's lookup was complete for a string key, so without a metatable an absent one is nil
+        if (!tab(obj)->meta) return RT_NIL_V;
     }
     // absent keys, __index and everything that isn't a table
     return rt_get(obj, key);
@@ -2994,126 +3022,51 @@ void rt_register_sites(rt_icache* sites) {
     site_caches = sites;
 }
 
-rt_value rt_get_field(rt_value obj, const rt_layout* layout, uint8_t slot) {
-    // the compiler's proof is checked: a wrong one would read another table's memory
-    if (!rt_is_table(obj)) rt_error("field read from a non-table value");
-    if (slot >= layout->boxed) rt_error("boxed read of an unboxed field");
-    rt_value value;
-    if (obj.tag == RT_LOCAL_TAB) {
-        const rt_table* t = &obj.local->header;
-        if (t->kind != TABLE_SHAPED || t->shaped.layout->id != layout->id) rt_error("field read from a table of another shape");
-        value = storage_fields(obj.local)[slot];
-    } else {
-        if (table_shape[obj.idx] != layout->id) rt_error("field read from a table of another shape");
-        value = table_fields[obj.idx][slot];
-    }
-    // a nil field asks __index like any other read
-    return value.tag != RT_NIL ? value : rt_get(obj, RT_STR_V(layout->keys[slot]));
+_Noreturn void rt_index_fail(rt_value t) {
+    rt_error("attempt to index a %s value", rt_typename(t));
 }
 
-void rt_set_field(rt_value obj, const rt_layout* layout, uint8_t slot, rt_value value) {
-    if (!rt_is_table(obj)) rt_error("field write to a non-table value");
-    if (slot >= layout->boxed) rt_error("boxed write of an unboxed field");
-    rt_value* field;
-    if (obj.tag == RT_LOCAL_TAB) {
-        const rt_table* t = &obj.local->header;
-        if (t->kind != TABLE_SHAPED || t->shaped.layout->id != layout->id) rt_error("field write to a table of another shape");
-        field = &storage_fields(obj.local)[slot];
-    } else {
-        if (table_shape[obj.idx] != layout->id) rt_error("field write to a table of another shape");
-        field = &table_fields[obj.idx][slot];
+// a checking build's compiled access verifies the compiler's proof here: a wrong one would read another table's memory
+rt_value* rt_checked_values(rt_value obj, const rt_layout* layout) {
+    if (!rt_is_table(obj)) rt_error("field access to a %s value", rt_typename(obj));
+    const rt_layout* found = table_layout(tab(obj));
+    if (found == NULL || found->id != layout->id) rt_error("field access to a table of another shape");
+    return table_values(tab(obj));
+}
+
+uint32_t rt_checked_place(rt_value obj, const uint32_t* row, uint16_t n) {
+    if (!rt_is_table(obj)) rt_error("field access to a %s value", rt_typename(obj));
+    const rt_layout* found = table_layout(tab(obj));
+    uint16_t i = RT_ROW(found != NULL ? found->id : 0u);
+    if (i >= n || row[i] == 0) rt_error("field access to a table of a shape the compiler didn't expect");
+    return row[i];
+}
+
+static slot_place place_from(uint32_t place) {
+    rt_slot_kind kind = RT_PLACE_KIND(place);
+    uint16_t offset = RT_PLACE_OFFSET(place);
+    return kind == RT_SLOT_BOXED ? (slot_place){kind, 0, offset / sizeof(rt_value)} : (slot_place){kind, RT_PLACE_BIT(place), offset};
+}
+
+void rt_put(rt_value obj, uint32_t place, uint16_t key, rt_value value) {
+    if (!rt_is_table(obj)) rt_index_fail(obj);
+    if (!RT_PLACE_PRESENT(place)) {
+        rt_setindex(obj, RT_STR_V(key), value);
+        return;
     }
     rt_table* t = tab(obj);
+    rt_value* values = table_values(t);
+    slot_place at = place_from(place);
     // an absent key asks __newindex like any other write; without a metatable there is none to ask
-    if (field->tag == RT_NIL && t->meta) {
-        rt_setindex(obj, RT_STR_V(layout->keys[slot]), value);
+    if (t->meta && slot_load(values, at).tag == RT_NIL) {
+        rt_setindex(obj, RT_STR_V(key), value);
         return;
     }
-    rt_store(field, value);
-    mark_release(&t->shaped.release_slots, slot, RT_NIL_V, value);
-}
-
-// the compiler's proof is checked as rt_get_field checks it
-static inline rt_value* unboxed_values(rt_value obj, const rt_layout* layout) {
-    if (obj.tag == RT_LOCAL_TAB) {
-        const rt_table* t = &obj.local->header;
-        if (t->kind != TABLE_SHAPED || t->shaped.layout->id != layout->id) rt_error("unboxed field access to a table of another shape");
-        return storage_fields(obj.local);
-    }
-    if (obj.tag != RT_TAB) rt_error("unboxed field access to a %s value", rt_typename(obj));
-    if (table_shape[obj.idx] != layout->id) rt_error("unboxed field access to a table of another shape");
-    return table_fields[obj.idx];
-}
-
-// an absent field asks __index like any other read; without a metatable there is none to ask
-static rt_value absent_read(rt_value obj, const rt_layout* layout, uint8_t slot) {
-    if (!tab(obj)->meta) return RT_NIL_V;
-    return rt_get(obj, RT_STR_V(layout->keys[slot]));
-}
-
-// and an absent one written asks __newindex
-static void unboxed_write(rt_value obj, const rt_layout* layout, uint8_t slot, slot_place place, rt_value value) {
-    rt_value* values = unboxed_values(obj, layout);
-    if (tab(obj)->meta && slot_load(values, place).tag == RT_NIL) {
-        rt_setindex(obj, RT_STR_V(layout->keys[slot]), value);
-        return;
-    }
-    slot_store(tab(obj), values, place, value);
-}
-
-int32_t rt_get_number(rt_value t, const rt_layout* layout, uint16_t offset) {
-    return RT_SLOT(unboxed_values(t, layout), int32_t, offset);
-}
-
-void rt_set_number(rt_value t, const rt_layout* layout, uint16_t offset, int32_t bits) {
-    RT_SLOT(unboxed_values(t, layout), int32_t, offset) = bits;
-}
-
-rt_value rt_get_maybe_number(rt_value t, const rt_layout* layout, uint8_t slot, uint16_t offset, uint8_t bit) {
-    rt_value* values = unboxed_values(t, layout);
-    if (RT_PRESENCE(values, offset, bit) >> (bit % 32u) & 1) return RT_NUM_BITS(RT_SLOT(values, int32_t, offset));
-    return absent_read(t, layout, slot);
-}
-
-void rt_set_maybe_number(rt_value t, const rt_layout* layout, uint8_t slot, uint16_t offset, uint8_t bit, rt_value value) {
-    unboxed_write(t, layout, slot, (slot_place){RT_SLOT_MAYBE_NUMBER, bit, offset}, value);
-}
-
-void rt_set_maybe_number_bits(rt_value t, const rt_layout* layout, uint8_t slot, uint16_t offset, uint8_t bit, int32_t bits) {
-    rt_value* values = unboxed_values(t, layout);
-    uint32_t* presence = &RT_PRESENCE(values, offset, bit);
-    uint32_t mask = 1u << (bit % 32u);
-    // writing over an absent field asks __newindex, as any write does
-    if (!(*presence & mask) && tab(t)->meta) {
-        rt_setindex(t, RT_STR_V(layout->keys[slot]), RT_NUM_BITS(bits));
-        return;
-    }
-    RT_SLOT(values, int32_t, offset) = bits;
-    *presence |= mask;
+    slot_store(t, values, at, value);
 }
 
 static rt_slot_kind handle_kind(rt_tag tag) {
     return tag == RT_STR ? RT_SLOT_STRING : tag == RT_TAB ? RT_SLOT_TABLE : RT_SLOT_FUNCTION;
-}
-
-rt_value rt_get_handle(rt_value t, const rt_layout* layout, uint8_t slot, uint16_t offset, rt_tag tag) {
-    uint16_t handle = RT_SLOT(unboxed_values(t, layout), uint16_t, offset);
-    if (handle) return (rt_value){.tag = tag, .idx = handle - 1u};
-    return absent_read(t, layout, slot);
-}
-
-void rt_set_handle(rt_value t, const rt_layout* layout, uint8_t slot, uint16_t offset, rt_tag tag, rt_value value) {
-    unboxed_write(t, layout, slot, (slot_place){handle_kind(tag), 0, offset}, value);
-}
-
-rt_value rt_get_truth(rt_value t, const rt_layout* layout, uint8_t slot, uint16_t offset) {
-    uint8_t truth = RT_SLOT(unboxed_values(t, layout), uint8_t, offset);
-    if (truth) return (rt_value){.tag = RT_BOOL, .b = truth - 1u};
-    return absent_read(t, layout, slot);
-}
-
-void rt_set_truth(rt_value t, const rt_layout* layout, uint8_t slot, uint16_t offset, rt_value value) {
-    unboxed_write(t, layout, slot, (slot_place){RT_SLOT_TRUTH, 0, offset}, value);
 }
 
 rt_value rt_get_site(rt_value obj, uint16_t site) {
@@ -3763,6 +3716,7 @@ void rt_reset(void) {
     table_refs = table_shape = NULL;
     table_fields = NULL;
     table_hot_cap = 0;
+    cart_view = NULL;
     for (uint16_t i = 0; i < table_chunk_count; i++) free(table_chunks[i]);
     free(table_chunks);
     table_chunks = NULL;

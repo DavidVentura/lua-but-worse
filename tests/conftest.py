@@ -83,10 +83,11 @@ class Runtime:
         return subprocess.run([str(exe)], capture_output=True, text=True,
                               env=dict(os.environ, ASAN_OPTIONS=asan_options), timeout=60)
 
-    def run_cart(self, src: str, directory: Path, runner: Runner = Runner.MAIN) -> subprocess.CompletedProcess:
+    def run_cart(self, src: str, directory: Path, runner: Runner = Runner.MAIN,
+                 kind_checks: KindChecks = KindChecks.CHECKED) -> subprocess.CompletedProcess:
         """Compiles `src`, builds it with the test runner and runs its main()."""
         c = directory / "cart.c"
-        c.write_text(compile_source(EVALUATOR, src, test_hooks=True, kind_checks=KindChecks.CHECKED))
+        c.write_text(compile_source(EVALUATOR, src, test_hooks=True, kind_checks=kind_checks))
         return self.run(self.build([c, self.runners[runner]], directory / "cart"))
 
 

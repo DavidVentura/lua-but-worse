@@ -96,8 +96,8 @@ def test_a_table_only_compiled_code_reaches_keeps_each_kind_unboxed(tmp_path, ru
     end
     '''
     generated = compile_source(EVALUATOR, source, test_hooks=True)
-    for access in ("rt_get_number(", "rt_get_maybe_number(", "rt_set_maybe_number(", "rt_set_maybe_number_bits(",
-                   "rt_get_handle(", "rt_set_handle(", "rt_get_truth(", "rt_set_truth("):
+    for access in ("rt_number_at(", "rt_maybe_number_at(", "rt_put_maybe_number(", "rt_put_maybe_bits(",
+                   "rt_handle_at(", "rt_put(", "rt_truth_at(", "rt_put_truth("):
         assert access in generated, access
     # the constructor's values are all proven of their slots' kinds, so none goes through a checked conversion
     assert re.search(r"= \(uint16_t\)\(", generated) and "rt_shape_handle(" not in generated
@@ -125,7 +125,7 @@ def test_the_runtime_reaching_into_a_table_by_key_finds_its_unboxed_fields(reach
     end
     '''
     generated = compile_source(EVALUATOR, source, test_hooks=True)
-    assert "rt_get_number(" in generated
+    assert "rt_number_at(" in generated
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['1'] + printed

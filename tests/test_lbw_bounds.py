@@ -56,7 +56,7 @@ end
 
 def fields_read_as(source: str) -> set[str]:
     generated = compile_source(EVALUATOR, source, test_hooks=True)
-    return {kind for kind in ("rt_get_number(", "rt_get_maybe_number(") if kind in generated}
+    return {kind for kind in ("rt_number_at(", "rt_maybe_number_at(") if kind in generated}
 
 
 def test_pairs_read_from_constant_splits_of_even_length_are_never_nil(tmp_path, run_cart):
@@ -69,7 +69,7 @@ def test_pairs_read_from_constant_splits_of_even_length_are_never_nil(tmp_path, 
         return 0
     end
     '''
-    assert fields_read_as(source) == {"rt_get_number("}
+    assert fields_read_as(source) == {"rt_number_at("}
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['44']
@@ -85,7 +85,7 @@ def test_pairs_read_from_a_split_that_can_have_an_odd_length_can_be_nil():
         return 0
     end
     '''
-    assert "rt_get_maybe_number(" in fields_read_as(source)
+    assert "rt_maybe_number_at(" in fields_read_as(source)
 
 
 @pytest.mark.parametrize('change', [
@@ -108,7 +108,7 @@ def test_a_split_table_changed_after_it_is_built_loses_the_proof(change):
         return 0
     end
     '''
-    assert "rt_get_maybe_number(" in fields_read_as(source)
+    assert "rt_maybe_number_at(" in fields_read_as(source)
 
 
 def test_a_loop_stopping_one_short_of_the_end_reads_the_next_element(tmp_path, run_cart):
@@ -122,7 +122,7 @@ def test_a_loop_stopping_one_short_of_the_end_reads_the_next_element(tmp_path, r
         return 0
     end
     '''
-    assert fields_read_as(source) == {"rt_get_number("}
+    assert fields_read_as(source) == {"rt_number_at("}
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['3', '5']
@@ -138,7 +138,7 @@ def test_constant_keys_within_a_positional_constructor_read_its_elements(tmp_pat
         return 0
     end
     '''
-    assert fields_read_as(source) == {"rt_get_number("}
+    assert fields_read_as(source) == {"rt_number_at("}
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['14']
@@ -164,7 +164,7 @@ end
 def test_writes_within_a_length_keep_it_and_nested_loops_read_within_it(tmp_path, run_cart):
     # the rows are a trailing call's one result each, and the loops write and read inside both lengths
     source = GRID.replace("CHANGE", "")
-    assert fields_read_as(source) == {"rt_get_number("}
+    assert fields_read_as(source) == {"rt_number_at("}
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['1,3', '2,6', '3,9']
@@ -178,7 +178,7 @@ def test_writes_within_a_length_keep_it_and_nested_loops_read_within_it(tmp_path
     'del(m[1],0)',
 ])
 def test_a_write_that_can_change_a_length_loses_the_proof(change):
-    assert "rt_get_maybe_number(" in fields_read_as(GRID.replace("CHANGE", change))
+    assert "rt_maybe_number_at(" in fields_read_as(GRID.replace("CHANGE", change))
 
 
 def test_a_call_whose_count_of_results_varies_leaves_its_constructor_without_a_length():
@@ -192,13 +192,13 @@ def test_a_call_whose_count_of_results_varies_leaves_its_constructor_without_a_l
         return 0
     end
     '''
-    assert "rt_get_maybe_number(" in fields_read_as(source)
+    assert "rt_maybe_number_at(" in fields_read_as(source)
 
 
 def test_a_call_of_two_results_gives_its_constructor_a_length_one_longer(tmp_path, run_cart):
     source = GRID.replace("function row() return {0,0,0} end", "function row() return {0,0,0},{0,0,0} end")
     source = source.replace("CHANGE", "m[4][2]=1")
-    assert fields_read_as(source) == {"rt_get_number("}
+    assert fields_read_as(source) == {"rt_number_at("}
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['1,3', '2,6', '3,9']
@@ -215,7 +215,7 @@ def test_a_loop_stepping_down_by_two_reads_each_pair_below_its_variable(tmp_path
         return 0
     end
     '''
-    assert fields_read_as(source) == {"rt_get_number("}
+    assert fields_read_as(source) == {"rt_number_at("}
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['12', '2']
@@ -234,7 +234,7 @@ def test_a_class_whose_index_table_has_no_elements_reads_them_from_its_own_array
         return 0
     end
     '''
-    assert fields_read_as(source) == {"rt_get_number("}
+    assert fields_read_as(source) == {"rt_number_at("}
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['6']

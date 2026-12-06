@@ -22,6 +22,8 @@ from .presize import Growth
 from .controlflow import executable
 from .valueflow import kind as value_kind
 from .slots import Placement, SlotKind
+from . import access
+from .fieldcode import CRead, Form, Guard
 from .tabledata import Dictionary, Item, Positional, Run, Shaped, StringConstant, TableData, TableRef, encode
 
 if TYPE_CHECKING:
@@ -1532,29 +1534,29 @@ class FunctionEmitter:
         self.cart.site_keys.append(index)
         return len(self.cart.site_keys) - 1
 
+    def guard(self, owner: ir.Value) -> Guard:
+        types = self.flow.get(owner)
+        return Guard.NONE if only(types, TAB) else Guard.ERROR if only(types, TAB | NIL) else Guard.LOOKUP
+
+    def named_read(self, owner: ir.Value, name) -> Optional[CRead]:
+        """The C of a read by a constant string key, when its tables are all known and have layouts."""
+        shapes = self.flow.shape(owner)
+        if not isinstance(name, bytes) or shapes.unknown or not self.flow.get(owner) & TAB:
+            return None
+        planned = access.read(shapes.sites, name, self.cart.tables)
+        if planned is None:
+            return None
+        return self.cart.fields.read(self.value_c(owner), planned, self.guard(owner))
+
     def load_index(self, result: ir.Value, owner: ir.Value, key: ir.Value, mode: ir.IndexMode):
         o, k = self.value_c(owner), self.value_c(key)
         if mode == ir.IndexMode.RAW:
             self.define_owned(result, f"rt_std_rawget({o}, {k})")
             return
-        shaped = self.flow.shaped_field(owner, key)
-        if shaped is not None:
-            n, arranged = self.cart.layout(self.cart.type_summaries.shape_keys[shaped[0]])
-            slot = arranged.slots[shaped[1]]
-            place = arranged.place(slot)
-            layout = f"&LAYOUT{n}"
-            match place.kind:
-                case SlotKind.BOXED:
-                    repr, read = Repr.VALUE, f"rt_get_field({o}, {layout}, {place.offset})"
-                case SlotKind.NUMBER:
-                    repr, read = Repr.NUMBER, f"rt_get_number({o}, {layout}, {place.offset})"
-                case SlotKind.MAYBE_NUMBER:
-                    repr, read = Repr.SCALAR, f"rt_get_maybe_number({o}, {layout}, {slot}, {place.offset}, {place.bit})"
-                case SlotKind.TRUTH:
-                    repr, read = Repr.SCALAR, f"rt_get_truth({o}, {layout}, {slot}, {place.offset})"
-                case handle:
-                    repr, read = Repr.VALUE, f"rt_get_handle({o}, {layout}, {slot}, {place.offset}, {HANDLE_TAGS[handle]})"
-            self.define(result, repr, CExpression(read), Validity.MUTABLE)
+        named = self.named_read(owner, self.flow.constants.get(key))
+        if named is not None:
+            repr = Repr.NUMBER if named.form == Form.NUMBER else Repr.VALUE
+            self.define(result, repr, CExpression(named.code), Validity.MUTABLE)
             return
         site = self.site(key)
         if site is not None:
@@ -1592,27 +1594,7 @@ class FunctionEmitter:
         return kinds.pop() if len(kinds) == 1 else None
 
     def set_index(self, owner: ir.Value, key: ir.Value, value: ir.Value):
-        shaped = self.flow.shaped_field(owner, key)
-        if shaped is not None:
-            n, arranged = self.cart.layout(self.cart.type_summaries.shape_keys[shaped[0]])
-            slot = arranged.slots[shaped[1]]
-            place = arranged.place(slot)
-            table = f"{self.value_c(owner)}, &LAYOUT{n}"
-            match place.kind:
-                case SlotKind.BOXED:
-                    self.emit(f"rt_set_field({table}, {place.offset}, {self.value_c(value)});")
-                case SlotKind.NUMBER:
-                    self.emit(f"rt_set_number({table}, {place.offset}, {self.stored_number(value)});")
-                case SlotKind.MAYBE_NUMBER:
-                    proof, c = self.proof(place.kind, value)
-                    if proof == Proof.PRESENT:
-                        self.emit(f"rt_set_maybe_number_bits({table}, {slot}, {place.offset}, {place.bit}, {c});")
-                    else:
-                        self.emit(f"rt_set_maybe_number({table}, {slot}, {place.offset}, {place.bit}, {self.value_c(value)});")
-                case SlotKind.TRUTH:
-                    self.emit(f"rt_set_truth({table}, {slot}, {place.offset}, {self.value_c(value)});")
-                case handle:
-                    self.emit(f"rt_set_handle({table}, {slot}, {place.offset}, {HANDLE_TAGS[handle]}, {self.value_c(value)});")
+        if self.named_write(owner, key, value):
             return
         site = self.site(key)
         if site is not None:
@@ -1632,6 +1614,49 @@ class FunctionEmitter:
                     self.emit(f"rt_set_element_handle({o}, {k}, {HANDLE_TAGS[handle]}, {self.value_c(value)});")
         else:
             self.emit(f"rt_setindex({self.value_c(owner)}, {self.value_c(key)}, {self.value_c(value)});")
+
+    def named_write(self, owner: ir.Value, key: ir.Value, value: ir.Value) -> bool:
+        """Writes by a constant string key into slots, when the tables are all known and each has a slot for it."""
+        name, shapes = self.flow.constants.get(key), self.flow.shape(owner)
+        if not isinstance(name, bytes) or shapes.unknown or not self.flow.get(owner) & TAB:
+            return False
+        planned = access.write(shapes.sites, name, self.cart.tables)
+        if planned is None:
+            return False
+        o = self.value_c(owner)
+        guard = Guard.NONE if self.guard(owner) == Guard.NONE else Guard.ERROR
+        slot = self.cart.fields.slot(o, shapes.sites, name, planned.placement, guard)
+        put = f"rt_put({o}, {slot.place}, {self.cart.const_str(name)}, {self.value_c(value)});"
+        if slot.values is None:
+            if slot.kind == SlotKind.NUMBER and slot.complete:
+                self.emit(f"rt_place_set_number(&TV, {o}, {slot.place}, {self.stored_number(value)});")
+            else:
+                self.emit(put)
+            return True
+        offset, bit = slot.offset, slot.bit
+        match slot.kind:
+            # a number slot is never nil, so no write over it asks __newindex
+            case SlotKind.NUMBER:
+                self.emit(f"rt_put_number({slot.values}, {offset}, {self.stored_number(value)});")
+            case _ if planned.asks:
+                if self.cart.kind_checks == KindChecks.CHECKED:
+                    self.emit(f"(void){slot.values};")
+                self.emit(put)
+            case SlotKind.MAYBE_NUMBER:
+                proof, c = self.proof(SlotKind.MAYBE_NUMBER, value)
+                if proof == Proof.PRESENT:
+                    self.emit(f"rt_put_maybe_bits({slot.values}, {offset}, {bit}, {c});")
+                else:
+                    self.emit(f"rt_put_maybe_number({slot.values}, {offset}, {bit}, {self.value_c(value)});")
+            case SlotKind.TRUTH:
+                proof, c = self.proof(SlotKind.TRUTH, value)
+                stored = c if proof == Proof.PRESENT else "0" if proof == Proof.ABSENT else f"rt_shape_truth({self.value_c(value)})"
+                self.emit(f"rt_put_truth({slot.values}, {offset}, {stored});")
+            case _:
+                if self.cart.kind_checks == KindChecks.CHECKED:
+                    self.emit(f"(void){slot.values};")
+                self.emit(put)
+        return True
 
     def proof(self, kind: SlotKind, value: ir.Value) -> tuple[Proof, str]:
         """How a value goes into an unboxed slot or element of a kind: its stored form when the compiler proved it
@@ -2424,7 +2449,12 @@ class FunctionEmitter:
                     args, n = array, count
                 else:
                     args, n = self.arguments_array(op.arguments), self.arguments_count(op.arguments)
-                if self.resumable:
+                # a resumed call finds its callee again, which only the runtime's lookup may do
+                method = None if self.resumable else self.named_read(op.arguments.prefix[0], name)
+                # calling a number errors, which the runtime's lookup and call report
+                if method is not None and method.form == Form.VALUE:
+                    self.emit(f"rt_call_method({out}, {nout}, {method.code}, {self.cart.const_str(name)}, {args}, {n});")
+                elif self.resumable:
                     self.suspension_point(f"rt_rmethod_call({out}, {nout}, {key}, {args}, {n})")
                 else:
                     self.emit(f"rt_method_call({out}, {nout}, {key}, {args}, {n});")

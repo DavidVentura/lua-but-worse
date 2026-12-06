@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from lbw.c import KindChecks
 from lbw.compile import compile_source
 from conftest import EVALUATOR
 
@@ -20,9 +21,11 @@ def cases():
             yield pytest.param(lua, out, id=f"{lua.parent.parent.name}/{lua.parent.name}/{lua.stem}")
 
 
+# a release build trusts what a checking build verifies, and compiles accesses differently for it
+@pytest.mark.parametrize("kind_checks", [KindChecks.CHECKED, KindChecks.TRUSTED], ids=["checked", "trusted"])
 @pytest.mark.parametrize("lua, expected", cases())
-def test_case(lua: Path, expected: Path, tmp_path: Path, run_cart):
-    run = run_cart(lua.read_text(encoding="utf-8"), tmp_path)
+def test_case(lua: Path, expected: Path, tmp_path: Path, run_cart, kind_checks: KindChecks):
+    run = run_cart(lua.read_text(encoding="utf-8"), tmp_path, kind_checks=kind_checks)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.strip().splitlines() == expected.read_text().strip().splitlines()
 

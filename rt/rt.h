@@ -348,18 +348,6 @@ static inline void rt_shape_maybe_number(rt_value* values, uint16_t offset, uint
     RT_SLOT(values, int32_t, offset) = value.num.bits;
     RT_PRESENCE(values, offset, bit) |= 1u << (bit % 32u);
 }
-// a table's unboxed fields, checked against the layout as rt_get_field checks, with the slot only for asking
-// __index and __newindex about an absent one; handles come back borrowed
-int32_t rt_get_number(rt_value t, const rt_layout* layout, uint16_t offset);
-void rt_set_number(rt_value t, const rt_layout* layout, uint16_t offset, int32_t bits);
-rt_value rt_get_maybe_number(rt_value t, const rt_layout* layout, uint8_t slot, uint16_t offset, uint8_t bit);
-void rt_set_maybe_number(rt_value t, const rt_layout* layout, uint8_t slot, uint16_t offset, uint8_t bit, rt_value value);
-// rt_set_maybe_number for a value the compiler proved is a number
-void rt_set_maybe_number_bits(rt_value t, const rt_layout* layout, uint8_t slot, uint16_t offset, uint8_t bit, int32_t bits);
-rt_value rt_get_handle(rt_value t, const rt_layout* layout, uint8_t slot, uint16_t offset, rt_tag tag);
-void rt_set_handle(rt_value t, const rt_layout* layout, uint8_t slot, uint16_t offset, rt_tag tag, rt_value value);
-rt_value rt_get_truth(rt_value t, const rt_layout* layout, uint8_t slot, uint16_t offset);
-void rt_set_truth(rt_value t, const rt_layout* layout, uint8_t slot, uint16_t offset, rt_value value);
 // a constructor's numbers, kept as fix32 words in the cart's data, written into the values it starts with
 void rt_values_from_nums(rt_value* values, const int32_t* nums, uint16_t n);
 // and its strings, kept as the handles of the cart's constants
@@ -367,17 +355,13 @@ void rt_values_from_strs(rt_value* values, const uint16_t* strs, uint16_t n);
 void rt_array_trim(rt_value t);
 // takes the references the fields at checked_slots hold, once the cart has written them
 void rt_shape_refs(rt_value t, const uint8_t* checked_slots, uint8_t nchecked);
-// borrowed; for a read the compiler proved lands on a table of this layout
-rt_value rt_get_field(rt_value t, const rt_layout* layout, uint8_t slot);
-// value borrowed; for a write the compiler proved lands on a table of this layout
-void rt_set_field(rt_value t, const rt_layout* layout, uint8_t slot, rt_value value);
 // borrowed; obj[key] for a key the compiler proved is a number, which a present array element answers without
 // asking anything else
 rt_value rt_get_num(rt_value obj, int32_t key);
 // value borrowed; obj[key] = value for a key the compiler proved is a number
 void rt_set_num(rt_value obj, int32_t key, rt_value value);
 // rt_get_num for a table whose array part the compiler proved keeps values, numbers, handles of `tag` or truths, checked
-// as rt_get_field checks its layout; an element that isn't there asks everything rt_get_num would
+// at run time; an element that isn't there asks everything rt_get_num would
 rt_value rt_get_element_boxed(rt_value obj, int32_t key);
 rt_value rt_get_element_number(rt_value obj, int32_t key);
 rt_value rt_get_element_handle(rt_value obj, int32_t key, rt_tag tag);
@@ -483,6 +467,137 @@ void rt_setindex_site(rt_value obj, uint16_t site, rt_value value);
 // obj[key] as a borrowed value, valid until the table changes or user code runs: no reference is taken
 rt_value rt_get(rt_value obj, rt_value key);
 void rt_setindex(rt_value obj, rt_value key, rt_value value);
+
+// ---- compiled field and element accesses ----
+// Where the runtime keeps every table by handle, as a cart's compiled accesses read it: the cart registers a view,
+// which the runtime keeps current as its arrays grow
+typedef struct {
+    // the layout id of a shaped table, 0 for any other
+    const uint16_t* shape;
+    // a shaped table's values
+    rt_value* const* fields;
+    rt_table* const* items;
+} rt_tables_view;
+void rt_register_tables(rt_tables_view* view);
+// a row of where one key is in each layout keeps, at RT_ROW(id), the entry for the tables of layout id: a cart's
+// layout n, of id 0x8001 + n, at n + 1, and at 0 the tables of no layout, whose id is 0
+#define RT_ROW(id) ((id) & 0x7FFFu)
+// Where a key is in a layout, as the compiler works it out for an access, and in a row of where one key is in each
+// layout by id: present, the slot's kind, a maybe-number's presence bit, and its offset in bytes from the values
+#define RT_PLACE(kind, bit, offset) (0x80000000u | (uint32_t)(kind) << 24 | (uint32_t)(bit) << 16 | (uint32_t)(offset))
+// a row's entry for a layout the access expects without the key; 0 is one it doesn't expect, which a checking build
+// reports
+#define RT_PLACE_ABSENT 0x40000000u
+#define RT_PLACE_PRESENT(place) ((place) >> 31)
+#define RT_PLACE_KIND(place) ((rt_slot_kind)((place) >> 24 & 7u))
+#define RT_PLACE_BIT(place) ((uint8_t)((place) >> 16 & 31u))
+#define RT_PLACE_OFFSET(place) ((uint16_t)(place))
+// a table's values, for the tables of a layout the compiler proved, which a checking build verifies instead
+rt_value* rt_checked_values(rt_value t, const rt_layout* layout);
+// a row's place for a table, verified as one of the row's n layouts in a checking build
+uint32_t rt_checked_place(rt_value t, const uint32_t* row, uint16_t n);
+// t[key] = value, value borrowed, for a key at place in t's layout, asking __newindex when the slot is nil
+void rt_put(rt_value t, uint32_t place, uint16_t key, rt_value value);
+static inline rt_value* rt_values_of(const rt_tables_view* view, rt_value t) {
+    return t.tag == RT_LOCAL_TAB ? (rt_value*)(t.local + 1) : view->fields[t.idx];
+}
+static inline uint16_t rt_layout_of(const rt_tables_view* view, rt_value t) {
+    if (t.tag != RT_LOCAL_TAB) return view->shape[t.idx];
+    return t.local->header.kind == TABLE_SHAPED ? t.local->header.shaped.layout->id : 0;
+}
+_Noreturn void rt_index_fail(rt_value t);
+// the values of what the compiler proved is a table or nil, which indexing errors for
+static inline rt_value* rt_table_values(const rt_tables_view* view, rt_value t) {
+    if (!rt_is_table(t)) rt_index_fail(t);
+    return rt_values_of(view, t);
+}
+// rt_table_values for tables the compiler proved are never built in a frame's storage
+static inline rt_value* rt_heap_table_values(const rt_tables_view* view, rt_value t) {
+    if (t.tag != RT_TAB) rt_index_fail(t);
+    return view->fields[t.idx];
+}
+static inline uint16_t rt_table_layout(const rt_tables_view* view, rt_value t) {
+    if (!rt_is_table(t)) rt_index_fail(t);
+    return rt_layout_of(view, t);
+}
+static inline rt_value rt_maybe_number_at(const rt_value* values, uint16_t offset, uint8_t bit) {
+    if (!(RT_PRESENCE(values, offset, bit) >> (bit % 32u) & 1u)) return RT_NIL_V;
+    return RT_NUM_BITS(RT_SLOT(values, int32_t, offset));
+}
+static inline rt_value rt_handle_at(const rt_value* values, uint16_t offset, rt_tag tag) {
+    uint16_t handle = RT_SLOT(values, uint16_t, offset);
+    return handle ? (rt_value){.tag = tag, .idx = handle - 1u} : RT_NIL_V;
+}
+static inline rt_value rt_truth_at(const rt_value* values, uint16_t offset) {
+    uint8_t truth = RT_SLOT(values, uint8_t, offset);
+    return truth ? (rt_value){.tag = RT_BOOL, .b = truth - 1u} : RT_NIL_V;
+}
+// what a slot holds as a value, borrowed, for a place of any kind
+static inline rt_value rt_load(const rt_value* values, uint32_t place) {
+    uint16_t offset = RT_PLACE_OFFSET(place);
+    switch (RT_PLACE_KIND(place)) {
+        case RT_SLOT_BOXED: return RT_SLOT(values, rt_value, offset);
+        case RT_SLOT_MAYBE_NUMBER: return rt_maybe_number_at(values, offset, RT_PLACE_BIT(place));
+        case RT_SLOT_NUMBER: return RT_NUM_BITS(RT_SLOT(values, int32_t, offset));
+        case RT_SLOT_TRUTH: return rt_truth_at(values, offset);
+        case RT_SLOT_STRING: return rt_handle_at(values, offset, RT_STR);
+        case RT_SLOT_TABLE: return rt_handle_at(values, offset, RT_TAB);
+        default: return rt_handle_at(values, offset, RT_FUN);
+    }
+}
+// what a row's place holds in t, nil where t's layout lacks the key
+static inline rt_value rt_place_get(const rt_tables_view* view, rt_value t, uint32_t place) {
+    return RT_PLACE_PRESENT(place) ? rt_load(rt_values_of(view, t), place) : RT_NIL_V;
+}
+// rt_place_get for a row whose places are all of one kind
+static inline rt_value rt_place_get_as(const rt_tables_view* view, rt_value t, uint32_t place, rt_slot_kind kind) {
+    return RT_PLACE_PRESENT(place) ? rt_load(rt_values_of(view, t), (place & 0xF8FFFFFFu) | (uint32_t)kind << 24) : RT_NIL_V;
+}
+// the number at a row's place in t, for a row of number slots in every layout
+static inline int32_t rt_place_number(const rt_tables_view* view, rt_value t, uint32_t place) {
+    return RT_SLOT(rt_values_of(view, t), int32_t, RT_PLACE_OFFSET(place));
+}
+static inline void rt_place_set_number(const rt_tables_view* view, rt_value t, uint32_t place, int32_t bits) {
+    RT_SLOT(rt_values_of(view, t), int32_t, RT_PLACE_OFFSET(place)) = bits;
+}
+// t's metatable, nil for none
+static inline rt_value rt_meta_of(const rt_tables_view* view, rt_value t) {
+    uint16_t meta = (t.tag == RT_LOCAL_TAB ? &t.local->header : view->items[t.idx])->meta;
+    return meta ? (rt_value){.tag = RT_TAB, .idx = meta - 1u} : RT_NIL_V;
+}
+// a read's value, or when it is nil what the compiler's lookup through t's metatables finds
+static inline rt_value rt_or_inherit(rt_value value, rt_value (*inherit)(rt_value), rt_value t) {
+    return value.tag != RT_NIL ? value : inherit(t);
+}
+// a read's value, or when it is nil what a full lookup finds, as a metatable may give more
+static inline rt_value rt_or_get(rt_value value, rt_value t, uint16_t key) {
+    return value.tag != RT_NIL ? value : rt_get(t, RT_STR_V(key));
+}
+static inline rt_value rt_value_at(const rt_value* values, uint16_t slot) {
+    return values[slot];
+}
+static inline int32_t rt_number_at(const rt_value* values, uint16_t offset) {
+    return RT_SLOT(values, int32_t, offset);
+}
+static inline void rt_put_number(rt_value* values, uint16_t offset, int32_t bits) {
+    RT_SLOT(values, int32_t, offset) = bits;
+}
+static inline void rt_put_truth(rt_value* values, uint16_t offset, uint8_t truth) {
+    RT_SLOT(values, uint8_t, offset) = truth;
+}
+static inline void rt_put_maybe_bits(rt_value* values, uint16_t offset, uint8_t bit, int32_t bits) {
+    RT_SLOT(values, int32_t, offset) = bits;
+    RT_PRESENCE(values, offset, bit) |= 1u << (bit % 32u);
+}
+static inline void rt_put_maybe_number(rt_value* values, uint16_t offset, uint8_t bit, rt_value value) {
+    if (value.tag == RT_NIL) {
+        RT_PRESENCE(values, offset, bit) &= ~(1u << (bit % 32u));
+        return;
+    }
+    rt_shape_maybe_number(values, offset, bit, value);
+}
+// args[0]:name(args[1..]) for the method the compiler read from args[0], borrowed, which the call holds while it runs
+void rt_call_method(rt_value* out, uint8_t nout, rt_value method, uint16_t name, const rt_value* args, uint16_t nargs);
 void rt_arith(rt_value* out, char op, rt_value a, rt_value b);  // op: + - * / \ % ^
 void rt_unm_slow(rt_value* out, rt_value a);
 static inline void rt_unm(rt_value* out, rt_value a) {
@@ -792,7 +907,7 @@ static inline int32_t rt_std_bnot(rt_value a) {
 
 // Bumped whenever what carts and the firmware pass between them changes without changing the names below (a
 // value's layout, how it's passed): carts built for another number would load and then misbehave.
-#define RT_ABI 6
+#define RT_ABI 7
 
 // Every out-of-line symbol compiled carts may reference: the ELF loader resolves carts against this list,
 // so a function added above but missing here fails to load instead of linking against garbage.
@@ -801,7 +916,7 @@ static inline int32_t rt_std_bnot(rt_value a) {
     X(rt_incref_obj) X(rt_decref_obj) X(rt_box_new) X(rt_box_incref) X(rt_box_decref) X(rt_error) X(rt_typename) X(rt_check_kind) X(rt_check_empty) \
     X(rt_register_const_strs) X(rt_register_cart_strs) X(rt_str_new) X(rt_str_data) X(rt_str_len) \
     X(rt_arena_now) X(rt_arena_rewind) X(rt_arena_take) X(rt_arena_storage) \
-    X(rt_table_new) X(rt_table_new_typed) X(rt_tables_from_data) X(rt_shape_begin) X(rt_array_begin) X(rt_values_from_nums) X(rt_values_from_strs) X(rt_array_trim) X(rt_get_num) X(rt_set_num) X(rt_get_element_boxed) X(rt_get_element_number) X(rt_get_element_handle) X(rt_get_element_truth) X(rt_set_element_boxed) X(rt_set_element_number) X(rt_set_element_handle) X(rt_set_element_truth) X(rt_append_boxed) X(rt_append_number) X(rt_append_handle) X(rt_append_truth) X(rt_all_next_borrowed_boxed) X(rt_all_next_borrowed_number) X(rt_all_next_borrowed_handle) X(rt_all_next_borrowed_truth) X(rt_all_next_boxed) X(rt_all_next_number) X(rt_all_next_handle) X(rt_all_next_truth) X(rt_array_values) X(rt_array_remove) X(rt_reserve_appends) X(rt_reserve_elements) X(rt_shape_refs) X(rt_get_number) X(rt_set_number) X(rt_get_maybe_number) X(rt_set_maybe_number) X(rt_set_maybe_number_bits) X(rt_get_handle) X(rt_set_handle) X(rt_get_truth) X(rt_set_truth) X(rt_get_field) X(rt_set_field) X(rt_rawget) X(rt_rawset) X(rt_rawlen) X(rt_next) X(rt_pairs_next) X(rt_pairs_next_borrowed) X(rt_ipairs_next) X(rt_ipairs_next_borrowed) X(rt_setmetatable) X(rt_getmetatable) \
+    X(rt_table_new) X(rt_table_new_typed) X(rt_tables_from_data) X(rt_shape_begin) X(rt_array_begin) X(rt_values_from_nums) X(rt_values_from_strs) X(rt_array_trim) X(rt_get_num) X(rt_set_num) X(rt_get_element_boxed) X(rt_get_element_number) X(rt_get_element_handle) X(rt_get_element_truth) X(rt_set_element_boxed) X(rt_set_element_number) X(rt_set_element_handle) X(rt_set_element_truth) X(rt_append_boxed) X(rt_append_number) X(rt_append_handle) X(rt_append_truth) X(rt_all_next_borrowed_boxed) X(rt_all_next_borrowed_number) X(rt_all_next_borrowed_handle) X(rt_all_next_borrowed_truth) X(rt_all_next_boxed) X(rt_all_next_number) X(rt_all_next_handle) X(rt_all_next_truth) X(rt_array_values) X(rt_array_remove) X(rt_reserve_appends) X(rt_reserve_elements) X(rt_shape_refs) X(rt_checked_values) X(rt_checked_place) X(rt_put) X(rt_register_tables) X(rt_index_fail) X(rt_call_method) X(rt_rawget) X(rt_rawset) X(rt_rawlen) X(rt_next) X(rt_pairs_next) X(rt_pairs_next_borrowed) X(rt_ipairs_next) X(rt_ipairs_next_borrowed) X(rt_setmetatable) X(rt_getmetatable) \
     X(rt_table_setlist) X(rt_closure_new) X(rt_closure_get) X(rt_closure_static) X(rt_call) X(rt_method_call) \
     X(rt_return) X(rt_index) X(rt_get) X(rt_setindex) X(rt_register_sites) X(rt_get_site) X(rt_setindex_site) X(rt_arith) X(rt_unm_slow) X(rt_len) X(rt_concat) X(rt_builder_set) X(rt_builder_append) X(rt_builder_byte) X(rt_builder_string) X(rt_builder_clear) X(rt_builder_free) X(rt_eq) X(rt_lt) \
     X(rt_le) X(rt_tonumber_arith_slow) X(rt_arith_fail) X(rt_for_number_slow) X(rt_bitop) X(rt_bnot) X(rt_tostring) X(rt_peek_op) \

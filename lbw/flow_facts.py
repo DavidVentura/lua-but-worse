@@ -3,7 +3,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Mapping, Optional
 
 from . import ast, ir
-from .lattice import NIL, NONE, NUM, SCALAR, TAB, Body, Contents, Shapes, NO_SHAPES, TypeSummaries, constant_type, only
+from .lattice import NIL, NONE, NUM, SCALAR, Body, Contents, Shapes, NO_SHAPES, TypeSummaries, constant_type, only
 from .results import ResultCount
 from .resolve import Binding, LocalRef
 from .table_facts import Access, Indexing
@@ -59,20 +59,6 @@ class FlowQueries:
         inputs = self.arguments(args, width)
         constant = [i < len(args.prefix) and args.prefix[i] in self.constants for i in range(width)]
         return next((c for c in calls if c.fits(count, inputs, constant)), None)
-
-    def shaped_field(self, owner, key):
-        """A constructor site of the tables owner can be, and the index of key among its keys, when every one of
-        those sites has the same keys, and so the same layout, which then keeps key in one slot for them all."""
-        name, shapes = self.constants.get(key), self.shape(owner)
-        # indexing nil is an error, which the shaped access raises as well
-        if not isinstance(name, bytes) or shapes.unknown or not shapes.sites or not only(self.get(owner), TAB | NIL) \
-                or not self.get(owner) & TAB:
-            return None
-        site = min(shapes.sites)
-        keys = self.shape_keys.get(site, ())
-        if name not in keys or any(frozenset(self.shape_keys.get(other, ())) != frozenset(keys) for other in shapes.sites):
-            return None
-        return site, keys.index(name)
 
     def may_be_element_key(self, key):
         # a key with no type seen yet is in code the flow hasn't reached, which can still turn out to write one

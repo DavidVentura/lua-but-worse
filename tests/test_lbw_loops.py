@@ -37,7 +37,7 @@ def lowered_domains(source: str) -> list:
 
 def fields_read_as(source: str) -> set[str]:
     generated = compile_source(EVALUATOR, source, test_hooks=True)
-    return {kind for kind in ("rt_get_number(", "rt_get_maybe_number(") if kind in generated}
+    return {kind for kind in ("rt_number_at(", "rt_maybe_number_at(") if kind in generated}
 
 
 def test_every_kind_of_for_loop_is_a_domain_of_its_table():
@@ -82,7 +82,7 @@ def test_ipairs_reads_its_tables_elements_by_its_key(tmp_path, run_cart):
         return 0
     end
     '''
-    assert fields_read_as(source) == {"rt_get_number("}
+    assert fields_read_as(source) == {"rt_number_at("}
     assert lines(source, tmp_path, run_cart) == ['2', '4', '6', '8', '2', '4', '6', '8']
 
 
@@ -98,7 +98,7 @@ def test_ipairs_key_bounds_only_its_own_table(read):
         return 0
     end
     '''
-    assert "rt_get_maybe_number(" in fields_read_as(source)
+    assert "rt_maybe_number_at(" in fields_read_as(source)
 
 
 def test_ipairs_over_a_table_with_holes_loses_the_proof():
@@ -113,7 +113,7 @@ def test_ipairs_over_a_table_with_holes_loses_the_proof():
         return 0
     end
     '''
-    assert "rt_get_maybe_number(" in fields_read_as(source)
+    assert "rt_maybe_number_at(" in fields_read_as(source)
 
 
 def test_ipairs_that_only_reads_its_table_lends_each_element(tmp_path, run_cart):

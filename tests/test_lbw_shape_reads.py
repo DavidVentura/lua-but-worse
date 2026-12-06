@@ -15,11 +15,11 @@ def function_body(generated: str, name: str) -> str:
 
 
 def shaped_reads(body: str) -> int:
-    return len(re.findall(r"\brt_get_(?:field|number|maybe_number|handle|truth)\(", body))
+    return len(re.findall(r"\b(?:rt_value_at|rt_number_at|rt_maybe_number_at|rt_truth_at|rt_handle_at|rt_place_get|rt_place_get_as|rt_place_number)\(", body))
 
 
 def shaped_writes(body: str) -> int:
-    return len(re.findall(r"\brt_set_(?:field|number|maybe_number(?:_bits)?|handle|truth)\(", body))
+    return len(re.findall(r"\b(?:rt_put|rt_put_number|rt_put_maybe_bits|rt_put_maybe_number|rt_put_truth|rt_place_set_number)\(", body))
 
 
 def test_read_of_a_constructed_table_uses_its_slot(tmp_path, run_cart):
@@ -154,7 +154,7 @@ def test_elements_of_tables_held_by_globals_keep_their_shape(tmp_path, run_cart)
     '''
     main = function_body(compile_source(EVALUATOR, source, test_hooks=True), "main")
     # pts[2] may be nil, which a shaped read raises on like any index of nil
-    assert main.count("rt_get_site(") == 0 and main.count("rt_get_number(") == 4
+    assert main.count("rt_get_site(") == 0 and main.count("rt_number_at(") == 4
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['44']
@@ -168,8 +168,8 @@ def test_unknown_element_writes_keep_reads_by_name(tmp_path, run_cart):
         local pts={vec(1,2)}
         local other=split("1,2")
         local f=add
-        -- of more than twice vec's keys, so no layout is shared with vec's
-        f(pts,{y=5,x=7,a=1,b=2,c=3})
+        -- more keys than vec would take in, so no layout is shared with vec's
+        f(pts,{y=5,x=7,a=1,b=2,c=3,d=4,e=5})
         put(other,{x=3})
         for p in all(pts) do printh(p.x) end
         return 0
@@ -177,7 +177,7 @@ def test_unknown_element_writes_keep_reads_by_name(tmp_path, run_cart):
     keep=put
     '''
     main = function_body(compile_source(EVALUATOR, source, test_hooks=True), "main")
-    assert shaped_reads(main) == 0
+    assert shaped_reads(main) == 1 and "ROW" in main and "rt_get_site(" not in main
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['1', '7']
@@ -274,9 +274,10 @@ def test_table_index_metamethod_preserves_raw_shapes_and_widens_lua_reads(tmp_pa
     end
     '''
     main = function_body(compile_source(EVALUATOR, source, test_hooks=True), "main")
-    # all(), rawget and ipairs read raw and keep the shape; only points[2] goes through __index
-    assert shaped_reads(main) == 3
-    assert main.count("rt_get_site(") == 1
+    # all(), rawget and ipairs read raw and keep the shape; points[2], through __index, can also be the table of
+    # three more keys, which vec's take in to share its layout
+    assert shaped_reads(main) == 4
+    assert main.count("rt_get_site(") == 0 and "ROW" not in main
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['1', '1', '1', '9']
@@ -311,7 +312,7 @@ def test_a_closure_reads_the_slots_of_a_captured_table(tmp_path, run_cart):
     generated = compile_source(EVALUATOR, source, test_hooks=True)
     closure = generated[re.search(r"_anon_\w+\(rt_closure\* self\) \{", generated).start():]
     closure = closure[:closure.index("\n}\n")]
-    assert closure.count("rt_get_number(") == 2 and "rt_get_site(" not in closure
+    assert closure.count("rt_number_at(") == 2 and "rt_get_site(" not in closure
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['3']
@@ -352,7 +353,7 @@ def test_a_foreach_callback_reads_the_slots_of_the_elements(tmp_path, run_cart):
     generated = compile_source(EVALUATOR, source, test_hooks=True)
     callback = generated[generated.index("_anon_direct(rt_closure* self, rt_value a0) {"):]
     callback = callback[:callback.index("\n}\n")]
-    assert callback.count("rt_get_number(") == 2 and "rt_get_site(" not in callback
+    assert callback.count("rt_number_at(") == 2 and "rt_get_site(" not in callback
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['9']
@@ -399,7 +400,7 @@ def test_constructors_one_read_finds_together_share_a_layout_of_all_their_keys(t
     assert run.stdout.splitlines() == ['1', '3', '3 2 [nil] [nil]', '3']
 
 
-def test_constructors_a_shared_layout_would_more_than_double_keep_their_own(tmp_path, run_cart):
+def test_constructors_one_access_reaches_share_a_layout_when_it_adds_few_keys(tmp_path, run_cart):
     source = '''
     function point(x) return {x=x,y=0} end
     function body(x) return {x=x,y=1,vx=0,vy=0,m=1} end
@@ -410,7 +411,28 @@ def test_constructors_a_shared_layout_would_more_than_double_keep_their_own(tmp_
     end
     '''
     main = function_body(compile_source(EVALUATOR, source, test_hooks=True), "main")
-    assert shaped_reads(main) == 1 and main.count("rt_get_site(") == 1
+    assert shaped_reads(main) == 2 and "rt_get_site(" not in main and "ROW" not in main
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['1', '2', '0']
+
+
+def test_constructors_a_shared_layout_would_grow_by_many_keys_keep_their_own(tmp_path, run_cart):
+    source = '''
+    function point(x) return {x=x,y=0} end
+    function body(x) return {x=x,y=1,vx=0,vy=0,m=1,ax=0,ay=0} end
+    function main()
+        for o in all({point(1),body(2)}) do printh(o.x) end
+        printh(point(3).y)
+        return 0
+    end
+    '''
+    c = compile_source(EVALUATOR, source, test_hooks=True)
+    main = function_body(c, "main")
+    # the loop reads x through a row of where each of the two layouts keeps it
+    assert shaped_reads(main) == 2 and "rt_get_site(" not in main and len(re.findall(r"\bROW\d+\[", main)) == 1
+    # the first entry is the tables' of no layout, which neither constructor builds
+    assert re.search(r"static const uint32_t ROW\d+\[3\] = \{0, ", c)
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['1', '2', '0']

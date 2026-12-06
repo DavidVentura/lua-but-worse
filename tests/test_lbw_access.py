@@ -1,0 +1,97 @@
+from lbw.access import Absence, Exact, Inherit, MERGED_SLOTS, Missing, Read, Rows, Tables, Write, merged_keys, read, write
+from lbw.ir import IndexMode
+
+
+def tables(keys, held=(), metatables=None, handlers=None):
+    """Tables of these sites' keys; held (site, key) pairs can be outside a layout, metatables maps a site to its
+    metatables' sites and handlers a (site, name) to its handler tables' sites, None for a function."""
+    metatables = metatables or {}
+    handlers = handlers or {}
+
+    def handled(sites, name):
+        found = set()
+        for site in sites:
+            got = handlers.get((site, name), frozenset())
+            if got is None:
+                return None
+            found |= got
+        return frozenset(found)
+
+    return Tables(keys, frozenset(keys) | {4, 7}, lambda site, key: (site, key) in held,
+                  lambda site: metatables.get(site, frozenset()), handled)
+
+
+def test_one_layout_reads_its_slot_and_several_read_a_row():
+    known = tables({1: (b"x", b"y"), 2: (b"y", b"x"), 3: (b"x", b"z")})
+    assert read(frozenset({1, 2}), b"x", known) == Read(b"x", Exact(1), Absence.NIL, frozenset({1, 2}))
+    assert read(frozenset({1, 3}), b"x", known) == Read(b"x", Rows((1, 3)), Absence.NIL, frozenset({1, 3}))
+    # one table of each layout stands for the others
+    assert read(frozenset({1, 2, 3}), b"z", known) == Read(b"z", Rows((1, 3)), Absence.NIL, frozenset({1, 2, 3}))
+
+
+def test_a_key_no_layout_has_is_nil_only_when_nothing_can_put_it_elsewhere():
+    assert read(frozenset({1}), b"w", tables({1: (b"x",)})) == Read(b"w", Missing(), Absence.NIL, frozenset({1}))
+    assert read(frozenset({1}), b"w", tables({1: (b"x",)}, held={(1, b"w")})).absent == Absence.LOOKUP
+    # a layout having the key keeps it in its slot, so what puts it elsewhere in the others doesn't matter there
+    assert read(frozenset({1, 2}), b"x", tables({1: (b"x",), 2: (b"y",)}, held={(1, b"x")})).absent == Absence.NIL
+
+
+def test_tables_no_constructor_builds_take_the_generic_access():
+    # 4 is a constructor of no keys, whose tables of no layout a row gives its first entry
+    assert read(frozenset({1, 4}), b"x", tables({1: (b"x",)})) == Read(b"x", Rows((1, 4)), Absence.NIL, frozenset({1, 4}))
+    assert read(frozenset({1, 4}), b"w", tables({1: (b"x",)})) == Read(b"w", Missing(), Absence.NIL, frozenset({1, 4}))
+    # 9 is a builtin's, such as split's
+    assert read(frozenset({1, 9}), b"w", tables({1: (b"x",)})) is None
+    assert read(frozenset(), b"x", tables({1: (b"x",)})) is None
+    assert write(frozenset({1}), b"w", tables({1: (b"x",)})) is None
+
+
+def test_an_index_function_leaves_absent_reads_to_the_runtime():
+    known = tables({1: (b"x",), 5: (b"__index",)}, metatables={1: frozenset({5})}, handlers={(1, b"__index"): None})
+    assert read(frozenset({1}), b"y", known).absent == Absence.LOOKUP
+
+
+def test_a_class_without_the_key_reads_nil():
+    known = tables({1: (b"x",), 5: (b"__index",), 6: (b"m",)}, metatables={1: frozenset({5})},
+                   handlers={(1, b"__index"): frozenset({6})})
+    assert read(frozenset({1}), b"q", known).absent == Absence.NIL
+
+
+def test_absent_reads_follow_index_tables():
+    known = tables({1: (b"x",), 5: (b"__index",), 6: (b"m", b"x")}, metatables={1: frozenset({5})},
+                   handlers={(1, b"__index"): frozenset({6})})
+    found = read(frozenset({1}), b"m", known)
+    assert found == Read(b"m", Missing(), Inherit(Read(b"__index", Exact(5), Absence.NIL, frozenset({5})),
+                                                   Read(b"m", Exact(6), Absence.NIL, frozenset({6}))), frozenset({1}))
+    # a nil own slot asks the class too
+    assert isinstance(read(frozenset({1}), b"x", known).absent, Inherit)
+
+
+def test_index_tables_of_no_layout_take_the_runtime_lookup_from_there():
+    known = tables({1: (b"x",), 5: (b"__index",)}, metatables={1: frozenset({5})},
+                   handlers={(1, b"__index"): frozenset({0})})
+    assert read(frozenset({1}), b"g", known).absent == Inherit(Read(b"__index", Exact(5), Absence.NIL, frozenset({5})),
+                                                               Read(b"g", Missing(), Absence.LOOKUP, frozenset({0})))
+
+
+def test_a_metatable_whose_index_can_be_outside_its_layout_leaves_reads_to_the_runtime():
+    known = tables({1: (b"x",), 5: (b"a",), 6: (b"m",)}, held={(5, b"__index")}, metatables={1: frozenset({5})},
+                   handlers={(1, b"__index"): frozenset({6})})
+    assert read(frozenset({1}), b"m", known).absent == Absence.LOOKUP
+
+
+def test_writes_ask_newindex_only_when_a_metatable_can_have_one():
+    known = tables({1: (b"x",), 2: (b"x", b"y")}, handlers={(2, b"__newindex"): None})
+    assert write(frozenset({1}), b"x", known) == Write(b"x", Exact(1), False)
+    assert write(frozenset({1, 2}), b"x", known) == Write(b"x", Rows((1, 2)), True)
+    assert read(frozenset({1, 2}), b"x", known, IndexMode.RAW).absent == Absence.NIL
+
+
+def test_constructors_an_access_reaches_merge_while_each_gains_few_keys():
+    keys = {1: frozenset({b"x"}), 2: frozenset({b"x", b"a", b"b", b"c", b"d"}), 3: frozenset({b"x", b"e"}), 4: frozenset()}
+    assert merged_keys([frozenset({1, 2})], keys) == {1: frozenset({b"a", b"b", b"c", b"d"})}
+    # joining 3 would give 1 a fifth key, so 3 keeps its own and the access reads a row
+    assert merged_keys([frozenset({1, 2}), frozenset({2, 3})], keys) == {1: frozenset({b"a", b"b", b"c", b"d"})}
+    assert MERGED_SLOTS == 4
+    # a constructor of no keys is an array, which joins nothing
+    assert merged_keys([frozenset({1, 4})], keys) == {}

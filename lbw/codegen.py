@@ -27,7 +27,7 @@ from .startfold import Start, StartFold, start_folds, start_reached, start_seeds
 from .c import KindChecks, closure_signature
 from .api import Identifier, Invocation, Number, ParseError, flags, identifier, natural, read_macro
 from .lattice import ANY, BOOL, NIL, NONE, NUM, SCALAR, STR, TAB, Body, only, operator_metamethods
-from .types import FunctionAnalyses, constructor_keys, escaping_functions, grow_constructors, grown_keys, unified_keys
+from .types import FunctionAnalyses, constructor_keys, escaping_functions, grow_constructors, grown_keys, named_accesses
 from .fields import forward_fields
 from .controlflow import executable, forwarding
 from .table_writes import TableWrites
@@ -38,6 +38,8 @@ from .ir import lower as lower_functions
 from . import valueflow
 from .backend import ARITH_C, FunctionEmitter
 from .layout import CHAR_STRS, layout
+from .access import Tables, merged_keys
+from .fieldcode import FieldCode
 from .slots import Layout, SlotKind, arrangements, element_kind
 from .resumable import resumable_functions
 from .results import ResultCount, VARYING
@@ -300,6 +302,21 @@ def direct_calls(header: Path, macro: str) -> dict[str, tuple[DirectCall, ...]]:
     return {name: tuple(entries) for name, entries in calls.items()}
 
 
+def site_tables(flow: valueflow.ValueFlow, shape_keys: dict[int, tuple[bytes, ...]], constructed: frozenset[int]) -> Tables:
+    """What the value flow found of each constructor site's tables, as planning their accesses asks it."""
+    def held(site: int, key: bytes) -> bool:
+        return bool(flow.string_writes(site)) or any(value != valueflow.Primitive.NIL for value in flow.field(site, key))
+
+    def tables_of(values: frozenset) -> Optional[frozenset[int]]:
+        if any(not isinstance(value, valueflow.Table) and value != valueflow.Primitive.NIL for value in values):
+            return None
+        return frozenset(value.site for value in values if isinstance(value, valueflow.Table))
+
+    return Tables({site: keys for site, keys in shape_keys.items() if keys}, constructed, held,
+                  lambda site: tables_of(flow.metatable(site)),
+                  lambda sites, name: tables_of(flow.handlers(sites, (name.decode('latin1'),))))
+
+
 def frame_built(functions: Iterable[tuple[int, ir.Function]], metamethod_calls: dict[int, dict[ir.Value, int]]) -> frozenset[int]:
     """The constructor sites whose tables can be built in a frame's storage: those whose own frame keeps them, and
     those built where the caller says when some call, or operator calling its metamethod, passes a frame's."""
@@ -385,12 +402,18 @@ class CartGen:
         self.analyses = FunctionAnalyses(res, self.lowered_functions, self.type_summaries)
         # a grown key starts nil, as an absent one reads, so growing changes no value the flow found and growing
         # again would find nothing more
-        grown = unified_keys(self.lowered_functions, self.analyses, grown_keys(self.lowered_functions, self.analyses))
+        grown = grown_keys(self.lowered_functions, self.analyses)
+        own = {site: frozenset(keys) | grown.get(site, set()) for site, keys in self.type_summaries.shape_keys.items()}
+        for site, keys in merged_keys(named_accesses(self.lowered_functions, self.analyses), own).items():
+            grown[site] = grown.get(site, set()) | keys
         if grown:
             self.lowered_functions = grow_constructors(self.lowered_functions, grown)
             self.type_summaries = replace(self.type_summaries, shape_keys=constructor_keys(self.lowered_functions))
             self.analyses.grown(self.lowered_functions, self.type_summaries)
         self.flow = flow
+        self.tables = site_tables(flow, self.type_summaries.shape_keys, frozenset(
+            op.source.expression for function in self.lowered_functions.values()
+            for block in function.blocks + function.unreachable for op in block.operations if isinstance(op, ir.Allocate)))
         self.slot_contents = valueflow.slot_contents(flow, self.type_summaries.shape_keys)
         # functions no call reaches keep only their closures, which can still be stored, compared and printed
         self.unreached = frozenset(fid for fid in self.lowered_functions if fid != id(res.main) and fid not in flow.invoked)
@@ -641,6 +664,7 @@ class CartGen:
                                    if any(isinstance(value, valueflow.Table) and value.site in framed
                                           for value in self.flow.elements(site)))
         self.arranged = arrangements(shape_keys, self.slot_contents, boxed, elements, boxed_elements)
+        self.fields = FieldCode(self.layout, shape_keys, self.const_str, framed, self.kind_checks)
         # only the tables compiled constructors build keep elements unboxed: the runtime builds its own boxed
         built = {op.source.expression for _, function, _ in emitted for block in function.blocks
                  for op in block.operations if isinstance(op, ir.Allocate)}
@@ -662,6 +686,7 @@ class CartGen:
             out.append("static rt_value ENV, ENV_REST;")
         out.append(f"static rt_icache IC[{max(len(self.site_keys), 1)}] = {{{', '.join(f'{{.key = {k}}}' for k in self.site_keys) or '{0}'}}};")
         out += self.layouts
+        out += self.fields.declarations()
         out += [f"static const {ctype} D{i}[{len(items)}] = {{{', '.join(items)}}};"
                 for i, ((ctype, items), _) in enumerate(self.data.items())]
         offsets = [0]
@@ -859,6 +884,7 @@ class CartGen:
         ] + (["    env_index_cache = 0;", "    env_newindex_cache = 0;"] if self.uses_env else []) + [
             f"    rt_register_cart_strs(K_BYTES, K_OFFSETS, {nconsts}, K);",
             "    rt_register_sites(IC);",
+            "    rt_register_tables(&TV);",
         ] + (["    env_init();"] if self.uses_env else []) + seeding + [
             "    cart_main(NULL, NULL, 0, NULL, 0);",
             "}",

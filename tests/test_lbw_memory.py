@@ -142,7 +142,7 @@ static int probe_shaped_tables(int local) {
     assert(rt_get_site(table,0).num.i==7 && rt_get_site(table,1).num.i==9);
     rt_setindex_site(table,0,RT_INT(10));
     rt_setindex_site(table,1,RT_INT(12));
-    assert(rt_get_field(table,&layout,0).num.i==10);
+    assert(rt_checked_values(table,&layout)[0].num.i==10);
     int count=0,total=0;
     rt_value key=RT_NIL_V,value=RT_NIL_V;
     while(rt_next(table,key,&key,&value)) {count++;total+=value.num.i;}

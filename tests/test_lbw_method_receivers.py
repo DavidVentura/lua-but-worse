@@ -42,10 +42,11 @@ def test_each_object_s_method_gets_only_objects_of_its_kind(tmp_path, run_cart):
     end
     '''
     generated = compile_source(EVALUATOR, source, test_hooks=True)
-    # neither kind grows the keys the other kind's method writes
-    assert layout_keys(generated) == [3, 4]
+    # neither kind's method types the keys of the other kind; the call reaching both merges their layouts, as that
+    # adds at most four slots to each
+    assert layout_keys(generated) == [5]
     enemy = function_body(generated, 3)
-    assert not untyped_arithmetic(enemy) and "rt_get_site(" not in enemy and "rt_get_field(" not in enemy
+    assert not untyped_arithmetic(enemy) and "rt_get_site(" not in enemy and "rt_value_at(" not in enemy
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['10 0.1 [nil] 51 1 [nil]']
@@ -63,7 +64,7 @@ def test_a_method_of_objects_read_together_reads_its_own_kind_s_keys(tmp_path, r
     # the read of x finds both kinds, which then share a layout of all their keys, but the enemy's vx is still a
     # number there
     enemy = function_body(generated, 3)
-    assert not untyped_arithmetic(enemy) and "rt_get_site(" not in enemy and "rt_get_field(" not in enemy
+    assert not untyped_arithmetic(enemy) and "rt_get_site(" not in enemy and "rt_value_at(" not in enemy
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['10', '51']
@@ -113,8 +114,9 @@ def test_a_method_shared_through_index_gets_every_object_that_finds_it(tmp_path,
     end
     '''
     generated = compile_source(EVALUATOR, source, test_hooks=True)
-    # base's method reads n from a and b, which share a layout of their keys, and only c grows the z of its own
-    assert layout_keys(generated) == [2, 3, 4]
+    # base's method reads n from a and b, and only c's own method writes z, but the call reaching all three merges
+    # their layouts, as that adds at most four slots to each
+    assert layout_keys(generated) == [2, 6]
     assert not untyped_arithmetic(function_body(generated, 4, "base_u"))
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
