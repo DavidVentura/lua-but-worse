@@ -1,13 +1,14 @@
 """Where a table constructor's string keys land in the hash part, worked out at compile time.
 
-This mirrors the runtime (rt/rt.c): a key hashes by its handle, and a cart's constant strings are interned
-first and in order, so constant i is handle i; a table built for n keyed fields gets the smallest
+This mirrors the runtime (rt/rt.c): a key hashes by its handle, handle c is the one-byte string c, and a cart's
+other constant strings are interned next and in order, so constant i is handle CHAR_STRS + i; a table built for n keyed fields gets the smallest
 power-of-two capacity from 4 with room to spare, and keys go to the first free slot from their hash. A
 constructor whose keys are all constant strings can then be built by placing each key and value straight
 into its slot. tests/test_lbw_layout.py checks the result against the runtime's own inserts.
 """
 
 RT_STR = 4   # the runtime's tag for strings, which the hash mixes in
+CHAR_STRS = 256   # rt.h's RT_CHAR_STRS
 # rt_layout counts its keys and indexes its slots with uint8_t
 MAX_KEYS = 192
 # rt_array_begin counts a constructor's elements with uint16_t

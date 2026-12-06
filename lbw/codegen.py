@@ -37,7 +37,7 @@ from .storage import StorageAnalysis
 from .ir import lower as lower_functions
 from . import valueflow
 from .backend import ARITH_C, FunctionEmitter
-from .layout import layout
+from .layout import CHAR_STRS, layout
 from .slots import Layout, SlotKind, arrangements, element_kind
 from .resumable import resumable_functions
 from .results import ResultCount, VARYING
@@ -333,6 +333,7 @@ class CartGen:
         self.builtins = {name: function.symbol for name, function in builtins.functions.items()}    # pico-8 name -> C symbol
         self.direct = builtins.direct
         self.facts = {name: function.facts for name, function in builtins.functions.items()}
+        # the cart's constant strings of other lengths than one, by handle: a one-byte string's handle is its byte
         self.consts: dict[bytes, int] = {}
         self.globals: dict[str, int] = {}
         self.function_names: dict[int, str] = {}
@@ -555,8 +556,10 @@ class CartGen:
         return self.element_kinds.get(site, SlotKind.BOXED)
 
     def const_str(self, value: bytes) -> int:
+        if len(value) == 1:
+            return value[0]
         if value not in self.consts:
-            self.consts[value] = len(self.consts)
+            self.consts[value] = CHAR_STRS + len(self.consts)
         return self.consts[value]
 
     def static_data(self, ctype: str, items: tuple[str, ...]) -> str:
@@ -746,20 +749,20 @@ class CartGen:
         refused = (lambda name: name not in self.hosted.readable) if self.hosted is not None else (lambda name: False)
         for name, gi in self.globals.items():
             kind = "ENV_REFUSED" if refused(name) else "ENV_FIXED" if name in self.known_globals else "ENV_SLOT"
-            entries[self.consts[p8scii.encode(name)]] = f"{{{kind}, {gi}}}"
+            entries[self.const_str(p8scii.encode(name))] = f"{{{kind}, {gi}}}"
         # names can be built at runtime (forlorn splits them out of strings), so every builtin is reachable
         builtins = sorted(n for n in self.builtins if n not in self.globals and self.is_builtin(n))
         for name in builtins:
             self.const_str(p8scii.encode(name))
         for i, name in enumerate(builtins):
-            entries[self.consts[p8scii.encode(name)]] = "{ENV_REFUSED, 0}" if refused(name) else f"{{ENV_BUILTIN, {i}}}"
+            entries[self.const_str(p8scii.encode(name))] = "{ENV_REFUSED, 0}" if refused(name) else f"{{ENV_BUILTIN, {i}}}"
         # the glyph globals the cart never assigns are compiled as constants, but are on pico-8's _ENV all the same,
         # so an object whose __index is _ENV reads ⬅️ under a local _ENV
         glyphs = sorted(n for n in GLYPH_GLOBALS if n not in self.globals)
         for name in glyphs:
             self.const_str(p8scii.encode(name))
         for i, name in enumerate(glyphs):
-            entries[self.consts[p8scii.encode(name)]] = "{ENV_REFUSED, 0}" if refused(name) else f"{{ENV_GLYPH, {i}}}"
+            entries[self.const_str(p8scii.encode(name))] = "{ENV_REFUSED, 0}" if refused(name) else f"{{ENV_GLYPH, {i}}}"
         glyph_bits = [f"0x{GLYPH_GLOBALS[n] & 0xFFFFFFFF:08x}" for n in glyphs]
         unknown = '        rt_error("_ENV: a folded call reads %.*s", rt_str_len(args[1]), rt_str_data(args[1]));' \
             if self.hosted is not None else "        rt_rawget(&v, ENV_REST, args[1]);"
@@ -767,7 +770,7 @@ class CartGen:
         lines = [
             "enum { ENV_NONE, ENV_SLOT, ENV_FIXED, ENV_BUILTIN, ENV_GLYPH, ENV_REFUSED };",
             "typedef struct { uint8_t kind; uint16_t index; } env_name;",
-            f"static const env_name ENV_NAMES[{len(self.consts)}] = {{",
+            f"static const env_name ENV_NAMES[{CHAR_STRS + len(self.consts)}] = {{",
         ] + [f"    [{k}] = {v}," for k, v in sorted(entries.items())] + [
             "};",
             f"static const rt_fn ENV_BUILTIN_FN[{max(len(wrappers), 1)}] = {{{', '.join(wrappers) or 'NULL'}}};",
@@ -775,7 +778,7 @@ class CartGen:
             f"static const int32_t ENV_GLYPH_BITS[{max(len(glyph_bits), 1)}] = {{{', '.join(glyph_bits) or '0'}}};",
             "static uint32_t env_index_cache, env_newindex_cache;",
             "",
-            "// cart strings are handles 0..K-1, so a key's handle finds its entry",
+            "// cart strings are handles 0..RT_CHAR_STRS+K-1, so a key's handle finds its entry",
             "static env_name env_name_of(rt_value key) {",
             "    if (key.tag != RT_STR || key.idx >= sizeof(ENV_NAMES) / sizeof(ENV_NAMES[0])) return (env_name){ENV_NONE, 0};",
             "    return ENV_NAMES[key.idx];",

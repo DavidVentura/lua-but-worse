@@ -24,6 +24,8 @@ def test_keys_spread_over_the_hash_part(kind, tmp_path, runtime):
                       "    return rt_str_new((const uint8_t*)text, snprintf(text, sizeof(text), \"k%u\", i));\n"
                       "}\n"
                       "int main(void) {\n"
+                      # strings start with a cart's constants, here those of a cart that has none
+                      "    rt_register_cart_strs(\"\", (const uint16_t[]){0}, 0, NULL);\n"
                       "    rt_value t = rt_table_new(0, 0);\n"
                       "    static rt_value keys[1000];\n"
                       "    for (uint32_t i = 0; i < 1000; i++) {\n"

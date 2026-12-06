@@ -213,8 +213,14 @@ typedef struct {
 } rt_const_str;
 // registers a cart's constant strings, which are never freed; ids[i] receives the id of strs[i]
 void rt_register_const_strs(const rt_const_str* strs, uint16_t n, uint16_t* ids);
-// a cart's own constants, which must come out as handles 0..n-1 (see hash_value in rt.c): string i is
-// bytes[offsets[i]..offsets[i + 1]), so offsets has n + 1 entries
+// Handle c is the string of the one byte c, made with the string table and never freed: carts take strings apart
+// a character at a time, and such a string then costs neither a lookup nor a count.
+#define RT_CHAR_STRS 256
+static inline rt_value rt_str_char(uint8_t c) {
+    return RT_STR_V(c);
+}
+// a cart's own constants of other lengths, which must come out as handles RT_CHAR_STRS + 0..n-1 (see hash_home
+// in rt.c): string i is bytes[offsets[i]..offsets[i + 1]), so offsets has n + 1 entries
 void rt_register_cart_strs(const char* bytes, const uint16_t* offsets, uint16_t n, uint16_t* ids);
 rt_value rt_str_new(const uint8_t* data, uint16_t len);   // owned
 const uint8_t* rt_str_data(rt_value s);
@@ -782,7 +788,7 @@ static inline int32_t rt_std_bnot(rt_value a) {
 
 // Bumped whenever what carts and the firmware pass between them changes without changing the names below (a
 // value's layout, how it's passed): carts built for another number would load and then misbehave.
-#define RT_ABI 5
+#define RT_ABI 6
 
 // Every out-of-line symbol compiled carts may reference: the ELF loader resolves carts against this list,
 // so a function added above but missing here fails to load instead of linking against garbage.

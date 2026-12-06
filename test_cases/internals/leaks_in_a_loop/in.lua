@@ -1,21 +1,21 @@
 function _inner()
 	local s = "$"
 	local intermediate
-	-- two digits, as a string of one character stays once made
+	-- two digits, as a string of one byte comes with the string table
 	for i=11,20 do
 		-- intermediate = tostring(i)
 		s = "#" .. tostring(i)
 	end
-	-- 3 strings exist: "#20" "#" and "$"
-	__internal_debug_assert_eq(__internal_debug_str_used(), 3) -- got 13
+	-- 1 string exists past the one-byte ones: "#20"
+	__internal_debug_assert_eq(__internal_debug_str_used(), 1) -- got 11
 	-- read again so "#20" is still held at the count above
 	__internal_debug_assert_eq(#s, 3)
 end
 function main()
-	-- 2 const strings exist -- "#" and "$"
-	__internal_debug_assert_eq(__internal_debug_str_used(), 2)
+	-- the constants "#" and "$" are one-byte strings, which aren't counted
+	__internal_debug_assert_eq(__internal_debug_str_used(), 0)
 	_inner()
 	-- locals ("#20") were removed by refcount (scope)
-	__internal_debug_assert_eq(__internal_debug_str_used(), 2) -- got 12
+	__internal_debug_assert_eq(__internal_debug_str_used(), 0) -- got 10
 	return 0
 end

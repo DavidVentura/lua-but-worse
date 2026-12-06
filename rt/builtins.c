@@ -644,6 +644,7 @@ rt_value rt_std_sub(rt_value s, rt_value first, rt_value last) {
     if (i < 1) i = 1;
     if (j > len) j = len;
     if (i > j) return rt_str_new(NULL, 0);
+    if (i == j) return rt_str_char(rt_str_data(s)[i - 1]);
     return rt_str_new(rt_str_data(s) + i - 1, j - i + 1);
 }
 
@@ -658,8 +659,7 @@ void rt_bi_sub(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs
 }
 
 rt_value rt_std_chr(rt_value code) {
-    uint8_t c = (uint8_t)rt_arg_int(&code, 1, 0);
-    return rt_str_new(&c, 1);
+    return rt_str_char((uint8_t)rt_arg_int(&code, 1, 0));
 }
 
 void rt_bi_chr(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {

@@ -7,7 +7,9 @@ from pathlib import Path
 def run_c(body: str, tmp_path: Path, runtime) -> subprocess.CompletedProcess:
     source = tmp_path / "main.c"
     source.write_text('#include <stdio.h>\n#include "rt.h"\nuint8_t rt_peek(uint16_t addr) { (void)addr; return 0; }\n'
-                      "int main(void) {\n    setvbuf(stdout, NULL, _IONBF, 0);\n" + body + "\n    return 0;\n}\n")
+                      "int main(void) {\n    setvbuf(stdout, NULL, _IONBF, 0);\n"
+                      # strings start with a cart's constants, here those of a cart that has none
+                      "    rt_register_cart_strs(\"\", (const uint16_t[]){0}, 0, NULL);\n" + body + "\n    return 0;\n}\n")
     return runtime.run(runtime.build([source], tmp_path / "main"))
 
 

@@ -419,7 +419,7 @@ static void intern_remove(uint16_t id) {
     }
 }
 
-static uint16_t str_alloc_slot(void) {
+static uint16_t str_take_slot(void) {
     uint16_t cap = string_slots.cap;
     uint16_t id = slots_take(&string_slots, HANDLES_REUSE);
     if (cap != string_slots.cap) {
@@ -432,9 +432,17 @@ static uint16_t str_alloc_slot(void) {
     return id;
 }
 
+static uint16_t str_alloc_slot(void) {
+    // the one-byte strings and the cart's constants must find their handles free, which the compiler counted on
+    if (string_slots.live == 0) rt_error("a string was made before the cart registered its constants");
+    return str_take_slot();
+}
+
 typedef enum { STRING_OWNED, STRING_PINNED, STRING_BORROWED } string_mode;
 
 static uint16_t str_intern(const uint8_t* data, uint16_t len, string_mode mode) {
+    // made with the table, pinned, and kept out of the intern table
+    if (len == 1) return data[0];
     uint32_t hash = hash_bytes(data, len);
     uint16_t id = intern_find(data, len, hash);
     if (id != INTERN_EMPTY) {
@@ -463,12 +471,25 @@ static uint16_t str_intern(const uint8_t* data, uint16_t len, string_mode mode) 
     }
     s->len = len;
     s->hash = hash;
-    // A one-character string stays once made: carts take strings apart a character at a time with sub and chr,
-    // and each such string, dropped as soon as it's used, would leave the intern table and be put back the next
-    // time that character comes up. There are at most 256 of them.
-    s->refs = mode == STRING_OWNED && len != 1 ? 1 : PINNED;
+    s->refs = mode == STRING_OWNED ? 1 : PINNED;
     intern_insert(id);
     return id;
+}
+
+#define CHAR_ROW(r) r, r + 1, r + 2, r + 3, r + 4, r + 5, r + 6, r + 7, r + 8, r + 9, r + 10, r + 11, r + 12, r + 13, r + 14, r + 15
+static const uint8_t char_bytes[RT_CHAR_STRS] = {
+    CHAR_ROW(0x00), CHAR_ROW(0x10), CHAR_ROW(0x20), CHAR_ROW(0x30), CHAR_ROW(0x40), CHAR_ROW(0x50), CHAR_ROW(0x60), CHAR_ROW(0x70),
+    CHAR_ROW(0x80), CHAR_ROW(0x90), CHAR_ROW(0xa0), CHAR_ROW(0xb0), CHAR_ROW(0xc0), CHAR_ROW(0xd0), CHAR_ROW(0xe0), CHAR_ROW(0xf0),
+};
+#undef CHAR_ROW
+
+// the string table as a cart starts with it: the one-byte strings, each at the handle of its byte
+static void strings_start(void) {
+    for (uint16_t c = 0; c < RT_CHAR_STRS; c++) {
+        uint16_t id = str_take_slot();
+        if (id != c) rt_error("one-byte string %u got handle %u", c, id);
+        strs[id] = (rt_str){.data = &char_bytes[c], .hash = hash_bytes(&char_bytes[c], 1), .len = 1, .refs = PINNED};
+    }
 }
 
 void rt_register_const_strs(const rt_const_str* consts, uint16_t n, uint16_t* ids) {
@@ -477,30 +498,25 @@ void rt_register_const_strs(const rt_const_str* consts, uint16_t n, uint16_t* id
     }
 }
 
-// a cart's constants are handles 0..n-1 and all pinned, so whether a string is one needs no memory access
+// the one-byte strings and a cart's constants are handles 0..n-1 and all pinned, so whether a string is one needs
+// no memory access
 static uint16_t cart_strs;
 
 void rt_register_cart_strs(const char* bytes, const uint16_t* offsets, uint16_t n, uint16_t* ids) {
+    if (string_slots.live != 0) rt_error("a cart's constants must be the runtime's first strings");
+    strings_start();
     for (uint16_t i = 0; i < n; i++) {
         ids[i] = str_intern((const uint8_t*)bytes + offsets[i], offsets[i + 1] - offsets[i], STRING_BORROWED);
     }
-    cart_strs = n;
+    cart_strs = RT_CHAR_STRS + n;
     // the compiler laid out the cart's constructors for these handles
     for (uint16_t i = 0; i < n; i++) {
-        if (ids[i] != i) rt_error("cart constant %u got string handle %u: a cart's constants must be the runtime's first strings", i, ids[i]);
+        if (ids[i] != RT_CHAR_STRS + i) rt_error("cart constant %u got string handle %u", i, ids[i]);
     }
 }
 
-// each one-character string's handle plus one, 0 until made: those stay once made (str_intern), so finding one
-// again needn't hash and probe for it
-static uint16_t single_chars[256];
-
 rt_value rt_str_new(const uint8_t* data, uint16_t len) {
-    if (len == 1) {
-        uint16_t* id = &single_chars[data[0]];
-        if (*id == 0) *id = str_intern(data, 1, STRING_OWNED) + 1u;
-        return RT_STR_V(*id - 1u);
-    }
+    if (len == 1) return rt_str_char(data[0]);
     return RT_STR_V(str_intern(data, len, STRING_OWNED));
 }
 
@@ -1531,7 +1547,7 @@ rt_value rt_all_next_string(rt_value s, int32_t* cursor) {
     int32_t i = *cursor;
     if (i > rt_str_len(s)) return RT_NIL_V;
     *cursor = i + 1;
-    return rt_str_new(rt_str_data(s) + i - 1, 1);
+    return rt_str_char(rt_str_data(s)[i - 1]);
 }
 
 uint16_t rt_all_length(rt_value t) {
@@ -2467,7 +2483,7 @@ static void string_index(rt_value* out, rt_value s, rt_value key) {
         rt_store(out, RT_NIL_V);
         return;
     }
-    rt_move(out, rt_str_new(rt_str_data(s) + at, 1));
+    rt_move(out, rt_str_char(rt_str_data(s)[at]));
 }
 
 rt_value rt_get(rt_value obj, rt_value key) {
@@ -3553,7 +3569,8 @@ uint16_t rt_debug_tables_used(void) {
 }
 
 uint16_t rt_debug_strings_used(void) {
-    return string_slots.live;
+    // the one-byte strings come with the table, whatever the cart does
+    return string_slots.live == 0 ? 0 : string_slots.live - RT_CHAR_STRS;
 }
 
 uint16_t rt_debug_closures_used(void) {
@@ -3705,7 +3722,6 @@ void rt_reset(void) {
     free(intern);
     intern = NULL;
     intern_cap = intern_filled = 0;
-    memset(single_chars, 0, sizeof(single_chars));
     free(table_refs);
     free(table_shape);
     free(table_fields);

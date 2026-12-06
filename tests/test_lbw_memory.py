@@ -95,14 +95,14 @@ static int probe_constant_strings(int variant) {
     for (unsigned pass=0;pass<3;pass++) {
         uint16_t ids[1];
         rt_register_cart_strs(text,cart_strings_offsets,1,ids);
-        assert(ids[0]==0 && rt_str_data(RT_STR_V(0))==(const uint8_t*)text);
+        assert(ids[0]==RT_CHAR_STRS && rt_str_data(RT_STR_V(RT_CHAR_STRS))==(const uint8_t*)text);
         char transient[]="temporary";
         const rt_const_str strings[]={{transient,9}};
         rt_register_const_strs(strings,1,ids);
         transient[0]='!';
         assert(memcmp(rt_str_data(RT_STR_V(ids[0])),"temporary",9)==0);
         rt_value value=rt_str_new((const uint8_t*)text,8);
-        assert(value.idx==0);
+        assert(value.idx==RT_CHAR_STRS);
         rt_decref(value);
         rt_value dynamic=rt_str_new((const uint8_t*)"dynamic",7);
         rt_decref(dynamic);
@@ -122,22 +122,22 @@ def test_constant_string_ownership_and_handle_reset(probes, defines):
 
 SHAPED_TABLES = '''
 static int probe_shaped_tables(int local) {
-    static const uint16_t strings_offsets[]={0,1,2,7};
-    static const uint16_t keys[]={0,1};
-    static const uint8_t indices[]={1,2,0,0};
+    static const uint16_t strings_offsets[]={0,2,4,9};
+    static const uint16_t keys[]={RT_CHAR_STRS,RT_CHAR_STRS+1};
+    static const uint8_t indices[]={2,1,0,0};
     static const rt_layout layout={4,0x8001,2,2,0,0,0,0,0,RT_SLOT_BOXED,2*sizeof(rt_value),2*sizeof(rt_value),keys,indices};
     uint16_t ids[3];
-    rt_register_cart_strs("xyextra",strings_offsets,3,ids);
+    rt_register_cart_strs("k0k1extra",strings_offsets,3,ids);
     rt_value initial[]={RT_INT(7),RT_INT(8)},fields[2];
     rt_table_storage storage={.fields=fields,.capacity=2};
     rt_value table=shaped(&layout,initial,NULL,0,local ? &storage : NULL);
     assert(tab(table)->shaped.extra==NULL);
-    rt_rawset(table,RT_STR_V(2),RT_NIL_V);
+    rt_rawset(table,RT_STR_V(RT_CHAR_STRS+2),RT_NIL_V);
     assert(tab(table)->shaped.extra==NULL);
     rt_rawset(table,RT_INT(1),RT_INT(21));
-    rt_rawset(table,RT_STR_V(2),RT_INT(9));
+    rt_rawset(table,RT_STR_V(RT_CHAR_STRS+2),RT_INT(9));
     assert(rt_rawlen(table)==1);
-    rt_icache sites[]={{.key=0},{.key=2}};
+    rt_icache sites[]={{.key=RT_CHAR_STRS},{.key=RT_CHAR_STRS+2}};
     rt_register_sites(sites);
     assert(rt_get_site(table,0).num.i==7 && rt_get_site(table,1).num.i==9);
     rt_setindex_site(table,0,RT_INT(10));
@@ -148,7 +148,7 @@ static int probe_shaped_tables(int local) {
     while(rt_next(table,key,&key,&value)) {count++;total+=value.num.i;}
     assert(count==4 && total==51);
     rt_release(&key); rt_release(&value);
-    rt_rawset(table,RT_STR_V(2),RT_NIL_V);
+    rt_rawset(table,RT_STR_V(RT_CHAR_STRS+2),RT_NIL_V);
     assert(rt_get_site(table,1).tag==RT_NIL);
     rt_decref(table);
     assert(storage.table.tag==RT_NIL && rt_debug_tables_used()==0);
@@ -166,14 +166,14 @@ def test_shaped_tables_keep_fields_arrays_and_hash_entries_together(probes, loca
 
 SHAPED_RELEASE = '''
 static int probe_shaped_release(int local) {
-    static const uint16_t strings_offsets[]={0,1,2,8};
-    static const uint16_t keys[]={0,1};
-    static const uint8_t indices[]={1,2,0,0};
+    static const uint16_t strings_offsets[]={0,2,4,10};
+    static const uint16_t keys[]={RT_CHAR_STRS,RT_CHAR_STRS+1};
+    static const uint8_t indices[]={2,1,0,0};
     static const rt_layout layout={4,0x8001,2,2,0,0,0,0,0,RT_SLOT_BOXED,2*sizeof(rt_value),2*sizeof(rt_value),keys,indices};
     uint16_t ids[3];
-    rt_register_cart_strs("xypinned",strings_offsets,3,ids);
+    rt_register_cart_strs("k0k1pinned",strings_offsets,3,ids);
     for (unsigned mode=0;mode<3;mode++) {
-        rt_value initial[]={RT_INT(7),RT_STR_V(2)},fields[2];
+        rt_value initial[]={RT_INT(7),RT_STR_V(RT_CHAR_STRS+2)},fields[2];
         rt_table_storage storage={.fields=fields,.capacity=2};
         const uint8_t checked[]={1};
         rt_value table=shaped(&layout,initial,checked,1,local ? &storage : NULL);
@@ -184,14 +184,14 @@ static int probe_shaped_release(int local) {
         if (mode) {
             rt_value child=rt_table_new(0,0);
             rt_value text=rt_str_new((const uint8_t*)"dynamic",7);
-            rt_rawset(table,RT_STR_V(0),child);
-            rt_rawset(table,RT_STR_V(1),text);
+            rt_rawset(table,RT_STR_V(RT_CHAR_STRS),child);
+            rt_rawset(table,RT_STR_V(RT_CHAR_STRS+1),text);
             rt_decref(child);
             rt_decref(text);
             assert(tab(table)->shaped.release_slots==3);
             if (mode==2) {
-                rt_rawset(table,RT_STR_V(0),RT_INT(9));
-                rt_rawset(table,RT_STR_V(1),RT_STR_V(2));
+                rt_rawset(table,RT_STR_V(RT_CHAR_STRS),RT_INT(9));
+                rt_rawset(table,RT_STR_V(RT_CHAR_STRS+1),RT_STR_V(RT_CHAR_STRS+2));
             }
         }
         rt_decref(table);
@@ -216,13 +216,13 @@ static rt_value local_values_read_x(rt_value table) {
     return rt_get_site(table,0);
 }
 static int probe_local_values(int variant) {
-    static const uint16_t strings_offsets[]={0,1,2};
-    static const uint16_t keys[]={0,1};
-    static const uint8_t indices[]={1,2,0,0};
+    static const uint16_t strings_offsets[]={0,2,4};
+    static const uint16_t keys[]={RT_CHAR_STRS,RT_CHAR_STRS+1};
+    static const uint8_t indices[]={2,1,0,0};
     static const rt_layout layout={4,0x8001,2,2,0,0,0,0,0,RT_SLOT_BOXED,2*sizeof(rt_value),2*sizeof(rt_value),keys,indices};
     uint16_t ids[2];
-    rt_register_cart_strs("xy",strings_offsets,2,ids);
-    rt_icache sites[]={{.key=0}};
+    rt_register_cart_strs("k0k1",strings_offsets,2,ids);
+    rt_icache sites[]={{.key=RT_CHAR_STRS}};
     rt_register_sites(sites);
     rt_value fields[2],initial[]={RT_INT(7),RT_INT(8)};
     rt_table_storage storage={.fields=fields,.capacity=2};
@@ -259,18 +259,18 @@ static void abandoned_sidecars_frame(const rt_layout* layout) {
     rt_value table=shaped(layout,initial,NULL,0,&storage);
     rt_value child=rt_table_new(0,0);
     rt_rawset(table,RT_INT(1),child);
-    rt_rawset(table,RT_STR_V(2),child);
+    rt_rawset(table,RT_STR_V(RT_CHAR_STRS+2),child);
     rt_decref(child);
     assert(local_parts!=NULL);
 }
 static int probe_abandoned_sidecars(int variant) {
-    static const uint16_t strings_offsets[]={0,1,2,7};
-    static const uint16_t keys[]={0,1};
-    static const uint8_t indices[]={1,2,0,0};
+    static const uint16_t strings_offsets[]={0,2,4,9};
+    static const uint16_t keys[]={RT_CHAR_STRS,RT_CHAR_STRS+1};
+    static const uint8_t indices[]={2,1,0,0};
     static const rt_layout layout={4,0x8001,2,2,0,0,0,0,0,RT_SLOT_BOXED,2*sizeof(rt_value),2*sizeof(rt_value),keys,indices};
     for(unsigned pass=0;pass<3;pass++) {
         uint16_t ids[3];
-        rt_register_cart_strs("xyextra",strings_offsets,3,ids);
+        rt_register_cart_strs("k0k1extra",strings_offsets,3,ids);
         abandoned_sidecars_frame(&layout);
         rt_reset();
         assert(local_parts==NULL && tables.slots.cap==0);
@@ -301,7 +301,7 @@ static void local_arrays_frame(rt_value child, unsigned grow) {
         rt_rawset(table,RT_INT(3),child);
         assert(!tab(table)->storage_array && local_parts!=NULL && rt_rawlen(table)==3);
         assert(rt_get_num(table,1<<16).num.i==7 && rt_get_num(table,3<<16).idx==child.idx);
-        rt_rawset(table,RT_STR_V(0),child);
+        rt_rawset(table,RT_STR_V(RT_CHAR_STRS),child);
     }
     if (grow==2) return;
     rt_decref(table);
