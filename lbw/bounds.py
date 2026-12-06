@@ -1,9 +1,12 @@
-"""Reads `t[i + c]` in a loop `for i = a, #t - d, s` that stay within 1..#t whatever t's elements are.
+"""The integers the keys of a function's array reads and writes can be, as a range whose ends are constants or the
+length of the table accessed, so valueflow can tell the reads that find an element and the writes that keep a table's
+length.
 
-A read like that is of a present element when t's array has no holes and `#t` is its length, which valueflow decides
-from what it finds of t's tables (Solver.within); this module only finds the reads and what bounds their index. Both
-locals have to hold one value throughout, which the resolver tells: t neither reassigned nor captured, so the loop's
-`#t` and every read are of the same table, and i reassigned only by the loop itself.
+A read t[k] finds an element when t's array has no holes and k is within 1..#t, which valueflow decides from what it
+finds of t's tables (Solver.within); this module only works out k's range. The range comes from the key's own value:
+an integer constant, a local that holds one value throughout, a numeric for loop's variable between its start and its
+stop, `#t`, and sums, differences and products of those. An end given by `#t` holds only for an access of that same t,
+which the resolver tells when t is neither reassigned nor captured, so every `#t` and every access is of one table.
 """
 from dataclasses import dataclass
 from typing import Optional
@@ -15,28 +18,61 @@ _ONE = 1 << 16
 
 
 @dataclass(frozen=True)
-class Bound:
-    """What bounds the index of a read in a numeric for loop over a table's length."""
-    start: int
-    step: int
-    # the read is of t[i + offset], and the loop runs i up to #t - trim
+class Edge:
+    """An end of a key's range: an integer, plus the length of the local `of` when there is one."""
     offset: int
-    trim: int
+    of: Optional[Var] = None
+
+    def at(self, length: int) -> int:
+        return self.offset + (length if self.of is not None else 0)
+
+
+@dataclass(frozen=True)
+class Bound:
+    """The integers from low to high, both included, every stride-th one counted from low, or from high when
+    from_high: a loop's variable steps from its start. As an access's bound, its length ends are of the table it
+    accesses; a key in a loop that doesn't run is never looked up, so an empty range bounds nothing."""
+    low: Edge
+    high: Edge
+    stride: int = 1
+    from_high: bool = False
 
     def within(self, length: Optional[int]) -> bool:
-        """Whether every index the loop reads a table of this length at is in 1..length; None for a length that
-        isn't known, which only a bound holding at every length passes."""
+        """Whether every key in the range is in 1..length; None for a length that isn't known, which only a bound
+        holding at every length passes: one starting at a constant of at least 1 and ending at most at the length."""
         if length is None:
-            return self.start + self.offset >= 1 and self.offset <= self.trim
-        return all(1 <= i + self.offset <= length for i in range(self.start, length - self.trim + 1, self.step))
+            return self.low.of is None and self.low.offset >= 1 and self.high.of is not None and self.high.offset <= 0
+        low, high = self.low.at(length), self.high.at(length)
+        if low > high:
+            return True
+        # the keys the stride reaches, which end short of the far end when it falls between them
+        span = (high - low) // self.stride * self.stride
+        first, last = (high - span, high) if self.from_high else (low, low + span)
+        return 1 <= first and last <= length
+
+    def constant(self) -> bool:
+        return self.low.of is None and self.high.of is None
+
+    def single(self) -> bool:
+        return self.low == self.high
+
+    def shifted(self, low: int, high: int) -> "Bound":
+        """The keys plus anything from low to high; adding a single integer keeps the stride."""
+        stride = self.stride if low == high else 1
+        return Bound(Edge(self.low.offset + low, self.low.of), Edge(self.high.offset + high, self.high.of), stride,
+                     self.from_high and stride > 1)
+
+
+def _signed(bits: object) -> Optional[int]:
+    if type(bits) is not int:
+        return None
+    return (bits + (1 << 31)) % (1 << 32) - (1 << 31)
 
 
 def _integer(bits: object) -> Optional[int]:
     """The integer a fix32 constant is, if it is one."""
-    if type(bits) is not int:
-        return None
-    signed = (bits + (1 << 31)) % (1 << 32) - (1 << 31)
-    return signed >> 16 if signed % _ONE == 0 else None
+    signed = _signed(bits)
+    return signed >> 16 if signed is not None and signed % _ONE == 0 else None
 
 
 def _steady(binding: object) -> Optional[Var]:
@@ -46,65 +82,119 @@ def _steady(binding: object) -> Optional[Var]:
     return binding.var
 
 
-def bounded_reads(function: ir.Function) -> dict[ir.Value, Bound]:
-    """The results of the function's reads whose index a numeric for loop bounds by their table's length."""
-    definitions = {result: op for block in function.blocks for op in block.operations for result in ir.results(op)}
+def _join(a: Edge, b: Edge, lowest: bool) -> Optional[Edge]:
+    if a.of != b.of:
+        return None
+    return Edge(min(a.offset, b.offset) if lowest else max(a.offset, b.offset), a.of)
 
-    def constant(value: ir.Value) -> Optional[int]:
-        op = definitions.get(value)
-        return _integer(op.value) if isinstance(op, ir.Constant) else None
+
+def access_bounds(function: ir.Function) -> tuple[dict[ir.Value, Bound], dict[int, Bound]]:
+    """The bounds of the function's index reads, by result, and of its index writes, by id of the operation, whose
+    key's range is known."""
+    definitions = {result: op for block in function.blocks for op in block.operations for result in ir.results(op)}
+    # each steady local's stores: its declaration's, or each step's for a loop variable
+    stores: dict[Var, list[ir.Value]] = {}
+    for block in function.blocks:
+        for op in block.operations:
+            if isinstance(op, ir.Store) and _steady(op.binding) is not None:
+                stores.setdefault(op.binding.var, []).append(op.value)
+    states = {op.result: op for op in definitions.values() if isinstance(op, ir.NumericState)}
+    steps = {op.value: states[op.state] for op in definitions.values()
+             if isinstance(op, ir.NumericNext) and op.state in states}
+    found: dict[ir.Value, Optional[Bound]] = {}
 
     def local(value: ir.Value) -> Optional[Var]:
         op = definitions.get(value)
         return _steady(op.binding) if isinstance(op, ir.Load) else None
 
-    def length_of(value: ir.Value) -> Optional[tuple[Var, int]]:
-        """The local whose length a loop's stop is, less how much."""
+    def constant(value: ir.Value) -> object:
+        op = definitions.get(value)
+        return op.value if isinstance(op, ir.Constant) else None
+
+    def loop(state: ir.NumericState) -> Optional[Bound]:
+        """What a loop's variable can be: start plus whole steps, so an integer when start is, never past stop."""
+        step, start = _integer(constant(state.step)), range_of(state.start)
+        if step is None or step == 0 or start is None:
+            return None
+        stop = range_of(state.stop)
+        if stop is None:
+            # a stop between integers: the last step is the integer on start's side of it
+            signed = _signed(constant(state.stop))
+            if signed is None:
+                return None
+            end = signed >> 16 if step > 0 else -((-signed) >> 16)
+            stop = Bound(Edge(end), Edge(end))
+        # a start of one value anchors the steps; one that varies leaves every integer between
+        stride = abs(step) if start.single() else 1
+        if step > 0:
+            return Bound(start.low, stop.high, stride)
+        return Bound(stop.low, start.high, stride, from_high=stride > 1)
+
+    def range_of(value: ir.Value) -> Optional[Bound]:
+        if value in found:
+            return found[value]
+        # a value defined through itself has no range, rather than recursing forever
+        found[value] = None
+        found[value] = result = compute(value)
+        return result
+
+    def compute(value: ir.Value) -> Optional[Bound]:
         op = definitions.get(value)
         match op:
+            case ir.Constant(_, bits) if _integer(bits) is not None:
+                return Bound(Edge(_integer(bits)), Edge(_integer(bits)))
+            case ir.Load() if local(value) is not None:
+                ranges = [loop(steps[v]) if v in steps else range_of(v) for v in stores.get(local(value), [])]
+                if not ranges or None in ranges:
+                    return None
+                if len(ranges) == 1:
+                    return ranges[0]
+                low, high = ranges[0].low, ranges[0].high
+                for r in ranges[1:]:
+                    low, high = _join(low, r.low, True), _join(high, r.high, False)
+                    if low is None or high is None:
+                        return None
+                return Bound(low, high)
             case ir.Compute(_, ir.Operator.LENGTH, (table,)) if local(table) is not None:
-                return local(table), 0
-            case ir.Compute(_, ir.Operator.SUBTRACT, (length, trim)) if constant(trim) is not None:
-                found = length_of(length)
-                return (found[0], found[1] + constant(trim)) if found is not None else None
+                return Bound(Edge(0, local(table)), Edge(0, local(table)))
+            case ir.Compute(_, ir.Operator.ADD, (a, b)):
+                ra, rb = range_of(a), range_of(b)
+                if ra is None or rb is None:
+                    return None
+                if rb.constant():
+                    return ra.shifted(rb.low.offset, rb.high.offset)
+                if ra.constant():
+                    return rb.shifted(ra.low.offset, ra.high.offset)
+            case ir.Compute(_, ir.Operator.SUBTRACT, (a, b)):
+                ra, rb = range_of(a), range_of(b)
+                if ra is None or rb is None or not rb.constant():
+                    return None
+                return ra.shifted(-rb.high.offset, -rb.low.offset)
+            case ir.Compute(_, ir.Operator.MULTIPLY, (a, b)):
+                ra, rb = range_of(a), range_of(b)
+                if ra is None or rb is None or not ra.constant() or not rb.constant():
+                    return None
+                products = [x * y for x in (ra.low.offset, ra.high.offset) for y in (rb.low.offset, rb.high.offset)]
+                return Bound(Edge(min(products)), Edge(max(products)))
+            case ir.Alias(_, inner):
+                return range_of(inner)
         return None
 
-    def index_of(value: ir.Value) -> Optional[tuple[Var, int]]:
-        """The local a key is, plus how much."""
-        if local(value) is not None:
-            return local(value), 0
-        match definitions.get(value):
-            case ir.Compute(_, ir.Operator.ADD, (a, b)) if local(a) is not None and constant(b) is not None:
-                return local(a), constant(b)
-            case ir.Compute(_, ir.Operator.ADD, (a, b)) if constant(a) is not None and local(b) is not None:
-                return local(b), constant(a)
-            case ir.Compute(_, ir.Operator.SUBTRACT, (a, b)) if local(a) is not None and constant(b) is not None:
-                return local(a), -constant(b)
-        return None
+    def bound(owner: ir.Value, key: ir.Value) -> Optional[Bound]:
+        found_range = range_of(key)
+        if found_range is None:
+            return None
+        table = local(owner)
+        if any(e.of is not None and e.of != table for e in (found_range.low, found_range.high)):
+            return None
+        return found_range
 
-    # each loop variable's table, start, step and trim
-    loops: dict[Var, tuple[Var, int, int, int]] = {}
-    states = {op.result: op for op in definitions.values() if isinstance(op, ir.NumericState)}
-    nexts = {op.value: states.get(op.state) for op in definitions.values() if isinstance(op, ir.NumericNext)}
+    reads: dict[ir.Value, Bound] = {}
+    writes: dict[int, Bound] = {}
     for block in function.blocks:
         for op in block.operations:
-            if not isinstance(op, ir.Store) or nexts.get(op.value) is None or _steady(op.binding) is None:
-                continue
-            state = nexts[op.value]
-            start, step, stop = constant(state.start), constant(state.step), length_of(state.stop)
-            if start is None or step is None or step <= 0 or stop is None:
-                continue
-            loops[op.binding.var] = (stop[0], start, step, stop[1])
-
-    found = {}
-    for block in function.blocks:
-        for op in block.operations:
-            if not isinstance(op, ir.LoadIndex):
-                continue
-            index = index_of(op.key)
-            if index is None or index[0] not in loops:
-                continue
-            table, start, step, trim = loops[index[0]]
-            if local(op.owner) == table:
-                found[op.result] = Bound(start, step, index[1], trim)
-    return found
+            if isinstance(op, ir.LoadIndex) and (b := bound(op.owner, op.key)) is not None:
+                reads[op.result] = b
+            elif isinstance(op, ir.StoreIndex) and (b := bound(op.owner, op.key)) is not None:
+                writes[id(op)] = b
+    return reads, writes

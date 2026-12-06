@@ -1344,7 +1344,7 @@ class FunctionEmitter:
         if site is not None:
             read = f"rt_get_site({o}, {site})"
         elif self.is_num(key):
-            match self.elements(owner):
+            match self.indexed_elements(owner):
                 case None:
                     read = f"rt_get_num({o}, {self.number_c(key)})"
                 case SlotKind.BOXED:
@@ -1362,9 +1362,15 @@ class FunctionEmitter:
     def elements(self, owner: ir.Value) -> Optional[SlotKind]:
         """What the array parts of the tables owner can be keep their elements as, if every one keeps the same kind;
         None, for the generic access, when they differ or owner can be what isn't a table."""
+        if not only(self.flow.get(owner), TAB | NIL):
+            return None
+        return self.indexed_elements(owner)
+
+    def indexed_elements(self, owner: ir.Value) -> Optional[SlotKind]:
+        """elements() for an index read or write, whose typed versions hand anything that isn't a table to the
+        generic access just as it would go, so owner can be anything else too."""
         shapes = self.flow.shape(owner)
-        held = self.flow.get(owner)
-        if shapes.unknown or not shapes.sites or not only(held, TAB | NIL) or not held & TAB:
+        if shapes.unknown or not shapes.sites or not self.flow.get(owner) & TAB:
             return None
         kinds = {self.cart.elements_of(site) for site in shapes.sites}
         return kinds.pop() if len(kinds) == 1 else None
@@ -1397,7 +1403,7 @@ class FunctionEmitter:
             self.emit(f"rt_setindex_site({self.value_c(owner)}, {site}, {self.value_c(value)});")
         elif self.is_num(key):
             o, k = self.value_c(owner), self.number_c(key)
-            match self.elements(owner):
+            match self.indexed_elements(owner):
                 case None:
                     self.emit(f"rt_set_num({o}, {k}, {self.value_c(value)});")
                 case SlotKind.BOXED:

@@ -3,24 +3,43 @@ import pytest
 
 from conftest import EVALUATOR
 from lbw.cartfold import Folding
-from lbw.bounds import Bound
+from lbw.bounds import Bound, Edge
 from lbw.compile import compile_source
 
 # these look at calls of the cart's own functions, which on constants would be worked out at compile time instead
 compile_source = partial(compile_source, folding=Folding.BUILTINS)
 
 
+# the ranges loops over a table's length give their keys, the table's length being #t
+T = "t"
+
+
 @pytest.mark.parametrize('bound, length, expected', [
-    (Bound(start=1, step=1, offset=0, trim=0), None, True),
-    (Bound(start=1, step=2, offset=1, trim=0), None, False),
-    (Bound(start=1, step=2, offset=1, trim=0), 4, True),
-    (Bound(start=1, step=2, offset=1, trim=0), 5, False),
-    (Bound(start=1, step=1, offset=1, trim=1), None, True),
-    (Bound(start=2, step=1, offset=-1, trim=0), None, True),
-    (Bound(start=1, step=1, offset=-1, trim=0), None, False),
-    (Bound(start=0, step=1, offset=0, trim=0), 3, False),
+    # for i=1,#t: t[i]
+    (Bound(Edge(1), Edge(0, T)), None, True),
+    # for i=1,#t,2: t[i+1], which only an even length keeps within
+    (Bound(Edge(2), Edge(1, T), 2), None, False),
+    (Bound(Edge(2), Edge(1, T), 2), 4, True),
+    (Bound(Edge(2), Edge(1, T), 2), 5, False),
+    # for i=1,#t-1: t[i+1]
+    (Bound(Edge(2), Edge(0, T)), None, True),
+    # for i=2,#t: t[i-1]
+    (Bound(Edge(1), Edge(-1, T)), None, True),
+    # for i=1,#t: t[i-1]
+    (Bound(Edge(0), Edge(-1, T)), None, False),
+    (Bound(Edge(0), Edge(0, T)), 3, False),
+    # t[3]
+    (Bound(Edge(3), Edge(3)), 3, True),
+    (Bound(Edge(3), Edge(3)), 2, False),
+    (Bound(Edge(3), Edge(3)), None, False),
+    # for i=#t,1,-2: t[i] and t[i-1], counted from the top
+    (Bound(Edge(1), Edge(0, T), 2, from_high=True), 5, True),
+    (Bound(Edge(0), Edge(-1, T), 2, from_high=True), 5, False),
+    (Bound(Edge(0), Edge(-1, T), 2, from_high=True), 4, True),
+    # a loop that doesn't run reads nothing
+    (Bound(Edge(1), Edge(-1, T)), 0, True),
 ])
-def test_a_bound_holds_when_every_index_its_loop_reads_is_in_the_table(bound, length, expected):
+def test_a_bound_holds_when_every_key_it_reaches_is_in_the_table(bound, length, expected):
     assert bound.within(length) == expected
 
 
@@ -107,3 +126,115 @@ def test_a_loop_stopping_one_short_of_the_end_reads_the_next_element(tmp_path, r
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['3', '5']
+
+
+def test_constant_keys_within_a_positional_constructor_read_its_elements(tmp_path, run_cart):
+    source = '''
+    function vec(x,y) return {x=x,y=y} end
+    function ends(p) return vec(p[1],p[3]) end
+    function main()
+        local a,b=ends({1,2,3}),ends({4,5,6})
+        printh(a.x+a.y+b.x+b.y)
+        return 0
+    end
+    '''
+    assert fields_read_as(source) == {"rt_get_number("}
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['14']
+
+
+GRID = '''
+function vec(x,y) return {x=x,y=y} end
+function row() return {0,0,0} end
+function main()
+    local m={row(),row(),row()}
+    for x=1,3 do
+        for y=1,3 do m[x][y]=x*y end
+    end
+    CHANGE
+    local out={}
+    for x=1,3 do add(out,vec(m[x][1],m[x][3])) end
+    for v in all(out) do printh(tostr(v.x)..","..tostr(v.y)) end
+    return 0
+end
+'''
+
+
+def test_writes_within_a_length_keep_it_and_nested_loops_read_within_it(tmp_path, run_cart):
+    # the rows are a trailing call's one result each, and the loops write and read inside both lengths
+    source = GRID.replace("CHANGE", "")
+    assert fields_read_as(source) == {"rt_get_number("}
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['1,3', '2,6', '3,9']
+
+
+@pytest.mark.parametrize('change', [
+    'm[1][4]=1',
+    'm[2][1]=nil',
+    'm[1][flr(rnd(1))+1]=5',
+    'add(m[1],5)',
+    'del(m[1],0)',
+])
+def test_a_write_that_can_change_a_length_loses_the_proof(change):
+    assert "rt_get_maybe_number(" in fields_read_as(GRID.replace("CHANGE", change))
+
+
+def test_a_call_whose_count_of_results_varies_leaves_its_constructor_without_a_length():
+    source = '''
+    function vec(x,y) return {x=x,y=y} end
+    function more() if rnd(2)<1 then return 2 end return 2,3 end
+    function main()
+        local p={1,more()}
+        local v=vec(p[1],p[2])
+        printh(tostr(v.x)..tostr(v.y))
+        return 0
+    end
+    '''
+    assert "rt_get_maybe_number(" in fields_read_as(source)
+
+
+def test_a_call_of_two_results_gives_its_constructor_a_length_one_longer(tmp_path, run_cart):
+    source = GRID.replace("function row() return {0,0,0} end", "function row() return {0,0,0},{0,0,0} end")
+    source = source.replace("CHANGE", "m[4][2]=1")
+    assert fields_read_as(source) == {"rt_get_number("}
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['1,3', '2,6', '3,9']
+
+
+def test_a_loop_stepping_down_by_two_reads_each_pair_below_its_variable(tmp_path, run_cart):
+    source = '''
+    function vec(x,y) return {x=x,y=y} end
+    function main()
+        local p=split("1,2,3,4")
+        local out={}
+        for i=#p,2,-2 do add(out,vec(p[i-1],p[i])) end
+        for v in all(out) do printh(v.x*v.y) end
+        return 0
+    end
+    '''
+    assert fields_read_as(source) == {"rt_get_number("}
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['12', '2']
+
+
+def test_a_class_whose_index_table_has_no_elements_reads_them_from_its_own_array(tmp_path, run_cart):
+    # a present element never asks __index, so a methods table there adds no nil to the reads
+    source = '''
+    vt={__index={len=function(s) return s[1]+s[2] end}}
+    function v2(x,y) return setmetatable({x or 0,y or 0},vt) end
+    function vec(x,y) return {x=x,y=y} end
+    function main()
+        local a=v2(1,2)
+        local b=vec(a[1],a[2])
+        printh(b.x+b.y+a:len())
+        return 0
+    end
+    '''
+    assert fields_read_as(source) == {"rt_get_number("}
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['6']

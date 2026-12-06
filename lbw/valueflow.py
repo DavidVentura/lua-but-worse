@@ -23,7 +23,7 @@ from .builtin_facts import NUMERIC, Builtin
 from .results import ResultCount, VARYING
 from .lattice import ARITHMETIC, BITWISE, BOOL, COMPARISON, FALSE, FUN, METAMETHODS, NIL, NONE, \
     NUM, STR, TAB, THREAD, TRUE, Body, Contents, FunctionRecord, Parameters, Shapes, TypeSummaries, operator_metamethods
-from .bounds import Bound, bounded_reads
+from .bounds import Bound, access_bounds
 from .construction import constructed_fields, metatable_sites
 from .resolve import EnvRef, FunctionInfo, GlobalRef, LocalRef, Resolution, UpvalueRef, Var
 
@@ -479,15 +479,23 @@ class _Solver:
         # sites that build one table at most: a constructor of the main chunk, which runs once, that no path there
         # comes back to, so a table of one is the same table wherever it's found (solve sets them)
         self.single_sites: set[int] = set()
-        # reads in loops over their table's length (bounds.py), by function and result, and by their key here once
-        # reached; such a read finds no nil where within() holds of the tables it reads
-        self.bounds: dict[tuple[int, ir.Value], Bound] = {
-            (index, result): bound for index, lowered in self.functions.items()
-            for result, bound in bounded_reads(lowered).items()}
+        # index reads and writes whose key's range is known (bounds.py), by function and result or id(operation),
+        # and by their key here once reached: a read finds no nil where within() holds of the tables it reads, and a
+        # write keeps their length where every key it can write is within it
+        self.bounds: dict[tuple[int, object], Bound] = {}
+        for index, lowered in self.functions.items():
+            reads, writes = access_bounds(lowered)
+            self.bounds.update({(index, result): bound for result, bound in reads.items()})
+            self.bounds.update({(index, op): bound for op, bound in writes.items()})
         self.bounded: dict[tuple, Bound] = {}
         # sites whose tables are built at a known length with no holes, unless an element can be nil: split calls
         # and constructors of only positional values
         self.dense_sites: set[int] = set()
+        # constructors whose trailing call's results are their last elements, by function and table, whose length
+        # waits on how many results that call gives
+        self.appended: set[tuple[int, ir.Value]] = {
+            (index, op.owner) for index, lowered in self.functions.items() for block in lowered.blocks
+            for op in block.operations if isinstance(op, ir.AppendResults)}
         # the keys of a constructor's own stores, which build its tables rather than change them
         self.construction_stores: set[tuple] = set()
         # tables a builtin call makes are a site of their own, told apart by an object kept alive for its id
@@ -1045,7 +1053,11 @@ class _Solver:
                 if bound is None:
                     self.add(node, NIL_VALUE)
                 else:
-                    self.nil_unless_within(node, site, bound)
+                    # a read that finds its element never asks __index, so what that gives waits on a miss
+                    missing = self.node(("missing", key, site))
+                    self.nil_unless_within(node, site, bound, missing)
+                    asked = self.node(("asked", key, site, k, mode))
+                    self.watch(missing, lambda _new: self.edge(asked, node))
             case Primitive.STRING:
                 self.edge(self.node(("fields", site)), node)
                 self.edge(self.strings(site), node)
@@ -1054,12 +1066,13 @@ class _Solver:
                 self.edge(self.others(site), node)
                 self.add(node, NIL_VALUE)
         if mode == ir.IndexMode.LUA:
+            asked = self.node(("asked", key, site, k, mode)) if ("asked", key, site, k, mode) in self.ids else node
             # a table there is where the read goes on; a function there is called
             self.metamethod(("index", site, k), site, b"__index", lambda handler: self.edge(
-                self.lookup(key, handler.site, k, mode), node) if isinstance(handler, Table) else None)
+                self.lookup(key, handler.site, k, mode), asked) if isinstance(handler, Table) else None)
             if k != OTHER_KEYS:
                 self.add(self.node(("read keys", key, site)), {k})
-            self.edge(self.index_results(key, site), node)
+            self.edge(self.index_results(key, site), asked)
         return node
 
     def within(self, site: int, bound: Bound) -> bool:
@@ -1072,15 +1085,29 @@ class _Solver:
             return False
         return all(bound.within(length.n) for length in self.held(self.node(("lengths", site))))
 
-    def nil_unless_within(self, node: int, site: int, bound: Bound):
-        """Adds nil to what a bounded read of site gives as soon as within() no longer holds; it only ever stops
-        holding, as what it asks of only grows."""
+    def nil_unless_within(self, node: int, site: int, bound: Bound, missing: int):
+        """Adds nil to what a bounded read of site gives, and marks it missing, as soon as within() no longer holds;
+        it only ever stops holding, as what it asks of only grows."""
         def check(_new):
             if not self.within(site, bound):
                 self.add(node, NIL_VALUE)
+                self.add(missing, {Primitive.TRUE})
         for watched in (self.resized(site), self.handlers(site, b"__len"), self.node(("lengths", site)),
                         self.elements(site)):
             self.watch(watched, check)
+        check(frozenset())
+
+    def resize_unless_within(self, key: tuple, site: int):
+        """A write of a number key resizes site's tables unless every key it can write is within every length they
+        can have: a value written there replaces one, and if it's nil the elements can be nil, which within() sees."""
+        bound = self.bounded.get(key)
+        if bound is None or site not in self.dense_sites:
+            self.add(self.resized(site), {Primitive.TRUE})
+            return
+        def check(_new):
+            if not all(bound.within(length.n) for length in self.held(self.node(("lengths", site)))):
+                self.add(self.resized(site), {Primitive.TRUE})
+        self.watch(self.node(("lengths", site)), check)
         check(frozenset())
 
     def resized(self, site: int) -> int:
@@ -1120,7 +1147,7 @@ class _Solver:
                 self.edge(node, self.elements(site))
                 self.add(self.table_keys(site), NUMBER)
                 if key not in self.construction_stores:
-                    self.add(self.resized(site), {Primitive.TRUE})
+                    self.resize_unless_within(key, site)
             case Primitive.STRING:
                 self.edge(node, self.strings(site))
                 self.add(self.table_keys(site), STRING)
@@ -1364,9 +1391,11 @@ class _Solver:
                     self.edge(self.pos(("va", function), j), self.pos(("b", function, result), j))
                 self.edge(self.pos(("b", function, result), 0), self.v(function, result))
             case ir.Allocate(result, source, _):
-                if op.positional:
+                if not op.keys and not op.hash and op.array:
+                    # every entry positional: the length is the count, or waits on the trailing call's results
                     self.dense_sites.add(source.expression)
-                    self.add(self.node(("lengths", source.expression)), {Length(op.array)})
+                    if (function.function, result) not in self.appended:
+                        self.add(self.node(("lengths", source.expression)), {Length(op.array)})
                 self.add(self.v(function, result), {Table(source.expression)})
             case ir.LoadIndex(result, owner, key, mode):
                 if (function.function, result) in self.bounds:
@@ -1375,6 +1404,8 @@ class _Solver:
             case ir.StoreIndex(owner, key, value, mode, slot):
                 if slot is not None:
                     self.construction_stores.add(("store", function, id(op)))
+                elif (function.function, id(op)) in self.bounds:
+                    self.bounded[("store", function, id(op))] = self.bounds[function.function, id(op)]
                 self.write(("store", function, id(op)), self.v(function, owner), self.v(function, key), self.v(function, value), mode)
             case ir.Compute():
                 self.compute(function, op)
@@ -1389,13 +1420,23 @@ class _Solver:
                 self.each_table(self.v(function, owner), lambda site, value=value: (
                     self.edge(self.v(function, value), self.elements(site)), self.add(self.table_keys(site), NUMBER),
                     self.add(self.resized(site), {Primitive.TRUE})))
-            case ir.AppendResults(owner, _, bundle):
-                # a constructor's trailing call results too, which give its tables a length not known
-                def append(site, bundle=bundle):
-                    for j in range(REST + 1):
-                        self.edge(self.bundled(function, bundle, j), self.elements(site))
+            case ir.AppendResults(owner, start, bundle):
+                # a constructor's trailing call results too, from key start on: as many as the call gives, and so a
+                # known length only when that count is
+                def append(site, bundle=bundle, start=start):
                     self.add(self.table_keys(site), NUMBER)
-                    self.add(self.resized(site), {Primitive.TRUE})
+                    if (function, bundle) not in self.bundles:
+                        self.edge(self.v(function, bundle), self.elements(site))
+                        self.add(self.node(("lengths", site)), {Length(start)})
+                        return
+                    def counted(count):
+                        given = REST + 1 if count.value is None else min(count.value, REST + 1)
+                        for j in range(given):
+                            self.edge(self.bundled(function, bundle, j), self.elements(site))
+                        self.add(self.node(("lengths", site)), {Length(None if count.value is None else start - 1 + count.value)})
+                        if count.value is None:
+                            self.add(self.resized(site), {Primitive.TRUE})
+                    self.watch_count(("b", function, bundle), counted)
                 self.each_table(self.v(function, owner), append)
             case ir.Random(result, owner):
                 target = self.v(function, result)
