@@ -16,6 +16,7 @@ from .resolve import Binding, FunctionInfo, GlobalRef, LocalRef, UpvalueRef, Var
 from .builtin_facts import NUMERIC, rnd_picks
 from .results import ResultCount
 from .ownership import Lifetime, Ownership, classify, lifetime_of
+from .fix32 import reads_as_number
 from .flow_facts import operation_key
 from .presize import Growth
 from .controlflow import executable
@@ -817,6 +818,10 @@ class FunctionEmitter:
         e = self.values[value]
         if e.repr == Repr.NUMBER:
             return e.c
+        constant = self.flow.constants.get(value)
+        # text spelling a number, read once here rather than each time the code runs
+        if type(constant) is bytes and reads_as_number(constant):
+            return f"((int32_t)0x{self.cart.evaluator.number(constant, 0) & 0xFFFFFFFF:08x})"
         t = self.flow.get(value)
         if only(t, NUM):
             return f"{e.c}.num.bits"
@@ -2055,6 +2060,9 @@ class FunctionEmitter:
             self.define_owned(result, f"rt_std_rnd({self.value_c(owner)})")
         elif self.is_num(owner):
             self.define_number(result, f"rt_rnd_limit({self.number_c(owner)})")
+        elif owner in self.flow.constants:
+            bits = self.cart.evaluator.number(self.flow.constants[owner], 0x10000)
+            self.define_number(result, f"rt_rnd_limit((int32_t)0x{bits & 0xFFFFFFFF:08x})")
         else:
             self.define_number(result, f"rt_std_rnd_number({self.value_c(owner)})")
 

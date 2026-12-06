@@ -661,3 +661,25 @@ def test_a_field_stored_after_code_runs_is_not_part_of_the_construction(tmp_path
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ["[nil] 2", "1 2"]
+
+
+def test_text_spelling_a_number_is_read_when_compiling(tmp_path, run_cart):
+    source = """
+    function main()
+        local v = rnd(1) \\ 2 + 3
+        srand(5)
+        local a, b = rnd"2", v * "0x10"
+        srand(5)
+        __internal_debug_assert_eq(a, rnd(2))
+        __internal_debug_assert_eq(b, v * 16)
+        srand(5)
+        local c = rnd"x"
+        srand(5)
+        __internal_debug_assert_eq(c, rnd(0))
+    end
+    """
+    generated = compile_source(EVALUATOR, source, test_hooks=True)
+    assert "rt_std_rnd_number(" not in generated
+    assert "rt_tonumber_arith(" not in generated
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stderr
