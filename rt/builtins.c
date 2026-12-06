@@ -527,7 +527,9 @@ void rt_bi_select(rt_value* out, uint8_t nout, const rt_value* args, uint16_t na
         ret1(out, nout, RT_INT(nargs - 1));
         return;
     }
-    int16_t i = rt_arg_int(args, nargs, 0, "select");
+    // select is lua's own, which refuses what isn't a number where the console's functions read it as 0
+    if (n.tag != RT_NUM && n.tag != RT_STR) rt_error("bad argument #1 to 'select' (number expected, got %s)", rt_typename(n));
+    int16_t i = rt_arg_int(args, nargs, 0);
     if (i < 0) i = nargs + i;
     if (i < 1) rt_error("bad argument #1 to 'select' (index out of range)");
     if (i >= nargs) {
@@ -627,7 +629,7 @@ void rt_bi_sub(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs
 }
 
 rt_value rt_std_chr(rt_value code) {
-    uint8_t c = (uint8_t)rt_arg_int(&code, 1, 0, "chr");
+    uint8_t c = (uint8_t)rt_arg_int(&code, 1, 0);
     return rt_str_new(&c, 1);
 }
 
@@ -641,7 +643,7 @@ void rt_bi_chr(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs
     uint8_t* buf = malloc(nargs > 0 ? nargs : 1);
     if (buf == NULL) rt_error("out of memory for chr");
     for (uint16_t i = 0; i < nargs; i++) {
-        buf[i] = (uint8_t)rt_arg_int(args, nargs, i, "chr");
+        buf[i] = (uint8_t)rt_arg_int(args, nargs, i);
     }
     rt_value s = rt_str_new(buf, nargs);
     free(buf);

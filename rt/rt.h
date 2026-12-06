@@ -596,10 +596,10 @@ static inline rt_value rt_arg(const rt_value* args, uint16_t nargs, uint16_t i) 
     return i < nargs ? args[i] : RT_NIL_V;
 }
 // a number argument is read inline; the slow paths handle nil, defaults, coercion and errors
-int16_t rt_arg_int_slow(const rt_value* args, uint16_t nargs, uint16_t i, const char* fname);
+int16_t rt_arg_int_slow(const rt_value* args, uint16_t nargs, uint16_t i);
 int16_t rt_arg_opt_int_slow(const rt_value* args, uint16_t nargs, uint16_t i, int16_t dflt);
-int16_t rt_int_value(rt_value v, uint16_t i, const char* fname);
-int16_t rt_opt_int_value(rt_value v, uint16_t i, int16_t dflt);
+int16_t rt_int_value(rt_value v);
+int16_t rt_opt_int_value(rt_value v, int16_t dflt);
 // A builtin's number argument as pico-8 reads it, which is never an error: nil is the default, a string that spells
 // a number is that number, and anything else is 0. Numbers are read inline.
 fix32_t rt_num_slow(rt_value v, fix32_t dflt);
@@ -623,8 +623,8 @@ static inline __attribute__((always_inline)) int32_t rt_bitop_value(char op, rt_
     }
     return r.bits;
 }
-static inline int16_t rt_arg_int(const rt_value* args, uint16_t nargs, uint16_t i, const char* fname) {
-    return i < nargs && args[i].tag == RT_NUM ? args[i].num.i : rt_arg_int_slow(args, nargs, i, fname);
+static inline int16_t rt_arg_int(const rt_value* args, uint16_t nargs, uint16_t i) {
+    return i < nargs && args[i].tag == RT_NUM ? args[i].num.i : rt_arg_int_slow(args, nargs, i);
 }
 static inline int16_t rt_arg_opt_int(const rt_value* args, uint16_t nargs, uint16_t i, int16_t dflt) {
     return i < nargs && args[i].tag == RT_NUM ? args[i].num.i : rt_arg_opt_int_slow(args, nargs, i, dflt);

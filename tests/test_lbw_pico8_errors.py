@@ -13,8 +13,15 @@ import pytest
     ("local t = {} for i = 1, 2, t do end", "'for' step must be a number"),
     ("local t = {5} add(t, 1, 3)", "position out of bounds"),
     ('local t = {5} add(t, 1, "x")', "position out of bounds"),
+    ("local t = true return select(t, 1)", "bad argument #1 to 'select' (number expected, got boolean)"),
 ])
 def test_errors_read_as_pico8s(tmp_path, body, message, run_cart):
     run = run_cart(f"function main() {body} end", tmp_path)
     assert run.returncode != 0
     assert run.stdout == f"runtime error: {message}\n"
+
+
+def test_a_console_number_that_is_neither_a_number_nor_its_text_reads_as_0(tmp_path, run_cart):
+    run = run_cart('function main() local t = true printh(ord(chr(t))..ord(chr({}))..ord(chr("65"))) return 0 end', tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout == "0065\n"
