@@ -26,7 +26,7 @@ from .cartfold import CartFolder, Effects, Folding, definitions, foldable_builti
 from .startfold import Start, StartFold, start_folds, start_reached, start_seeds
 from .c import KindChecks, closure_signature
 from .api import Identifier, Invocation, Number, ParseError, flags, identifier, natural, read_macro
-from .lattice import ANY, BOOL, NIL, NONE, NUM, SCALAR, STR, TAB, Body, only
+from .lattice import ANY, BOOL, NIL, NONE, NUM, SCALAR, STR, TAB, Body, only, operator_metamethods
 from .types import FunctionAnalyses, constructor_keys, escaping_functions, grow_constructors, grown_keys
 from .fields import forward_fields
 from .controlflow import executable, forwarding
@@ -35,7 +35,7 @@ from .effects import borrowed_loops, infer_effects
 from .storage import StorageAnalysis
 from .ir import lower as lower_functions
 from . import valueflow
-from .backend import FunctionEmitter
+from .backend import ARITH_C, FunctionEmitter
 from .layout import layout
 from .slots import Layout, SlotKind, arrangements, element_kind
 from .resumable import resumable_functions
@@ -131,6 +131,18 @@ class ReturnKind(Enum):
 class ArgumentLayout(Enum):
     POSITIONAL = "positional"
     PACKED = "packed"
+
+
+@dataclass(frozen=True)
+class MetamethodCall:
+    function: int
+    # what the metamethod is passed: a unary operator's operand twice, as the runtime passes it
+    operands: tuple[ir.Value, ...]
+    # the operand the metamethod is taken from
+    source: ir.Value
+    # which can also be something else, which the runtime's generic arithmetic
+    # handles, maybe through the other operand's metamethod
+    guarded: bool
 
 
 @dataclass(frozen=True)
@@ -261,12 +273,13 @@ def direct_calls(header: Path, macro: str) -> dict[str, tuple[DirectCall, ...]]:
     return {name: tuple(entries) for name, entries in calls.items()}
 
 
-def frame_built(functions: Iterable[tuple[int, ir.Function]]) -> frozenset[int]:
+def frame_built(functions: Iterable[tuple[int, ir.Function]], metamethod_calls: dict[int, dict[ir.Value, int]]) -> frozenset[int]:
     """The constructor sites whose tables can be built in a frame's storage: those whose own frame keeps them, and
-    those built where the caller says when some call passes a frame's."""
+    those built where the caller says when some call, or operator calling its metamethod, passes a frame's."""
     functions = list(functions)
-    framing = {op.target.function for _, function in functions for block in function.blocks for op in block.operations
-               if isinstance(op, ir.Call) and isinstance(op.target, ir.Direct)
+    framing = {op.target.function if isinstance(op, ir.Call) else metamethod_calls[fid][op.result]
+               for fid, function in functions for block in function.blocks for op in block.operations
+               if (isinstance(op, ir.Call) and isinstance(op.target, ir.Direct) or isinstance(op, ir.Compute))
                and not isinstance(op.result_storage, ir.HeapStorage)}
     return frozenset(op.source.expression for fid, function in functions for block in function.blocks
                      for op in block.operations
@@ -379,8 +392,15 @@ class CartGen:
             if specialize:
                 self.specialized.add(id(info))
         invocations = {fid: self.analyses.body(fid) for fid in self.lowered_functions}
+        # an operator that surely calls its metamethod directly is a call of it to the storage analysis, so the
+        # table the metamethod builds can take storage from the frame like any call's
+        self.metamethod_calls = {fid: {op.result: call.function for block in function.blocks for op in block.operations
+                                  if isinstance(op, ir.Compute) and (call := self.metamethod_call(invocations[fid], op))
+                                  is not None and not call.guarded}
+                                 for fid, function in self.lowered_functions.items()}
         self.storage = StorageAnalysis(self.lowered_functions, self.resumable, invocations,
-                                       {fid: scan.callees for fid, scan in self.effects.scans.items()}, self.facts)
+                                       {fid: scan.callees for fid, scan in self.effects.scans.items()}, self.facts,
+                                       self.metamethod_calls)
         self.borrowed_loops = frozenset().union(*(
             borrowed_loops(self.table_writes, function)
             for fid, function in self.lowered_functions.items()))
@@ -397,10 +417,33 @@ class CartGen:
                                                           layout, storage=True)
         summaries = {fid: self.storage.function_id(fid) for fid in self.lowered_functions}
         self.allocations = plan_allocations(self.lowered_functions, summaries, frozenset(
-            fid for fid, entry in self.native_functions.items() if entry.storage))
+            fid for fid, entry in self.native_functions.items() if entry.storage), self.metamethod_calls)
         self.function_infos = {id(info): info for info, _ in self.function_bodies()}
         self.captured_functions = frozenset(fid for fid, info in self.function_infos.items() if info.upvalues)
         self.function_globals = {id(info): name for name, info in self.known_globals.items()}
+
+    def metamethod_call(self, facts, op: ir.Compute) -> Optional[MetamethodCall]:
+        """The cart function an arithmetic operator calls through its native entry, when the flow shows every table
+        the operand it's taken from can be runs the same one as its metamethod."""
+        operator = op.operator.value
+        unary = len(op.inputs) == 1
+        if not (operator in ARITH_C and not unary or operator == "-" and unary):
+            return None
+        a, b = op.inputs[0], op.inputs[-1]
+        # the runtime takes the left operand's metamethod, and the right one's when the left isn't a table
+        source = a if facts.get(a) & TAB else b if not unary and facts.get(b) & TAB else None
+        if source is None or facts.shape(source).unknown:
+            return None
+        name = operator_metamethods(operator, len(op.inputs))[0].encode("latin1")
+        function = self.flow.metamethod(facts.shape(source).sites, name)
+        entry = self.native_functions.get(function) if function is not None else None
+        if entry is None or entry.captures or entry.vararg or entry.layout != ArgumentLayout.POSITIONAL \
+                or entry.words is not None or function in self.specialized or function in self.resumable:
+            return None
+        operands = (a, a) if unary else (a, b)
+        if any(t == NUM and not only(facts.get(value), NUM) for t, value in zip(entry.params, operands)):
+            return None
+        return MetamethodCall(function, operands, source, facts.get(source) != TAB)
 
     def entry_params(self, info: FunctionInfo, body: Body) -> tuple[int, ...]:
         parameters = self.type_summaries.functions[id(info)].parameters(body)
@@ -543,7 +586,7 @@ class CartGen:
         self.function_names[id(self.res.main)] = main_name
         emitted = self.emitted_bodies()
         # a table built in a frame's storage is a pointer, which a table handle can't hold
-        framed = frame_built((id(info), function) for info, function, _ in emitted)
+        framed = frame_built(((id(info), function) for info, function, _ in emitted), self.metamethod_calls)
         shape_keys = self.type_summaries.shape_keys
         boxed = frozenset((site, name) for site, keys in shape_keys.items() for name in keys
                           if any(isinstance(value, valueflow.Table) and value.site in framed

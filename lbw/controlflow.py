@@ -38,7 +38,7 @@ def executable(function: ir.Function, flow: ValueFlow, body: Body = Body.GENERIC
     results = {value for block in blocks for op in block.operations for value in ir.results(op)}
     # a body of known kinds can run less than the generic one storage was planned for
     targets = {op.storage if isinstance(op, ir.Allocate) else op.result_storage
-               for block in blocks for op in block.operations if isinstance(op, (ir.Allocate, ir.Call))}
+               for block in blocks for op in block.operations if isinstance(op, (ir.Allocate, ir.Call, ir.Compute))}
     return replace(function, blocks=tuple(blocks), unreachable=(),
                    frame_storage=tuple(target for target in function.frame_storage if target in targets),
                    calls={source: call for source, call in function.calls.items() if call.result in results},

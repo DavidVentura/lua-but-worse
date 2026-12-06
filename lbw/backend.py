@@ -1685,26 +1685,19 @@ class FunctionEmitter:
         """An arithmetic operator calls its metamethod's native entry itself when the flow shows which cart function
         that is: every table the operand it's taken from can be runs the same one. An operand that can also be
         something else is tested for being a table first, and the runtime's generic arithmetic handles the rest."""
-        from .codegen import ArgumentLayout, ReturnKind
+        from .codegen import ReturnKind
         operator, result = op.operator.value, op.result
         unary = len(op.inputs) == 1
         a, b = op.inputs[0], op.inputs[-1]
-        name = operator_metamethods(operator, len(op.inputs))[0].encode("latin1")
-        flow = self.cart.flow
-        # the runtime takes the left operand's metamethod, and the right one's when the left isn't a table
-        source = a if self.flow.get(a) & TAB else b if not unary and self.flow.get(b) & TAB else None
-        if source is None or self.resumable or self.flow.shape(source).unknown:
+        call = None if self.resumable else self.cart.metamethod_call(self.flow, op)
+        # storage was planned only for a call the storage analysis was sure of, which the same decision makes here
+        assert op.result_storage == ir.HEAP_STORAGE or call is not None and not call.guarded
+        if call is None:
             return False
-        function = flow.metamethod(self.flow.shape(source).sites, name)
-        entry = self.cart.native_functions.get(function) if function is not None else None
-        if entry is None or entry.captures or entry.vararg or entry.layout != ArgumentLayout.POSITIONAL \
-                or entry.words is not None or function in self.cart.specialized or function in self.cart.resumable:
-            return False
-        # the runtime passes a unary operator's operand twice
-        operands = (a, a) if unary else (a, b)
-        if any(t == NUM and not self.is_num(value) for t, value in zip(entry.params, operands)):
-            return False
-        args = ["NULL"] if entry.storage else []
+        function, operands, source, guarded = call.function, call.operands, call.source, call.guarded
+        entry = self.cart.native_functions[function]
+        storage = self.storage_target(op.result_storage)
+        args = [storage or "NULL"] if entry.storage else []
         for i, t in enumerate(entry.params):
             arg = self.new_label("a")
             if i >= len(operands):
@@ -1714,16 +1707,15 @@ class FunctionEmitter:
             else:
                 self.declare(CType.VALUE, arg, self.value_c(operands[i]))
             args.append(arg)
-        call = f"{self.cart.function_name(self.res_function(function))}_{entry.result.value[1]}({', '.join(args)})"
-        guarded = self.flow.get(source) != TAB
+        invocation = f"{self.cart.function_name(self.res_function(function))}_{entry.result.value[1]}({', '.join(args)})"
         if not guarded and entry.result == ReturnKind.NUMBER:
-            self.define_number(result, call)
+            self.define_number(result, invocation)
             return True
         x = self.value_c(a)
         y = self.value_c(b)
         out = self.result_slot(result)
-        given = {ReturnKind.NUMBER: f"{out} = RT_NUM_BITS({call});", ReturnKind.NONE: f"{call}; {out} = RT_NIL_V;"}.get(
-            entry.result, f"{out} = {call};")
+        given = {ReturnKind.NUMBER: f"{out} = RT_NUM_BITS({invocation});", ReturnKind.NONE: f"{invocation}; {out} = RT_NIL_V;"}.get(
+            entry.result, f"{out} = {invocation};")
         if not guarded:
             self.emit(given)
             return True

@@ -538,6 +538,51 @@ def test_operators_on_one_class_call_its_metamethods_directly(tmp_path, run_cart
     assert run.stdout.splitlines() == ["-1 0 11 0"]
 
 
+def test_the_tables_metamethods_build_take_storage_from_the_operators_frame(tmp_path, run_cart):
+    source = VECTORS + """
+    function main()
+        local a, b = vec(1, 2), vec(3, 4)
+        local c = shift(a, b)
+        printh(c[1] .. " " .. c[2] .. " " .. (a + b + c)[1])
+        return 0
+    end
+    """
+    generated = compile_source(EVALUATOR, source, test_hooks=True)
+    shift = re.search(r"static \w+ f\d+_shift_value\([^;]*?\{\n.*?\n}\n", generated, re.S).group()
+    # a * 2 and -b die in shift, and what their sum builds is shift's own result
+    assert len(re.findall(r"f\d+_anon_value\(L\d+_table, ", shift)) == 2
+    assert re.search(r"f\d+_anon_value\(table_storage, ", shift)
+    assert "_value(NULL" not in shift
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ["-1 0 3"]
+
+
+def test_a_table_handed_to_its_index_or_newindex_function_stays_off_the_frame(tmp_path, run_cart):
+    run = run_cart("""
+    kept = {}
+    mt = {
+        __index = function(t, k) add(kept, t) return k end,
+        __newindex = function(t, k, v) add(kept, t) end,
+    }
+    function probe(n)
+        local p = setmetatable({x = n}, mt)
+        local q = setmetatable({x = n + 10}, mt)
+        q.z = 1
+        return p.y
+    end
+    function main()
+        probe(1)
+        probe(2)
+        local junk = {x = 9}
+        printh(#kept .. " " .. kept[1].x .. " " .. kept[2].x .. " " .. kept[4].x)
+        return 0
+    end
+    """, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ["4 11 1 2"]
+
+
 def test_an_operand_that_may_not_be_a_table_tests_before_calling_its_metamethod(tmp_path, run_cart):
     source = VECTORS + """
     function twice(a) return a * 2 end

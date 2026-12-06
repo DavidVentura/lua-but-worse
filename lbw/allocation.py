@@ -23,8 +23,9 @@ class AllocationPlan:
 
 class _Planner:
     def __init__(self, function: ir.Function, summary: FunctionStorage, caller_entries: frozenset[int],
-                 budget: FrameBudget, result: Optional[ir.CallerStorage]):
+                 budget: FrameBudget, result: Optional[ir.CallerStorage], metamethod_calls: dict[ir.Value, int]):
         self.function, self.summary, self.caller_entries = function, summary, caller_entries
+        self.metamethod_calls = metamethod_calls
         self.budget, self.result = budget, result
         self.frame: list[ir.FrameStorage] = []
         self.frame_bytes = 0
@@ -58,6 +59,8 @@ class _Planner:
                 target = self.target(op.source.expression) if isinstance(op.target, ir.Direct) \
                     and op.target.function in self.caller_entries else ir.HEAP_STORAGE
                 op = replace(op, result_storage=target)
+            elif isinstance(op, ir.Compute) and self.metamethod_calls.get(op.result) in self.caller_entries:
+                op = replace(op, result_storage=self.target(op.source.expression))
             operations.append(op)
         return replace(block, operations=tuple(operations))
 
@@ -69,15 +72,16 @@ class _Planner:
 
 
 def plan_allocations(functions: dict[int, ir.Function], summaries: dict[int, FunctionStorage],
-                     caller_entries: frozenset[int], budget: FrameBudget = FrameBudget()) -> dict[int, AllocationPlan]:
+                     caller_entries: frozenset[int], metamethod_calls: dict[int, dict[ir.Value, int]],
+                     budget: FrameBudget = FrameBudget()) -> dict[int, AllocationPlan]:
     plans = {}
     for fid, function in functions.items():
         summary = summaries[fid]
-        normal = _Planner(function, summary, caller_entries, budget, None).plan()
+        normal = _Planner(function, summary, caller_entries, budget, None, metamethod_calls[fid]).plan()
         caller = None
         if fid in caller_entries:
             assert not summary.disabled and summary.result_fields
             result = ir.CallerStorage(summary.result_fields)
-            caller = _Planner(function, summary, caller_entries, budget, result).plan()
+            caller = _Planner(function, summary, caller_entries, budget, result, metamethod_calls[fid]).plan()
         plans[fid] = AllocationPlan(normal, caller)
     return plans

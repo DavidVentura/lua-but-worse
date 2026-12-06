@@ -205,6 +205,10 @@ class Compute:
     result: Value
     operator: Operator
     inputs: tuple[Value, ...]
+    # an arithmetic operator's expression, which names the table a metamethod it calls directly builds, and the
+    # storage that table takes
+    source: Optional[Source] = None
+    result_storage: StorageTarget = HEAP_STORAGE
 
 
 @dataclass(frozen=True)
@@ -712,7 +716,7 @@ class Lowerer:
                 if folded is not None:
                     return folded
                 result = self.value()
-                self.emit(Compute(result, Operator(op), inputs))
+                self.emit(Compute(result, Operator(op), inputs, self.source(e)))
                 return result
             case ast.UnOp(_, op, operand):
                 value = self.expr(operand)
@@ -722,7 +726,7 @@ class Lowerer:
                 elif (folded := self.folded(op, (value,))) is not None:
                     return folded
                 else:
-                    self.emit(Compute(result, Operator(op), (value,)))
+                    self.emit(Compute(result, Operator(op), (value,), self.source(e)))
                 return result
         raise AssertionError(f"unhandled lowered expression {e!r}")
 
@@ -985,7 +989,7 @@ class Lowerer:
                     self.expressions[id(target)] = current
                     rhs = self.expr(value)
                     result = self.value()
-                    self.emit(Compute(result, Operator(op), (current, rhs)))
+                    self.emit(Compute(result, Operator(op), (current, rhs), self.source(stmt)))
                     self.store(prepared, result)
                 case ast.CallStmt(_, call):
                     # only a plain call takes it, first thing, before its arguments could see it

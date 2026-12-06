@@ -83,8 +83,11 @@ class FunctionStorage:
 
 class StorageAnalysis:
     def __init__(self, functions: dict[int, ir.Function], resumable: set[int], invocations: dict[int, FunctionFacts],
-                 callees: dict[int, dict[ir.Value, Callees]], facts: dict[str, Builtin]):
+                 callees: dict[int, dict[ir.Value, Callees]], facts: dict[str, Builtin],
+                 metamethod_calls: dict[int, dict[ir.Value, int]]):
         self.functions = functions
+        # operators that surely call one cart function as their metamethod, by their result
+        self.metamethod_calls = metamethod_calls
         self.facts = facts
         self.resumable = resumable
         self.invocations = invocations
@@ -286,10 +289,14 @@ class _Function:
                 owners = self.get(owner)
                 if mode == ir.IndexMode.LUA:
                     self.index_key(owners, self.get(key))
-                access = self.analysis.invocations[self.function.index].operation_facts[operation_key(op)].local_access
-                assert access is not None
+                facts = self.analysis.invocations[self.function.index].operation_facts[operation_key(op)]
+                assert facts.local_access is not None
                 # what an __index table gives comes from a metatable's contents, which setmetatable retained
-                if access.redirected.sites or access.redirected.unknown:
+                if facts.local_access.redirected.sites or facts.local_access.redirected.unknown:
+                    self.put(result, FOREIGN)
+                # an __index function is handed the table and the key, and can keep them
+                if facts.invokes:
+                    self.retain(owners | self.get(key))
                     self.put(result, FOREIGN)
                 self.put(result, self.read(owners, self.constants.get(key)))
             case ir.StoreIndex(owner, key, value, mode):
@@ -307,9 +314,15 @@ class _Function:
             case ir.Random(result, owner):
                 self.put(result, self.read(self.get(owner), None))
             case ir.SetMetatable(result, owner, metatable):
-                self.retain(self.get(owner))
+                # the table itself only reaches the cart's code through the operations that may run a metamethod,
+                # which each retain what they hand it
                 self.retain(self.get(metatable))
                 self.put(result, self.get(owner))
+            case ir.Compute(result, _, inputs) if result in self.analysis.metamethod_calls[self.function.index]:
+                function = self.analysis.metamethod_calls[self.function.index][result]
+                # the runtime passes a unary operator's operand twice
+                operands = inputs if len(inputs) == 2 else inputs * 2
+                self.call_function(result, ir.Arguments(operands), op.source, True, function)
             case ir.Compute(result, _, inputs):
                 invokes_lua = self.analysis.invocations[self.function.index].operation_facts[operation_key(op)].invokes
                 if invokes_lua:
@@ -375,9 +388,10 @@ class _Function:
             if table is not None:
                 self.put(op.result, self.read(self.get(table), None))
         for function in callees.functions:
-            self.call_direct(op, function)
+            self.call_function(op.result, op.arguments, op.source, isinstance(op.target, ir.Direct), function)
 
-    def call_direct(self, op: ir.Call, function: int):
+    def call_function(self, result_value: ir.Value, arguments: ir.Arguments, source: ir.Source, direct: bool,
+                      function: int):
         callee = self.analysis.functions[function]
         summary = self.analysis.function_id(function)
         visible = summary.reach(summary.results | frozenset(Parameter(i) for i in range(len(callee.params))))
@@ -389,22 +403,22 @@ class _Function:
             # what the callee retains is foreign to every caller as well: a copy of it at each call would multiply
             # with the depth of the calls that reach it, and could only be retained in turn
             if isinstance(origin, Allocation) and origin not in summary.retained:
-                new = Allocation(origin.site, (op.source.expression,) + origin.path)
+                new = Allocation(origin.site, (source.expression,) + origin.path)
                 imported[origin] = new
                 obj = summary.objects[origin]
-                expression = op.source.expression if isinstance(op.target, ir.Direct) and origin in summary.results else None
-                self.result.objects[new] = Object(expression, op.source.region, obj.fields)
+                expression = source.expression if direct and origin in summary.results else None
+                self.result.objects[new] = Object(expression, source.region, obj.fields)
 
         @cache
         def substitute(origin):
             if isinstance(origin, Parameter):
-                if origin.index < len(op.arguments.prefix):
-                    return self.get(op.arguments.prefix[origin.index])
-                return self.get(op.arguments.tail) | FOREIGN if op.arguments.tail is not None else EMPTY
+                if origin.index < len(arguments.prefix):
+                    return self.get(arguments.prefix[origin.index])
+                return self.get(arguments.tail) | FOREIGN if arguments.tail is not None else EMPTY
             if isinstance(origin, Variadic):
-                tail = frozenset(v for value in op.arguments.prefix[len(callee.params):] for v in self.get(value))
-                if op.arguments.tail is not None:
-                    tail |= self.get(op.arguments.tail)
+                tail = frozenset(v for value in arguments.prefix[len(callee.params):] for v in self.get(value))
+                if arguments.tail is not None:
+                    tail |= self.get(arguments.tail)
                 return tail
             if isinstance(origin, Allocation):
                 return frozenset({imported[origin]}) if origin in imported else FOREIGN
@@ -423,6 +437,6 @@ class _Function:
         for origin in summary.retained:
             self.retain(substitute(origin))
         result = substitute_all(summary.results)
-        if op.source.repeated:
+        if source.repeated:
             self.linger(result)
-        self.put(op.result, result)
+        self.put(result_value, result)
