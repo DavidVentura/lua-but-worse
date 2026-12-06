@@ -2,7 +2,7 @@ import pytest
 
 from lbw import ir
 from lbw.codegen import CartGen
-from lbw.compile import builtins_from
+from lbw.compile import builtins_from, compile_source
 from lbw.parser import parse
 from lbw.resolve import resolve
 from lbw.storage import Allocation, FunctionStorage, Parameter, Projection
@@ -180,6 +180,52 @@ def test_loop_carried_and_iteration_local_lifetimes(tmp_path, run_cart):
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['465']
+
+
+def test_only_a_table_its_frame_keeps_holds_tables_the_frame_built_as_values(tmp_path, run_cart):
+    source = '''
+    function vec(x,y) return {x=x,y=y} end
+    function len2(v) local d=vec(v.x*2,v.y*2) return d.x+d.y end
+    stars={}
+    function main()
+        for i=1,5 do add(stars,vec(i,i)) end
+        local total=0
+        for s in all(stars) do total+=len2(s) end
+        local box={}
+        for i=1,3 do add(box,vec(i,0)) end
+        for b in all(box) do total+=b.x end
+        printh(total)
+        return 0
+    end
+    '''
+    # len2 builds its vec in its frame and main its box's in the arena, but a table in stars outlives any frame,
+    # so stars keeps table handles while box, on the heap only as nothing tells its size, keeps values
+    generated = compile_source(EVALUATOR, source, test_hooks=True)
+    assert generated.count("rt_table_new_typed(0, 0, RT_SLOT_TABLE)") == 1
+    assert "rt_all_next_borrowed_handle(" in generated and "rt_all_next_borrowed_boxed(" in generated
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['66']
+
+
+@pytest.mark.parametrize('callee,call', [
+    # make builds s where its caller says, which can be the caller's frame
+    ('function make(n) local s={x=n} local tmp={s} tmp[1].x+=1 return s end', 'make(flr(rnd(1))).x'),
+    # what first is passed can be in its caller's frame
+    ('function first(a) local t={a} return t[1].x+1 end', 'first({x=flr(rnd(1))})'),
+])
+def test_a_table_its_frame_keeps_holds_what_the_caller_can_keep_in_its_own_as_values(callee, call, tmp_path, run_cart):
+    source = callee + '''
+    function main()
+        printh(''' + call + ''')
+        return 0
+    end
+    '''
+    generated = compile_source(EVALUATOR, source, test_hooks=True)
+    assert "rt_array_begin(1, RT_SLOT_BOXED" in generated and "RT_SLOT_TABLE" not in generated
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['1']
 
 
 def test_coroutine_retains_table_across_suspension(tmp_path, run_cart):

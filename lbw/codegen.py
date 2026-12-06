@@ -27,7 +27,7 @@ from .startfold import Start, StartFold, start_folds, start_reached, start_seeds
 from .c import KindChecks, closure_signature
 from .api import Identifier, Invocation, Number, ParseError, flags, identifier, natural, read_macro
 from .lattice import ANY, BOOL, NIL, NONE, NUM, SCALAR, STR, TAB, Body, only, operator_metamethods
-from .types import FunctionAnalyses, constructor_keys, escaping_functions, grow_constructors, grown_keys
+from .types import FunctionAnalyses, constructor_keys, escaping_functions, grow_constructors, grown_keys, unified_keys
 from .fields import forward_fields
 from .controlflow import executable, forwarding
 from .table_writes import TableWrites
@@ -341,7 +341,7 @@ class CartGen:
         self.evaluator = builtins.evaluator
         # file-scope constant arrays by type and contents, each defined once however many places use it
         self.data: dict[tuple[str, tuple[str, ...]], str] = {}
-        self.shapes: dict[tuple[bytes, ...], int] = {}
+        self.shapes: dict[frozenset[bytes], int] = {}
         self.constructor_refs: dict[tuple[int, ...], int] = {}
         self.functions_out: list[list[str]] = []
         defined = self.defined_once()
@@ -379,7 +379,7 @@ class CartGen:
         self.analyses = FunctionAnalyses(res, self.lowered_functions, self.type_summaries)
         # a grown key starts nil, as an absent one reads, so growing changes no value the flow found and growing
         # again would find nothing more
-        grown = grown_keys(self.lowered_functions, self.analyses)
+        grown = unified_keys(self.lowered_functions, self.analyses, grown_keys(self.lowered_functions, self.analyses))
         if grown:
             self.lowered_functions = grow_constructors(self.lowered_functions, grown)
             self.type_summaries = replace(self.type_summaries, shape_keys=constructor_keys(self.lowered_functions))
@@ -450,6 +450,9 @@ class CartGen:
         summaries = {fid: self.storage.function_id(fid) for fid in self.lowered_functions}
         self.allocations = plan_allocations(self.lowered_functions, summaries, frozenset(
             fid for fid, entry in self.native_functions.items() if entry.storage), self.metamethod_calls)
+        # a table that holds one built in a frame doesn't outlive it, so only the tables some function keeps to itself
+        # can, and only their slots and elements need to keep those as values
+        self.frame_holders = frozenset().union(*(summary.frame_holders for summary in summaries.values()))
         self.function_infos = {id(info): info for info, _ in self.function_bodies()}
         self.captured_functions = frozenset(fid for fid, info in self.function_infos.items() if info.upvalues)
         self.function_globals = {id(info): name for name, info in self.known_globals.items()}
@@ -516,13 +519,15 @@ class CartGen:
         return {name: info for name, info in defined.items() if name in direct_calls}
 
     def layout(self, keys: tuple[bytes, ...]) -> tuple[int, Layout]:
-        """The number of the layout of tables built with these constructor keys, and where it keeps each key."""
+        """The number of the layout of tables built with these constructor keys, and where it keeps each key: one for
+        every constructor of the same keys, in whatever order it names them."""
         arranged = self.arranged[keys]
-        if keys not in self.shapes:
+        names = frozenset(keys)
+        if names not in self.shapes:
             n = len(self.shapes)
             if n >= 0x7fff:
                 raise CodegenError("too many table shapes", 0)
-            self.shapes[keys] = n
+            self.shapes[names] = n
             kidx = [self.const_str(k) for k in arranged.keys]
             cap, slots = layout(kidx)
             index = [0] * cap
@@ -537,7 +542,7 @@ class CartGen:
                 f"{arranged.count(SlotKind.FUNCTION)}, RT_SLOT_{arranged.elements.name}, {arranged.bytes_c(SlotKind.TRUTH)}, "
                 f"{arranged.bytes_c(SlotKind.STRING)}, LK{n}, LI{n}}};",
             ]
-        return self.shapes[keys], arranged
+        return self.shapes[names], arranged
 
     def elements_of(self, site: int) -> SlotKind:
         """What the array part of the tables a site builds keeps its elements as, as the runtime has it: a keyed
@@ -620,11 +625,11 @@ class CartGen:
         # a table built in a frame's storage is a pointer, which a table handle can't hold
         framed = frame_built(((id(info), function) for info, function, _ in emitted), self.metamethod_calls)
         shape_keys = self.type_summaries.shape_keys
-        boxed = frozenset((site, name) for site, keys in shape_keys.items() for name in keys
+        boxed = frozenset((site, name) for site, keys in shape_keys.items() if site in self.frame_holders for name in keys
                           if any(isinstance(value, valueflow.Table) and value.site in framed
                                  for value in self.flow.field(site, name) | self.flow.string_writes(site)))
         elements = valueflow.element_contents(self.flow)
-        boxed_elements = frozenset(site for site in elements
+        boxed_elements = frozenset(site for site in elements if site in self.frame_holders
                                    if any(isinstance(value, valueflow.Table) and value.site in framed
                                           for value in self.flow.elements(site)))
         self.arranged = arrangements(shape_keys, self.slot_contents, boxed, elements, boxed_elements)

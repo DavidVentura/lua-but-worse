@@ -59,6 +59,16 @@ def test_constructors_with_the_same_keys_share_a_layout_holding_what_either_hold
     assert layouts[(b"x",)].elements == SlotKind.NUMBER
 
 
+def test_constructors_naming_the_same_keys_in_another_order_share_one_arrangement():
+    first, second = (b"x", b"name", b"y"), (b"name", b"y", b"x")
+    layouts = arrangements({1: first, 2: second}, {1: (NUM, STR, NUM), 2: (STR, NUM | NIL, NUM)}, frozenset(),
+                           {}, frozenset())
+    assert layouts[first].keys == layouts[second].keys == (b"y", b"x", b"name")
+    assert layouts[first].kinds == layouts[second].kinds == (SlotKind.MAYBE_NUMBER, SlotKind.NUMBER, SlotKind.STRING)
+    for keys in (first, second):
+        assert [layouts[keys].keys[layouts[keys].slots[i]] for i in range(len(keys))] == list(keys)
+
+
 def test_a_table_counts_its_boxed_slots_and_then_its_handles_as_its_references():
     layout = arrange((b"f", b"n", b"held", b"t", b"alive"),
                      (SlotKind.FUNCTION, SlotKind.NUMBER, SlotKind.BOXED, SlotKind.TABLE, SlotKind.TRUTH), SlotKind.BOXED)

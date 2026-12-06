@@ -251,6 +251,48 @@ def grown_keys(functions: dict[int, ir.Function], analyses: FunctionAnalyses) ->
     return found
 
 
+def unified_keys(functions: dict[int, ir.Function], analyses: FunctionAnalyses,
+                 grown: dict[int, set[bytes]]) -> dict[int, set[bytes]]:
+    """The grown keys, with more for the constructors whose tables one access by name can find together: each of
+    them grows the keys of the others, starting nil, so all of them have the same keys and share the layout that
+    access reads by slot. Accesses join their constructors in turn, but never so that one would more than double
+    its own keys, as each of its tables would carry the slots of the others; such an access stays generic."""
+    shape_keys = analyses.summaries.shape_keys
+    own = {site: frozenset(keys) | grown.get(site, set()) for site, keys in shape_keys.items()}
+    # each group of joined constructors by one of them, and the group each one is in
+    groups: dict[int, tuple[frozenset[int], frozenset[bytes]]] = {}
+    group_of: dict[int, int] = {}
+    for fid in functions:
+        flow = analyses.body(fid)
+        for op in flow.operations:
+            if not isinstance(op, (ir.LoadIndex, ir.StoreIndex)) or not isinstance(flow.constants.get(op.key), bytes):
+                continue
+            shapes = flow.shape(op.owner)
+            # a table of no keys at all is an array, which takes no slots for the keys of the tables beside it
+            if shapes.unknown or len(shapes.sites) < 2 or not all(own.get(site) for site in shapes.sites):
+                continue
+            joined = {group_of.get(site, site) for site in shapes.sites}
+            if len(joined) < 2:
+                continue
+            parts = [groups.get(leader, (frozenset({leader}), own[leader])) for leader in joined]
+            members = frozenset().union(*(sites for sites, _ in parts))
+            keys = frozenset().union(*(names for _, names in parts))
+            if len(keys) > MAX_KEYS or any(len(keys) > 2 * len(own[site]) for site in members):
+                continue
+            leader = min(joined)
+            for other in joined:
+                groups.pop(other, None)
+            groups[leader] = members, keys
+            group_of.update(dict.fromkeys(members, leader))
+    unified = {site: set(keys) for site, keys in grown.items()}
+    for members, keys in groups.values():
+        for site in members:
+            extra = keys - frozenset(shape_keys[site])
+            if extra:
+                unified[site] = set(extra)
+    return unified
+
+
 def grow_constructors(functions: dict[int, ir.Function], grown: dict[int, set[bytes]]) -> dict[int, ir.Function]:
     """The functions with each constructor given slots for the keys written after it. Only the allocations
     change, so every value and program point keeps its identity, and what the value flow found still holds."""

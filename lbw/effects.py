@@ -214,6 +214,13 @@ def borrowed_loops(writes: "TableWrites", function: ir.Function) -> frozenset[in
         if not table:
             continue
         written = Writes.joined(writes.of(function.index, op) for block in domain.body for op in block.operations)
+        scan = writes.scans[function.index]
+        walked = scan.get(domain.source)
+        if walked and all(isinstance(origin, Parameter) for origin in walked):
+            # a table this call builds didn't exist when its parameters were passed, so it isn't a parameter's
+            written = Writes(written.anything, tuple(
+                write for write in written.writes if write.table is None or not scan.get(write.table)
+                or not all(isinstance(origin, FreshTable) for origin in scan.get(write.table))))
         # a table the callee builds itself is new, so it isn't the one being walked
         # each written table must be one whose keys cannot overlap those being walked
         if not written.affects(table, visited[domain.visit]):

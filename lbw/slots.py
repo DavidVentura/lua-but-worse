@@ -4,7 +4,7 @@ table per slot. The compiler keeps the constructor's key order for everything it
 sorted order only where it writes C.
 """
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 
 from .lattice import BOOL, FUN, NIL, NUM, STR, TAB
@@ -132,23 +132,31 @@ def arrange(keys: tuple[bytes, ...], kinds: tuple[SlotKind, ...], elements: Slot
 def arrangements(shape_keys: dict[int, tuple[bytes, ...]], contents: dict[int, tuple[int, ...]],
                  boxed: frozenset[tuple[int, bytes]], elements: dict[int, int],
                  boxed_elements: frozenset[int]) -> dict[tuple[bytes, ...], Layout]:
-    """Each set of constructor keys arranged into slots. Constructors with the same keys share a layout, so one
-    shaped access serves them all: each slot holds what that key holds at any of them, and stays boxed if it must
-    at any of them, and so do their array parts' elements."""
-    joined: dict[tuple[bytes, ...], list[int]] = {}
-    joined_elements: dict[tuple[bytes, ...], int] = {}
-    kept: set[tuple[tuple[bytes, ...], bytes]] = set()
-    kept_elements: set[tuple[bytes, ...]] = set()
+    """Each tuple of constructor keys arranged into slots. Constructors with the same keys share a layout, in
+    whatever order they name them, so one shaped access serves them all: each slot holds what that key holds at any
+    of them, and stays boxed if it must at any of them, and so do their array parts' elements. The slots of one
+    kind keep the order of the first of those constructors."""
+    first: dict[frozenset[bytes], tuple[bytes, ...]] = {}
+    joined: dict[frozenset[bytes], dict[bytes, int]] = {}
+    joined_elements: dict[frozenset[bytes], int] = {}
+    kept: set[tuple[frozenset[bytes], bytes]] = set()
+    kept_elements: set[frozenset[bytes]] = set()
     for site, keys in shape_keys.items():
-        kinds = joined.setdefault(keys, [0] * len(keys))
-        for i, held in enumerate(contents[site]):
-            kinds[i] |= held
-        kept |= {(keys, name) for name in keys if (site, name) in boxed}
-        joined_elements[keys] = joined_elements.get(keys, 0) | elements.get(site, 0)
+        names = frozenset(keys)
+        first.setdefault(names, keys)
+        kinds = joined.setdefault(names, dict.fromkeys(keys, 0))
+        for name, held in zip(keys, contents[site], strict=True):
+            kinds[name] |= held
+        kept |= {(names, name) for name in keys if (site, name) in boxed}
+        joined_elements[names] = joined_elements.get(names, 0) | elements.get(site, 0)
         if site in boxed_elements:
-            kept_elements.add(keys)
-    return {keys: arrange(keys, tuple(SlotKind.BOXED if (keys, name) in kept else slot_kind(held)
-                                      for name, held in zip(keys, kinds)),
-                          SlotKind.BOXED if keys in kept_elements else element_kind(joined_elements[keys]))
-            for keys, kinds in joined.items()}
-
+            kept_elements.add(names)
+    shared = {names: arrange(keys, tuple(SlotKind.BOXED if (names, name) in kept else slot_kind(joined[names][name])
+                                         for name in keys),
+                             SlotKind.BOXED if names in kept_elements else element_kind(joined_elements[names]))
+              for names, keys in first.items()}
+    layouts = {}
+    for keys in shape_keys.values():
+        layout = shared[frozenset(keys)]
+        layouts[keys] = replace(layout, slots=tuple(layout.keys.index(name) for name in keys))
+    return layouts

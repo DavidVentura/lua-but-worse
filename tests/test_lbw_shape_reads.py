@@ -168,7 +168,8 @@ def test_unknown_element_writes_keep_reads_by_name(tmp_path, run_cart):
         local pts={vec(1,2)}
         local other=split("1,2")
         local f=add
-        f(pts,{y=5,x=7})
+        -- of more than twice vec's keys, so no layout is shared with vec's
+        f(pts,{y=5,x=7,a=1,b=2,c=3})
         put(other,{x=3})
         for p in all(pts) do printh(p.x) end
         return 0
@@ -262,7 +263,7 @@ def test_table_index_metamethod_preserves_raw_shapes_and_widens_lua_reads(tmp_pa
     function vec(x,y) return {x=x,y=y} end
     function main()
         local points={vec(1,2)}
-        setmetatable(points,{__index={nil,{y=8,x=9}}})
+        setmetatable(points,{__index={nil,{y=8,x=9,a=1,b=2,c=3}}})
         for p in all(points) do printh(p.x) end
         local first=rawget(points,1)
         if first then printh(first.x) end
@@ -355,3 +356,61 @@ def test_a_foreach_callback_reads_the_slots_of_the_elements(tmp_path, run_cart):
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['9']
+
+
+def test_constructors_naming_the_same_keys_in_any_order_are_read_by_slot(tmp_path, run_cart):
+    source = '''
+    function main()
+        local list={}
+        add(list,{x=1,y=2})
+        add(list,{y=4,x=3})
+        for p in all(list) do printh(p.x..","..p.y) end
+        return 0
+    end
+    '''
+    main = function_body(compile_source(EVALUATOR, source, test_hooks=True), "main")
+    assert shaped_reads(main) == 2 and "rt_get_site(" not in main
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['1,2', '3,4']
+
+
+def test_constructors_one_read_finds_together_share_a_layout_of_all_their_keys(tmp_path, run_cart):
+    source = '''
+    function ship(x) return {x=x,y=0,hp=3} end
+    function rock(x) return {x=x,y=1,r=2} end
+    function main()
+        for o in all({ship(1),rock(2)}) do printh(o.x+o.y) end
+        local s,r=ship(5),rock(6)
+        printh(s.hp.." "..r.r.." "..tostr(s.r).." "..tostr(r.hp))
+        local n=0
+        for k in pairs(s) do n+=1 end
+        printh(n)
+        return 0
+    end
+    '''
+    generated = compile_source(EVALUATOR, source, test_hooks=True)
+    main = function_body(generated, "main")
+    # each grows the key it lacks, which starts nil and is no key pairs() finds
+    assert shaped_reads(main) == 6 and "rt_get_site(" not in main
+    assert len(re.findall(r"static const rt_layout LAYOUT\d+ = \{\d+, \d+, 4,", generated)) == 1
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['1', '3', '3 2 [nil] [nil]', '3']
+
+
+def test_constructors_a_shared_layout_would_more_than_double_keep_their_own(tmp_path, run_cart):
+    source = '''
+    function point(x) return {x=x,y=0} end
+    function body(x) return {x=x,y=1,vx=0,vy=0,m=1} end
+    function main()
+        for o in all({point(1),body(2)}) do printh(o.x) end
+        printh(point(3).y)
+        return 0
+    end
+    '''
+    main = function_body(compile_source(EVALUATOR, source, test_hooks=True), "main")
+    assert shaped_reads(main) == 1 and main.count("rt_get_site(") == 1
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['1', '2', '0']

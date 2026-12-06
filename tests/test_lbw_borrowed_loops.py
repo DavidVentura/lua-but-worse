@@ -97,3 +97,30 @@ def test_loop_that_writes_only_string_keys_elsewhere_lends_each_element(tmp_path
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['1', '2', '3', '2']
+
+
+@pytest.mark.parametrize('target,borrowed,expected', [
+    ('{}', True, ['3']),
+    ('points', False, ['-1', '0', '1', '1', '2', '3', '3', '1', '2', '3', '3', '3']),
+])
+def test_loop_over_a_parameter_adding_to_a_table_built_in_the_call_lends_each_element(target, borrowed, expected,
+                                                                                         tmp_path, run_cart):
+    source = '''
+    function shift(points)
+        local moved=''' + target + '''
+        for p in all(points) do if p.v<2 then add(moved,{v=p.v+2}) end end
+        return moved
+    end
+    function main()
+        local t=shift(shift({{v=-1},{v=0},{v=1}}))
+        for p in all(t) do printh(p.v) end
+        return 0
+    end
+    '''
+    # shift's result goes back in as its points, but a table built during a call isn't the one passed to it
+    generated = compile_source(EVALUATOR, source, test_hooks=True)
+    shift = generated[generated.index("_shift_value(rt_value a0) {"):]
+    assert bool(BORROWED_STEP.search(shift[:shift.index("\n}\n")])) == borrowed
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == expected

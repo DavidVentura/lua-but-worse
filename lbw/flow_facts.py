@@ -61,13 +61,18 @@ class FlowQueries:
         return next((c for c in calls if c.fits(count, inputs, constant)), None)
 
     def shaped_field(self, owner, key):
-        name = self.constants.get(key)
-        site = self.shape(owner).single()
+        """A constructor site of the tables owner can be, and the index of key among its keys, when every one of
+        those sites has the same keys, and so the same layout, which then keeps key in one slot for them all."""
+        name, shapes = self.constants.get(key), self.shape(owner)
         # indexing nil is an error, which the shaped access raises as well
-        if not isinstance(name, bytes) or site is None or not only(self.get(owner), TAB | NIL) or not self.get(owner) & TAB:
+        if not isinstance(name, bytes) or shapes.unknown or not shapes.sites or not only(self.get(owner), TAB | NIL) \
+                or not self.get(owner) & TAB:
             return None
+        site = min(shapes.sites)
         keys = self.shape_keys.get(site, ())
-        return (site, keys.index(name)) if name in keys else None
+        if name not in keys or any(frozenset(self.shape_keys.get(other, ())) != frozenset(keys) for other in shapes.sites):
+            return None
+        return site, keys.index(name)
 
     def may_be_element_key(self, key):
         # a key with no type seen yet is in code the flow hasn't reached, which can still turn out to write one

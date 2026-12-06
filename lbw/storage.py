@@ -81,6 +81,9 @@ class FunctionStorage:
     lingering: Origins = EMPTY
     arena: dict[int, int] = field(default_factory=dict)
     returned: frozenset[int] = frozenset()
+    # the sites of the objects that can hold one the frame keeps: only those nothing retains and no caller can
+    # reach, wherever they are placed themselves, as anything else holding it would outlive it
+    frame_holders: frozenset[int] = frozenset()
     result_fields: int = 0
     disabled: bool = False
     # IR value -> what it can be, once the analysis has settled
@@ -327,6 +330,14 @@ class _Function:
                 for o in fresh):
             self.result.result_fields = max(self.result.objects[o].fields for o in fresh)
             self.result.returned = frozenset(self.result.objects[o].expression for o in fresh)
+        # a result built where the caller says is in the caller's frame when the caller's storage is, and what the
+        # caller passes can be in its own
+        framed = {o for o, obj in self.result.objects.items() if obj.expression in self.result.local
+                  or obj.expression in self.result.arena or obj.expression in self.result.returned}
+        self.result.frame_holders = frozenset(
+            o.site for o in self.result.objects if o not in retained and o not in outward
+            and any(value in framed or isinstance(value, (Parameter, Projection, Variadic))
+                    for values in self.result.contents.get(o, {}).values() for value in values))
         self.result.values = dict(self.values)
         return self.result
 
