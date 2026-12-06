@@ -510,6 +510,19 @@ fix32_t rt_for_number_slow(rt_value v, const char* what);
 static inline fix32_t rt_for_number(rt_value v, const char* what) {
     return v.tag == RT_NUM ? v.num : rt_for_number_slow(v, what);
 }
+// How many steps a numeric for of these 16.16 bits runs, counting its counter as the compiled loop does; past the
+// most elements an array can hold, just one more than that, which is all a table grown by the loop needs to know.
+static inline int32_t rt_for_steps(int32_t start, int32_t limit, int32_t step) {
+    if (step == 0 || (step > 0 ? start > limit : start < limit)) return 0;
+    int64_t steps = ((int64_t)limit - start) / step + 1;
+    return steps > 0x10000 ? 0x10000 : (int32_t)steps;
+}
+// Room in a table's array (nil is left alone, as add leaves it) for n more elements after its last, or for n in
+// all, before a loop that grows it by that many: one buffer of that size instead of doubling to it. Room is all
+// it gives, so the loop's own writes still say what the table holds; a count past what an array can hold is left
+// for those writes to refuse where they would.
+void rt_reserve_appends(rt_value t, int32_t n);
+void rt_reserve_elements(rt_value t, int32_t n);
 void rt_bitop(rt_value* out, char op, rt_value a, rt_value b);     // op: & | ^ < (shl) > (shr) l (lshr) L (rotl) R (rotr)
 void rt_bnot(rt_value* out, rt_value a);
 void rt_tostring(rt_value* out, rt_value v);
@@ -748,7 +761,7 @@ static inline int32_t rt_std_bnot(rt_value a) {
     X(rt_incref_obj) X(rt_decref_obj) X(rt_box_new) X(rt_box_incref) X(rt_box_decref) X(rt_error) X(rt_typename) X(rt_check_kind) X(rt_check_empty) \
     X(rt_register_const_strs) X(rt_register_cart_strs) X(rt_str_new) X(rt_str_data) X(rt_str_len) \
     X(rt_arena_now) X(rt_arena_rewind) X(rt_arena_take) X(rt_arena_storage) \
-    X(rt_table_new) X(rt_table_new_typed) X(rt_tables_from_data) X(rt_shape_begin) X(rt_array_begin) X(rt_values_from_nums) X(rt_values_from_strs) X(rt_array_trim) X(rt_get_num) X(rt_set_num) X(rt_get_element_boxed) X(rt_get_element_number) X(rt_get_element_handle) X(rt_get_element_truth) X(rt_set_element_boxed) X(rt_set_element_number) X(rt_set_element_handle) X(rt_set_element_truth) X(rt_all_next_borrowed_boxed) X(rt_all_next_borrowed_number) X(rt_all_next_borrowed_handle) X(rt_all_next_borrowed_truth) X(rt_all_next_boxed) X(rt_all_next_number) X(rt_all_next_handle) X(rt_all_next_truth) X(rt_array_values) X(rt_array_remove) X(rt_shape_refs) X(rt_get_number) X(rt_set_number) X(rt_get_maybe_number) X(rt_set_maybe_number) X(rt_set_maybe_number_bits) X(rt_get_handle) X(rt_set_handle) X(rt_get_truth) X(rt_set_truth) X(rt_get_field) X(rt_set_field) X(rt_rawget) X(rt_rawset) X(rt_rawlen) X(rt_next) X(rt_pairs_next) X(rt_pairs_next_borrowed) X(rt_ipairs_next) X(rt_ipairs_next_borrowed) X(rt_setmetatable) X(rt_getmetatable) \
+    X(rt_table_new) X(rt_table_new_typed) X(rt_tables_from_data) X(rt_shape_begin) X(rt_array_begin) X(rt_values_from_nums) X(rt_values_from_strs) X(rt_array_trim) X(rt_get_num) X(rt_set_num) X(rt_get_element_boxed) X(rt_get_element_number) X(rt_get_element_handle) X(rt_get_element_truth) X(rt_set_element_boxed) X(rt_set_element_number) X(rt_set_element_handle) X(rt_set_element_truth) X(rt_all_next_borrowed_boxed) X(rt_all_next_borrowed_number) X(rt_all_next_borrowed_handle) X(rt_all_next_borrowed_truth) X(rt_all_next_boxed) X(rt_all_next_number) X(rt_all_next_handle) X(rt_all_next_truth) X(rt_array_values) X(rt_array_remove) X(rt_reserve_appends) X(rt_reserve_elements) X(rt_shape_refs) X(rt_get_number) X(rt_set_number) X(rt_get_maybe_number) X(rt_set_maybe_number) X(rt_set_maybe_number_bits) X(rt_get_handle) X(rt_set_handle) X(rt_get_truth) X(rt_set_truth) X(rt_get_field) X(rt_set_field) X(rt_rawget) X(rt_rawset) X(rt_rawlen) X(rt_next) X(rt_pairs_next) X(rt_pairs_next_borrowed) X(rt_ipairs_next) X(rt_ipairs_next_borrowed) X(rt_setmetatable) X(rt_getmetatable) \
     X(rt_table_setlist) X(rt_closure_new) X(rt_closure_get) X(rt_closure_static) X(rt_call) X(rt_method_call) \
     X(rt_return) X(rt_index) X(rt_get) X(rt_setindex) X(rt_register_sites) X(rt_get_site) X(rt_setindex_site) X(rt_arith) X(rt_unm_slow) X(rt_len) X(rt_concat) X(rt_builder_set) X(rt_builder_append) X(rt_builder_byte) X(rt_builder_string) X(rt_builder_clear) X(rt_builder_free) X(rt_eq) X(rt_lt) \
     X(rt_le) X(rt_tonumber_arith_slow) X(rt_arith_fail) X(rt_for_number_slow) X(rt_bitop) X(rt_bnot) X(rt_tostring) X(rt_peek_op) \

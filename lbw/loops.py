@@ -1,10 +1,10 @@
 """Every for loop of a function as one iteration domain: the table it walks, the keys it visits (ir.Visit), and the
 values each step gives its body, the key and the element read with it.
 
-The analyses of loops work on domains rather than on each kind of loop: the range of a loop's key (bounds.py) and
-whether its body leaves the walked table alone so each element can be lent (effects.borrowed_loops). What stays by
-kind is the step itself and what the body may change under it, which ir.IteratorKind and the backend's step
-functions hold.
+The analyses of loops work on domains rather than on each kind of loop: the range of a loop's key (bounds.py),
+whether its body leaves the walked table alone so each element can be lent (effects.borrowed_loops), and how many
+times it runs, to presize the tables its body grows (presize.py). What stays by kind is the step itself and what
+the body may change under it, which ir.IteratorKind and the backend's step functions hold.
 """
 from dataclasses import dataclass
 from typing import Optional

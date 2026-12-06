@@ -1439,6 +1439,35 @@ static void array_reserve(rt_table* t, uint16_t n) {
     parts->arr_cap = pool_size(cap * size) / size;
 }
 
+// Room for n elements, exactly when the array is empty but never less than array_reserve's first buffer, which a
+// table adding a few more after the loop would otherwise outgrow at once: a loop reserving again for each of its
+// runs over a table it keeps growing still doubles, so the copies stay linear in what it holds.
+static void array_room(rt_table* t, uint32_t n) {
+    if (n > 0xFFFF || n <= table_read_parts(t)->arr_cap) return;
+    rt_table_parts* parts = table_heap_parts(t);
+    if (n <= parts->arr_cap) return;
+    uint32_t cap = n > 2u * parts->arr_cap ? n : 2u * parts->arr_cap;
+    if (cap < 4) cap = 4;
+    if (cap > 0xFFFF) cap = 0xFFFF;
+    size_t size = element_size(t->elements);
+    void* grown = pool_alloc(cap * size);
+    if (parts->arr_cap) memcpy(grown, parts->arr, parts->arr_cap * size);
+    pool_release(parts->arr, parts->arr_cap * size);
+    parts->arr = grown;
+    parts->arr_cap = pool_size(cap * size) / size;
+}
+
+void rt_reserve_appends(rt_value tv, int32_t n) {
+    if (tv.tag == RT_NIL || n <= 0) return;
+    rt_table* t = tab(tv);
+    array_room(t, table_read_parts(t)->arr_len + (uint32_t)n);
+}
+
+void rt_reserve_elements(rt_value tv, int32_t n) {
+    if (tv.tag == RT_NIL || n <= 0) return;
+    array_room(tab(tv), (uint32_t)n);
+}
+
 // after the array grew by one, keys that followed it in the hash part now continue the sequence
 static void array_absorb_from_hash(rt_table* t) {
     while (table_read_parts(t)->hash_cap) {

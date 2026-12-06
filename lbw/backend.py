@@ -17,6 +17,7 @@ from .builtin_facts import NUMERIC, rnd_picks
 from .results import ResultCount
 from .ownership import Lifetime, Ownership, classify, lifetime_of
 from .flow_facts import operation_key
+from .presize import Growth
 from .controlflow import executable
 from .valueflow import kind as value_kind
 from .slots import Placement, SlotKind
@@ -2026,6 +2027,37 @@ class FunctionEmitter:
         # 64-bit counter: stepping past a limit near the edge of the 16.16 range must not wrap around
         self.declare(CType.COUNTER, counter, f"(int64_t){bounds[0]} - {bounds[2]}")
         self.numeric_loops[state] = (counter, bounds[1], bounds[2])
+        self.reserve(state, f"rt_for_steps({bounds[0]}, {bounds[1]}, {bounds[2]})")
+
+    def reserve(self, state: ir.Value, steps: str):
+        """Room in each table the loop grows by the same count every step (presize.py), given its count of steps."""
+        for presize in self.cart.presized[self.function.index].get(state, ()):
+            table = self.held_by(presize.binding)
+            if presize.growth == Growth.KEYED:
+                self.emit(f"rt_reserve_elements({table}, {steps});")
+            elif presize.per_step == 1:
+                self.emit(f"rt_reserve_appends({table}, {steps});")
+            else:
+                self.emit(f"rt_reserve_appends({table}, {presize.per_step} * {steps});")
+
+    def held_by(self, binding) -> str:
+        """What a variable holding a table holds, read where no load of it is."""
+        if self.is_local_binding(binding):
+            kind, name = self.binding_c(binding)
+            match kind:
+                case "slot" | "param":
+                    return name
+                case "box":
+                    return f"{name}->v"
+                case "element":
+                    return self.value_of(self.values[self.element_values[binding]])
+            raise AssertionError(f"a table held by a {kind} local")
+        match binding:
+            case UpvalueRef(var, index):
+                return f"self->up[{index}].box->v" if var.boxed else f"self->up[{index}].v"
+            case GlobalRef(name):
+                return f"G[{self.cart.global_index(name)}]"
+        raise AssertionError(f"unhandled binding {binding!r}")
 
     # ---- results of calls and varargs ----
 
@@ -2450,6 +2482,7 @@ class FunctionEmitter:
             self.permanent.add(table)
             self.fill_copy(self.slot_ref(table), self.value_c(op.table), self.ownership[op.table])
             self.emit(f"rt_all_check({self.slot_ref(table)});")
+            self.reserve(op.result, self.walk_length(self.slot_ref(table)))
             cursor = self.new_label("cursor", persistent=True)
             self.declare(CType.NUMBER, cursor, "1")
             state.update(table=table, cursor=cursor, borrowed=self.borrowed_loop(op.result), elements=self.elements(op.table))
@@ -2463,6 +2496,7 @@ class FunctionEmitter:
             self.permanent.add(table)
             self.fill_copy(self.slot_ref(table), self.value_c(op.table), self.ownership[op.table])
             self.emit(f"{WALK_CHECKS[op.kind]}({self.slot_ref(table)});")
+            self.reserve(op.result, self.walk_length(self.slot_ref(table)))
             cursor = self.new_label("cursor", persistent=True)
             self.declare(CType.NUMBER, cursor, "0")
             state.update(table=table, cursor=cursor)
@@ -2482,6 +2516,11 @@ class FunctionEmitter:
             self.emit(f"{self.cart.builtin_symbol(builtin)}(&{self.slot_ref(base)}, 3, {array}, 1);")
             state["triple"] = base
         self.iterators[op.result] = state
+
+    @staticmethod
+    def walk_length(table: str) -> str:
+        """How many elements a checked table walked by all() or ipairs has, nil walking as none."""
+        return f"({table}.tag == RT_NIL ? 0 : rt_rawlen({table}))"
 
     def iterator_next(self, op: ir.IteratorNext):
         state = self.iterators[op.state]

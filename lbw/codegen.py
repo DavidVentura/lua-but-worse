@@ -32,6 +32,7 @@ from .fields import forward_fields
 from .controlflow import executable, forwarding
 from .table_writes import TableWrites
 from .effects import borrowed_loops, infer_effects
+from .presize import presized_loops
 from .storage import StorageAnalysis
 from .ir import lower as lower_functions
 from . import valueflow
@@ -417,6 +418,10 @@ class CartGen:
         self.borrowed_loops = frozenset().union(*(
             borrowed_loops(self.table_writes, function)
             for fid, function in self.lowered_functions.items()))
+        records = self.type_summaries.functions
+        self.presized = {fid: presized_loops(function, self.analyses.body(fid), self.table_writes, lambda op, fid=fid: (
+            self.effects.call(fid, op, records) if isinstance(op, ir.Call) else self.effects.scans[fid].effect(op)))
+            for fid, function in self.lowered_functions.items()}
         # a function whose one result is always a table it builds takes storage for it from each direct call,
         # which passes its own frame's or none, so one body serves both
         for info, _ in self.function_bodies():
