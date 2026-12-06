@@ -241,3 +241,16 @@ def test_functions_failing_on_scalars_give_a_cart_to_fold_with():
      return true
     end
     '''), builtins_from(EVALUATOR, []))
+
+
+def test_calls_on_false_and_on_zero_are_folded_apart(tmp_path, run_cart):
+    run = run_cart('''
+    function vector(x, y) return {x=x, y=y} end
+    function main()
+      local flags, origin = vector(false, false), vector(0, 0)
+      printh(tostr(flags.x) .. " " .. tostr(origin.x + 1))
+      return 0
+    end
+    ''', tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ["false 1"]

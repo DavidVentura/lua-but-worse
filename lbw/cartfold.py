@@ -125,7 +125,7 @@ class CartFolder:
     compile_chunk: Callable[[ast.Block], tuple[str, dict[str, int]]]
     library: Optional[tuple[Path, dict[str, int]]] = None
     child: Optional[_Child] = None
-    folded: dict[tuple[str, tuple[Folded, ...]], Optional[tuple[Folded, ...]]] = field(default_factory=dict)
+    folded: dict[tuple[str, tuple[tuple[type, Folded], ...]], Optional[tuple[Folded, ...]]] = field(default_factory=dict)
 
     def folds(self, name: str) -> bool:
         return name in self.statements
@@ -134,7 +134,8 @@ class CartFolder:
         # a table passed in would be the call's own copy, and the cart's own table the function changes isn't
         if any(isinstance(arg, FoldedTable) for arg in args):
             return None
-        key = (name, args)
+        # Python takes 0 for False and 1 for True, which the cart tells apart
+        key = (name, tuple((type(arg), arg) for arg in args))
         if key not in self.folded:
             self.folded[key] = self.ask(name, args)
         return self.folded[key]
