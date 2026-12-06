@@ -119,7 +119,8 @@ static inline __attribute__((always_inline)) fix32_t fix32_mod(fix32_t a, fix32_
 	// http://www.lua.org/manual/5.2/manual.html#3.4.1
 	// a % b == a - math.floor(a/b)*b
 	if(a.i==0 && a.f == 0) return a;
-	if(b.i==0 && b.f == 0) return a;
+	// pico-8 gives 0 for anything modulo 0
+	if(b.i==0 && b.f == 0) return fix32_from_bits(0);
 	return fix32_sub(a, fix32_mul(fix32_flr(fix32_div(a, b)), b));
 }
 

@@ -136,8 +136,8 @@ void test_mod() {
 	assert_eq(fix32_mod(ZERO, ONE), ZERO);
 	assert_eq(fix32_mod(ZERO, TWO), ZERO);
 
-	assert_eq(fix32_mod(ONE, ZERO), ONE);
-	assert_eq(fix32_mod(TWO, ZERO), TWO);
+	assert_eq(fix32_mod(ONE, ZERO), ZERO);
+	assert_eq(fix32_mod(TWO, ZERO), ZERO);
 
 	assert_eq(fix32_mod(TWO, ONE), ZERO);
 

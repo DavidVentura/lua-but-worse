@@ -85,8 +85,9 @@ def _div(a: Fix32, b: Fix32) -> Fix32:
 
 
 def _mod(a: Fix32, b: Fix32) -> Fix32:
+    # pico-8 gives 0 for anything modulo 0
     if a.bits == 0 or b.bits == 0:
-        return a
+        return Fix32.wrapping(0)
     return Fix32.wrapping(a.bits - _mul(_floor(_div(a, b)), b).bits)
 
 

@@ -31,6 +31,8 @@ function main()
   h("atan2 0x0.8 -tiny", atan2(v[22],v[11]))
   h("sqrt tiny", sqrt(v[10]))
   h("mod -tiny 1", v[11]%v[1])
+  h("mod 2 0", v[12]%(v[1]-v[1]))
+  h("mod -0.5 0", v[13]%(v[1]-v[1]))
   -- the same as constants, which the compiler may fold
   h("c div 32767 0.5", 32767/0.5)
   h("c div max tiny", 0x7fff.ffff/0x0.0001)
