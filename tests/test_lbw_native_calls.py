@@ -570,3 +570,49 @@ def test_a_metamethod_that_can_change_is_looked_up_when_the_operator_runs(tmp_pa
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ["4 8"]
+
+
+def test_a_class_filled_in_after_its_constructor_calls_its_metamethods_directly(tmp_path, run_cart):
+    source = """
+    vec = {}
+    vec.__index = vec
+    function vec.new(x, y) return setmetatable({x = x, y = y}, vec) end
+    function vec.__add(a, b) return vec.new(a.x + b.x, a.y + b.y) end
+    function vec:len2() return self.x * self.x + self.y * self.y end
+    local box = {}
+    box.__index = box
+    function box.__mul(a, k) return a.w * k end
+    function grow(b) return b * 3 end
+    function main()
+        local p = vec.new(1, 2) + vec.new(3, 4)
+        printh(p.x .. " " .. p.y .. " " .. p:len2() .. " " .. grow(setmetatable({w = 2}, box)))
+        return 0
+    end
+    """
+    generated = compile_source(EVALUATOR, source, test_hooks=True)
+    main = re.search(r"static \w+ f\d+_main_\w+\([^;]*?\{\n.*?\n}\n", generated, re.S).group()
+    grow = re.search(r"static \w+ f\d+_grow_\w+\([^;]*?\{\n.*?\n}\n", generated, re.S).group()
+    # nothing runs between the class tables' constructors and the stores after them, so the stores build them
+    assert not re.search(r"rt_(arith|add)\(", main + grow)
+    assert re.search(r"f\d+_vec___add_value\(", main)
+    assert re.search(r"f\d+_box___mul_num\(", grow)
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ["4 6 52 6"]
+
+
+def test_a_field_stored_after_code_runs_is_not_part_of_the_construction(tmp_path, run_cart):
+    source = """
+    function probe() printh(tostr(t.x) .. " " .. tostr(t.y)) end
+    t = {}
+    t.y = 2
+    probe()
+    t.x = 1
+    function main()
+        probe()
+        return 0
+    end
+    """
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ["[nil] 2", "1 2"]
