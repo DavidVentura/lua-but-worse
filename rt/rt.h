@@ -446,24 +446,6 @@ void rt_return(rt_value* out, uint8_t nout, const rt_value* values, uint16_t n);
 // ---- operators ----
 void rt_index(rt_value* out, rt_value obj, rt_value key);
 
-// Where a constant key was last found by one access site in compiled code. Shared fields are guarded by
-// their shape ID; dictionary entries by capacity and key. cap is 0 until a key has been found, a dictionary
-// capacity up to 0x8000, or a shape ID above 0x8000.
-typedef struct {
-    // the string handle of the field the site reads or sets, which the compiler fills in
-    uint16_t key;
-    uint16_t cap;
-    // a hash slot, a boxed field's slot, or for an unboxed field its kind in the high byte, a maybe-number's bit in
-    // the low one and where it is in `offset`, so a hit needs nothing of the table but its values
-    uint16_t slot;
-    uint16_t offset;
-} rt_icache;
-// A cart's field access sites, numbered by the compiler: site n reads or sets field sites[n].key through the
-// cache beside it. The cart registers its sites before it runs, so each site in its code passes only its
-// number, and the key is read along with the cache.
-void rt_register_sites(rt_icache* sites);
-rt_value rt_get_site(rt_value obj, uint16_t site);                 // borrowed, like rt_get
-void rt_setindex_site(rt_value obj, uint16_t site, rt_value value);
 // obj[key] as a borrowed value, valid until the table changes or user code runs: no reference is taken
 rt_value rt_get(rt_value obj, rt_value key);
 void rt_setindex(rt_value obj, rt_value key, rt_value value);
@@ -907,7 +889,7 @@ static inline int32_t rt_std_bnot(rt_value a) {
 
 // Bumped whenever what carts and the firmware pass between them changes without changing the names below (a
 // value's layout, how it's passed): carts built for another number would load and then misbehave.
-#define RT_ABI 7
+#define RT_ABI 8
 
 // Every out-of-line symbol compiled carts may reference: the ELF loader resolves carts against this list,
 // so a function added above but missing here fails to load instead of linking against garbage.
@@ -918,7 +900,7 @@ static inline int32_t rt_std_bnot(rt_value a) {
     X(rt_arena_now) X(rt_arena_rewind) X(rt_arena_take) X(rt_arena_storage) \
     X(rt_table_new) X(rt_table_new_typed) X(rt_tables_from_data) X(rt_shape_begin) X(rt_array_begin) X(rt_values_from_nums) X(rt_values_from_strs) X(rt_array_trim) X(rt_get_num) X(rt_set_num) X(rt_get_element_boxed) X(rt_get_element_number) X(rt_get_element_handle) X(rt_get_element_truth) X(rt_set_element_boxed) X(rt_set_element_number) X(rt_set_element_handle) X(rt_set_element_truth) X(rt_append_boxed) X(rt_append_number) X(rt_append_handle) X(rt_append_truth) X(rt_all_next_borrowed_boxed) X(rt_all_next_borrowed_number) X(rt_all_next_borrowed_handle) X(rt_all_next_borrowed_truth) X(rt_all_next_boxed) X(rt_all_next_number) X(rt_all_next_handle) X(rt_all_next_truth) X(rt_array_values) X(rt_array_remove) X(rt_reserve_appends) X(rt_reserve_elements) X(rt_shape_refs) X(rt_checked_values) X(rt_checked_place) X(rt_put) X(rt_register_tables) X(rt_index_fail) X(rt_call_method) X(rt_rawget) X(rt_rawset) X(rt_rawlen) X(rt_next) X(rt_pairs_next) X(rt_pairs_next_borrowed) X(rt_ipairs_next) X(rt_ipairs_next_borrowed) X(rt_setmetatable) X(rt_getmetatable) \
     X(rt_table_setlist) X(rt_closure_new) X(rt_closure_get) X(rt_closure_static) X(rt_call) X(rt_method_call) \
-    X(rt_return) X(rt_index) X(rt_get) X(rt_setindex) X(rt_register_sites) X(rt_get_site) X(rt_setindex_site) X(rt_arith) X(rt_unm_slow) X(rt_len) X(rt_concat) X(rt_builder_set) X(rt_builder_append) X(rt_builder_byte) X(rt_builder_string) X(rt_builder_clear) X(rt_builder_free) X(rt_eq) X(rt_lt) \
+    X(rt_return) X(rt_index) X(rt_get) X(rt_setindex) X(rt_arith) X(rt_unm_slow) X(rt_len) X(rt_concat) X(rt_builder_set) X(rt_builder_append) X(rt_builder_byte) X(rt_builder_string) X(rt_builder_clear) X(rt_builder_free) X(rt_eq) X(rt_lt) \
     X(rt_le) X(rt_tonumber_arith_slow) X(rt_arith_fail) X(rt_for_number_slow) X(rt_bitop) X(rt_bnot) X(rt_tostring) X(rt_peek_op) \
     X(rt_arg_int_slow) X(rt_arg_opt_int_slow) X(rt_arg_opt_bool) \
     X(rt_npow) X(rt_expand_results) X(rt_expand_values) X(rt_expand_end) X(rt_values_keep) X(rt_values_drop) X(rt_frame_enter) X(rt_frame_leave) \

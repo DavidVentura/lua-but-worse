@@ -2930,98 +2930,6 @@ void rt_index(rt_value* out, rt_value obj, rt_value key) {
     rt_error("loop in gettable");
 }
 
-// What a site's cache finds in a table: the values of a shaped table whose layout it names, or a hash entry.
-typedef struct {
-    rt_value* values;
-    rt_value* entry;
-} cached;
-
-static slot_place cached_place(const rt_icache* ic) {
-    rt_slot_kind kind = ic->slot >> 8;
-    return kind == RT_SLOT_BOXED ? (slot_place){RT_SLOT_BOXED, 0, ic->slot} : (slot_place){kind, ic->slot & 0xFF, ic->offset};
-}
-
-// where `key` lives, if the site's cache still points at it
-static cached icache_hit(rt_value obj, rt_value key, const rt_icache* ic) {
-    if (obj.tag == RT_LOCAL_TAB) {
-        rt_table* t = &obj.local->header;
-        if (ic->cap > 0x8000) {
-            bool same = t->kind == TABLE_SHAPED && t->shaped.layout->id == ic->cap;
-            return (cached){same ? storage_fields(obj.local) : NULL, NULL};
-        }
-        const rt_table_parts* parts = table_read_parts(t);
-        if (ic->cap == 0 || parts->hash_cap != ic->cap) return (cached){NULL, NULL};
-        rt_entry* e = &parts->hash[ic->slot];
-        return (cached){NULL, key_eq(e->key, key) ? &e->value : NULL};
-    }
-    uint16_t idx = obj.idx;
-    // a shaped hit never touches the table struct
-    if (ic->cap > 0x8000) return (cached){table_shape[idx] == ic->cap ? table_fields[idx] : NULL, NULL};
-    rt_table* t = tables.items[idx];
-    const rt_table_parts* parts = table_read_parts(t);
-    if (ic->cap == 0 || parts->hash_cap != ic->cap) return (cached){NULL, NULL};
-    rt_entry* e = &parts->hash[ic->slot];
-    return (cached){NULL, key_eq(e->key, key) ? &e->value : NULL};
-}
-
-// a miss costs the one lookup an uncached access would make, and teaches the site where the key was
-static cached icache_find(rt_table* t, rt_value key, rt_icache* ic) {
-    const rt_table_parts* parts = table_read_parts(t);
-    uint16_t field = shape_find(table_layout(t), key);
-    if (field != UINT16_MAX) {
-        slot_place place = place_of(table_layout(t), field);
-        ic->cap = table_layout(t)->id;
-        ic->slot = place.kind == RT_SLOT_BOXED ? field : (uint16_t)(place.kind << 8 | place.bit);
-        ic->offset = place.offset;
-        return (cached){table_values(t), NULL};
-    }
-    rt_entry* e = parts->hash_cap ? hash_find(t, key) : NULL;
-    if (e == NULL || e->value.tag == RT_NIL) return (cached){NULL, NULL};
-    ic->cap = parts->hash_cap;
-    ic->slot = e - parts->hash;
-    return (cached){NULL, &e->value};
-}
-
-// inlined into rt_get_site: a call level costs every field access a windowed call and return
-static inline __attribute__((always_inline)) rt_value get_cached(rt_value obj, rt_value key, rt_icache* ic) {
-    if (rt_is_table(obj)) {
-        cached found = icache_hit(obj, key, ic);
-        if (found.values == NULL && found.entry == NULL) found = icache_find(tab(obj), key, ic);
-        rt_value value = found.values ? slot_load(found.values, cached_place(ic)) : found.entry ? *found.entry : RT_NIL_V;
-        if (value.tag != RT_NIL) return value;
-        // the site's lookup was complete for a string key, so without a metatable an absent one is nil
-        if (!tab(obj)->meta) return RT_NIL_V;
-    }
-    // absent keys, __index and everything that isn't a table
-    return rt_get(obj, key);
-}
-
-// inlined into rt_setindex_site
-static inline __attribute__((always_inline)) void set_cached(rt_value obj, rt_value key, rt_value value, rt_icache* ic) {
-    if (rt_is_table(obj)) {
-        cached found = icache_hit(obj, key, ic);
-        if (found.values == NULL && found.entry == NULL) found = icache_find(tab(obj), key, ic);
-        // a present key never involves __newindex
-        if (found.values != NULL && slot_load(found.values, cached_place(ic)).tag != RT_NIL) {
-            slot_store(tab(obj), found.values, cached_place(ic), value);
-            return;
-        }
-        if (found.entry != NULL && found.entry->tag != RT_NIL) {
-            rt_store(found.entry, value);
-            mark_release(&table_write_parts(tab(obj))->release_slots, ic->slot, key, value);
-            return;
-        }
-    }
-    rt_setindex(obj, key, value);
-}
-
-// the running cart's sites, registered by its run_main
-static rt_icache* site_caches;
-
-void rt_register_sites(rt_icache* sites) {
-    site_caches = sites;
-}
-
 _Noreturn void rt_index_fail(rt_value t) {
     rt_error("attempt to index a %s value", rt_typename(t));
 }
@@ -3067,16 +2975,6 @@ void rt_put(rt_value obj, uint32_t place, uint16_t key, rt_value value) {
 
 static rt_slot_kind handle_kind(rt_tag tag) {
     return tag == RT_STR ? RT_SLOT_STRING : tag == RT_TAB ? RT_SLOT_TABLE : RT_SLOT_FUNCTION;
-}
-
-rt_value rt_get_site(rt_value obj, uint16_t site) {
-    rt_icache* ic = &site_caches[site];
-    return get_cached(obj, RT_STR_V(ic->key), ic);
-}
-
-void rt_setindex_site(rt_value obj, uint16_t site, rt_value value) {
-    rt_icache* ic = &site_caches[site];
-    set_cached(obj, RT_STR_V(ic->key), value, ic);
 }
 
 void rt_setindex(rt_value obj, rt_value key, rt_value value) {
@@ -3736,7 +3634,6 @@ void rt_reset(void) {
     heap_direct = 0;
     // what these held pointed into the objects just freed
     rt_mret_n = 0;
-    site_caches = NULL;
     memset(borrow_ring, 0, sizeof(borrow_ring));
     borrow_next = 0;
     co_current = NULL;

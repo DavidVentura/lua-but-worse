@@ -46,7 +46,7 @@ def test_each_object_s_method_gets_only_objects_of_its_kind(tmp_path, run_cart):
     # adds at most four slots to each
     assert layout_keys(generated) == [5]
     enemy = function_body(generated, 3)
-    assert not untyped_arithmetic(enemy) and "rt_get_site(" not in enemy and "rt_value_at(" not in enemy
+    assert not untyped_arithmetic(enemy) and "rt_get(" not in enemy and "rt_value_at(" not in enemy
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['10 0.1 [nil] 51 1 [nil]']
@@ -64,7 +64,7 @@ def test_a_method_of_objects_read_together_reads_its_own_kind_s_keys(tmp_path, r
     # the read of x finds both kinds, which then share a layout of all their keys, but the enemy's vx is still a
     # number there
     enemy = function_body(generated, 3)
-    assert not untyped_arithmetic(enemy) and "rt_get_site(" not in enemy and "rt_value_at(" not in enemy
+    assert not untyped_arithmetic(enemy) and "rt_get(" not in enemy and "rt_value_at(" not in enemy
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['10', '51']

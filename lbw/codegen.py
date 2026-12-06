@@ -359,7 +359,6 @@ class CartGen:
         self.globals: dict[str, int] = {}
         self.function_names: dict[int, str] = {}
         self.used_wrappers: set[str] = set()
-        self.site_keys: list[int] = []      # access sites with a constant string key: each one's key, by site
         self.layouts: list[str] = []        # file-scope definitions of constructor layouts
         self.evaluator = builtins.evaluator
         # file-scope constant arrays by type and contents, each defined once however many places use it
@@ -684,7 +683,6 @@ class CartGen:
         if self.uses_env:
             # the global _ENV as a table, and the globals only ever named through it
             out.append("static rt_value ENV, ENV_REST;")
-        out.append(f"static rt_icache IC[{max(len(self.site_keys), 1)}] = {{{', '.join(f'{{.key = {k}}}' for k in self.site_keys) or '{0}'}}};")
         out += self.layouts
         out += self.fields.declarations()
         out += [f"static const {ctype} D{i}[{len(items)}] = {{{', '.join(items)}}};"
@@ -877,13 +875,10 @@ class CartGen:
             "static void run_main(void) {",
             # a restarted cart runs again from nothing: the runtime was reset, so these point at freed objects
             "    memset(G, 0, sizeof(G));",
-            # the sites keep their keys; only what they found is forgotten
-            f"    for (uint16_t i = 0; i < {max(len(self.site_keys), 1)}; i++) IC[i].cap = 0;",
         ] + [f"    {name}_cache = 0;" for name in self.function_names.values()
         ] + [f"    {w}_cache = 0;" for w in sorted(self.builtin_wrapper(n) for n in self.used_wrappers)
         ] + (["    env_index_cache = 0;", "    env_newindex_cache = 0;"] if self.uses_env else []) + [
             f"    rt_register_cart_strs(K_BYTES, K_OFFSETS, {nconsts}, K);",
-            "    rt_register_sites(IC);",
             "    rt_register_tables(&TV);",
         ] + (["    env_init();"] if self.uses_env else []) + seeding + [
             "    cart_main(NULL, NULL, 0, NULL, 0);",

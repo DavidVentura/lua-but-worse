@@ -33,7 +33,7 @@ def test_reads_and_writes_through_rows_of_mixed_kinds(tmp_path, run_cart, kind_c
     end
     '''
     main = function_body(compile_source(EVALUATOR, source, test_hooks=True), "main")
-    assert "ROW" in main and "rt_get_site(" not in main and "rt_setindex_site(" not in main
+    assert "ROW" in main and "rt_get(" not in main and "rt_setindex(" not in main
     check(source, tmp_path, run_cart, kind_checks, ['11 a [nil]', '22 [nil] true', '33 a [nil]'])
 
 
@@ -52,7 +52,7 @@ def test_a_key_no_layout_has_reads_nil_unless_a_write_or_metatable_can_give_it(t
     end
     '''
     main = function_body(compile_source(EVALUATOR, source, test_hooks=True), "main")
-    assert "rt_get_site(" not in main
+    assert "rt_get(" not in main
     check(source, tmp_path, run_cart, kind_checks, ['[nil]', '[nil]', '[nil]', '5'])
 
 
@@ -165,7 +165,7 @@ def test_arrays_read_their_methods_from_their_class(tmp_path, run_cart, kind_che
     end
     '''
     main = function_body(compile_source(EVALUATOR, source, test_hooks=True), "main")
-    assert "rt_method_call(" not in main and "rt_get_site(" not in main
+    assert "rt_method_call(" not in main and "rt_get(" not in main
     check(source, tmp_path, run_cart, kind_checks, ['25 [nil]'])
 
 
@@ -215,7 +215,7 @@ def test_a_row_reads_tables_of_no_layout_as_lacking_the_key(tmp_path, run_cart, 
     end
     '''
     main = function_body(compile_source(EVALUATOR, source, test_hooks=True), "main")
-    assert "RT_ROW(" in main and "rt_get_site(" not in main and "rt_setindex_site(" not in main
+    assert "RT_ROW(" in main and "rt_get(" not in main and "rt_setindex(" not in main
     run = run_cart(source, tmp_path, kind_checks=kind_checks)
     assert run.returncode == 0, run.stdout + run.stderr
     lines = run.stdout.splitlines()

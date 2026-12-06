@@ -32,7 +32,7 @@ def test_read_of_a_constructed_table_uses_its_slot(tmp_path, run_cart):
     end
     '''
     main = function_body(compile_source(EVALUATOR, source, test_hooks=True), "main")
-    assert shaped_reads(main) and "rt_get_site(" not in main
+    assert shaped_reads(main) and "rt_get(" not in main
     assert "rt_tonumber_arith" not in main
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
@@ -128,7 +128,7 @@ def test_a_function_also_called_through_a_value_has_one_body_for_every_caller(tm
     # the call through other.plus is followed like the named one, so the closure entry only converts for it
     assert len([b for b in bodies if re.match(r"static \w+ f\d+_add_vec_value\(", b)]) == 1
     wrapper = re.search(r"static void f\d+_add_vec\(rt_closure\* self.*?\n}\n", generated, re.S).group(0)
-    assert "_add_vec_value(" in wrapper and "rt_get_site(" not in wrapper
+    assert "_add_vec_value(" in wrapper and "rt_get(" not in wrapper
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['4,6', '11,21']
@@ -154,7 +154,7 @@ def test_elements_of_tables_held_by_globals_keep_their_shape(tmp_path, run_cart)
     '''
     main = function_body(compile_source(EVALUATOR, source, test_hooks=True), "main")
     # pts[2] may be nil, which a shaped read raises on like any index of nil
-    assert main.count("rt_get_site(") == 0 and main.count("rt_number_at(") == 4
+    assert main.count("rt_get(") == 0 and main.count("rt_number_at(") == 4
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['44']
@@ -177,7 +177,7 @@ def test_unknown_element_writes_keep_reads_by_name(tmp_path, run_cart):
     keep=put
     '''
     main = function_body(compile_source(EVALUATOR, source, test_hooks=True), "main")
-    assert shaped_reads(main) == 1 and "ROW" in main and "rt_get_site(" not in main
+    assert shaped_reads(main) == 1 and "ROW" in main and "rt_get(" not in main
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['1', '7']
@@ -217,10 +217,10 @@ def test_keys_written_after_construction_get_a_slot(tmp_path, run_cart):
     '''
     generated = compile_source(EVALUATOR, source, test_hooks=True)
     main = function_body(generated, "main")
-    assert shaped_writes(main) and "rt_setindex_site(" not in main
+    assert shaped_writes(main) and "rt_setindex(" not in main
     # read where nothing is known of the table, so the read goes to its slot
     read = function_body(generated, "c")
-    assert shaped_reads(read) and "rt_get_site(" not in read
+    assert shaped_reads(read) and "rt_get(" not in read
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     # the slot holds nil until written, which pairs doesn't see
@@ -277,7 +277,7 @@ def test_table_index_metamethod_preserves_raw_shapes_and_widens_lua_reads(tmp_pa
     # all(), rawget and ipairs read raw and keep the shape; points[2], through __index, can also be the table of
     # three more keys, which vec's take in to share its layout
     assert shaped_reads(main) == 4
-    assert main.count("rt_get_site(") == 0 and "ROW" not in main
+    assert main.count("rt_get(") == 0 and "ROW" not in main
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['1', '1', '1', '9']
@@ -312,7 +312,7 @@ def test_a_closure_reads_the_slots_of_a_captured_table(tmp_path, run_cart):
     generated = compile_source(EVALUATOR, source, test_hooks=True)
     closure = generated[re.search(r"_anon_\w+\(rt_closure\* self\) \{", generated).start():]
     closure = closure[:closure.index("\n}\n")]
-    assert closure.count("rt_number_at(") == 2 and "rt_get_site(" not in closure
+    assert closure.count("rt_number_at(") == 2 and "rt_get(" not in closure
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['3']
@@ -333,7 +333,7 @@ def test_an_empty_constructor_filled_by_name_reads_its_slots(tmp_path, run_cart)
     end
     '''
     main = function_body(compile_source(EVALUATOR, source, test_hooks=True), "main")
-    assert shaped_reads(main) == 2 and "rt_get_site(" not in main
+    assert shaped_reads(main) == 2 and "rt_get(" not in main
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['3']
@@ -353,7 +353,7 @@ def test_a_foreach_callback_reads_the_slots_of_the_elements(tmp_path, run_cart):
     generated = compile_source(EVALUATOR, source, test_hooks=True)
     callback = generated[generated.index("_anon_direct(rt_closure* self, rt_value a0) {"):]
     callback = callback[:callback.index("\n}\n")]
-    assert callback.count("rt_number_at(") == 2 and "rt_get_site(" not in callback
+    assert callback.count("rt_number_at(") == 2 and "rt_get(" not in callback
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['9']
@@ -370,7 +370,7 @@ def test_constructors_naming_the_same_keys_in_any_order_are_read_by_slot(tmp_pat
     end
     '''
     main = function_body(compile_source(EVALUATOR, source, test_hooks=True), "main")
-    assert shaped_reads(main) == 2 and "rt_get_site(" not in main
+    assert shaped_reads(main) == 2 and "rt_get(" not in main
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['1,2', '3,4']
@@ -393,7 +393,7 @@ def test_constructors_one_read_finds_together_share_a_layout_of_all_their_keys(t
     generated = compile_source(EVALUATOR, source, test_hooks=True)
     main = function_body(generated, "main")
     # each grows the key it lacks, which starts nil and is no key pairs() finds
-    assert shaped_reads(main) == 6 and "rt_get_site(" not in main
+    assert shaped_reads(main) == 6 and "rt_get(" not in main
     assert len(re.findall(r"static const rt_layout LAYOUT\d+ = \{\d+, \d+, 4,", generated)) == 1
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
@@ -411,7 +411,7 @@ def test_constructors_one_access_reaches_share_a_layout_when_it_adds_few_keys(tm
     end
     '''
     main = function_body(compile_source(EVALUATOR, source, test_hooks=True), "main")
-    assert shaped_reads(main) == 2 and "rt_get_site(" not in main and "ROW" not in main
+    assert shaped_reads(main) == 2 and "rt_get(" not in main and "ROW" not in main
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['1', '2', '0']
@@ -430,7 +430,7 @@ def test_constructors_a_shared_layout_would_grow_by_many_keys_keep_their_own(tmp
     c = compile_source(EVALUATOR, source, test_hooks=True)
     main = function_body(c, "main")
     # the loop reads x through a row of where each of the two layouts keeps it
-    assert shaped_reads(main) == 2 and "rt_get_site(" not in main and len(re.findall(r"\bROW\d+\[", main)) == 1
+    assert shaped_reads(main) == 2 and "rt_get(" not in main and len(re.findall(r"\bROW\d+\[", main)) == 1
     # the first entry is the tables' of no layout, which neither constructor builds
     assert re.search(r"static const uint32_t ROW\d+\[3\] = \{0, ", c)
     run = run_cart(source, tmp_path)

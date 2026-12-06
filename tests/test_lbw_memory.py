@@ -137,11 +137,9 @@ static int probe_shaped_tables(int local) {
     rt_rawset(table,RT_INT(1),RT_INT(21));
     rt_rawset(table,RT_STR_V(RT_CHAR_STRS+2),RT_INT(9));
     assert(rt_rawlen(table)==1);
-    rt_icache sites[]={{.key=RT_CHAR_STRS},{.key=RT_CHAR_STRS+2}};
-    rt_register_sites(sites);
-    assert(rt_get_site(table,0).num.i==7 && rt_get_site(table,1).num.i==9);
-    rt_setindex_site(table,0,RT_INT(10));
-    rt_setindex_site(table,1,RT_INT(12));
+    assert(rt_get(table,RT_STR_V(RT_CHAR_STRS)).num.i==7 && rt_get(table,RT_STR_V(RT_CHAR_STRS+2)).num.i==9);
+    rt_setindex(table,RT_STR_V(RT_CHAR_STRS),RT_INT(10));
+    rt_setindex(table,RT_STR_V(RT_CHAR_STRS+2),RT_INT(12));
     assert(rt_checked_values(table,&layout)[0].num.i==10);
     int count=0,total=0;
     rt_value key=RT_NIL_V,value=RT_NIL_V;
@@ -149,7 +147,7 @@ static int probe_shaped_tables(int local) {
     assert(count==4 && total==51);
     rt_release(&key); rt_release(&value);
     rt_rawset(table,RT_STR_V(RT_CHAR_STRS+2),RT_NIL_V);
-    assert(rt_get_site(table,1).tag==RT_NIL);
+    assert(rt_get(table,RT_STR_V(RT_CHAR_STRS+2)).tag==RT_NIL);
     rt_decref(table);
     assert(storage.table.tag==RT_NIL && rt_debug_tables_used()==0);
     rt_reset();
@@ -213,7 +211,7 @@ def test_shaped_table_release_handles_scalar_pinned_and_mutated_fields(probes, l
 LOCAL_VALUES = '''
 static rt_value local_values_read_x(rt_value table) {
     assert(rt_is_table(table));
-    return rt_get_site(table,0);
+    return rt_get(table,RT_STR_V(RT_CHAR_STRS));
 }
 static int probe_local_values(int variant) {
     static const uint16_t strings_offsets[]={0,2,4};
@@ -222,8 +220,6 @@ static int probe_local_values(int variant) {
     static const rt_layout layout={4,0x8001,2,2,0,0,0,0,0,RT_SLOT_BOXED,2*sizeof(rt_value),2*sizeof(rt_value),keys,indices};
     uint16_t ids[2];
     rt_register_cart_strs("k0k1",strings_offsets,2,ids);
-    rt_icache sites[]={{.key=RT_CHAR_STRS}};
-    rt_register_sites(sites);
     rt_value fields[2],initial[]={RT_INT(7),RT_INT(8)};
     rt_table_storage storage={.fields=fields,.capacity=2};
     for (unsigned i=0;i<40000;i++) {
@@ -234,7 +230,7 @@ static int probe_local_values(int variant) {
         rt_value alias=RT_NIL_V;
         rt_store(&alias,table);
         assert(storage.refs==2 && rt_eq_fast(table,alias));
-        rt_setindex_site(alias,0,RT_INT(9));
+        rt_setindex(alias,RT_STR_V(RT_CHAR_STRS),RT_INT(9));
         rt_decref(table);
         assert(storage.refs==1 && local_values_read_x(alias).num.i==9);
         rt_release(&alias);

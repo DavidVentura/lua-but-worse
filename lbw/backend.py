@@ -1526,14 +1526,6 @@ class FunctionEmitter:
             "rt_store_ref" if ownership == Ownership.COUNTED_REFERENCE else "rt_store"
         self.emit(f"{helper}(&{target}, {self.value_c(value)});")
 
-    def site(self, key: ir.Value) -> Optional[int]:
-        """A numbered access site for a constant string key (rt_register_sites)."""
-        index = self.const_strs.get(key)
-        if index is None:
-            return None
-        self.cart.site_keys.append(index)
-        return len(self.cart.site_keys) - 1
-
     def guard(self, owner: ir.Value) -> Guard:
         types = self.flow.get(owner)
         return Guard.NONE if only(types, TAB) else Guard.ERROR if only(types, TAB | NIL) else Guard.LOOKUP
@@ -1558,10 +1550,7 @@ class FunctionEmitter:
             repr = Repr.NUMBER if named.form == Form.NUMBER else Repr.VALUE
             self.define(result, repr, CExpression(named.code), Validity.MUTABLE)
             return
-        site = self.site(key)
-        if site is not None:
-            read = f"rt_get_site({o}, {site})"
-        elif self.is_num(key):
+        if self.is_num(key):
             match self.indexed_elements(owner):
                 case None:
                     read = f"rt_get_num({o}, {self.number_c(key)})"
@@ -1596,10 +1585,7 @@ class FunctionEmitter:
     def set_index(self, owner: ir.Value, key: ir.Value, value: ir.Value):
         if self.named_write(owner, key, value):
             return
-        site = self.site(key)
-        if site is not None:
-            self.emit(f"rt_setindex_site({self.value_c(owner)}, {site}, {self.value_c(value)});")
-        elif self.is_num(key):
+        if self.is_num(key):
             o, k = self.value_c(owner), self.number_c(key)
             match self.indexed_elements(owner):
                 case None:
