@@ -650,3 +650,41 @@ def test_a_table_stored_into_what_an_index_table_gives_is_kept_off_the_frame(tmp
     """, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ["2"]
+
+
+def test_a_shaped_table_growing_elements_where_an_array_was_built_in_the_arena_keeps_its_shape(tmp_path, run_cart):
+    source = '''
+    src={}
+    function count(a) return #a end
+    function first()
+        local a=split"1,2"
+        return count(a)
+    end
+    function total(br)
+        return br.cr+#br
+    end
+    function second()
+        local s=0
+        for p=1,2 do
+            local ep={}
+            ep.cr,ep.cs=src[p].cr,src[p].cs
+            for q=1,#src[p] do
+                add(ep,{})
+                ep[q].bj=q
+            end
+            s+=total(ep)
+        end
+        return s
+    end
+    function main()
+        for p=1,2 do src[p]={1,2,3,cr=p,cs=p} end
+        printh(first())
+        printh(second())
+        return 0
+    end
+    '''
+    assert local_tables(source, "first") and local_tables(source, "second")
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['2', '9']
+

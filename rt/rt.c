@@ -884,6 +884,8 @@ rt_value* rt_shape_begin(const rt_layout* layout, rt_table_storage* storage, rt_
     t->elements = layout->elements;
     if (storage) {
         storage->refs = 1;
+        // arena memory still holds what an earlier frame built there, which may have been an array in its storage
+        t->storage_array = false;
         t->meta = 0;
         t->shaped.extra = NULL;
         t->shaped.release_slots = 0;
