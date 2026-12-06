@@ -15,10 +15,12 @@ from .resolve import LocalRef, Var
 
 @dataclass(frozen=True)
 class _Fresh:
-    # the keys stored on every path so far, the plain locals holding the table, and the values that are it
+    # the keys stored on every path so far, the plain locals holding the table, the values that are it, and whether
+    # every path so far gave it a metatable
     keys: frozenset[bytes]
     holders: frozenset[Var]
     values: frozenset[ir.Value]
+    metatable: bool = False
 
 
 # the table has escaped, or isn't built yet: either way nothing more is learnt about it on this path
@@ -28,11 +30,11 @@ _State = Optional[_Fresh]
 
 
 def _transfer(state: _State, block: ir.Block, allocation: ir.Allocate, constants: dict,
-              escape: Callable[[frozenset[bytes]], None]) -> _State:
+              escape: Callable[[_Fresh], None]) -> _State:
     for op in block.operations:
         if op is allocation:
             if state is not _ESCAPED:
-                escape(state.keys)
+                escape(state)
             state = _Fresh(frozenset(), frozenset(), frozenset({op.result}))
             continue
         if state is _ESCAPED:
@@ -43,29 +45,34 @@ def _transfer(state: _State, block: ir.Block, allocation: ir.Allocate, constants
                 # a store by any other key leaves these be: one by a string it can't name goes where every read of a
                 # field looks as well
                 named = constants.get(key)
-                state = _Fresh(state.keys | {named} if isinstance(named, bytes) else state.keys, state.holders, state.values)
+                keys = state.keys | {named} if isinstance(named, bytes) else state.keys
+                state = _Fresh(keys, state.holders, state.values, state.metatable)
+                continue
+            case ir.SetMetatable(result, owner, metatable) if owner in state.values and metatable not in state.values:
+                # setmetatable gives back the table it was given
+                state = _Fresh(state.keys, state.holders, state.values | {result}, True)
                 continue
             case ir.Store(LocalRef(var), value) if not var.boxed:
                 holders = state.holders | {var} if value in state.values else state.holders - {var}
-                state = _Fresh(state.keys, holders, state.values)
+                state = _Fresh(state.keys, holders, state.values, state.metatable)
                 continue
             case ir.Load(result, LocalRef(var)) if var in state.holders:
-                state = _Fresh(state.keys, state.holders, state.values | {result})
+                state = _Fresh(state.keys, state.holders, state.values | {result}, state.metatable)
                 continue
             case ir.Alias(result, value) if value in state.values:
-                state = _Fresh(state.keys, state.holders, state.values | {result})
+                state = _Fresh(state.keys, state.holders, state.values | {result}, state.metatable)
                 continue
         if state.values.intersection(ir.operands(op)):
-            escape(state.keys)
+            escape(state)
             state = _ESCAPED
     if state is not _ESCAPED and state.values.intersection(ir.operands(block.end)):
-        escape(state.keys)
+        escape(state)
         state = _ESCAPED
     return state
 
 
-def _escaping_keys(function: ir.Function, allocation: ir.Allocate, at: int) -> list[frozenset[bytes]]:
-    """The keys stored into the table at each point where it can escape."""
+def _escapes(function: ir.Function, allocation: ir.Allocate, at: int) -> list[_Fresh]:
+    """What was done to the table at each point where it can escape."""
     blocks = {block.index: block for block in function.blocks}
     predecessors: dict[int, list[int]] = {index: [] for index in blocks}
     for block in function.blocks:
@@ -92,9 +99,10 @@ def _escaping_keys(function: ir.Function, allocation: ir.Allocate, at: int) -> l
         if len({state.holders for state in states}) > 1:
             return _ESCAPED
         return _Fresh(frozenset.intersection(*(state.keys for state in states)), states[0].holders,
-                      frozenset.intersection(*(state.values for state in states)))
+                      frozenset.intersection(*(state.values for state in states)),
+                      all(state.metatable for state in states))
 
-    def ignore(_keys):
+    def ignore(_state):
         pass
 
     pending = [at]
@@ -110,7 +118,7 @@ def _escaping_keys(function: ir.Function, allocation: ir.Allocate, at: int) -> l
         state = entry(index)
         if state is _ESCAPED:
             # a path still holding a fresh table meets one where it escaped or was never built
-            found.extend(out[p].keys for p in predecessors[index] if out.get(p) is not None)
+            found.extend(out[p] for p in predecessors[index] if out.get(p) is not None)
         _transfer(state, blocks[index], allocation, function.constants, found.append)
     return found
 
@@ -124,10 +132,24 @@ def constructed_fields(functions: Iterable[ir.Function]) -> dict[int, set[bytes]
             for op in block.operations:
                 if not isinstance(op, ir.Allocate):
                     continue
-                escapes = _escaping_keys(function, op, block.index)
+                escapes = _escapes(function, op, block.index)
                 if not escapes:
                     continue
-                keys = set(frozenset.intersection(*escapes))
+                keys = set(frozenset.intersection(*(state.keys for state in escapes)))
                 site = op.source.expression
                 found[site] = found[site] & keys if site in found else keys
     return found
+
+
+def metatable_sites(functions: Iterable[ir.Function]) -> set[int]:
+    """The constructor sites whose every table has a metatable by the time anything else can see it, so reading its
+    metatable never finds none unless one set later is nil."""
+    given: dict[int, bool] = {}
+    for function in functions:
+        for block in function.blocks:
+            for op in block.operations:
+                if isinstance(op, ir.Allocate):
+                    site = op.source.expression
+                    given[site] = given.get(site, True) and all(
+                        state.metatable for state in _escapes(function, op, block.index))
+    return {site for site, every in given.items() if every}

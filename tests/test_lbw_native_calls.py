@@ -491,3 +491,77 @@ def test_tagged_numeric_defaults_keep_existing_values(tmp_path, run_cart):
     """, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ["ok"]
+
+
+VECTORS = """
+scale = rnd(1) + 1
+function vec(x, y)
+    if getmetatable(x) == tvec then return vec(x[1], x[2]) end
+    return setmetatable({x or 0, y or 0}, tvec)
+end
+tvec = {
+    __add = function(a, b) return vec(a[1] + b[1], a[2] + b[2]) end,
+    __mul = function(a, b)
+        if getmetatable(b) == tvec then return a[1] * b[1] + a[2] * b[2] end
+        return vec(a[1] * b, a[2] * b)
+    end,
+    __unm = function(a) return vec(-a[1], -a[2]) end,
+}
+function mat(a, b) return setmetatable({a, b}, tmat) end
+tmat = {__mul = function(m, v) return vec(m[1] * v, m[2] * v) end}
+function shift(a, b) return a * 2 + -b end
+"""
+
+
+def test_operators_on_one_class_call_its_metamethods_directly(tmp_path, run_cart):
+    source = VECTORS + """
+    function main()
+        local a, b = vec(1, 2), vec(vec(3, 4))
+        local c = shift(a, b)
+        local m = mat(vec(1, 0), vec(0, 1))
+        printh(c[1] .. " " .. c[2] .. " " .. a * b .. " " .. (m * c)[2])
+        return 0
+    end
+    """
+    generated = compile_source(EVALUATOR, source, test_hooks=True)
+    shift = re.search(r"static \w+ f\d+_shift_value\([^;]*?\{\n.*?\n}\n", generated, re.S).group()
+    # the class tables are set up before any operator can run a metamethod, so every vector has tvec
+    assert not re.search(r"rt_(arith|add|unm)\(", shift)
+    assert len(re.findall(r"f\d+_anon_value\(", shift)) == 3
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ["-1 0 11 0"]
+
+
+def test_an_operand_that_may_not_be_a_table_tests_before_calling_its_metamethod(tmp_path, run_cart):
+    source = VECTORS + """
+    function twice(a) return a * 2 end
+    function main()
+        printh(twice(flr(scale) + 2) .. " " .. twice(vec(1, 2))[2])
+        return 0
+    end
+    """
+    generated = compile_source(EVALUATOR, source, test_hooks=True)
+    twice = re.search(r"static \w+ f\d+_twice_value\([^;]*?\{\n.*?\n}\n", generated, re.S).group()
+    assert re.search(r"\.tag == RT_TAB\) \{ \S+ = f\d+_anon_value\(", twice)
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ["6 4"]
+
+
+def test_a_metamethod_that_can_change_is_looked_up_when_the_operator_runs(tmp_path, run_cart):
+    source = VECTORS + """
+    function main()
+        local a = vec(1, 2)
+        local before = a * 2
+        tvec.__mul = function(a, b) return vec(9, 9) end
+        printh(before[2] .. " " .. shift(a, a)[1])
+        return 0
+    end
+    """
+    generated = compile_source(EVALUATOR, source, test_hooks=True)
+    shift = re.search(r"static \w+ f\d+_shift_value\([^;]*?\{\n.*?\n}\n", generated, re.S).group()
+    assert "rt_arith(" in shift
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ["4 8"]

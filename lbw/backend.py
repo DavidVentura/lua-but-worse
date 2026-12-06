@@ -9,7 +9,8 @@ from . import ir
 from .c import Declaration as CDeclaration, KindChecks, Locals as CLocals, Type as CType, argument_or_nil, arguments_from, \
     closure_signature, kinds, render_scratch
 from .effect_facts import Effects
-from .lattice import ANY, BOOL, FALSE, FALSY, FUN, NIL, NONE, NUM, SCALAR, STR, TAB, TRUE, Body, only
+from .lattice import ANY, BOOL, FALSE, FALSY, FUN, NIL, NONE, NUM, SCALAR, STR, TAB, TRUE, Body, only, \
+    operator_metamethods
 from .liveness import color_locals, solve
 from .resolve import Binding, FunctionInfo, GlobalRef, LocalRef, UpvalueRef, Var, binding_order
 from .builtin_facts import NUMERIC, rnd_picks
@@ -1622,6 +1623,8 @@ class FunctionEmitter:
         if operator == "~":
             self.define_number(result, f"rt_std_bnot({self.value_c(inputs[0])})")
             return
+        if (operator in ARITH_C and len(inputs) == 2 or operator == "-" and len(inputs) == 1) and self.metamethod_call(op):
+            return
         # a metamethod can give a number too, so only operands that can't run one take the numeric path
         numeric = t == NUM and not self.flow.operation_facts[operation_key(op)].invokes
         if operator == "-" and len(inputs) == 1:
@@ -1655,6 +1658,62 @@ class FunctionEmitter:
         else:
             code = "\\\\" if operator == "\\" else operator
             self.emit(f"rt_arith(&{out}, '{code}', {x}, {y});")
+
+    def metamethod_call(self, op: ir.Compute) -> bool:
+        """An arithmetic operator calls its metamethod's native entry itself when the flow shows which cart function
+        that is: every table the operand it's taken from can be runs the same one. An operand that can also be
+        something else is tested for being a table first, and the runtime's generic arithmetic handles the rest."""
+        from .codegen import ArgumentLayout, ReturnKind
+        operator, result = op.operator.value, op.result
+        unary = len(op.inputs) == 1
+        a, b = op.inputs[0], op.inputs[-1]
+        name = operator_metamethods(operator, len(op.inputs))[0].encode("latin1")
+        flow = self.cart.flow
+        # the runtime takes the left operand's metamethod, and the right one's when the left isn't a table
+        source = a if self.flow.get(a) & TAB else b if not unary and self.flow.get(b) & TAB else None
+        if source is None or self.resumable or self.flow.shape(source).unknown:
+            return False
+        function = flow.metamethod(self.flow.shape(source).sites, name)
+        entry = self.cart.native_functions.get(function) if function is not None else None
+        if entry is None or entry.captures or entry.vararg or entry.layout != ArgumentLayout.POSITIONAL \
+                or entry.words is not None or function in self.cart.specialized or function in self.cart.resumable:
+            return False
+        # the runtime passes a unary operator's operand twice
+        operands = (a, a) if unary else (a, b)
+        if any(t == NUM and not self.is_num(value) for t, value in zip(entry.params, operands)):
+            return False
+        args = ["NULL"] if entry.storage else []
+        for i, t in enumerate(entry.params):
+            arg = self.new_label("a")
+            if i >= len(operands):
+                self.declare(CType.VALUE, arg, "RT_NIL_V")
+            elif t == NUM:
+                self.declare(CType.NUMBER, arg, self.number_c(operands[i]))
+            else:
+                self.declare(CType.VALUE, arg, self.value_c(operands[i]))
+            args.append(arg)
+        call = f"{self.cart.function_name(self.res_function(function))}_{entry.result.value[1]}({', '.join(args)})"
+        guarded = self.flow.get(source) != TAB
+        if not guarded and entry.result == ReturnKind.NUMBER:
+            self.define_number(result, call)
+            return True
+        x = self.value_c(a)
+        y = self.value_c(b)
+        out = self.result_slot(result)
+        given = {ReturnKind.NUMBER: f"{out} = RT_NUM_BITS({call});", ReturnKind.NONE: f"{call}; {out} = RT_NIL_V;"}.get(
+            entry.result, f"{out} = {call};")
+        if not guarded:
+            self.emit(given)
+            return True
+        if unary:
+            generic = f"rt_unm(&{out}, {x});"
+        elif operator in ("+", "-"):
+            generic = f"rt_{ARITH_C[operator]}(&{out}, {x}, {y});"
+        else:
+            code = "\\\\" if operator == "\\" else operator
+            generic = f"rt_arith(&{out}, '{code}', {x}, {y});"
+        self.emit(f"if ({self.value_c(source)}.tag == RT_TAB) {{ {given} }} else {{ {generic} }}")
+        return True
 
     def append(self, op: ir.Append):
         # add() picks its form by how many arguments it really gets, which a trailing call decides

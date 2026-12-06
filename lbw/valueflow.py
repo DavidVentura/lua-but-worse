@@ -12,7 +12,7 @@ Shared captures, globals and allocation-site heap values are joined across reach
 """
 from __future__ import annotations
 
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Callable, Iterable, Optional
@@ -24,7 +24,7 @@ from .results import ResultCount, VARYING
 from .lattice import ARITHMETIC, BITWISE, BOOL, COMPARISON, FALSE, FUN, METAMETHODS, NIL, NONE, \
     NUM, STR, TAB, THREAD, TRUE, Body, Contents, FunctionRecord, Parameters, Shapes, TypeSummaries, operator_metamethods
 from .bounds import Bound, bounded_reads
-from .construction import constructed_fields
+from .construction import constructed_fields, metatable_sites
 from .resolve import EnvRef, FunctionInfo, GlobalRef, LocalRef, Resolution, UpvalueRef, Var
 
 
@@ -171,6 +171,43 @@ def kinds(values: Iterable[AbstractValue]) -> int:
     return result
 
 
+@dataclass(frozen=True)
+class MetatableTest:
+    """A branch on getmetatable(variable) == compared, the node of what it's compared with, or on ~= when equal is
+    False."""
+    compared: int
+    equal: bool
+
+
+@dataclass(frozen=True)
+class Narrowing:
+    """What a branch lets a variable hold after it: values of the kinds in mask that pass every metatable test."""
+    mask: int
+    tests: tuple[MetatableTest, ...] = ()
+
+    def __and__(self, other: Narrowing) -> Narrowing:
+        return Narrowing(self.mask & other.mask, self.tests + other.tests)
+
+
+def _loop_free_allocations(function: ir.Function) -> list[ir.Allocate]:
+    """The constructors of a function that no path leads back to once they have run."""
+    blocks = {block.index: block for block in function.blocks}
+    found = []
+    for block in function.blocks:
+        allocations = [op for op in block.operations if isinstance(op, ir.Allocate)]
+        if not allocations:
+            continue
+        seen, pending = set(), list(ir.successors(block.end))
+        while pending:
+            index = pending.pop()
+            if index not in seen:
+                seen.add(index)
+                pending.extend(ir.successors(blocks[index].end))
+        if block.index not in seen:
+            found.extend(allocations)
+    return found
+
+
 def primitives(t: int) -> frozenset:
     """The abstract values of the scalar and string kinds in t."""
     assert t & (TAB | FUN | THREAD) == 0, t
@@ -264,6 +301,8 @@ class ValueFlow:
     points: frozenset[tuple[Context, int, int]]
     counts: dict[tuple, ResultCount]
     bundles: frozenset[tuple[Context, ir.Value]]
+    # sites whose tables have a metatable from when anything but the code building them can see them
+    metatabled: frozenset[int] = frozenset()
 
     def __post_init__(self):
         self.decoded: dict[tuple, frozenset] = {}
@@ -384,6 +423,24 @@ class ValueFlow:
     def string_writes(self, site: int) -> frozenset:
         return self._get(("strings", site))
 
+    def metamethod(self, sites: Iterable[int], name: bytes) -> Optional[int]:
+        """id(FunctionInfo) of the one cart function every table of these sites runs as its metatable's name: each
+        table surely has a metatable, and each of those surely holds that function there. None if any may not."""
+        found: set[AbstractValue] = set()
+        for site in sites:
+            metatables = self.metatable(site)
+            if site not in self.metatabled or not metatables or Primitive.NIL in metatables:
+                return None
+            for meta in metatables:
+                if not isinstance(meta, Table) or name not in self.constructed.get(meta.site, ()) \
+                        or self.string_writes(meta.site):
+                    return None
+                found |= self.field(meta.site, name)
+        if len(found) != 1:
+            return None
+        handler = next(iter(found))
+        return handler.function if isinstance(handler, Fn) else None
+
     def global_(self, name: str) -> frozenset:
         return self.field(GLOBALS, p8scii.encode(name))
 
@@ -417,6 +474,11 @@ class _Solver:
         # constant string fields each constructor's tables have once anything but the code building them can see
         # them (construction.py), which reading never finds absent
         self.constructed: dict[int, set[bytes]] = {GLOBALS: set()} | constructed_fields(functions.values())
+        # sites whose tables have a metatable from when anything but the code building them can see them
+        self.metatabled: set[int] = metatable_sites(functions.values())
+        # sites that build one table at most: a constructor of the main chunk, which runs once, that no path there
+        # comes back to, so a table of one is the same table wherever it's found (solve sets them)
+        self.single_sites: set[int] = set()
         # reads in loops over their table's length (bounds.py), by function and result, and by their key here once
         # reached; such a read finds no nil where within() holds of the tables it reads
         self.bounds: dict[tuple[int, ir.Value], Bound] = {
@@ -451,6 +513,8 @@ class _Solver:
         self.table_calls: dict[tuple[tuple, int], list[list[int]]] = {}
         # (id(FunctionInfo), the call's result) -> what the call reached, in any context
         self.callees: dict[tuple[int, ir.Value], set[AbstractValue]] = defaultdict(set)
+        # (id(FunctionInfo), operation_key) -> the metamethods an operator or index ran, in any context
+        self.handled: dict[tuple[int, ir.Value | int], set[AbstractValue]] = defaultdict(set)
         # the reads of globals taken to be initialized, which gain nil if the start order finds they aren't
         self.start_reads: dict[str, list[int]] = defaultdict(list)
 
@@ -776,6 +840,13 @@ class _Solver:
                 self.callees[caller.function, call].add(callee)
             case ("call", *_) | ("megamorphic", ("call", *_)):
                 raise AssertionError(f"a call outside a context: {key}")
+            case ("operator", Context() as caller, ir.Value() as operation, _) | \
+                    ("megamorphic", ("operator", Context() as caller, ir.Value() as operation, _)) | \
+                    ("index", ("load", Context() as caller, ir.Value() as operation), _) | \
+                    ("megamorphic", ("index", ("load", Context() as caller, ir.Value() as operation), _)) | \
+                    ("newindex", ("store", Context() as caller, int() as operation), _) | \
+                    ("megamorphic", ("newindex", ("store", Context() as caller, int() as operation), _)):
+                self.handled[caller.function, operation].add(callee)
         args = shared_args
         match callee:
             case Fn(function):
@@ -1479,8 +1550,7 @@ class _Solver:
                 continue
             if shared:
                 incoming[binding] = self.node(("binding", function, target, binding))
-            self.watch(original, lambda new, dest=incoming[binding], mask=allowed:
-                       self.add(dest, {value for value in new if kind(value) & mask}))
+            self.narrow(original, incoming[binding], allowed)
             if isinstance(binding, GlobalRef):
                 name = Str(p8scii.encode(binding.name))
                 for changed in writes:
@@ -1503,6 +1573,48 @@ class _Solver:
                     else:
                         self.edge(self.v(function, value), self.v(function, op.result))
         self.reactions.append((lambda _: self.activate(function, target), self.bits({Primitive.TRUE})))
+
+    def narrow(self, source: int, dest: int, narrowing: Narrowing):
+        """dest gets what source holds that narrowing lets through."""
+        if not narrowing.tests:
+            self.watch(source, lambda new: self.add(dest, {value for value in new if kind(value) & narrowing.mask}))
+            return
+        watched: set[int] = set()
+
+        def refilter(_new):
+            self.add(dest, {value for value in self.held(source) if kind(value) & narrowing.mask
+                            and all(self.passes(test, value) for test in narrowing.tests)})
+
+        def tables(new):
+            # a test of a table reads its site's metatables and their __eq, and what each test compares with
+            for value in new:
+                if isinstance(value, Table) and value.site not in watched:
+                    watched.add(value.site)
+                    self.watch(self.metatable(value.site), tables)
+                    self.watch(self.handlers(value.site, b"__eq"), refilter)
+            refilter(new)
+        self.watch(source, tables)
+        for test in narrowing.tests:
+            self.watch(test.compared, tables)
+
+    def passes(self, test: MetatableTest, value: AbstractValue) -> bool:
+        """Whether getmetatable(value) == what test compares with can come out as the branch has it. Until both
+        sides hold something, nothing does, and each value they gain can only let more through."""
+        if isinstance(value, Table):
+            metatables = self.held(self.metatable(value.site))
+            if value.site not in self.metatabled:
+                metatables = metatables | NIL_VALUE
+        else:
+            metatables = NIL_VALUE
+        compared = self.held(test.compared)
+        if any(isinstance(t, Table) and self.sets[self.handlers(t.site, b"__eq")] for t in metatables | compared):
+            # an __eq can make tables equal or not whatever they are
+            return bool(metatables) and bool(compared)
+        if test.equal:
+            return bool(metatables & compared)
+        # a value is surely the one it's compared with only when it's nil or the one table of its site
+        return any(m != c or not (m == Primitive.NIL or isinstance(m, Table) and m.site in self.single_sites)
+                   for m in metatables for c in compared)
 
     def function_layout(self, lowered: ir.Function):
         """Each value's operation and block, and each block's predecessors, made once for every context of the
@@ -1552,8 +1664,23 @@ class _Solver:
                         tag = NIL if constant is None else TRUE if constant else FALSE
                         mask = tag if equal else ~tag
                         break
+                else:
+                    for candidate, compared in (op.inputs, op.inputs[::-1]):
+                        picked = definitions.get(candidate)
+                        if isinstance(picked, ir.Pick) and picked.index == 0:
+                            candidate = picked.bundle
+                        call = definitions.get(candidate)
+                        if isinstance(call, ir.Call) and isinstance(call.target, ir.Builtin) \
+                                and call.target.name == 'getmetatable' and len(call.arguments.prefix) == 1 \
+                                and call.arguments.tail is None:
+                            value = call.arguments.prefix[0]
+                            loaded = self.load_bindings.get((function, value))
+                            if loaded is None:
+                                return None
+                            test = MetatableTest(self.v(function, compared), equal)
+                            return (*loaded, Narrowing(~0, (test,)), origins[value])
             loaded = self.load_bindings.get((function, value))
-            return (*loaded, mask, origins[value]) if loaded is not None else None
+            return (*loaded, Narrowing(mask), origins[value]) if loaded is not None else None
 
         truth = end.yes == target
         op = definitions.get(end.value)
@@ -1991,7 +2118,8 @@ def _infos(res: Resolution) -> dict[int, FunctionInfo]:
 
 
 def _initialized(res: Resolution, functions: dict[int, ir.Function], facts: dict[str, Builtin],
-                 init: Optional[FunctionInfo], callees: dict[tuple[int, ir.Value], set[AbstractValue]]) -> set[str]:
+                 init: Optional[FunctionInfo], callees: dict[tuple[int, ir.Value], set[AbstractValue]],
+                 handled: dict[tuple[int, ir.Value | int], set[AbstractValue]]) -> set[str]:
     """The globals that hold what they were assigned by the time anything but the main chunk reads them."""
     from .types import _StartOrder
     # without setmetatable no operator or index can run the cart's code, so only calls can
@@ -2001,7 +2129,7 @@ def _initialized(res: Resolution, functions: dict[int, ir.Function], facts: dict
         for function in functions.values() for block in function.blocks for op in block.operations)
     summaries = TypeSummaries(fields=None if metatables else {}, metamethods=frozenset(METAMETHODS) if metatables else frozenset(),
                               facts=facts)
-    order = _StartOrder(functions, summaries, set(res.assigned_globals), callees)
+    order = _StartOrder(functions, summaries, set(res.assigned_globals), callees, handled)
     return order.initialized(id(res.main), id(init) if init is not None else None)
 
 
@@ -2013,6 +2141,10 @@ def solve(res: Resolution, functions: dict[int, ir.Function], is_builtin: Callab
     solver = _Solver(res, functions, infos, is_builtin, direct, facts, set(res.assigned_globals))
     nothing = solver.values_bundle(("engine",), [])
     solver.invoke(("main",), Fn(id(res.main)), nothing, ("main result",), through_value=False)
+    built = Counter(op.source.expression for function in functions.values() for block in function.blocks
+                    for op in block.operations if isinstance(op, ir.Allocate))
+    solver.single_sites = {op.source.expression for op in _loop_free_allocations(functions[id(res.main)])
+                           if built[op.source.expression] == 1}
     entries = tuple(entry_points)
 
     def start_entries(_values):
@@ -2042,7 +2174,7 @@ def solve(res: Resolution, functions: dict[int, ir.Function], is_builtin: Callab
     # order followed, which shows that global assigned before that read: no such read exists
     while True:
         solver.run()
-        initialized = _initialized(res, functions, facts, init, solver.callees)
+        initialized = _initialized(res, functions, facts, init, solver.callees, solver.handled)
         if initialized == solver.initialized:
             break
         if not initialized <= solver.initialized:
@@ -2075,7 +2207,7 @@ def _finish(solver: _Solver) -> ValueFlow:
                      frozenset(solver.invoked), CartNames(frozenset(solver.cart_names), solver.cart_names_unknown),
                      frozenset(key[1] for key in solver.done if key[0] == "function"),
                      frozenset((key[1], key[2], key[3]) for key in solver.done if key[0] == "cfg edge"),
-                     frozenset(solver.points), solver.counts, frozenset(solver.bundles))
+                     frozenset(solver.points), solver.counts, frozenset(solver.bundles), frozenset(solver.metatabled))
 
 
 def _contents(values: frozenset) -> Contents:

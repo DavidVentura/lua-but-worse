@@ -18,7 +18,7 @@ from .resolve import FunctionInfo, GlobalRef, Resolution
 from .effect_facts import builtin_effects
 from .invocation import Invocations
 from .lattice import ANY, TypeSummaries, ANY_SHAPE, Body
-from .flow_facts import FunctionFacts, project_body
+from .flow_facts import FunctionFacts, operation_key, project_body
 from .layout import MAX_KEYS
 from .valueflow import Fn, Iterator, Native
 
@@ -60,8 +60,9 @@ class FunctionAnalyses:
 # only keeps its callback for the pause menu, which can't open before _init.
 class _StartOrder:
     def __init__(self, functions: dict[int, ir.Function], summaries: TypeSummaries, tracked: set[str],
-                 callees: dict[tuple[int, ir.Value], set]):
+                 callees: dict[tuple[int, ir.Value], set], handled: dict[tuple[int, ir.Value | int], set]):
         self.functions, self.summaries, self.tracked, self.callees = functions, summaries, tracked, callees
+        self.handled = handled
         self.invocations = {fid: Invocations(summaries, lambda _: ANY, lambda _: ANY_SHAPE,
                                             {value: op for block in function.blocks for op in block.operations
                                              for value in ir.results(op)}, function.constants)
@@ -88,10 +89,16 @@ class _StartOrder:
                 return self.runs_builtin_code(op.target.name)
         if isinstance(op, ir.Load) and isinstance(op.binding, GlobalRef) and op.binding.name == '_ENV':
             return True
-        # without the operand types the flow would give, any operator that can call a metamethod might
+        if isinstance(op, (ir.Compute, ir.LoadIndex, ir.StoreIndex)):
+            # an operator or index runs the metamethods the solve found it ran, as a call runs what it reached
+            return any(isinstance(handler, Native) and self.runs_builtin_code(handler.name)
+                       for handler in self.handled.get((fid, operation_key(op)), ()))
         return self.invocations[fid].runs_code(op)
 
     def called(self, fid, op) -> list[int]:
+        if isinstance(op, (ir.Compute, ir.LoadIndex, ir.StoreIndex)):
+            return [handler.function for handler in self.handled.get((fid, operation_key(op)), ())
+                    if isinstance(handler, Fn)]
         if not isinstance(op, ir.Call):
             return []
         if isinstance(op.target, ir.Direct):
