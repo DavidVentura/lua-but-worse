@@ -3375,6 +3375,41 @@ void rt_concat(rt_value* out, const rt_value* parts, uint8_t n) {
     rt_move(out, rt_str_new(builder_bytes(&joined), joined.len));
 }
 
+// parts that aren't all strings, or too long for rt_tonum_joined's buffer
+static rt_value tonum_joined_built(const rt_value* parts, uint8_t n) {
+    rt_builder joined = {0};
+    for (uint8_t i = 0; i < n; i++) {
+        if (builder_put_value(&joined, parts[i])) continue;
+        // a part that is neither a string nor a number: the join raises the error, or calls __concat
+        free(joined.heap);
+        rt_value s = RT_NIL_V;
+        rt_concat(&s, parts, n);
+        rt_value number = rt_std_tonum(s);
+        rt_release(&s);
+        return number;
+    }
+    fix32_t number;
+    bool read = rt_parse_number(builder_bytes(&joined), joined.len, &number);
+    free(joined.heap);
+    return read ? RT_NUM_V(number) : RT_NIL_V;
+}
+
+rt_value rt_tonum_joined(const rt_value* parts, uint8_t n) {
+    // the parts side by side on the stack, which is all reading the number needs, with no string made, interned
+    // or freed; what carts join to read a number is a prefix and a character or a few
+    uint8_t bytes[32];
+    uint16_t len = 0;
+    for (uint8_t i = 0; i < n; i++) {
+        if (parts[i].tag != RT_STR) return tonum_joined_built(parts, n);
+        const rt_str* part = &strs[parts[i].idx];
+        if (len + part->len > sizeof bytes) return tonum_joined_built(parts, n);
+        memcpy(bytes + len, part->data, part->len);
+        len += part->len;
+    }
+    fix32_t number;
+    return rt_parse_number(bytes, len, &number) ? RT_NUM_V(number) : RT_NIL_V;
+}
+
 bool rt_eq(rt_value a, rt_value b) {
     if (key_eq(a, b)) return true;
     if (!rt_is_table(a) || !rt_is_table(b)) return false;

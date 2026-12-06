@@ -169,6 +169,9 @@ class NativeEntry:
     # the arguments past its parameters, as fix32 words each read the way rt_num_value reads a number with this
     # default; None: it takes no such words
     words: Optional[int] = None
+    # the generic entry gives one value, never nil, or none, which this entry gives as nil: so a call whose results
+    # are expanded passes on one value or none by its nil
+    nil_for_none: bool = False
 
     def signature(self, name: str) -> str:
         args = list(STORAGE_PARAMETER if self.storage else ()) + (["rt_closure* self"] if self.captures else [])
@@ -215,7 +218,8 @@ NATIVE_BUILTINS: dict[str, tuple[DirectCall, ...]] = {
     "rawequal": native_builtin("rawequal", NativeEntry(ReturnKind.SCALAR, (ANY, ANY))),
     "rawlen": native_builtin("rawlen", NativeEntry(ReturnKind.NUMBER, (ANY,))),
     # a missing position or end reads as nil does
-    "sub": native_builtin("sub", NativeEntry(ReturnKind.VALUE, (ANY, ANY, ANY))),
+    "sub": native_builtin("sub", NativeEntry(ReturnKind.VALUE, (ANY, ANY, ANY), nil_for_none=True)),
+    "tonum": native_builtin("tonum", NativeEntry(ReturnKind.SCALAR, (ANY,), nil_for_none=True), most=1),
     # chr of several codes joins them
     "chr": native_builtin("chr", NativeEntry(ReturnKind.VALUE, (ANY,)), fewest=1, most=1),
     # a missing position or count is 1, where nil, which a number parameter never is, is 0

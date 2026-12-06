@@ -224,24 +224,19 @@ bool rt_parse_number(const uint8_t* s, uint16_t len, fix32_t* result) {
     return true;
 }
 
-void rt_bi_tonum(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
-    rt_value v = rt_arg(args, nargs, 0);
-    if (v.tag == RT_NUM) {
-        ret1(out, nout, v);
-        return;
-    }
+rt_value rt_std_tonum(rt_value v) {
+    if (v.tag == RT_NUM) return v;
     // pico-8 converts booleans to 1 and 0, which carts use to turn button states into numbers
-    if (v.tag == RT_BOOL) {
-        ret1(out, nout, RT_INT(v.b ? 1 : 0));
-        return;
-    }
+    if (v.tag == RT_BOOL) return RT_INT(v.b ? 1 : 0);
     fix32_t n;
-    if (v.tag == RT_STR && rt_parse_number(rt_str_data(v), rt_str_len(v), &n)) {
-        ret1(out, nout, RT_NUM_V(n));
-        return;
-    }
+    if (v.tag == RT_STR && rt_parse_number(rt_str_data(v), rt_str_len(v), &n)) return RT_NUM_V(n);
+    return RT_NIL_V;
+}
+
+void rt_bi_tonum(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
+    rt_value n = rt_std_tonum(rt_arg(args, nargs, 0));
     // pico-8 returns no value for strings that aren't numbers
-    rt_return(out, nout, NULL, 0);
+    rt_return(out, nout, &n, n.tag != RT_NIL);
 }
 
 void rt_bi_type(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {

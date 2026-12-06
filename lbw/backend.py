@@ -296,8 +296,10 @@ class FunctionEmitter:
         self.constructors = self.find_constructors()
         # operations whose work another one does, which write no code of their own
         self.folded: set[int] = set()
+        self.joined_numbers: dict[int, tuple[ir.Value, ...]] = {}
         self.find_data_runs()
         self.find_appends()
+        self.find_joined_numbers()
         self.uses = self.find_uses()
         self.storage_uses = self.find_storage_uses()
         self.bundles = self.find_bundles()
@@ -375,6 +377,8 @@ class FunctionEmitter:
             case ir.Retain(values):
                 return list(values)
             case ir.Call(_, target, arguments, _):
+                if id(op) in self.joined_numbers:
+                    return list(self.joined_numbers[id(op)])
                 inputs = list(arguments.values())
                 if isinstance(target, ir.Indirect):
                     inputs.insert(0, target.value)
@@ -606,6 +610,36 @@ class FunctionEmitter:
                 self.folded.add(id(compute))
                 for part in parts:
                     self.find_chr_byte(part, counts)
+
+    def find_joined_numbers(self):
+        """tonum(a .. b) reads the number from the parts' bytes at the call, so the string they join into, which
+        nothing else sees, is never made."""
+        counts: dict[ir.Value, int] = {}
+        for block in self.function.blocks:
+            used = [v for op in block.operations for v in self.operation_inputs(op)]
+            used += [v for op in block.operations if isinstance(op, ir.Phi) for _, v in op.incoming]
+            for value in used + self.end_inputs(block.end):
+                counts[value] = counts.get(value, 0) + 1
+        for block in self.function.blocks:
+            for position, call in enumerate(block.operations):
+                if not isinstance(call, ir.Call) or call.target != ir.Builtin("tonum"):
+                    continue
+                if call.arguments.tail is not None or len(call.arguments.prefix) != 1:
+                    continue
+                joined = call.arguments.prefix[0]
+                found = self.definitions.get(joined)
+                if found is None or counts.get(joined) != 1:
+                    continue
+                at, index, compute = found
+                if at != block.index or not isinstance(compute, ir.Compute) or compute.operator != ir.Operator.CONCATENATE:
+                    continue
+                if self.flow.operation_facts[operation_key(compute)].invokes:
+                    continue
+                # the parts are read at the call, so nothing between may change what they hold
+                if not all(isinstance(op, (ir.Line, ir.Constant)) for op in block.operations[index + 1:position]):
+                    continue
+                self.joined_numbers[id(call)] = compute.inputs
+                self.folded.add(id(compute))
 
     def append_parts(self, inputs: tuple[ir.Value, ...], block: int, counts: dict) -> tuple[ir.Value, ...]:
         # `s ..= a .. b` is `s = s .. (a .. b)`: joining strings and numbers is associative, so the inner join's
@@ -1019,6 +1053,8 @@ class FunctionEmitter:
         self.analyze()
         self.permanent: set[int] = set()
         self.expanded: dict[ir.Value, tuple[str, str, int]] = {}
+        # calls that give one value or none, passed on as the one value or nil to an entry that reads nil as missing
+        self.value_tails: set[ir.Value] = set()
         self.iterators: dict[ir.Value, dict] = {}
         self.numeric_loops: dict[ir.Value, tuple[str, str, str]] = {}
         self.pending_constructors: dict[ir.Value, list] = {}
@@ -2257,12 +2293,19 @@ class FunctionEmitter:
             self.resumable_tail_call(op)
             self.tail_calls.add(op.result)
             return
+        if id(op) in self.joined_numbers:
+            self.joined_number(op, wanted)
+            return
         if wanted is None:
             consumer = bundle.consumer
             if isinstance(consumer, ir.Return) and not consumer.values.prefix and self.native_entry is None:
                 # a tail call writes straight into our caller's result slots
                 self.call_into(op, "out", "nout")
                 self.tail_calls.add(op.result)
+                return
+            optional = self.optional_result(op)
+            if optional is not None:
+                self.pass_optional(op.result, optional)
                 return
             self.expand(op.result, lambda out, nout: self.call_into(op, out, nout))
             return
@@ -2285,6 +2328,76 @@ class FunctionEmitter:
         self.nslots += wanted
         self.call_into(op, f"&{self.slot_ref(base)}", str(wanted))
         self.bundle_items[op.result] = [Emitted(Repr.VALUE, self.slot_ref(base + i), owned=base + i) for i in range(wanted)]
+
+    def joined_number(self, op: ir.Call, wanted: Optional[int]):
+        from .codegen import ReturnKind
+        parts = self.joined_numbers[id(op)]
+        array = self.new_label("cat")
+        self.array(array, str(len(parts)), tuple(self.value_c(v) for v in parts))
+        item = self.native_result(ReturnKind.SCALAR, f"rt_tonum_joined({array}, {len(parts)})", op.result)
+        if wanted is None:
+            self.pass_optional(op.result, item)
+            return
+        self.bundle_items[op.result] = [item] if wanted >= 1 else []
+
+    def optional_result(self, op: ir.Call) -> Optional[Emitted]:
+        """The call through a native entry whose nil stands for no result, made, if it has one."""
+        from .codegen import NATIVE_BUILTINS
+        if not isinstance(op.target, ir.Builtin) or op.target.name in self.cart.direct \
+                or op.target.name not in NATIVE_BUILTINS:
+            return None
+        native = self.flow.fitting_entry(NATIVE_BUILTINS[op.target.name], op.arguments)
+        if native is None or not native.entry.nil_for_none:
+            return None
+        item = self.native_call(op)
+        assert item is not None, "a fitting native entry made no call"
+        return item
+
+    def pass_optional(self, bundle: ir.Value, item: Emitted):
+        """Hands on a call's one value or none, which its nil stands for: as the value to a positional entry, which
+        reads a missing argument as nil, and expanded to anything else."""
+        if item.owned is None and self.takes_missing_as_nil(self.bundles[bundle].consumer, bundle):
+            self.bundle_items[bundle] = [item]
+            self.value_tails.add(bundle)
+            return
+        self.expand_optional(bundle, item)
+
+    def takes_missing_as_nil(self, consumer, bundle: ir.Value) -> bool:
+        """Whether the call consuming `bundle` as its tail goes through a builtin's positional entry taking no
+        numbers, where a nil argument and a missing one are the same."""
+        from .codegen import NATIVE_BUILTINS, ArgumentLayout
+        if not isinstance(consumer, ir.Call) or consumer.arguments.tail != bundle or not isinstance(consumer.target, ir.Builtin):
+            return False
+        wanted = self.wanted(consumer).value
+        if wanted is None or wanted > 1 or consumer.result_storage != ir.HEAP_STORAGE:
+            return False
+        name = consumer.target.name
+        if name in self.cart.direct:
+            found = self.flow.direct_entry(name, consumer.arguments)
+        elif name in NATIVE_BUILTINS:
+            found = self.flow.fitting_entry(NATIVE_BUILTINS[name], consumer.arguments)
+        else:
+            return False
+        if found is None:
+            return False
+        entry = found.entry
+        return entry.layout == ArgumentLayout.POSITIONAL and not entry.vararg and entry.words is None \
+            and not entry.storage and NUM not in entry.params
+
+    def expand_optional(self, bundle: ir.Value, item: Emitted):
+        """The results of a call that gives one value or none, which its nil stands for, expanded as expand does."""
+        fixed = self.bundles[bundle].fixed
+        array, count = self.new_label("x"), self.new_label("n")
+        inline = self.c_locals.derived(array, "_in")
+        self.array(inline, f"{fixed} + 1")
+        self.emit(f"{inline}[{fixed}] = {self.value_of(item)};")
+        # the expansion owns it now, and rt_expand_end releases it
+        if item.owned is not None:
+            self.emit(f"{self.slot_ref(item.owned)} = RT_NIL_V;")
+            item.owned = None
+        self.declare(CType.COUNT, count, f"{fixed} + ({inline}[{fixed}].tag != RT_NIL)")
+        self.declare(CType.VALUES, array, inline)
+        self.expanded[bundle] = (array, count, fixed)
 
     def result_slot_item(self) -> Emitted:
         slot = self.slot()
@@ -2444,7 +2557,7 @@ class FunctionEmitter:
         tail = arguments.tail
         tail_source = self.definitions_of(tail) if tail is not None else None
         forward_varargs = entry.vararg and isinstance(tail_source, ir.Variadic) and len(arguments.prefix) == len(entry.params)
-        count = ResultCount(0) if tail is None else self.flow.count(tail)
+        count = ResultCount(0) if tail is None else ResultCount(1) if tail in self.value_tails else self.flow.count(tail)
         input_types = self.flow.arguments(arguments, max(len(entry.params), len(arguments.prefix)))
         known = len(arguments.prefix) + (count.value if count.value is not None else 0)
         if entry.layout == ArgumentLayout.POSITIONAL:
