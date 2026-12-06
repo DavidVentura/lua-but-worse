@@ -1988,17 +1988,14 @@ class FunctionEmitter:
             from .codegen import UNREACHABLE
             # each evaluation of a closure that captures makes a new function, which equality tells apart
             if info.upvalues:
-                self.fill(target, f"rt_closure_new({UNREACHABLE}, 0, 0)")
+                self.fill(target, f"rt_closure_new({UNREACHABLE}, 0, NULL)")
             else:
                 self.emit(f"rt_closure_static(&{target}, {UNREACHABLE}, &{c_name}_cache);")
             return
         if not info.upvalues:
             self.emit(f"rt_closure_static(&{target}, {c_name}, &{c_name}_cache);")
             return
-        if len(info.upvalues) > 32:
-            raise CodegenError("a closure captures more than 32 variables", info.node.line)
-        boxed_mask = sum(1 << i for i, v in enumerate(info.upvalues) if v.boxed)
-        self.fill(target, f"rt_closure_new({c_name}, {len(info.upvalues)}, 0x{boxed_mask:x}u)")
+        self.fill(target, f"rt_closure_new({c_name}, {len(info.upvalues)}, {c_name}_boxed)")
         c = self.new_label("cl")
         self.declare(CType.CLOSURE, c, f"rt_closure_get({target})")
         for i, capture in enumerate(captures):

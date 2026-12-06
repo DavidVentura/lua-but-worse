@@ -78,7 +78,8 @@ typedef struct rt_closure {
     uint16_t refs;
     uint16_t idx;       // its own handle, so a suspended frame can hold a reference to it
     uint8_t nup;
-    uint32_t boxed;     // bit i set when up[i] is a box
+    // bit i % 32 of word i / 32 set when up[i] is a box; the function's own constant, shared by its closures
+    const uint32_t* boxed;
     rt_upval up[];
 } rt_closure;
 
@@ -409,7 +410,7 @@ rt_value rt_getmetatable(rt_value t);   // borrowed
 void rt_table_setlist(rt_value t, uint16_t first, const rt_value* values, uint16_t n);
 
 // ---- closures and calls ----
-rt_value rt_closure_new(rt_fn fn, uint8_t nup, uint32_t boxed);   // owned; caller fills up[]
+rt_value rt_closure_new(rt_fn fn, uint8_t nup, const uint32_t* boxed);   // owned; caller fills up[]
 rt_closure* rt_closure_get(rt_value f);
 // a closure without upvalues is created once per function and never freed
 void rt_closure_static(rt_value* out, rt_fn fn, uint32_t* cache);

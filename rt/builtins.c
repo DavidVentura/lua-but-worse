@@ -396,7 +396,8 @@ rt_value rt_std_all(rt_value t) {
         rt_closure_static(&f, empty_iter, &empty_cache);
         return f;
     }
-    rt_value f = rt_closure_new(all_iter, 3, 0);
+    static const uint32_t unboxed[1] = {0};
+    rt_value f = rt_closure_new(all_iter, 3, unboxed);
     rt_closure* c = rt_closure_get(f);
     rt_incref(t);
     c->up[0].v = t;

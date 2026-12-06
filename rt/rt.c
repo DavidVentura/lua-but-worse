@@ -1941,7 +1941,7 @@ void rt_box_decref(rt_box* box) {
     rt_decref(v);
 }
 
-rt_value rt_closure_new(rt_fn fn, uint8_t nup, uint32_t boxed) {
+rt_value rt_closure_new(rt_fn fn, uint8_t nup, const uint32_t* boxed) {
     rt_closure* c = xcalloc(1, sizeof(rt_closure) + nup * sizeof(rt_upval));
     c->fn = fn;
     c->refs = 1;
@@ -1957,7 +1957,7 @@ rt_closure* rt_closure_get(rt_value f) {
 
 void rt_closure_static(rt_value* out, rt_fn fn, uint32_t* cache) {
     if (*cache == 0) {
-        rt_value f = rt_closure_new(fn, 0, 0);
+        rt_value f = rt_closure_new(fn, 0, NULL);
         rt_closure_get(f)->refs = PINNED;
         *cache = f.idx + 1;
     }
@@ -1968,7 +1968,7 @@ static void closure_free(uint16_t idx) {
     rt_closure* c = closures.items[idx];
     arena_free(&closures, idx);
     for (uint8_t i = 0; i < c->nup; i++) {
-        if (c->boxed & (1u << i)) {
+        if (c->boxed[i / 32u] & (1u << (i % 32u))) {
             rt_box_decref(c->up[i].box);
         } else {
             rt_decref(c->up[i].v);

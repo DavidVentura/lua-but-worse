@@ -44,6 +44,15 @@ from .results import ResultCount, VARYING
 from .resolve import FunctionInfo, GlobalRef, Resolution, resolve
 
 
+def boxed_words(upvalues: list) -> list[str]:
+    """A closure's boxed mask, as rt_closure reads it: bit i % 32 of word i / 32 set when upvalue i is a box."""
+    words = [0] * ((len(upvalues) + 31) // 32)
+    for i, var in enumerate(upvalues):
+        if var.boxed:
+            words[i // 32] |= 1 << (i % 32)
+    return [f"0x{word:x}u" for word in words]
+
+
 class CodegenError(Exception):
     def __init__(self, message: str, line: int):
         super().__init__(f"line {line}: {message}")
@@ -651,6 +660,9 @@ class CartGen:
             out.append(f"static uint32_t {name}_cache;")
             if info_id in self.unreached:
                 continue
+            upvalues = self.function_infos[info_id].upvalues
+            if upvalues:
+                out.append(f"static const uint32_t {name}_boxed[] = {{{', '.join(boxed_words(upvalues))}}};")
             out.append(closure_signature(name) + ";")
             if info_id in self.native_functions:
                 out.append(self.native_functions[info_id].signature(name) + ";")

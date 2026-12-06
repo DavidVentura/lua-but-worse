@@ -11,6 +11,10 @@ from . import ast
 from .lexer import GLYPH_GLOBALS
 
 
+# Lua 5.2's own limit, which a closure's upvalue count in the runtime is sized to
+MAX_UPVALUES = 255
+
+
 class ResolveError(Exception):
     def __init__(self, message: str, line: int):
         super().__init__(f"line {line}: {message}")
@@ -91,8 +95,11 @@ class FunctionInfo:
     upvalues: list[Var] = field(default_factory=list)
     children: list["FunctionInfo"] = field(default_factory=list)
 
-    def upvalue_index(self, var: Var) -> int:
+    def upvalue_index(self, var: Var, line: int) -> int:
         if var not in self.upvalues:
+            if len(self.upvalues) == MAX_UPVALUES:
+                where = f"the function at line {self.node.line}" if self.node is not None else "the main chunk"
+                raise ResolveError(f"{where} captures more than {MAX_UPVALUES} variables", line)
             self.upvalues.append(var)
         return self.upvalues.index(var)
 
@@ -180,18 +187,18 @@ class Resolver:
         if var is not None:
             if assigned:
                 var.reassigned = True
-            self.bindings[id(name_node)] = self._var_ref(var)
+            self.bindings[id(name_node)] = self._var_ref(var, name_node.line)
             return
         # as in Lua 5.2, a free name is a field of the _ENV in scope; only the cart's own is the globals
         env = self._lookup("_ENV")
         if env is not None and name_node.name not in GLOBAL_UNDER_ENV:
-            self.bindings[id(name_node)] = EnvRef(self._var_ref(env), name_node.name)
+            self.bindings[id(name_node)] = EnvRef(self._var_ref(env, name_node.line), name_node.name)
             return
         self.bindings[id(name_node)] = GlobalRef(name_node.name)
         if assigned:
             self.assigned_globals.add(name_node.name)
 
-    def _var_ref(self, var: Var) -> Union[LocalRef, UpvalueRef]:
+    def _var_ref(self, var: Var, line: int) -> Union[LocalRef, UpvalueRef]:
         if var.func is self.func:
             return LocalRef(var)
         var.captured = True
@@ -203,8 +210,8 @@ class Resolver:
             chain.append(f)
             f = f.parent
         for f in reversed(chain):
-            f.upvalue_index(var)
-        return UpvalueRef(var, self.func.upvalue_index(var))
+            f.upvalue_index(var, line)
+        return UpvalueRef(var, self.func.upvalue_index(var, line))
 
     def _push(self, is_loop: bool = False) -> _Scope:
         scope = _Scope(is_loop=is_loop)
