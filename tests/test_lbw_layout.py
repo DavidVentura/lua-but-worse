@@ -6,8 +6,8 @@ from lbw.layout import RT_STR, capacity, layout
 def test_string_tag_matches_runtime():
     header = (Path(__file__).resolve().parent.parent / "rt" / "rt.h").read_text()
     import re
-    enum = header[header.index("RT_NIL = 0"):header.index("RT_THREAD")]
-    names = re.findall(r"\b(RT_[A-Z]+)\b", enum)
+    enum = re.sub(r"//.*", "", header[header.index("RT_NIL = 0"):header.index("RT_THREAD")])
+    names = re.findall(r"\b(RT_[A-Z_]+)\b", enum)
     assert names.index("RT_STR") == RT_STR
 
 

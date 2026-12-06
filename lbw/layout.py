@@ -7,15 +7,16 @@ constructor whose keys are all constant strings can then be built by placing eac
 into its slot. tests/test_lbw_layout.py checks the result against the runtime's own inserts.
 """
 
-RT_STR = 3   # the runtime's tag for strings, which the hash mixes in
+RT_STR = 4   # the runtime's tag for strings, which the hash mixes in
 # rt_layout counts its keys and indexes its slots with uint8_t
 MAX_KEYS = 192
 # rt_array_begin counts a constructor's elements with uint16_t
 MAX_ELEMENTS = 0xFFFF
 
 
-def handle_hash(handle: int) -> int:
-    return ((handle ^ (RT_STR << 28)) * 2654435761) & 0xFFFFFFFF
+def home_slot(handle: int, cap: int) -> int:
+    bits = handle ^ (handle >> 16)
+    return (((bits ^ (RT_STR << 28)) * 2654435761) & 0xFFFFFFFF) >> (33 - cap.bit_length())
 
 
 def capacity(nhash: int) -> int:
@@ -32,7 +33,7 @@ def layout(handles: list[int]) -> tuple[int, list[int]]:
     taken = [False] * cap
     slots = []
     for handle in handles:
-        i = handle_hash(handle) & (cap - 1)
+        i = home_slot(handle, cap)
         while taken[i]:
             i = (i + 1) & (cap - 1)
         taken[i] = True

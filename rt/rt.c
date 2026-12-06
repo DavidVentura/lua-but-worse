@@ -1235,10 +1235,18 @@ static void table_free(uint16_t idx) {
 
 // Keys hash by handle. A cart's constant strings are the first ones the runtime interns, in order, so their
 // handles are known at compile time and the compiler can lay out constructors (lbw/layout.py); consecutive
-// handles also never collide in a small table.
-static uint32_t hash_value(rt_value k) {
+// handles also rarely collide in a small table.
+// The slot comes from the product's top bits, which every bit of the key reaches; the low bits of a product only
+// see the key's low bits, and a whole number's low half is all zeros.
+static uint16_t hash_home(rt_value k, uint16_t cap) {
     uint32_t bits = k.tag == RT_LOCAL_TAB ? (uint32_t)(uintptr_t)k.local : k.idx;
-    return (bits ^ (k.tag << 28)) * 2654435761u;
+    // a number's integer part is its high half: swapped to the low half, consecutive integers spread as
+    // consecutive handles do
+    if (k.tag == RT_NUM) bits = bits >> 16 | bits << 16;
+    // folding the high half into the low one evens out keys that differ in few bits, as aligned pointers and the
+    // fractions of one integer do
+    bits ^= bits >> 16;
+    return ((bits ^ (k.tag << 28)) * 2654435761u) >> (__builtin_clz(cap) + 1);
 }
 
 static bool key_eq(rt_value a, rt_value b) {
@@ -1248,7 +1256,7 @@ static bool key_eq(rt_value a, rt_value b) {
 static uint16_t shape_find(const rt_layout* shape, rt_value key) {
     if (shape == NULL || key.tag != RT_STR) return UINT16_MAX;
     uint16_t mask = shape->cap - 1;
-    for (uint16_t slot = hash_value(key) & mask;; slot = (slot + 1) & mask) {
+    for (uint16_t slot = hash_home(key, shape->cap);; slot = (slot + 1) & mask) {
         uint8_t index = shape->index[slot];
         if (index == 0) return UINT16_MAX;
         if (shape->keys[index - 1] == key.idx) return index - 1;
@@ -1351,7 +1359,7 @@ static rt_entry* hash_find(rt_table* t, rt_value key) {
     const rt_table_parts* parts = table_read_parts(t);
     if (parts->hash_cap == 0) return NULL;
     uint16_t mask = parts->hash_cap - 1;
-    for (uint16_t i = hash_value(key) & mask;; i = (i + 1) & mask) {
+    for (uint16_t i = hash_home(key, parts->hash_cap);; i = (i + 1) & mask) {
         rt_entry* e = &parts->hash[i];
         if (e->key.tag == RT_NIL) return NULL;
         if (e->key.tag != RT_DEAD && key_eq(e->key, key)) return e;
@@ -1366,7 +1374,7 @@ static void hash_insert_owned(rt_table* t, rt_value key, rt_value value) {
     if ((uint32_t)(read->hash_filled + 1) * 4 > (uint32_t)read->hash_cap * 3) hash_grow(t);
     rt_table_parts* parts = table_write_parts(t);
     uint16_t mask = parts->hash_cap - 1;
-    uint16_t i = hash_value(key) & mask;
+    uint16_t i = hash_home(key, parts->hash_cap);
     while (parts->hash[i].key.tag != RT_NIL && parts->hash[i].key.tag != RT_DEAD) i = (i + 1) & mask;
     if (parts->hash[i].key.tag == RT_NIL) parts->hash_filled++;
     parts->hash[i].key = key;
