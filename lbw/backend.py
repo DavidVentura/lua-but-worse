@@ -9,7 +9,7 @@ from . import ir
 from .c import Declaration as CDeclaration, KindChecks, Locals as CLocals, Type as CType, argument_or_nil, arguments_from, \
     closure_signature, kinds, render_scratch
 from .effect_facts import Effects
-from .lattice import ANY, BOOL, FALSE, FALSY, NIL, NONE, NUM, SCALAR, STR, TRUE, Body, only
+from .lattice import ANY, BOOL, FALSE, FALSY, NIL, NONE, NUM, SCALAR, STR, TAB, TRUE, Body, only
 from .liveness import color_locals, solve
 from .resolve import Binding, FunctionInfo, GlobalRef, LocalRef, UpvalueRef, Var, binding_order
 from .builtin_facts import NUMERIC, rnd_picks
@@ -1332,10 +1332,30 @@ class FunctionEmitter:
         if site is not None:
             read = f"rt_get_site({o}, {site})"
         elif self.is_num(key):
-            read = f"rt_get_num({o}, {self.number_c(key)})"
+            match self.elements(owner):
+                case None:
+                    read = f"rt_get_num({o}, {self.number_c(key)})"
+                case SlotKind.BOXED:
+                    read = f"rt_get_element_boxed({o}, {self.number_c(key)})"
+                case SlotKind.NUMBER:
+                    read = f"rt_get_element_number({o}, {self.number_c(key)})"
+                case SlotKind.TRUTH:
+                    read = f"rt_get_element_truth({o}, {self.number_c(key)})"
+                case handle:
+                    read = f"rt_get_element_handle({o}, {self.number_c(key)}, {HANDLE_TAGS[handle]})"
         else:
             read = f"rt_get({o}, {k})"
         self.define(result, Repr.VALUE, CExpression(read), Validity.MUTABLE)
+
+    def elements(self, owner: ir.Value) -> Optional[SlotKind]:
+        """What the array parts of the tables owner can be keep their elements as, if every one keeps the same kind;
+        None, for the generic access, when they differ or owner can be what isn't a table."""
+        shapes = self.flow.shape(owner)
+        held = self.flow.get(owner)
+        if shapes.unknown or not shapes.sites or not only(held, TAB | NIL) or not held & TAB:
+            return None
+        kinds = {self.cart.elements_of(site) for site in shapes.sites}
+        return kinds.pop() if len(kinds) == 1 else None
 
     def set_index(self, owner: ir.Value, key: ir.Value, value: ir.Value):
         shaped = self.flow.shaped_field(owner, key)
@@ -1360,7 +1380,20 @@ class FunctionEmitter:
         if site is not None:
             self.emit(f"rt_setindex_site({self.value_c(owner)}, {site}, {self.value_c(value)});")
         elif self.is_num(key):
-            self.emit(f"rt_set_num({self.value_c(owner)}, {self.number_c(key)}, {self.value_c(value)});")
+            o, k = self.value_c(owner), self.number_c(key)
+            match self.elements(owner):
+                case None:
+                    self.emit(f"rt_set_num({o}, {k}, {self.value_c(value)});")
+                case SlotKind.BOXED:
+                    self.emit(f"rt_set_element_boxed({o}, {k}, {self.value_c(value)});")
+                case SlotKind.NUMBER:
+                    # the array keeps what every write to it puts there, so this value is a number
+                    assert self.is_num(value), "a write to an array proven to keep numbers that isn't a number"
+                    self.emit(f"rt_set_element_number({o}, {k}, {self.number_c(value)});")
+                case SlotKind.TRUTH:
+                    self.emit(f"rt_set_element_truth({o}, {k}, {self.value_c(value)});")
+                case handle:
+                    self.emit(f"rt_set_element_handle({o}, {k}, {HANDLE_TAGS[handle]}, {self.value_c(value)});")
         else:
             self.emit(f"rt_setindex({self.value_c(owner)}, {self.value_c(key)}, {self.value_c(value)});")
 
@@ -2030,6 +2063,17 @@ class FunctionEmitter:
 
     # ---- loops over iterators ----
 
+    @staticmethod
+    def all_step(step: str, elements: Optional[SlotKind], args: tuple[str, ...]) -> str:
+        """An all() step: the generic one, or the one for an array of the kind every table iterated keeps."""
+        match elements:
+            case None:
+                return f"{step}({', '.join(args)})"
+            case SlotKind.BOXED | SlotKind.NUMBER | SlotKind.TRUTH:
+                return f"{step}_{elements.name.lower()}({', '.join(args)})"
+            case handle:
+                return f"{step}_handle({', '.join(args + (HANDLE_TAGS[handle],))})"
+
     def borrowed_loop(self, state: ir.Value) -> bool:
         step = next((op for block in self.function.blocks for op in block.operations
                      if isinstance(op, ir.IteratorNext) and op.state == state), None)
@@ -2053,7 +2097,7 @@ class FunctionEmitter:
             self.emit(f"rt_all_check({self.slot_ref(table)});")
             cursor = self.new_label("cursor", persistent=True)
             self.declare(CType.NUMBER, cursor, "1")
-            state.update(table=table, cursor=cursor, borrowed=self.borrowed_loop(op.result))
+            state.update(table=table, cursor=cursor, borrowed=self.borrowed_loop(op.result), elements=self.elements(op.table))
             if not state["borrowed"]:
                 last = self.slot()
                 self.permanent.add(last)
@@ -2077,11 +2121,13 @@ class FunctionEmitter:
             table = self.slot_ref(state["table"])
             if state["borrowed"]:
                 element = self.new_label("e", op.result)
-                self.declare(CType.VALUE, element, f"rt_all_next_borrowed({table}, &{state['cursor']})")
+                self.declare(CType.VALUE, element, self.all_step("rt_all_next_borrowed", state["elements"],
+                                                                  (table, f"&{state['cursor']}")))
                 self.bundle_items[op.result] = [Emitted(Repr.VALUE, element)]
                 return
             slot = self.slot()
-            self.fill(self.slot_ref(slot), f"rt_all_next({table}, &{state['cursor']}, &{self.slot_ref(state['last'])})")
+            self.fill(self.slot_ref(slot), self.all_step("rt_all_next", state["elements"],
+                                                         (table, f"&{state['cursor']}", f"&{self.slot_ref(state['last'])}")))
             self.bundle_items[op.result] = [Emitted(Repr.VALUE, self.slot_ref(slot), owned=slot)]
             return
         base = state["triple"]

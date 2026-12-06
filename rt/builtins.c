@@ -267,14 +267,6 @@ void rt_bi_add(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs
     else ret1(out, nout, added);
 }
 
-static void remove_at(rt_value t, int16_t at, uint16_t len) {
-    for (int16_t i = at; i < len; i++) {
-        rt_value moved = get(t, i + 1);
-        rt_rawset(t, RT_INT(i), moved);
-        rt_decref(moved);
-    }
-    rt_rawset(t, RT_INT(len), RT_NIL_V);
-}
 
 void rt_bi_del(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
     rt_value t = rt_arg(args, nargs, 0);
@@ -292,7 +284,7 @@ void rt_bi_del(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs
             rt_decref(e);
             continue;
         }
-        remove_at(t, i, len);
+        rt_array_remove(t, i);
         ret1_owned(out, nout, e);
         return;
     }
@@ -308,7 +300,7 @@ void rt_bi_deli(rt_value* out, uint8_t nout, const rt_value* args, uint16_t narg
         return;
     }
     rt_value removed = get(t, at);
-    remove_at(t, at, len);
+    rt_array_remove(t, at);
     ret1_owned(out, nout, removed);
 }
 
@@ -476,6 +468,12 @@ void rt_bi_unpack(rt_value* out, uint8_t nout, const rt_value* args, uint16_t na
     }
     rt_value inline_buf[RT_EXPAND_INLINE];
     rt_value* values = rt_scratch(inline_buf, RT_EXPAND_INLINE, n);
+    // an array part of unboxed elements, read out as values in one pass
+    if (rt_array_values(t, first, last, values)) {
+        rt_return(out, nout, values, n);
+        rt_scratch_free(values, inline_buf);
+        return;
+    }
     for (uint16_t i = 0; i < n; i++) values[i] = get(t, first + i);
     rt_return(out, nout, values, n);
     for (uint16_t i = 0; i < n; i++) rt_decref(values[i]);

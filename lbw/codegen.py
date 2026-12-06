@@ -442,8 +442,12 @@ class CartGen:
         return self.shapes[keys], arranged
 
     def elements_of(self, site: int) -> SlotKind:
-        """What the array part of the tables a constructor without keys builds keeps its elements as; a site nothing
-        writes a number key to keeps none."""
+        """What the array part of the tables a site builds keeps its elements as, as the runtime has it: a keyed
+        constructor's layout says, another constructor's own kind, and a table the runtime builds keeps values."""
+        # a constructor without keys builds a table of no layout, so the keys it shares with every other says nothing
+        keys = self.type_summaries.shape_keys.get(site, ())
+        if keys:
+            return self.arranged[keys].elements
         return self.element_kinds.get(site, SlotKind.BOXED)
 
     def const_str(self, value: bytes) -> int:
@@ -526,8 +530,11 @@ class CartGen:
                                    if any(isinstance(value, valueflow.Table) and value.site in framed
                                           for value in self.flow.elements(site)))
         self.arranged = arrangements(shape_keys, self.slot_contents, boxed, elements, boxed_elements)
-        self.element_kinds = {site: SlotKind.BOXED if site in boxed_elements else element_kind(held)
-                              for site, held in elements.items()}
+        # only the tables compiled constructors build keep elements unboxed: the runtime builds its own boxed
+        built = {op.source.expression for _, function, _ in emitted for block in function.blocks
+                 for op in block.operations if isinstance(op, ir.Allocate)}
+        self.element_kinds = {site: SlotKind.BOXED if site in boxed_elements else element_kind(elements.get(site, 0))
+                              for site in built}
         bodies = [FunctionEmitter(self, info, self.function_name(info), function, role).generate()
                   for info, function, role in emitted]
         # before the constants are counted: the _ENV table names every global by a cart string

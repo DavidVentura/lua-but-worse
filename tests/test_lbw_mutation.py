@@ -1,3 +1,4 @@
+import re
 import pytest
 
 from lbw import ir
@@ -8,6 +9,9 @@ from lbw.parser import parse
 from lbw.resolve import resolve
 from lbw.table_writes import ANY_KEY, NUMBER_KEYS, KeyClass, overlaps
 from conftest import EVALUATOR
+
+# an all() step that lends each element, generic or for an array of one kind
+BORROWED_STEP = re.compile(r"rt_all_next_borrowed(_boxed|_number|_handle|_truth)?\(")
 
 
 @pytest.mark.parametrize('left,right,expected', [
@@ -59,7 +63,7 @@ def test_resolved_read_only_callback_allows_borrowed_iteration(tmp_path, run_car
     end
     function main() visit({{n=1},{n=2}}, read) return 0 end
     '''
-    assert 'rt_all_next_borrowed(' in compile_source(EVALUATOR, source, test_hooks=True)
+    assert BORROWED_STEP.search(compile_source(EVALUATOR, source, test_hooks=True))
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['1', '2']
@@ -76,7 +80,7 @@ def test_string_writes_on_the_walked_table_preserve_element_borrows(tmp_path, ru
         return 0
     end
     '''
-    assert 'rt_all_next_borrowed(' in compile_source(EVALUATOR, source, test_hooks=True)
+    assert BORROWED_STEP.search(compile_source(EVALUATOR, source, test_hooks=True))
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['1', '2']

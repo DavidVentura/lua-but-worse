@@ -146,7 +146,60 @@ def test_arrays_keep_their_elements_unboxed_through_every_generic_path(tmp_path,
     generated = compile_source(EVALUATOR, source, test_hooks=True)
     for kind in ("NUMBER", "STRING", "TABLE", "TRUTH"):
         assert f"rt_table_new_typed(0, 0, RT_SLOT_{kind})" in generated, kind
+    assert "rt_get_element_number(" in generated
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['2 6 8 10 12 96 97 98 99 9 1', 'n2', 'n3', 'n4', 'n5', '1923456', '35 5',
                                        'true 6']
+
+
+def test_an_element_read_is_typed_when_every_table_it_can_read_keeps_one_kind(tmp_path, run_cart):
+    source = '''
+    function main()
+        local words, nums, either = {"a", "b"}, {1, 2}, {}
+        words[3] = "c"
+        local flags, mixed = {true, false}, {1, "m"}
+        either = rnd(1) < 2 and nums or words
+        local n = flr(rnd(1)) + 1
+        printh(words[n + 2].." "..nums[n + 1].." "..tostr(flags[n + 1]).." "..tostr(either[n]).." "..tostr(nums[n + 5])
+               .." "..mixed[n + 1].." "..tostr(mixed[n + 2]))
+        return 0
+    end
+    '''
+    generated = compile_source(EVALUATOR, source, test_hooks=True)
+    for read in ("rt_get_element_boxed(", "rt_get_element_handle(", "rt_get_element_number(", "rt_get_element_truth(",
+                 "rt_get_num("):
+        assert read in generated, read
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['c 2 false 1 [nil] m [nil]']
+
+
+def test_writes_and_all_loops_on_arrays_of_a_known_kind_take_their_kind_s_path(tmp_path, run_cart):
+    source = '''
+    function main()
+        local nums, names, mixed, flags = {1, 2, 3}, {"a", "b", "c"}, {1, "x", 3}, {true, false, true}
+        local n = flr(rnd(1)) + 1
+        nums[n + 1] = 20 nums[4] = 40 nums[n + 5] = 60
+        names[n] = "z" names[n + 1] = nil
+        mixed[n] = nil
+        flags[n + 2] = false
+        local s = ""
+        for v in all(nums) do s = s..v.." " end
+        s = s.."|"
+        for v in all(names) do s = s..v end
+        s = s.."|"
+        for v in all(mixed) do s = s..v end
+        s = s.."|"
+        for v in all(flags) do s = s..tostr(v) end
+        printh(s.." "..#nums.." "..tostr(nums[6]))
+        return 0
+    end
+    '''
+    generated = compile_source(EVALUATOR, source, test_hooks=True)
+    for access in ("rt_set_element_number(", "rt_set_element_handle(", "rt_set_element_boxed(", "rt_set_element_truth(",
+                   "rt_all_next_number(", "rt_all_next_borrowed_handle(", "rt_all_next_borrowed_boxed(", "rt_all_next_truth("):
+        assert access in generated, access
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['1 20 3 40 |zc|x3|truefalsefalse 4 60']

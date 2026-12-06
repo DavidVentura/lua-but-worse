@@ -1,7 +1,11 @@
+import re
 import pytest
 
 from lbw.compile import compile_source
 from conftest import EVALUATOR
+
+# an all() step that lends each element, generic or for an array of one kind
+BORROWED_STEP = re.compile(r"rt_all_next_borrowed(_boxed|_number|_handle|_truth)?\(")
 
 
 def test_loop_that_only_reads_its_table_lends_each_element(tmp_path, run_cart):
@@ -25,7 +29,7 @@ def test_loop_that_only_reads_its_table_lends_each_element(tmp_path, run_cart):
     end
     '''
     generated = compile_source(EVALUATOR, source, test_hooks=True)
-    assert generated.count("rt_all_next_borrowed(") == 2
+    assert len(BORROWED_STEP.findall(generated)) == 2
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['11,2,1', '12,4,2', '14,8,4']
@@ -52,7 +56,7 @@ def test_loop_that_may_change_its_table_keeps_counting(body, expected, tmp_path,
     end
     '''
     generated = compile_source(EVALUATOR, source, test_hooks=True)
-    assert "rt_all_next_borrowed(" not in generated
+    assert not BORROWED_STEP.search(generated)
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == expected
@@ -70,7 +74,7 @@ def test_loop_over_a_table_reached_through_a_field_of_the_written_one(tmp_path, 
         return 0
     end
     '''
-    assert "rt_all_next_borrowed(" not in compile_source(EVALUATOR, source, test_hooks=True)
+    assert not BORROWED_STEP.search(compile_source(EVALUATOR, source, test_hooks=True))
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['1', '3']
@@ -89,7 +93,7 @@ def test_loop_that_writes_only_string_keys_elsewhere_lends_each_element(tmp_path
         return 0
     end
     '''
-    assert "rt_all_next_borrowed(" in compile_source(EVALUATOR, source, test_hooks=True)
+    assert BORROWED_STEP.search(compile_source(EVALUATOR, source, test_hooks=True))
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['1', '2', '3', '2']
