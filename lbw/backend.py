@@ -48,12 +48,17 @@ class Proof(Enum):
     UNPROVEN = auto()   # converted, and checked, by the runtime
 
 
-class PairsStep(Enum):
-    """How a pairs loop that walks its table's own entries, rather than what __pairs gave, steps."""
-    # each key and value counted, the key also kept to find its place again if the body moved it
+class WalkStep(Enum):
+    """How a pairs or ipairs loop that walks its table itself, rather than what __pairs or __ipairs gave, steps."""
+    # each key and value counted, a pairs loop's key also kept to find its place again if the body moved it
     COUNTED = auto()
     # lent from the table, which the body can't write
     LENT = auto()
+
+
+# what starting a loop that walks its table itself checks of it, as the builtin it stands for would
+WALK_CHECKS = {ir.IteratorKind.PAIRS: "rt_pairs_check", ir.IteratorKind.NEXT: "rt_next_check",
+               ir.IteratorKind.IPAIRS: "rt_ipairs_check", ir.IteratorKind.INEXT: "rt_inext_check"}
 
 
 class Validity(Enum):
@@ -250,7 +255,7 @@ class FunctionEmitter:
     def analyze(self):
         self.flow = self.cart.analyses.body(id(self.info), self.body)
         self.blocks = {block.index: block for block in self.function.blocks}
-        self.pairs_loops = self.find_pairs_loops()
+        self.walks = self.find_walks()
         self.order = [block.index for block in self.function.blocks]
         self.definitions: dict[ir.Value, tuple[int, int, object]] = {}
         for block in self.function.blocks:
@@ -365,7 +370,7 @@ class FunctionEmitter:
                 return [state]
             case ir.IteratorNext(_, kind, state, control, _, _):
                 # a loop over the table itself keeps its own place in it rather than reading the control value
-                return [state] if kind == ir.IteratorKind.ALL or state in self.pairs_loops else [state, control]
+                return [state] if kind == ir.IteratorKind.ALL or state in self.walks else [state, control]
             case ir.NumericState(_, start, stop, step):
                 return [start, stop, step]
             case ir.NumericNext(state, _, _):
@@ -395,15 +400,17 @@ class FunctionEmitter:
                         borrows[result] = (bundle,)
                     case ir.IteratorNext(result, ir.IteratorKind.ALL, state, _, _, _):
                         borrows[result] = (state,)
-                    case ir.IteratorNext(result, ir.IteratorKind.PAIRS, state, _, _, _) if state in self.pairs_loops:
+                    case ir.IteratorNext(result, _, state, _, _, _) if state in self.walks:
                         borrows[result] = (state,)
         return borrows
 
-    def find_pairs_loops(self) -> dict[ir.Value, PairsStep]:
+    def find_walks(self) -> dict[ir.Value, WalkStep]:
+        """The pairs and ipairs loops that walk their table themselves, by state: every one no __pairs or __ipairs
+        can take over."""
         states = {op.result for block in self.function.blocks for op in block.operations
-                  if isinstance(op, ir.IteratorState) and op.kind == ir.IteratorKind.PAIRS
+                  if isinstance(op, ir.IteratorState) and op.kind.visit in (ir.Visit.ENTRIES, ir.Visit.SEQUENCE)
                   and not self.flow.operation_facts[operation_key(op)].custom_iteration}
-        return {op.state: PairsStep.LENT if op.loop in self.cart.borrowed_loops else PairsStep.COUNTED
+        return {op.state: WalkStep.LENT if op.loop in self.cart.borrowed_loops else WalkStep.COUNTED
                 for block in self.function.blocks for op in block.operations
                 if isinstance(op, ir.IteratorNext) and op.state in states}
 
@@ -1294,7 +1301,7 @@ class FunctionEmitter:
                 self.call(op)
             case ir.IteratorState():
                 self.iterator_state(op)
-            case ir.IteratorControl(result, _, state) if state in self.pairs_loops:
+            case ir.IteratorControl(result, _, state) if state in self.walks:
                 self.values[result] = Emitted(Repr.SCALAR, "RT_NIL_V")
             case ir.IteratorControl(result, _, state):
                 # the triple's slots hold their references until the loop ends
@@ -2451,15 +2458,16 @@ class FunctionEmitter:
                 self.permanent.add(last)
                 self.expect_empty(self.slot_ref(last))
                 state["last"] = last
-        elif op.result in self.pairs_loops:
+        elif op.result in self.walks:
             table = self.slot()
             self.permanent.add(table)
             self.fill_copy(self.slot_ref(table), self.value_c(op.table), self.ownership[op.table])
-            self.emit(f"rt_pairs_check({self.slot_ref(table)});")
+            self.emit(f"{WALK_CHECKS[op.kind]}({self.slot_ref(table)});")
             cursor = self.new_label("cursor", persistent=True)
             self.declare(CType.NUMBER, cursor, "0")
             state.update(table=table, cursor=cursor)
-            if self.pairs_loops[op.result] == PairsStep.COUNTED:
+            # an ipairs step finds its place from its cursor alone
+            if self.walks[op.result] == WalkStep.COUNTED and op.kind.visit == ir.Visit.ENTRIES:
                 last = self.slot()
                 self.permanent.add(last)
                 self.expect_empty(self.slot_ref(last))
@@ -2491,7 +2499,10 @@ class FunctionEmitter:
                                                          (table, f"&{state['cursor']}", f"&{self.slot_ref(state['last'])}")))
             self.bundle_items[op.result] = [Emitted(Repr.VALUE, self.slot_ref(slot), owned=slot)]
             return
-        if op.state in self.pairs_loops:
+        if op.state in self.walks and op.kind.visit == ir.Visit.SEQUENCE:
+            self.ipairs_next(op, state, wanted)
+            return
+        if op.state in self.walks:
             self.pairs_next(op, state, wanted)
             return
         base = state["triple"]
@@ -2505,7 +2516,7 @@ class FunctionEmitter:
     def pairs_next(self, op: ir.IteratorNext, state: dict, wanted: int):
         table, cursor = self.slot_ref(state["table"]), f"&{state['cursor']}"
         key = self.new_label("k", op.result)
-        if self.pairs_loops[op.state] == PairsStep.LENT:
+        if self.walks[op.state] == WalkStep.LENT:
             value = self.new_label("v", op.result)
             self.declare(CType.VALUE, value)
             self.declare(CType.VALUE, key, f"rt_pairs_next_borrowed({table}, {cursor}, &{value})")
@@ -2521,6 +2532,25 @@ class FunctionEmitter:
         self.expect_empty(self.slot_ref(value))
         self.fill(self.slot_ref(slot), f"rt_pairs_next({table}, {cursor}, {last}, &{self.slot_ref(value)})")
         self.bundle_items[op.result] = [Emitted(Repr.VALUE, self.slot_ref(slot), owned=slot),
+                                        Emitted(Repr.VALUE, self.slot_ref(value), owned=value)]
+
+    def ipairs_next(self, op: ir.IteratorNext, state: dict, wanted: int):
+        table, cursor = self.slot_ref(state["table"]), f"&{state['cursor']}"
+        key = self.new_label("k", op.result)
+        if wanted == 1:
+            self.declare(CType.VALUE, key, f"rt_ipairs_next_borrowed({table}, {cursor}, NULL)")
+            self.bundle_items[op.result] = [Emitted(Repr.VALUE, key)]
+            return
+        if self.walks[op.state] == WalkStep.LENT:
+            value = self.new_label("v", op.result)
+            self.declare(CType.VALUE, value)
+            self.declare(CType.VALUE, key, f"rt_ipairs_next_borrowed({table}, {cursor}, &{value})")
+            self.bundle_items[op.result] = [Emitted(Repr.VALUE, key), Emitted(Repr.VALUE, value)]
+            return
+        value = self.slot()
+        self.expect_empty(self.slot_ref(value))
+        self.declare(CType.VALUE, key, f"rt_ipairs_next({table}, {cursor}, &{self.slot_ref(value)})")
+        self.bundle_items[op.result] = [Emitted(Repr.VALUE, key),
                                         Emitted(Repr.VALUE, self.slot_ref(value), owned=value)]
 
     # ---- returning ----

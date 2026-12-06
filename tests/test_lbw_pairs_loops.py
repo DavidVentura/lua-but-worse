@@ -28,9 +28,14 @@ def lines(source, directory, run_cart):
     return run.stdout.splitlines()
 
 
+# next through a local, which the compiler doesn't take for the builtin, so the loop calls it each step
+GENERIC_NEXT = 'step,t'
+
+
 def walks(iterate: str, body: str) -> str:
-    """A cart walking each table with `iterate` (pairs or the generic next), running `body` at each entry."""
+    """A cart walking each table with `iterate` (pairs, next or the generic step), running `body` at each entry."""
     return TABLES + '''
+    local step=next
     function walk(t)
         for k,v in ''' + iterate + ''' do
             printh(tostr(k).."="..tostr(v))
@@ -57,14 +62,16 @@ def test_pairs_walks_what_next_does(body, tmp_path, run_cart):
     direct = walks('pairs(t)', body)
     generated = compile_source(EVALUATOR, direct, test_hooks=True)
     assert LENT_STEP.search(generated) if body == '' else COUNTED_STEP.search(generated)
-    assert lines(direct, tmp_path / "pairs", run_cart) == lines(walks('next,t', body), tmp_path / "next", run_cart)
+    expected = lines(walks(GENERIC_NEXT, body), tmp_path / "generic", run_cart)
+    assert lines(direct, tmp_path / "pairs", run_cart) == expected
+    assert lines(walks('next,t', body), tmp_path / "next", run_cart) == expected
 
 
 def test_pairs_that_adds_keys_while_walking_goes_where_next_does(tmp_path, run_cart):
     # Lua leaves adding keys during a traversal undefined; the loop must still find its place as next() would
     body = 'if k==2 then t[#t+1]=99 end if k=="a" then for i=21,40 do t["n"..i]=i end end'
     assert lines(walks('pairs(t)', body), tmp_path / "pairs", run_cart) \
-        == lines(walks('next,t', body), tmp_path / "next", run_cart)
+        == lines(walks(GENERIC_NEXT, body), tmp_path / "generic", run_cart)
 
 
 def test_loop_that_only_reads_its_table_lends_each_entry(tmp_path, run_cart):

@@ -397,6 +397,12 @@ bool rt_next(rt_value t, rt_value key, rt_value* out_key, rt_value* out_value);
 rt_value rt_pairs_next(rt_value t, int32_t* cursor, rt_value* last, rt_value* value);
 // borrowed, for a loop whose body can't write the table, so no entry can move or go
 rt_value rt_pairs_next_borrowed(rt_value t, int32_t* cursor, rt_value* value);
+// An ipairs loop's step over a table or nil, giving what inext(t, *cursor) would: the key after *cursor while the
+// element there, read raw, isn't nil, and nil from then on. The element goes to *value: owned by rt_ipairs_next,
+// borrowed by rt_ipairs_next_borrowed, for a loop whose body can't write the table's elements or that only wants
+// the key, which passes NULL.
+rt_value rt_ipairs_next(rt_value t, int32_t* cursor, rt_value* value);
+rt_value rt_ipairs_next_borrowed(rt_value t, int32_t* cursor, rt_value* value);
 void rt_setmetatable(rt_value t, rt_value meta);
 rt_value rt_getmetatable(rt_value t);   // borrowed
 // appends values[0..n) at positions 1..n of a table being constructed
@@ -632,6 +638,9 @@ void rt_tostr_text(rt_value v, char* buf);
 
 void rt_all_check(rt_value t);
 void rt_pairs_check(rt_value t);
+void rt_ipairs_check(rt_value t);
+void rt_next_check(rt_value t);
+void rt_inext_check(rt_value t);
 rt_value rt_all_next(rt_value t, int32_t* cursor, rt_value* last);
 // borrowed; for a loop that can't write the table's integer keys, so no element can move or go
 rt_value rt_all_next_borrowed(rt_value t, int32_t* cursor);
@@ -739,14 +748,14 @@ static inline int32_t rt_std_bnot(rt_value a) {
     X(rt_incref_obj) X(rt_decref_obj) X(rt_box_new) X(rt_box_incref) X(rt_box_decref) X(rt_error) X(rt_typename) X(rt_check_kind) X(rt_check_empty) \
     X(rt_register_const_strs) X(rt_register_cart_strs) X(rt_str_new) X(rt_str_data) X(rt_str_len) \
     X(rt_arena_now) X(rt_arena_rewind) X(rt_arena_take) X(rt_arena_storage) \
-    X(rt_table_new) X(rt_table_new_typed) X(rt_tables_from_data) X(rt_shape_begin) X(rt_array_begin) X(rt_values_from_nums) X(rt_values_from_strs) X(rt_array_trim) X(rt_get_num) X(rt_set_num) X(rt_get_element_boxed) X(rt_get_element_number) X(rt_get_element_handle) X(rt_get_element_truth) X(rt_set_element_boxed) X(rt_set_element_number) X(rt_set_element_handle) X(rt_set_element_truth) X(rt_all_next_borrowed_boxed) X(rt_all_next_borrowed_number) X(rt_all_next_borrowed_handle) X(rt_all_next_borrowed_truth) X(rt_all_next_boxed) X(rt_all_next_number) X(rt_all_next_handle) X(rt_all_next_truth) X(rt_array_values) X(rt_array_remove) X(rt_shape_refs) X(rt_get_number) X(rt_set_number) X(rt_get_maybe_number) X(rt_set_maybe_number) X(rt_set_maybe_number_bits) X(rt_get_handle) X(rt_set_handle) X(rt_get_truth) X(rt_set_truth) X(rt_get_field) X(rt_set_field) X(rt_rawget) X(rt_rawset) X(rt_rawlen) X(rt_next) X(rt_pairs_next) X(rt_pairs_next_borrowed) X(rt_setmetatable) X(rt_getmetatable) \
+    X(rt_table_new) X(rt_table_new_typed) X(rt_tables_from_data) X(rt_shape_begin) X(rt_array_begin) X(rt_values_from_nums) X(rt_values_from_strs) X(rt_array_trim) X(rt_get_num) X(rt_set_num) X(rt_get_element_boxed) X(rt_get_element_number) X(rt_get_element_handle) X(rt_get_element_truth) X(rt_set_element_boxed) X(rt_set_element_number) X(rt_set_element_handle) X(rt_set_element_truth) X(rt_all_next_borrowed_boxed) X(rt_all_next_borrowed_number) X(rt_all_next_borrowed_handle) X(rt_all_next_borrowed_truth) X(rt_all_next_boxed) X(rt_all_next_number) X(rt_all_next_handle) X(rt_all_next_truth) X(rt_array_values) X(rt_array_remove) X(rt_shape_refs) X(rt_get_number) X(rt_set_number) X(rt_get_maybe_number) X(rt_set_maybe_number) X(rt_set_maybe_number_bits) X(rt_get_handle) X(rt_set_handle) X(rt_get_truth) X(rt_set_truth) X(rt_get_field) X(rt_set_field) X(rt_rawget) X(rt_rawset) X(rt_rawlen) X(rt_next) X(rt_pairs_next) X(rt_pairs_next_borrowed) X(rt_ipairs_next) X(rt_ipairs_next_borrowed) X(rt_setmetatable) X(rt_getmetatable) \
     X(rt_table_setlist) X(rt_closure_new) X(rt_closure_get) X(rt_closure_static) X(rt_call) X(rt_method_call) \
     X(rt_return) X(rt_index) X(rt_get) X(rt_setindex) X(rt_register_sites) X(rt_get_site) X(rt_setindex_site) X(rt_arith) X(rt_unm_slow) X(rt_len) X(rt_concat) X(rt_builder_set) X(rt_builder_append) X(rt_builder_byte) X(rt_builder_string) X(rt_builder_clear) X(rt_builder_free) X(rt_eq) X(rt_lt) \
     X(rt_le) X(rt_tonumber_arith_slow) X(rt_arith_fail) X(rt_for_number_slow) X(rt_bitop) X(rt_bnot) X(rt_tostring) X(rt_peek_op) \
     X(rt_arg_int_slow) X(rt_arg_opt_int_slow) X(rt_arg_opt_bool) \
     X(rt_npow) X(rt_expand_results) X(rt_expand_values) X(rt_expand_end) X(rt_frame_enter) X(rt_frame_leave) \
     X(rt_rcall) X(rt_rmethod_call) X(rt_rcall_static) X(rt_yield_point) \
-    X(rt_all_check) X(rt_pairs_check) X(rt_all_next) X(rt_all_next_borrowed) X(rt_std_all) \
+    X(rt_all_check) X(rt_pairs_check) X(rt_ipairs_check) X(rt_next_check) X(rt_inext_check) X(rt_all_next) X(rt_all_next_borrowed) X(rt_std_all) \
     X(rt_std_add) X(rt_std_insert) X(rt_std_add_args) X(rt_rnd_limit) X(rt_std_rnd_number) X(rt_std_rnd) \
     X(rt_std_pack) X(rt_std_sub) X(rt_std_chr) X(rt_std_ord) X(rt_std_setmetatable) X(rt_std_getmetatable) X(rt_std_rawget) X(rt_std_rawset) X(rt_std_rawequal) X(rt_std_rawlen) \
     X(rt_num_slow) X(fix32_atan2) \

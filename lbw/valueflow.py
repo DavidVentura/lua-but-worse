@@ -1539,24 +1539,25 @@ class _Solver:
         valid_second = self.node(("iteration value", function, op.result, 1))
         normal = self.node(("normal", bundle))
         def states(values):
-            # pico-8 iterates nil as an empty table, with all, ipairs and pairs alike
-            if any(isinstance(value, Table) or value == Primitive.NIL for value in values):
+            # pico-8 iterates nil as an empty table, with all, ipairs and pairs alike, where next and inext refuse it
+            if any(isinstance(value, Table) or value == Primitive.NIL and kind.walks_nil for value in values):
                 self.add(normal, {Primitive.TRUE})
         self.watch(self.v(function, op.state), states)
 
         def tables(site):
-            custom = {ir.IteratorKind.PAIRS: b"__pairs", ir.IteratorKind.IPAIRS: b"__ipairs"}.get(kind)
-            if kind == ir.IteratorKind.ALL:
-                self.edge(self.elements(site), targets[0])
-                self.stepped(site, ("iterator", function, op.result))
-            elif kind == ir.IteratorKind.IPAIRS:
-                self.add(targets[0], NUMBER)
-                self.edge(self.elements(site), targets[1])
-                self.edge_without(self.elements(site), valid_second, NIL_VALUE)
-            else:
-                self.edge(self.table_keys(site), targets[0])
-                self.edge(self.entries(site), targets[1])
-                self.edge_without(self.entries(site), valid_second, NIL_VALUE)
+            custom = kind.metamethod
+            match kind.visit:
+                case ir.Visit.ELEMENTS:
+                    self.edge(self.elements(site), targets[0])
+                    self.stepped(site, ("iterator", function, op.result))
+                case ir.Visit.SEQUENCE:
+                    self.add(targets[0], NUMBER)
+                    self.edge(self.elements(site), targets[1])
+                    self.edge_without(self.elements(site), valid_second, NIL_VALUE)
+                case ir.Visit.ENTRIES:
+                    self.edge(self.table_keys(site), targets[0])
+                    self.edge(self.entries(site), targets[1])
+                    self.edge_without(self.entries(site), valid_second, NIL_VALUE)
             if custom is None:
                 return
             # __pairs gives the triple the loop then calls, as a generic for-in would; the handlers of every table
@@ -1575,8 +1576,7 @@ class _Solver:
             self.invoke_each(("next",) + key, self.pos(triple, 0), step, custom_bundle)
             for index in range(REST + 1):
                 self.edge(self.pos(custom_bundle, index), targets[index])
-            if kind in (ir.IteratorKind.IPAIRS, ir.IteratorKind.PAIRS):
-                self.edge(self.pos(custom_bundle, 1), valid_second)
+            self.edge(self.pos(custom_bundle, 1), valid_second)
         self.each_table(self.v(function, op.state), tables)
 
     def operation(self, function: int, op):
@@ -1671,8 +1671,8 @@ class _Solver:
                 # the loop's body only runs once a step's first value isn't the nil that ends it; the step's other
                 # values can still be nil
                 self.edge_without(self.bundled(function, bundle, 0), self.v(function, result), NIL_VALUE)
-            case ir.IterationPick(result, bundle, 1) if self.iterations.get((function, bundle)) in (
-                    ir.IteratorKind.IPAIRS, ir.IteratorKind.PAIRS):
+            case ir.IterationPick(result, bundle, 1) if (function, bundle) in self.iterations \
+                    and self.iterations[function, bundle].visit != ir.Visit.ELEMENTS:
                 self.edge(self.node(("iteration value", function, bundle, 1)), self.v(function, result))
             case ir.Pick(result, bundle, index):
                 self.edge(self.bundled(function, bundle, index), self.v(function, result))

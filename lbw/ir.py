@@ -45,10 +45,50 @@ class Condition(Enum):
     NON_NIL = auto()
 
 
+class Visit(Enum):
+    """The keys a loop visits, in order."""
+    # a numeric for: start, then each step up to stop, with no table
+    COUNT = auto()
+    # all(t): 1 to #t, finding the next element again where the body removed the current one
+    ELEMENTS = auto()
+    # ipairs(t): 1 on, up to the first missing element
+    SEQUENCE = auto()
+    # pairs(t): the array part, the fields, then the hash part, in the runtime's order
+    ENTRIES = auto()
+
+
 class IteratorKind(Enum):
     ALL = auto()
     PAIRS = auto()
     IPAIRS = auto()
+    # `for k, v in next, t` and `inext, t`: pairs and ipairs that never ask a metamethod, and refuse nil as next and
+    # inext do
+    NEXT = auto()
+    INEXT = auto()
+
+    @property
+    def visit(self) -> Visit:
+        return _VISITS[self]
+
+    @property
+    def metamethod(self) -> Optional[bytes]:
+        """The metamethod a table can take the loop over with, giving the triple it iterates instead."""
+        return _ITERATION_METAMETHODS.get(self)
+
+    @property
+    def builtin(self) -> str:
+        """The builtin whose effects and errors starting the loop has."""
+        return self.name.lower()
+
+    @property
+    def walks_nil(self) -> bool:
+        """Whether nil walks as an empty table, as pico-8's all, pairs and ipairs take it."""
+        return self not in (IteratorKind.NEXT, IteratorKind.INEXT)
+
+
+_VISITS = {IteratorKind.ALL: Visit.ELEMENTS, IteratorKind.PAIRS: Visit.ENTRIES, IteratorKind.IPAIRS: Visit.SEQUENCE,
+           IteratorKind.NEXT: Visit.ENTRIES, IteratorKind.INEXT: Visit.SEQUENCE}
+_ITERATION_METAMETHODS = {IteratorKind.PAIRS: b"__pairs", IteratorKind.IPAIRS: b"__ipairs"}
 
 
 class MemoryWidth(Enum):
@@ -489,6 +529,8 @@ BUILTIN_ACTIONS = {"rawget": BuiltinAction.RAW_GET, "rawset": BuiltinAction.RAW_
                    "add": BuiltinAction.ADD, "rnd": BuiltinAction.RANDOM,
                    "setmetatable": BuiltinAction.SET_METATABLE}
 ITERATORS = {"all": IteratorKind.ALL, "pairs": IteratorKind.PAIRS, "ipairs": IteratorKind.IPAIRS}
+# the builtins a generic for can name as its step, starting from the first key
+RAW_STEPS = {"next": IteratorKind.NEXT, "inext": IteratorKind.INEXT}
 
 
 def literal_string(e) -> Optional[bytes]:
@@ -1096,12 +1138,35 @@ class Lowerer:
         self.region = region
         self.current = end
 
+    def raw_step(self, exprs) -> Optional[IteratorKind]:
+        """The loop `for k, v in next, t` or `inext, t` is, which starts from the first key: with no third value, or
+        one that is nil (or 0 for inext, the key before the first)."""
+        kind = RAW_STEPS.get(self.res.builtin_name(exprs[0], self.is_builtin)) if exprs else None
+        if kind is None:
+            return None
+        if len(exprs) == 2:
+            # a call or ... there would give the control value too
+            return kind if not isinstance(exprs[1], (ast.Call, ast.MethodCall, ast.Vararg)) else None
+        if len(exprs) != 3:
+            return None
+        start = exprs[2]
+        if isinstance(start, ast.Nil) or kind == IteratorKind.INEXT and isinstance(start, ast.Number) and start.bits == 0:
+            return kind
+        return None
+
     def iterator(self, stmt, exprs, nested):
         kind = None
         if len(exprs) == 1 and isinstance(exprs[0], ast.Call):
             function = exprs[0].func
             kind = ITERATORS.get(self.res.builtin_name(function, self.is_builtin))
-        if kind is not None:
+        raw = self.raw_step(exprs)
+        if raw is not None:
+            table = self.expr(exprs[1])
+            state = self.value()
+            self.emit(IteratorState(state, raw, table))
+            control = self.constant()
+            kind = raw
+        elif kind is not None:
             args = self.arguments(exprs[0].args)
             table = self.pick(args, 0)
             state = self.value()

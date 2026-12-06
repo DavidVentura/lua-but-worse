@@ -337,6 +337,21 @@ void rt_pairs_check(rt_value t) {
     if (t.tag != RT_NIL) arg_table(&t, 1, 0, "next");
 }
 
+// ipairs(t) as a loop compiled to walk t itself: nil ends at once, and anything else that isn't a table is what
+// inext refuses at the first step
+void rt_ipairs_check(rt_value t) {
+    if (t.tag != RT_NIL) arg_table(&t, 1, 0, "inext");
+}
+
+// `for k, v in next, t` and `inext, t` compiled to walk t itself: their first step refuses nil too
+void rt_next_check(rt_value t) {
+    arg_table(&t, 1, 0, "next");
+}
+
+void rt_inext_check(rt_value t) {
+    arg_table(&t, 1, 0, "inext");
+}
+
 void rt_bi_foreach(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
     rt_value t = rt_arg(args, nargs, 0);
     rt_value f = rt_arg(args, nargs, 1);

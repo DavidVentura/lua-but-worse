@@ -6,15 +6,13 @@ from .calls import resolve as resolve_callees
 from .resolve import GlobalRef, LocalRef, UpvalueRef
 from .effect_facts import CapturedTable, Effects, FreshTable, GlobalTable, Origins, Parameter, Reached, TableOrigin, UNKNOWN_TABLE, builtin_effects
 from .lattice import FunctionRecord
+from .loops import domains
 from .types import FunctionAnalyses
 from .flow_facts import FunctionFacts, operation_key
 
 
 if TYPE_CHECKING:
     from .table_writes import TableWrites
-
-
-ITERATOR_BUILTINS = {kind: name for name, kind in ir.ITERATORS.items()}
 
 
 @dataclass(frozen=True)
@@ -51,7 +49,7 @@ class _FunctionEffects:
         assert summaries.flow is not None
         self.callees = {op.result: resolve_callees(function.index, op, summaries.flow)
                         for op in operations if isinstance(op, ir.Call)}
-        names = {'add', 'rnd', 'setmetatable'} | set(ITERATOR_BUILTINS.values())
+        names = {'add', 'rnd', 'setmetatable'} | {kind.builtin for kind in ir.IteratorKind}
         names.update(name for callees in self.callees.values() for name in callees.builtins)
         self.builtins = {name: builtin_effects(name, summaries) for name in names}
         self.calls = [op for op in operations if isinstance(op, ir.Call)]
@@ -174,7 +172,7 @@ class _FunctionEffects:
                 # the callee's own effects are added once the summaries settle
                 return self.call_local(op)
             case ir.IteratorState(_, kind, table):
-                return self.builtin(ITERATOR_BUILTINS[kind], table)
+                return self.builtin(kind.builtin, table)
             case ir.IteratorNext(_, _, state, _, _, _):
                 return Effects(table_reads=self.get(state), may_error=True, callbacks=self.runs_code(op))
             case ir.NumericState():
@@ -201,51 +199,23 @@ def infer_effects(lowered: dict[int, ir.Function], analyses: FunctionAnalyses) -
         current = found
 
 
-def _loop_body(function: ir.Function, header: ir.Block, loop: ir.IteratorNext) -> list[ir.Block]:
-    blocks = {block.index: block for block in function.blocks}
-    # pruning leaves a jump when the loop never exits or never runs its body, and nothing when no step returns;
-    # the body is told apart by its first operations picking the step's values
-    match header.end:
-        case ir.Branch(_, yes, no, _):
-            seen, pending = {header.index, no}, [yes]
-        case ir.Jump(target) if any(isinstance(op, ir.IterationPick) and op.bundle == loop.result
-                                    for op in blocks[target].operations):
-            seen, pending = {header.index}, [target]
-        case ir.Jump(_) | ir.Unreachable():
-            return []
-        case end:
-            raise AssertionError(f"loop header ending in {end}")
-    body = []
-    while pending:
-        index = pending.pop()
-        if index in seen:
-            continue
-        seen.add(index)
-        body.append(blocks[index])
-        pending += ir.successors(blocks[index].end)
-    return body
-
-
 def borrowed_loops(writes: "TableWrites", function: ir.Function) -> frozenset[int]:
-    # an all() loop whose body can't write the walked table's integer keys keeps every element in that table, so
-    # each one can be lent to the body without counting a reference; a pairs loop walks every key, so its body
-    # mustn't write any, which also leaves each entry where the loop's next step looks for it
+    # a loop whose body can't write the keys of the walked table its steps visit keeps every element there, so each
+    # one can be lent to the body without counting a reference: all() and ipairs visit its integer keys; pairs
+    # walks every key, so its body mustn't write any, which also leaves each entry where the next step looks for it
     from .table_writes import ANY_KEY, NUMBER_KEYS, Writes
 
-    states = {op.result: op for block in function.blocks for op in block.operations if isinstance(op, ir.IteratorState)}
+    visited = {ir.Visit.ELEMENTS: NUMBER_KEYS, ir.Visit.SEQUENCE: NUMBER_KEYS, ir.Visit.ENTRIES: ANY_KEY}
     found = set()
-    for header in function.blocks:
-        loops = [op for op in header.operations
-                 if isinstance(op, ir.IteratorNext) and op.kind in (ir.IteratorKind.ALL, ir.IteratorKind.PAIRS)]
-        if not loops:
+    for domain in domains(function):
+        if domain.source is None:
             continue
-        table = writes.sites(function.index, states[loops[0].state].table)
+        table = writes.sites(function.index, domain.source)
         if not table:
             continue
-        written = Writes.joined(writes.of(function.index, op)
-                                for block in _loop_body(function, header, loops[0]) for op in block.operations)
+        written = Writes.joined(writes.of(function.index, op) for block in domain.body for op in block.operations)
         # a table the callee builds itself is new, so it isn't the one being walked
         # each written table must be one whose keys cannot overlap those being walked
-        if not written.affects(table, NUMBER_KEYS if loops[0].kind == ir.IteratorKind.ALL else ANY_KEY):
-            found.add(loops[0].loop)
+        if not written.affects(table, visited[domain.visit]):
+            found.add(domain.loop)
     return frozenset(found)

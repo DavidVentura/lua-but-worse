@@ -1719,6 +1719,34 @@ rt_value rt_pairs_next_borrowed(rt_value tv, int32_t* cursor, rt_value* value) {
     return k;
 }
 
+// inext's own index arithmetic, in 16 bits
+static rt_value ipairs_element(rt_value tv, int32_t* cursor, int16_t* key) {
+    if (tv.tag == RT_NIL) return RT_NIL_V;
+    *key = (int16_t)(*cursor + 1);
+    return rawget_borrowed(tab(tv), RT_INT(*key));
+}
+
+rt_value rt_ipairs_next(rt_value tv, int32_t* cursor, rt_value* value) {
+    int16_t key;
+    rt_value v = ipairs_element(tv, cursor, &key);
+    if (v.tag == RT_NIL) {
+        rt_release(value);
+        return RT_NIL_V;
+    }
+    *cursor = key;
+    rt_store(value, v);
+    return RT_INT(key);
+}
+
+rt_value rt_ipairs_next_borrowed(rt_value tv, int32_t* cursor, rt_value* value) {
+    int16_t key;
+    rt_value v = ipairs_element(tv, cursor, &key);
+    if (value != NULL) *value = v;
+    if (v.tag == RT_NIL) return RT_NIL_V;
+    *cursor = key;
+    return RT_INT(key);
+}
+
 void rt_table_setlist(rt_value tv, uint16_t first, const rt_value* values, uint16_t n) {
     for (uint16_t i = 0; i < n; i++) {
         rt_rawset(tv, RT_INT(first + i), values[i]);

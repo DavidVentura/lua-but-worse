@@ -35,8 +35,9 @@ class Invocations:
             self.shapes(owner), ir.IndexMode.LUA, op.target.name)
 
     def custom(self, kind: ir.IteratorKind, table: ir.Value) -> bool:
-        names = {ir.IteratorKind.PAIRS: ('__pairs',), ir.IteratorKind.IPAIRS: ('__ipairs',)}.get(kind, ())
-        return self.handles(table, names)
+        if kind.metamethod is None:
+            return False
+        return self.handles(table, (kind.metamethod.decode(),))
 
     def custom_state(self, kind: ir.IteratorKind, state: ir.Value) -> bool:
         definition = self.definitions[state]

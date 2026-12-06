@@ -81,8 +81,7 @@ class Effects:
 
 def custom_iteration(kind: ir.IteratorKind, summaries: TypeSummaries) -> bool:
     """Whether a pairs or ipairs loop may iterate with what the table's __pairs or __ipairs gave instead."""
-    return kind == ir.IteratorKind.PAIRS and summaries.may_define("__pairs") \
-        or kind == ir.IteratorKind.IPAIRS and summaries.may_define("__ipairs")
+    return kind.metamethod is not None and summaries.may_define(kind.metamethod.decode())
 
 
 def builtin_effects(name: str, summaries: TypeSummaries) -> Effects:

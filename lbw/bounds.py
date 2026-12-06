@@ -4,14 +4,16 @@ length.
 
 A read t[k] finds an element when t's array has no holes and k is within 1..#t, which valueflow decides from what it
 finds of t's tables (Solver.within); this module only works out k's range. The range comes from the key's own value:
-an integer constant, a local that holds one value throughout, a numeric for loop's variable between its start and its
-stop, `#t`, and sums, differences and products of those. An end given by `#t` holds only for an access of that same t,
-which the resolver tells when t is neither reassigned nor captured, so every `#t` and every access is of one table.
+an integer constant, a local that holds one value throughout, a loop's key within the keys its domain visits
+(loops.py: a numeric for's between its start and its stop, ipairs(t)'s from 1 to #t), `#t`, and sums, differences
+and products of those. An end given by `#t` holds only for an access of that same t, which the resolver tells when
+t is neither reassigned nor captured, so every `#t` and every access is of one table.
 """
 from dataclasses import dataclass
 from typing import Optional
 
 from . import ir
+from .loops import Domain, domains
 from .resolve import LocalRef, Var
 
 _ONE = 1 << 16
@@ -98,9 +100,8 @@ def access_bounds(function: ir.Function) -> tuple[dict[ir.Value, Bound], dict[in
         for op in block.operations:
             if isinstance(op, ir.Store) and _steady(op.binding) is not None:
                 stores.setdefault(op.binding.var, []).append(op.value)
-    states = {op.result: op for op in definitions.values() if isinstance(op, ir.NumericState)}
-    steps = {op.value: states[op.state] for op in definitions.values()
-             if isinstance(op, ir.NumericNext) and op.state in states}
+    # each loop's key, which the body stores in its variable
+    keyed = {domain.key: domain for domain in domains(function) if domain.key is not None}
     found: dict[ir.Value, Optional[Bound]] = {}
 
     def local(value: ir.Value) -> Optional[Var]:
@@ -111,8 +112,23 @@ def access_bounds(function: ir.Function) -> tuple[dict[ir.Value, Bound], dict[in
         op = definitions.get(value)
         return op.value if isinstance(op, ir.Constant) else None
 
-    def loop(state: ir.NumericState) -> Optional[Bound]:
-        """What a loop's variable can be: start plus whole steps, so an integer when start is, never past stop."""
+    def loop(domain: Domain) -> Optional[Bound]:
+        """What a loop's key can be, from the keys its domain visits."""
+        match domain.visit:
+            case ir.Visit.COUNT:
+                assert domain.count is not None
+                return counted(domain.count)
+            case ir.Visit.SEQUENCE:
+                # ipairs stops at the first missing element, so at most at #t, the end of a table with no holes,
+                # which is all a read the bound holds for can find its element in
+                table = local(domain.source)
+                return Bound(Edge(1), Edge(0, table)) if table is not None else None
+        # pairs gives any key, and all() gives none
+        return None
+
+    def counted(state: ir.NumericState) -> Optional[Bound]:
+        """What a numeric for's variable can be: start plus whole steps, so an integer when start is, never past
+        stop."""
         step, start = _integer(constant(state.step)), range_of(state.start)
         if step is None or step == 0 or start is None:
             return None
@@ -144,7 +160,7 @@ def access_bounds(function: ir.Function) -> tuple[dict[ir.Value, Bound], dict[in
             case ir.Constant(_, bits) if _integer(bits) is not None:
                 return Bound(Edge(_integer(bits)), Edge(_integer(bits)))
             case ir.Load() if local(value) is not None:
-                ranges = [loop(steps[v]) if v in steps else range_of(v) for v in stores.get(local(value), [])]
+                ranges = [loop(keyed[v]) if v in keyed else range_of(v) for v in stores.get(local(value), [])]
                 if not ranges or None in ranges:
                     return None
                 if len(ranges) == 1:
