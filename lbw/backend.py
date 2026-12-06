@@ -48,6 +48,14 @@ class Proof(Enum):
     UNPROVEN = auto()   # converted, and checked, by the runtime
 
 
+class PairsStep(Enum):
+    """How a pairs loop that walks its table's own entries, rather than what __pairs gave, steps."""
+    # each key and value counted, the key also kept to find its place again if the body moved it
+    COUNTED = auto()
+    # lent from the table, which the body can't write
+    LENT = auto()
+
+
 class Validity(Enum):
     ALWAYS = auto()     # held by the caller, the closure or the constant pool for the whole call
     BINDING = auto()    # read from a local's slot: valid until the local is stored to
@@ -242,6 +250,7 @@ class FunctionEmitter:
     def analyze(self):
         self.flow = self.cart.analyses.body(id(self.info), self.body)
         self.blocks = {block.index: block for block in self.function.blocks}
+        self.pairs_loops = self.find_pairs_loops()
         self.order = [block.index for block in self.function.blocks]
         self.definitions: dict[ir.Value, tuple[int, int, object]] = {}
         for block in self.function.blocks:
@@ -355,7 +364,8 @@ class FunctionEmitter:
             case ir.IteratorControl(_, _, state):
                 return [state]
             case ir.IteratorNext(_, kind, state, control, _, _):
-                return [state] if kind == ir.IteratorKind.ALL else [state, control]
+                # a loop over the table itself keeps its own place in it rather than reading the control value
+                return [state] if kind == ir.IteratorKind.ALL or state in self.pairs_loops else [state, control]
             case ir.NumericState(_, start, stop, step):
                 return [start, stop, step]
             case ir.NumericNext(state, _, _):
@@ -385,7 +395,17 @@ class FunctionEmitter:
                         borrows[result] = (bundle,)
                     case ir.IteratorNext(result, ir.IteratorKind.ALL, state, _, _, _):
                         borrows[result] = (state,)
+                    case ir.IteratorNext(result, ir.IteratorKind.PAIRS, state, _, _, _) if state in self.pairs_loops:
+                        borrows[result] = (state,)
         return borrows
+
+    def find_pairs_loops(self) -> dict[ir.Value, PairsStep]:
+        states = {op.result for block in self.function.blocks for op in block.operations
+                  if isinstance(op, ir.IteratorState) and op.kind == ir.IteratorKind.PAIRS
+                  and not self.flow.operation_facts[operation_key(op)].custom_iteration}
+        return {op.state: PairsStep.LENT if op.loop in self.cart.borrowed_loops else PairsStep.COUNTED
+                for block in self.function.blocks for op in block.operations
+                if isinstance(op, ir.IteratorNext) and op.state in states}
 
     def binding_kinds(self):
         self.kinds: dict[object, str] = {}
@@ -1256,6 +1276,8 @@ class FunctionEmitter:
                 self.call(op)
             case ir.IteratorState():
                 self.iterator_state(op)
+            case ir.IteratorControl(result, _, state) if state in self.pairs_loops:
+                self.values[result] = Emitted(Repr.SCALAR, "RT_NIL_V")
             case ir.IteratorControl(result, _, state):
                 # the triple's slots hold their references until the loop ends
                 self.values[result] = Emitted(Repr.VALUE, self.slot_ref(self.iterators[state]["triple"] + 2))
@@ -2407,6 +2429,19 @@ class FunctionEmitter:
                 self.permanent.add(last)
                 self.expect_empty(self.slot_ref(last))
                 state["last"] = last
+        elif op.result in self.pairs_loops:
+            table = self.slot()
+            self.permanent.add(table)
+            self.fill_copy(self.slot_ref(table), self.value_c(op.table), self.ownership[op.table])
+            self.emit(f"rt_pairs_check({self.slot_ref(table)});")
+            cursor = self.new_label("cursor", persistent=True)
+            self.declare(CType.NUMBER, cursor, "0")
+            state.update(table=table, cursor=cursor)
+            if self.pairs_loops[op.result] == PairsStep.COUNTED:
+                last = self.slot()
+                self.permanent.add(last)
+                self.expect_empty(self.slot_ref(last))
+                state["last"] = last
         else:
             base = self.nslots
             self.nslots += 3
@@ -2434,6 +2469,9 @@ class FunctionEmitter:
                                                          (table, f"&{state['cursor']}", f"&{self.slot_ref(state['last'])}")))
             self.bundle_items[op.result] = [Emitted(Repr.VALUE, self.slot_ref(slot), owned=slot)]
             return
+        if op.state in self.pairs_loops:
+            self.pairs_next(op, state, wanted)
+            return
         base = state["triple"]
         results = self.nslots
         self.nslots += wanted
@@ -2441,6 +2479,27 @@ class FunctionEmitter:
         self.array(array, "2", (self.slot_ref(base + 1), self.value_c(op.control)))
         self.emit(f"rt_call(&{self.slot_ref(results)}, {wanted}, {self.slot_ref(base)}, {array}, 2);")
         self.bundle_items[op.result] = [Emitted(Repr.VALUE, self.slot_ref(results + i), owned=results + i) for i in range(wanted)]
+
+    def pairs_next(self, op: ir.IteratorNext, state: dict, wanted: int):
+        table, cursor = self.slot_ref(state["table"]), f"&{state['cursor']}"
+        key = self.new_label("k", op.result)
+        if self.pairs_loops[op.state] == PairsStep.LENT:
+            value = self.new_label("v", op.result)
+            self.declare(CType.VALUE, value)
+            self.declare(CType.VALUE, key, f"rt_pairs_next_borrowed({table}, {cursor}, &{value})")
+            self.bundle_items[op.result] = [Emitted(Repr.VALUE, key), Emitted(Repr.VALUE, value)][:wanted]
+            return
+        last = f"&{self.slot_ref(state['last'])}"
+        slot = self.slot()
+        if wanted == 1:
+            self.fill(self.slot_ref(slot), f"rt_pairs_next({table}, {cursor}, {last}, NULL)")
+            self.bundle_items[op.result] = [Emitted(Repr.VALUE, self.slot_ref(slot), owned=slot)]
+            return
+        value = self.slot()
+        self.expect_empty(self.slot_ref(value))
+        self.fill(self.slot_ref(slot), f"rt_pairs_next({table}, {cursor}, {last}, &{self.slot_ref(value)})")
+        self.bundle_items[op.result] = [Emitted(Repr.VALUE, self.slot_ref(slot), owned=slot),
+                                        Emitted(Repr.VALUE, self.slot_ref(value), owned=value)]
 
     # ---- returning ----
 

@@ -331,6 +331,12 @@ void rt_all_check(rt_value t) {
     if (t.tag != RT_NIL) arg_table(&t, 1, 0, "all");
 }
 
+// pairs(t) as a loop compiled to iterate t itself: nil ends at once, and anything else that isn't a table is what
+// next refuses at the first step
+void rt_pairs_check(rt_value t) {
+    if (t.tag != RT_NIL) arg_table(&t, 1, 0, "next");
+}
+
 void rt_bi_foreach(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
     rt_value t = rt_arg(args, nargs, 0);
     rt_value f = rt_arg(args, nargs, 1);

@@ -228,13 +228,15 @@ def _loop_body(function: ir.Function, header: ir.Block, loop: ir.IteratorNext) -
 
 def borrowed_loops(writes: "TableWrites", function: ir.Function) -> frozenset[int]:
     # an all() loop whose body can't write the walked table's integer keys keeps every element in that table, so
-    # each one can be lent to the body without counting a reference
-    from .table_writes import NUMBER_KEYS, Writes
+    # each one can be lent to the body without counting a reference; a pairs loop walks every key, so its body
+    # mustn't write any, which also leaves each entry where the loop's next step looks for it
+    from .table_writes import ANY_KEY, NUMBER_KEYS, Writes
 
     states = {op.result: op for block in function.blocks for op in block.operations if isinstance(op, ir.IteratorState)}
     found = set()
     for header in function.blocks:
-        loops = [op for op in header.operations if isinstance(op, ir.IteratorNext) and op.kind == ir.IteratorKind.ALL]
+        loops = [op for op in header.operations
+                 if isinstance(op, ir.IteratorNext) and op.kind in (ir.IteratorKind.ALL, ir.IteratorKind.PAIRS)]
         if not loops:
             continue
         table = writes.sites(function.index, states[loops[0].state].table)
@@ -244,6 +246,6 @@ def borrowed_loops(writes: "TableWrites", function: ir.Function) -> frozenset[in
                                 for block in _loop_body(function, header, loops[0]) for op in block.operations)
         # a table the callee builds itself is new, so it isn't the one being walked
         # each written table must be one whose keys cannot overlap those being walked
-        if not written.affects(table, NUMBER_KEYS):
+        if not written.affects(table, NUMBER_KEYS if loops[0].kind == ir.IteratorKind.ALL else ANY_KEY):
             found.add(loops[0].loop)
     return frozenset(found)

@@ -1558,6 +1558,75 @@ uint16_t rt_rawlen(rt_value tv) {
     return table_read_parts(tab(tv))->arr_len;
 }
 
+// A pairs loop's walk, which must keep rt_next's order and its handling of keys the body cleared; rt_next keeps its
+// own copy, as sharing these made gcc stop inlining what console code calling it relies on.
+// Where a traversal continues after `key`: its array slot, a shaped table's field or its hash slot, counted in that
+// order from 0, plus one.
+static inline __attribute__((always_inline)) uint32_t next_position(rt_table* t, const rt_table_parts* parts,
+                                                                    const rt_layout* layout, rt_value key) {
+    if (key.tag == RT_NIL) return 0;
+    uint16_t nfields = layout ? layout->n : 0;
+    uint16_t ak = array_key(key);
+    uint16_t field = shape_find(layout, key);
+    rt_entry* e = (ak && ak <= parts->arr_len) ? NULL : hash_find(t, key);
+    if (field != UINT16_MAX) return parts->arr_len + field + 1u;
+    if (e != NULL) return parts->arr_len + nfields + (uint32_t)(e - parts->hash) + 1;
+    // clearing the array's tail during a traversal shrinks it; continue with the hash part
+    if (ak) return ak <= parts->arr_len ? ak : parts->arr_len;
+    rt_error("invalid key to 'next'");
+}
+
+// the first entry at or after *pos, borrowed, leaving *pos just past it; false when there is none
+static inline __attribute__((always_inline)) bool entry_from(rt_table* t, const rt_table_parts* parts,
+                                                             const rt_layout* layout, uint32_t* pos, rt_value* key,
+                                                             rt_value* value) {
+    uint16_t nfields = layout ? layout->n : 0;
+    uint32_t at = *pos;
+    for (; at < parts->arr_len; at++) {
+        rt_value v = element_load(t->elements, parts, at);
+        if (v.tag == RT_NIL) continue;
+        *pos = at + 1;
+        *key = RT_INT(at + 1);
+        *value = v;
+        return true;
+    }
+    for (; at < parts->arr_len + nfields; at++) {
+        uint16_t field = at - parts->arr_len;
+        rt_value v = slot_load(table_values(t), place_of(layout, field));
+        if (v.tag == RT_NIL) continue;
+        *pos = at + 1;
+        *key = RT_STR_V(layout->keys[field]);
+        *value = v;
+        return true;
+    }
+    for (uint32_t i = at - parts->arr_len - nfields; i < parts->hash_cap; i++) {
+        const rt_entry* e = &parts->hash[i];
+        if (e->key.tag == RT_NIL || e->key.tag == RT_DEAD || e->value.tag == RT_NIL) continue;
+        *pos = parts->arr_len + nfields + i + 1;
+        *key = e->key;
+        *value = e->value;
+        return true;
+    }
+    return false;
+}
+
+// Whether the entry just before pos still has `key`, so next_position(key) is pos: a key in the array part is that
+// slot's index, a field's is its layout's, and a key in the hash part is in it once, and can't also be in the array
+// part or the layout.
+static bool continues_at(const rt_table_parts* parts, const rt_layout* layout, uint32_t pos, rt_value key) {
+    if (pos == 0) return key.tag == RT_NIL;
+    uint16_t nfields = layout ? layout->n : 0;
+    uint32_t at = pos - 1;
+    if (at < parts->arr_len) return key_eq(key, RT_INT(pos));
+    at -= parts->arr_len;
+    if (at < nfields) return key.tag == RT_STR && key.idx == layout->keys[at];
+    at -= nfields;
+    if (at >= parts->hash_cap) return false;
+    const rt_entry* e = &parts->hash[at];
+    uint16_t ak = array_key(key);
+    return e->key.tag != RT_DEAD && key_eq(e->key, key) && !(ak && ak <= parts->arr_len);
+}
+
 bool rt_next(rt_value tv, rt_value key, rt_value* out_key, rt_value* out_value) {
     rt_table* t = tab(tv);
     const rt_table_parts* parts = table_read_parts(t);
@@ -1603,6 +1672,38 @@ bool rt_next(rt_value tv, rt_value key, rt_value* out_key, rt_value* out_value) 
         return true;
     }
     return false;
+}
+
+rt_value rt_pairs_next(rt_value tv, int32_t* cursor, rt_value* last, rt_value* value) {
+    if (tv.tag == RT_NIL) return RT_NIL_V;
+    rt_table* t = tab(tv);
+    const rt_table_parts* parts = table_read_parts(t);
+    const rt_layout* layout = table_layout(t);
+    uint32_t pos = *cursor;
+    if (!continues_at(parts, layout, pos, *last)) pos = next_position(t, parts, layout, *last);
+    rt_value k, v;
+    if (!entry_from(t, parts, layout, &pos, &k, &v)) {
+        if (value != NULL) rt_release(value);
+        return RT_NIL_V;
+    }
+    *cursor = pos;
+    rt_store(last, k);
+    if (value != NULL) rt_store(value, v);
+    rt_incref(k);
+    return k;
+}
+
+rt_value rt_pairs_next_borrowed(rt_value tv, int32_t* cursor, rt_value* value) {
+    *value = RT_NIL_V;
+    if (tv.tag == RT_NIL) return RT_NIL_V;
+    rt_table* t = tab(tv);
+    const rt_table_parts* parts = table_read_parts(t);
+    const rt_layout* layout = table_layout(t);
+    uint32_t pos = *cursor;
+    rt_value k;
+    if (!entry_from(t, parts, layout, &pos, &k, value)) return RT_NIL_V;
+    *cursor = pos;
+    return k;
 }
 
 void rt_table_setlist(rt_value tv, uint16_t first, const rt_value* values, uint16_t n) {
