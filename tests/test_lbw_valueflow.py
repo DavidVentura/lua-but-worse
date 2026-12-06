@@ -857,3 +857,36 @@ def test_a_cocreate_running_in_many_contexts_starts_few_bodies():
     body = next(info for info in infos.values() if info.node is not None and info.node.name is None
                 and [var.name for var in info.params] == ["a"])
     assert len(flow.function_contexts[id(body)]) == valueflow.COROUTINE_CONTEXTS + 1
+
+
+def test_operators_whose_tables_answer_with_many_metamethods_call_each_once():
+    count = valueflow.METAMETHODS_MEGAMORPHIC + 4
+    classes = "\n".join(f"add(vs,setmetatable({{}},{{__add=function(a,b) return {i} end}}))"
+                        for i in range(1, count + 1))
+    flow, infos = solved(f'''
+    vs={{}}
+    {classes}
+    function main()
+      local v=rnd(vs)
+      return v+1, v+2, v+3
+    end
+    ''')
+    handlers = [info for info in infos.values() if info.node is not None and info.node.name is None]
+    assert len(handlers) == count
+    for info in handlers:
+        assert len(flow.function_contexts[id(info)]) == 1
+
+
+def test_a_read_along_a_chain_of_more_index_tables_than_megamorphic_finds_the_last():
+    count = valueflow.MEGAMORPHIC + 6
+    chain = "\n".join(f"t{i}=setmetatable({{}},{{__index=t{i - 1}}})" for i in range(2, count + 1))
+    flow, infos = solved(f'''
+    t1={{deep="found"}}
+    {chain}
+    function main()
+      local v=t{count}.deep
+      return v
+    end
+    ''')
+    assert flow.bits.get(("merged chain", b"__index"))
+    assert Str(b"found") in flow.variable(variable(infos, "main", "v"))

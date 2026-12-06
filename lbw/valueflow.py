@@ -130,6 +130,10 @@ BOOLEAN = frozenset({Primitive.FALSE, Primitive.TRUE})
 STRING = frozenset({Primitive.STRING})
 # calls whose callee can be more functions than this are merged with each other (_Solver.megamorphic)
 MEGAMORPHIC = 64
+# likewise for the metamethods an operator or access calls: the tables it reaches answer a name with a class's
+# function or a few, and many more is the cart's functions written into metatables by keys no constant names, which
+# each of the cart's accesses calling each of would multiply
+METAMETHODS_MEGAMORPHIC = 8
 # coroutines one cocreate makes, one per context it runs in, before the rest share one (_Solver.builtin)
 COROUTINE_CONTEXTS = 16
 # the key of the call every megamorphic call is merged into
@@ -137,10 +141,10 @@ MERGED = ("megamorphic",)
 # how the keys of the calls builtins make start: what they compare by __eq, the coroutines they start, and the calls
 # of a builtin a builtin makes
 BUILTIN_CALLS = ("eq", "start", "native")
-# the first values of a multiple-value bundle are told apart, and the ones after them are merged
 # sets of at least this many values are decoded once while the cache holds them
 DECODE_CACHED = 32
 DECODE_CACHE = 4096
+# the first values of a multiple-value bundle are told apart, and the ones after them are merged
 POSITIONS = 8
 REST = POSITIONS
 # what console builtins give: they never hand a cart a table or a function
@@ -942,7 +946,7 @@ class _Solver:
         handlers = self.node(("call handlers", key))
         self.edge(self.handlers(callee.site, b"__call"), handlers)
         if self.once(("call handlers", key)):
-            self.invoke_each(key, handlers, prepended, result, _callable)
+            self.invoke_each(key, handlers, prepended, result, _callable, METAMETHODS_MEGAMORPHIC)
 
     def invoke(self, key: tuple, callee: AbstractValue, args: list[int], result: tuple, through_value: bool = True):
         if isinstance(callee, Table):
@@ -1025,8 +1029,9 @@ class _Solver:
                 self.add(self.node(("merged reached",)), {callee})
 
     def invoke_each(self, key: tuple, callee: int, args: list[int], result: tuple,
-                    accept: Callable[[AbstractValue], bool] = lambda value: True):
-        """Calls each value callee holds that accept takes."""
+                    accept: Callable[[AbstractValue], bool] = lambda value: True, megamorphic: int = MEGAMORPHIC):
+        """Calls each value callee holds that accept takes, merged with the other megamorphic calls past
+        megamorphic of them."""
         # what callee holds that can't be called, the tables an __index holds say, doesn't make a call megamorphic
         reached = 0
 
@@ -1034,7 +1039,7 @@ class _Solver:
             nonlocal reached
             accepted = [c for c in new if accept(c)]
             reached += len(accepted)
-            if reached > MEGAMORPHIC:
+            if reached > megamorphic:
                 self.megamorphic(key, callee, args, result, accept)
                 return
             for c in accepted:
@@ -1076,7 +1081,8 @@ class _Solver:
         # every table's __eq gets the same arguments, so one call of each handler, whichever tables it serves
         handlers = self.node(("eq handlers",) + key)
         self.each_table(values, lambda site: self.edge(self.handlers(site, b"__eq"), handlers))
-        self.invoke_each(("eq",) + key, handlers, args, ("eq result",) + key, _callable)
+        self.invoke_each(("eq",) + key, handlers, args, ("eq result",) + key, _callable,
+                         METAMETHODS_MEGAMORPHIC)
 
     def stepped(self, site: int, key: tuple):
         """An all() or foreach step over site's tables, which compares the element it gave last with the one now at
@@ -1254,9 +1260,11 @@ class _Solver:
         self.add(tables, {Table(site)})
         handlers = self.node(("index handlers", key))
         self.edge(self.handlers(site, b"__index"), handlers)
-        args = self.values_bundle(bundle, [tables, keys])
+        if self.once(("index args", key, keys)):
+            self.values_bundle(bundle, [tables, keys])
         if self.once(("index call", key)):
-            self.invoke_each(bundle, handlers, args, bundle, _functions)
+            self.invoke_each(bundle, handlers, self.positions(("vals",) + bundle), bundle, _functions,
+                             METAMETHODS_MEGAMORPHIC)
             self.edge(self.pos(bundle, 0), results)
         if self.once(("index summary", key, site)):
             # what reading each key gives from site's tables, gathered for the type summaries, includes it
@@ -1274,9 +1282,11 @@ class _Solver:
         self.add(tables, {Table(site)})
         handlers = self.node(("newindex handlers", key))
         self.edge(self.handlers(site, b"__newindex"), handlers)
-        args = self.values_bundle(bundle, [tables, keys, values])
+        if self.once(("newindex args", key, keys, values)):
+            self.values_bundle(bundle, [tables, keys, values])
         if self.once(("newindex call", key)):
-            self.invoke_each(bundle, handlers, args, bundle, _functions)
+            self.invoke_each(bundle, handlers, self.positions(("vals",) + bundle), bundle, _functions,
+                             METAMETHODS_MEGAMORPHIC)
 
     def site_lookup(self, site: int, k: AbstractValue, mode: ir.IndexMode) -> int:
         """What reading k from site's tables gives at any access but a bounded one, following __index tables."""
@@ -1289,9 +1299,40 @@ class _Solver:
             return node
         # what each table along the chain holds itself, rather than what reading it gives: when every table's
         # __index can be every other table, the chains are one cycle, which each value would go around
-        self.each_table(self.chain(site, b"__index"), lambda c: (self.edge(self.site_slots(c, k), node),
-                                                                 self.site_lookup(c, k, mode)))
+        self.chain_tables(site, b"__index", lambda c: (self.edge(self.site_slots(c, k), node),
+                                                       self.site_lookup(c, k, mode)),
+                          lambda: self.edge(self.merged_lookup(k, mode), node))
         return node
+
+    def merged_lookup(self, k: AbstractValue, mode: ir.IndexMode) -> int:
+        """What reading k from the tables of every merged chain of __index tables (chain_tables) gives."""
+        node = self.node(("merged lookup", k, mode))
+        if self.once(("merged lookup", k, mode)):
+            self.each_table(self.node(("merged chain", b"__index")), lambda c: (
+                self.edge(self.site_slots(c, k), node), self.site_lookup(c, k, mode)))
+        return node
+
+    def chain_tables(self, site: int, name: bytes, react: Callable[[int], None], merged: Callable[[], None]):
+        """Calls react with each table along site's chain of name tables, or once there are more than MEGAMORPHIC
+        of them, merges the chain with every other such chain and calls merged instead: a chain that long is every
+        table's metatable answering name with every other table, and the accesses of each key of each of them
+        following each would grow with the cube of the cart's tables."""
+        chain = self.chain(site, name)
+        count = 0
+
+        def tables(new):
+            nonlocal count
+            if count > MEGAMORPHIC:
+                return
+            found = [t.site for t in new if isinstance(t, Table)]
+            count += len(found)
+            if count > MEGAMORPHIC:
+                self.edge(chain, self.node(("merged chain", name)))
+                merged()
+                return
+            for c in found:
+                react(c)
+        self.watch(chain, tables)
 
     def site_slots(self, site: int, k: AbstractValue) -> int:
         """What reading k from site's tables finds in them, a missing element's nil included."""
@@ -1340,8 +1381,15 @@ class _Solver:
         # nothing
         self.each_table(self.chain_functions(site, b"__index"), lambda c: self.index_call(key, c, read_keys))
         results = self.node(("index results", key))
-        self.each_table(self.asking(bound, site), lambda c: self.watch(
-            self.function_handled(c, b"__index"), lambda _new: self.edge(results, node)))
+        self.watch(self.asking_functions(bound, site), lambda _new: self.edge(results, node))
+        return node
+
+    def asking_functions(self, bound: Range, site: int) -> int:
+        """The tables a read of an element bound holds for asks __index of (asking) whose __index can be a
+        function, which every access of the same range from site's tables shares."""
+        node = self.node(("asking functions", bound, site))
+        if self.once(("asking functions", bound, site)):
+            self.each_table(self.asking(bound, site), lambda c: self.edge(self.function_handled(c, b"__index"), node))
         return node
 
     def bounded_lookup(self, bound: Range, site: int, k: AbstractValue, mode: ir.IndexMode) -> int:
@@ -1448,6 +1496,27 @@ class _Solver:
         node = self.node(("site stored", site, k, mode))
         if not self.once(("site stored", site, k, mode)):
             return node
+        if mode != ir.IndexMode.LUA:
+            self.edge(node, self.slot_written(site, k))
+            return node
+        # into each table along the chain itself, as site_lookup reads them
+        self.chain_tables(site, b"__newindex", lambda c: self.edge(node, self.slot_written(c, k)),
+                          lambda: self.edge(node, self.merged_stored(k)))
+        return node
+
+    def merged_stored(self, k: AbstractValue) -> int:
+        """What writes with k other than a number store in the tables of every merged chain of __newindex tables."""
+        node = self.node(("merged stored", k))
+        if self.once(("merged stored", k)):
+            self.each_table(self.node(("merged chain", b"__newindex")),
+                            lambda c: self.edge(node, self.slot_written(c, k)))
+        return node
+
+    def slot_written(self, site: int, k: AbstractValue) -> int:
+        """What writes with k other than a number store in site's tables themselves."""
+        node = self.node(("slot written", site, k))
+        if not self.once(("slot written", site, k)):
+            return node
         match k:
             case Str(name):
                 self.edge(node, self.field(site, name))
@@ -1456,9 +1525,6 @@ class _Solver:
                 self.add(self.table_keys(site), STRING)
             case _:
                 self.edge(node, self.others(site))
-        if mode == ir.IndexMode.LUA:
-            self.metamethod(("newindex", site, k), site, b"__newindex", lambda handler: self.edge(
-                node, self.site_stored(handler.site, k, mode)) if isinstance(handler, Table) else None)
         return node
 
     def stored(self, key: tuple, site: int, mode: ir.IndexMode) -> int:
@@ -1632,7 +1698,7 @@ class _Solver:
         bundle = ("operator", function, op.result, step)
         # every operand's metamethod gets the same arguments, so one call of each, whichever tables it serves
         handlers = self.node(("operator handlers",) + bundle)
-        self.invoke_each(bundle, handlers, args, bundle, _callable)
+        self.invoke_each(bundle, handlers, args, bundle, _callable, METAMETHODS_MEGAMORPHIC)
 
         # once every operand has a value, each value an operand gains is all there is to look at: an operand of
         # hundreds of values gains them a few at a time, and taking all of them each time is quadratic
@@ -1706,7 +1772,8 @@ class _Solver:
             if not self.once(key):
                 return
             triple = ("triple",) + key
-            self.invoke_each(key, handlers, self.values_bundle(key, [tables_node]), triple, _callable)
+            self.invoke_each(key, handlers, self.values_bundle(key, [tables_node]), triple, _callable,
+                             METAMETHODS_MEGAMORPHIC)
             step = self.values_bundle(("step",) + key, [self.pos(triple, 1), self.v(function, op.control)])
             custom_bundle = ("custom step",) + key
             self.invoke_each(("next",) + key, self.pos(triple, 0), step, custom_bundle)
