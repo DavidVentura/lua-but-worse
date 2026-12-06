@@ -2237,6 +2237,69 @@ bool rt_rcall_static(rt_fn fn, rt_closure* self, rt_value* out, uint8_t nout, co
     return co_suspended();
 }
 
+struct rt_tail {
+    // what the call goes through: a function value it references, or, for a static call, nil
+    rt_value held;
+    // NULL for a value that isn't a function, called through its __call by rt_call, which can't suspend
+    rt_fn fn;
+    rt_closure* self;
+    uint16_t nargs;
+    rt_value args[];
+};
+
+static rt_tail* tail_hold(rt_value held, rt_fn fn, rt_closure* self, const rt_value* args, uint16_t nargs) {
+    rt_tail* tail = xmalloc(sizeof(rt_tail) + nargs * sizeof(rt_value));
+    tail->held = held;
+    rt_incref(held);
+    tail->fn = fn;
+    tail->self = self;
+    tail->nargs = nargs;
+    for (uint16_t i = 0; i < nargs; i++) {
+        tail->args[i] = args[i];
+        rt_incref(args[i]);
+    }
+    return tail;
+}
+
+rt_tail* rt_tail_value(rt_value f, const rt_value* args, uint16_t nargs) {
+    if (f.tag != RT_FUN) return tail_hold(f, NULL, NULL, args, nargs);
+    rt_closure* c = rt_closure_get(f);
+    return tail_hold(f, c->fn, c, args, nargs);
+}
+
+rt_tail* rt_tail_method(rt_value name, const rt_value* args, uint16_t nargs) {
+    rt_value method = RT_NIL_V;
+    rt_index(&method, args[0], name);
+    if (method.tag == RT_NIL) {
+        rt_error("attempt to call method '%.*s' (a nil value)", rt_str_len(name), rt_str_data(name));
+    }
+    rt_tail* tail = rt_tail_value(method, args, nargs);
+    rt_release(&method);
+    return tail;
+}
+
+rt_tail* rt_tail_static(rt_fn fn, rt_closure* self, const rt_value* args, uint16_t nargs) {
+    rt_value held = self != NULL ? (rt_value){.tag = RT_FUN, .idx = self->idx} : RT_NIL_V;
+    return tail_hold(held, fn, self, args, nargs);
+}
+
+void rt_tail_call(rt_value* out, uint8_t nout, void* frame, rt_tail* tail) {
+    rt_frame* f = frame;
+    // the callee is entered as the caller was, so it may suspend where the caller could have
+    bool may_suspend = f->may_suspend;
+    f->release(f);
+    rt_frame_leave(f);
+    if (tail->fn == NULL) {
+        rt_call(out, nout, tail->held, tail->args, tail->nargs);
+    } else {
+        co_pending_resumable = may_suspend;
+        tail->fn(tail->self, out, nout, tail->args, tail->nargs);
+    }
+    for (uint16_t i = 0; i < tail->nargs; i++) rt_release(&tail->args[i]);
+    rt_release(&tail->held);
+    free(tail);
+}
+
 bool rt_yield_point(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
     rt_co* co = co_current;
     if (co == NULL) rt_error("attempt to yield from outside a coroutine");

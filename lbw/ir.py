@@ -394,6 +394,14 @@ class IteratorState:
     table: Value
 
 
+# whether calling the value runs the function this operation is in, with the same upvalues: a tail call of it is
+# then a jump back to the function's start (resolve.Resolution.self_tail_calls)
+@dataclass(frozen=True)
+class CallsSelf:
+    result: Value
+    function: Value
+
+
 # the control value a pairs or ipairs loop starts from: the third of what pairs or ipairs gave
 @dataclass(frozen=True)
 class IteratorControl:
@@ -417,7 +425,7 @@ class NumericNext:
     valid: Value
 
 
-Operation = Line | Constant | Load | Store | Variadic | Allocate | LoadIndex | StoreIndex | Compute | ReadMemory | Phi | Alias | Append | AppendResults | Random | SetMetatable | Pick | Closure | Retain | Call | IteratorNext | IteratorState | IteratorControl | NumericState | NumericNext
+Operation = Line | Constant | Load | Store | Variadic | Allocate | LoadIndex | StoreIndex | Compute | ReadMemory | Phi | Alias | Append | AppendResults | Random | SetMetatable | Pick | Closure | Retain | Call | IteratorNext | IteratorState | IteratorControl | NumericState | NumericNext | CallsSelf
 
 
 def operands(item) -> tuple[Value, ...]:
@@ -579,6 +587,8 @@ class Lowerer:
         self.whole_results = False
         # set for the call a statement makes, whose results nothing reads
         self.discarded = False
+        # where the body starts again for a self tail call, if it makes one
+        self.restart: Optional[_Block] = None
 
     def value(self) -> Value:
         self.values += 1
@@ -1051,6 +1061,9 @@ class Lowerer:
                     # only a plain call takes it, first thing, before its arguments could see it
                     self.discarded = isinstance(call, ast.Call)
                     self.expr(call)
+                case ast.Return(_, (call,)) if id(stmt) in self.res.self_tail_calls:
+                    self.restart_if_self(call)
+                    self.current.end = Return(self.arguments((call,)), id(call))
                 case ast.Return(_, values):
                     args = self.arguments(values)
                     source = values[0] if len(values) == 1 else None
@@ -1208,7 +1221,30 @@ class Lowerer:
             self.emit(Store(binding, value, fresh=True))
         self.loop_body(stmt, nested, body, header, end)
 
+    def restart_if_self(self, call: ast.Call):
+        """`return f(...)` where f holds the function it's in: its arguments become the parameters and the
+        function starts again, as Lua's tail call would leave no frame behind; otherwise the call is made.
+        Reading f again for the call reads what was checked, as nothing runs in between."""
+        same = self.value()
+        self.emit(CallsSelf(same, self.expr(call.func)))
+        again, other = self.block(), self.block()
+        self.current.end = Branch(same, again.index, other.index)
+        self.current = again
+        args = self.arguments(call.args)
+        values = [self.pick(args, i) for i in range(len(self.info.params))]
+        for var, value in zip(self.info.params, values, strict=True):
+            self.emit(Store(LocalRef(var), value, fresh=True))
+        assert self.restart is not None
+        self.jump(self.restart)
+        self.current = other
+
     def lower(self, body) -> Function:
+        if any(id(node) in self.res.self_tail_calls for node in ast.own_nodes(body)):
+            # the body is a loop its self tail calls go round, so what it makes in one run lives in that run only
+            self.restart = self.block()
+            self.jump(self.restart)
+            self.current = self.restart
+            self.region += (id(self.info.node),)
         self.statements(body)
         self.make_folded_tables()
         reachable, pending = set(), [0]

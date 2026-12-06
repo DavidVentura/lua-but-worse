@@ -535,7 +535,7 @@ class _Function:
                 if self.analysis.invocations[self.function.index].operation_facts[operation_key(op)].invokes:
                     self.retain(values)
                 self.put(result, values)
-            case ir.NumericState(result, _, _, _):
+            case ir.NumericState(result, _, _, _) | ir.CallsSelf(result, _):
                 self.put(result, EMPTY)
             case ir.NumericNext(_, value, valid):
                 self.put(value, EMPTY)

@@ -115,6 +115,8 @@ class Resolution:
     goto_targets: dict[int, ast.Label]          # id(ast.Goto) -> label
     # the main chunk's _ENV, declared for a cart that assigns the global _ENV (resolve_cart)
     chunk_env: Optional[Var] = None
+    # id(ast.Return) of each `return f(...)` whose f names the function it's in (_self_tail_calls)
+    self_tail_calls: frozenset[int] = frozenset()
 
     def function(self, node: ast.Function) -> FunctionInfo:
         return self.functions[id(node)]
@@ -149,6 +151,11 @@ class Resolver:
         # scope stacks of the enclosing functions, innermost last
         self.outer_scopes: list[list[_Scope]] = []
         self.pending_gotos: list[tuple[ast.Goto, list[_Scope]]] = []
+        # what each function is stored in where it's defined: the local of a `local function`, or the variable or
+        # global a lone `name = function` assigns
+        self.defined_in: dict[int, Var | str] = {}
+        # every `return name(...)` of a function, with the function it's in
+        self.named_tail_calls: list[tuple[FunctionInfo, ast.Return, ast.Name]] = []
 
     def resolve(self, chunk: ast.Block) -> Resolution:
         main = FunctionInfo(node=None, parent=None)
@@ -156,7 +163,28 @@ class Resolver:
         self.scopes = [_Scope()]
         self._block_stmts(chunk)
         self._finish_gotos()
-        return Resolution(main, self.functions, self.bindings, self.declarations, self.assigned_globals, self.goto_targets)
+        return Resolution(main, self.functions, self.bindings, self.declarations, self.assigned_globals, self.goto_targets,
+                          self_tail_calls=self._self_tail_calls())
+
+    def _self_tail_calls(self) -> frozenset[int]:
+        """The tail calls of a function through the name it was defined under, which ir.py lowers to a jump back
+        to its start where the name still holds the function itself: Lua's tail calls take no stack, and a
+        function walking a string a character at a time this way would otherwise recurse once per character.
+        Each such function's parameters are then assigned again, by the jump."""
+        found = set()
+        for info, stmt, name in self.named_tail_calls:
+            defined = self.defined_in.get(id(info.node))
+            match self.bindings[id(name)]:
+                case GlobalRef(called) if called == defined:
+                    pass
+                case LocalRef(var) | UpvalueRef(var) if var is defined:
+                    pass
+                case _:
+                    continue
+            found.add(id(stmt))
+            for param in info.params:
+                param.reassigned = True
+        return frozenset(found)
 
     # ---- scopes ----
 
@@ -256,6 +284,7 @@ class Resolver:
                 # in scope inside its own body, so it can recurse
                 var = self._declare(name, s.line)
                 self.declarations[id(s)] = [var]
+                self.defined_in[id(func)] = var
                 self._function(func)
                 # its own closure captures it before the function is stored into it, so that capture has to see
                 # the later store: a shared box, as for any local assigned after it's captured
@@ -266,6 +295,12 @@ class Resolver:
                     self._expr(v)
                 for t in targets:
                     self._target(t)
+                if len(targets) == 1 and len(values) == 1 and isinstance(values[0], ast.Function):
+                    match self.bindings.get(id(targets[0])):
+                        case GlobalRef(name):
+                            self.defined_in[id(values[0])] = name
+                        case LocalRef(var) | UpvalueRef(var):
+                            self.defined_in[id(values[0])] = var
             case ast.CompoundAssign(_, target, _, value):
                 self._expr(value)
                 self._target(target)
@@ -300,6 +335,10 @@ class Resolver:
             case ast.Return(_, values):
                 for v in values:
                     self._expr(v)
+                # a vararg function's arguments past its parameters would have to be kept for the next run
+                if self.func.node is not None and not self.func.node.is_vararg and len(values) == 1 \
+                        and isinstance(values[0], ast.Call) and isinstance(values[0].func, ast.Name):
+                    self.named_tail_calls.append((self.func, s, values[0].func))
             case ast.Break():
                 if not self._in_loop():
                     raise ResolveError("'break' outside a loop", s.line)

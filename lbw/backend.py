@@ -390,6 +390,8 @@ class FunctionEmitter:
                 return [start, stop, step]
             case ir.NumericNext(state, _, _):
                 return [state]
+            case ir.CallsSelf(_, function):
+                return [function]
         raise AssertionError(op)
 
     def end_inputs(self, end) -> list[ir.Value]:
@@ -1040,6 +1042,7 @@ class FunctionEmitter:
             for op in block.operations:
                 if isinstance(op, (ir.Load, ir.Store)) and op.binding in self.kinds:
                     self.binding_c(op.binding)
+        self.returning_calls = self.calls_returned() if self.resumable else frozenset()
         for block in self.function.blocks:
             self.label(f"B{block.index}")
             # a block's own temporaries are used only within it, so scoping them to it lets the C compiler give
@@ -1336,6 +1339,8 @@ class FunctionEmitter:
                 self.iterator_next(op)
             case ir.NumericState(state, start, stop, step):
                 self.numeric_state(state, start, stop, step)
+            case ir.CallsSelf(result, function):
+                self.calls_self(result, function)
             case ir.NumericNext(state, value, valid):
                 counter, limit, step = self.numeric_loops[state]
                 self.emit(f"{counter} += {step};")
@@ -2053,6 +2058,16 @@ class FunctionEmitter:
                 j = capture.binding.index
                 self.emit(f"rt_box_incref(self->up[{j}].box); {c}->up[{i}].box = self->up[{j}].box;")
 
+    def calls_self(self, result: ir.Value, function: ir.Value):
+        # a function that captures nothing can be called without its closure, as a direct call does, but has only
+        # the one closure, which its cache holds
+        value = self.value_c(function)
+        if self.info.upvalues:
+            same = f"{value}.idx == self->idx"
+        else:
+            same = f"{value}.idx + 1 == {self.cart.function_name(self.info)}_cache"
+        self.define_boolean(result, f"{value}.tag == RT_FUN && {same}")
+
     def numeric_state(self, state: ir.Value, start: ir.Value, stop: ir.Value, step: ir.Value):
         bounds = []
         for value, name, what in ((start, "start", "initial value"), (stop, "limit", "limit"), (step, "step", "step")):
@@ -2238,6 +2253,10 @@ class FunctionEmitter:
     def call(self, op: ir.Call):
         wanted = self.wanted(op).value
         bundle = self.bundles[op.result]
+        if id(op) in self.returning_calls and self.can_suspend(op):
+            self.resumable_tail_call(op)
+            self.tail_calls.add(op.result)
+            return
         if wanted is None:
             consumer = bundle.consumer
             if isinstance(consumer, ir.Return) and not consumer.values.prefix and self.native_entry is None:
@@ -2312,6 +2331,78 @@ class FunctionEmitter:
                 else:
                     self.emit(f"rt_call({out}, {nout}, {self.value_c(function)}, {args}, {n});")
         self.finish_tail(op, op.arguments)
+
+    def calls_returned(self) -> frozenset[int]:
+        """The calls whose function returns straight after them what they gave, or never gets past them: a call
+        known to give nothing that the function returns nothing after (at its end, say) gives what it would have."""
+        def emits(op) -> bool:
+            # as operation() leaves out
+            unused = isinstance(op, (ir.Load, ir.Pick, ir.Alias, ir.Closure, ir.Constant)) and op.result not in self.uses
+            return not (unused or isinstance(op, ir.Line))
+
+        def ending(block: ir.Block) -> ir.Jump | ir.Branch | ir.Return | ir.Unreachable:
+            while isinstance(block.end, ir.Jump):
+                following = self.blocks[block.end.target]
+                if any(map(emits, following.operations)):
+                    return block.end
+                block = following
+            return block.end
+
+        found = set()
+        for block in self.function.blocks:
+            last = next(filter(emits, reversed(block.operations)), None)
+            if not isinstance(last, ir.Call):
+                continue
+            match ending(block):
+                case ir.Unreachable():
+                    found.add(id(last))
+                case ir.Return(values) if values == ir.Arguments((), last.result):
+                    found.add(id(last))
+                case ir.Return(values) if values == ir.Arguments(()) and self.flow.count(last.result).value == 0:
+                    found.add(id(last))
+        return frozenset(found)
+
+    def can_suspend(self, op: ir.Call) -> bool:
+        match op.target:
+            case ir.Method() | ir.Indirect():
+                return True
+            case ir.Direct(function):
+                return function in self.cart.resumable
+        return False
+
+    def resumable_tail_call(self, op: ir.Call):
+        """`return f(...)` that can suspend, which leaves this function's frame before f starts as Lua's tail call
+        would: f's frame takes its place in the coroutine, so a coroutine whose functions hand on to each other
+        this way, as a game's modes do, keeps one frame for them rather than one more each time."""
+        self.prepare_tail(op.arguments)
+        arguments = op.arguments
+        if arguments.tail is not None and arguments.tail in self.expanded:
+            array, count, fixed = self.expanded[arguments.tail]
+            for i, value in enumerate(arguments.prefix):
+                self.emit(f"{array}[{i}] = {self.value_c(value)};")
+            args, n = array, count
+        else:
+            args, n = self.arguments_array(arguments), self.arguments_count(arguments)
+        match op.target:
+            case ir.Method(name):
+                held = f"rt_tail_method(RT_STR_V({self.cart.const_str(name)}), {args}, {n})"
+            case ir.Indirect(function):
+                held = f"rt_tail_value({self.value_c(function)}, {args}, {n})"
+            case ir.Direct(function):
+                info = self.res_function(function)
+                name = self.cart.function_globals[function]
+                self_arg = f"rt_closure_get(G[{self.cart.global_index(name)}])" if info.upvalues else "NULL"
+                held = f"rt_tail_static({self.cart.function_name(info)}, {self_arg}, {args}, {n})"
+            case _:
+                raise AssertionError(op.target)
+        # a C local rather than a place in the frame, which is gone by the time it's read
+        self.label_ids += 1
+        tail = f"L{self.label_ids}_tail"
+        self.emit(f"rt_tail* {tail} = {held};")
+        self.finish_tail(op, arguments)
+        # the frame goes with everything it holds, so nothing of it is touched after
+        self.emit(f"rt_tail_call(out, nout, F, {tail});")
+        self.emit("return;")
 
     def suspension_point(self, call: str):
         """A call that may suspend this function: it then records where to resume and returns; resuming jumps

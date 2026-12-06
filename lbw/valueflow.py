@@ -1978,6 +1978,8 @@ class _Solver:
             case ir.NumericNext(_, value, valid):
                 self.add(self.v(function, value), NUMBER)
                 self.add(self.v(function, valid), BOOLEAN)
+            case ir.CallsSelf(result, _):
+                self.add(self.v(function, result), BOOLEAN)
             case ir.NumericState() | ir.Line():
                 pass
             case _:

@@ -106,6 +106,14 @@ bool rt_rmethod_call(rt_value* out, uint8_t nout, rt_value name, const rt_value*
 bool rt_rcall_static(rt_fn fn, rt_closure* self, rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs);
 // yield() in a resumable function: suspends and returns true, or, when resumed, writes the resume values
 bool rt_yield_point(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs);
+// A resumable function's `return f(...)`, made as Lua makes a tail call: the callee and its arguments are held
+// (rt_tail_value, rt_tail_method, rt_tail_static), then rt_tail_call lets go of the caller's frame before the
+// callee starts, so the callee's frame takes its place in the coroutine and a chain of such calls keeps one.
+typedef struct rt_tail rt_tail;
+rt_tail* rt_tail_value(rt_value f, const rt_value* args, uint16_t nargs);
+rt_tail* rt_tail_method(rt_value name, const rt_value* args, uint16_t nargs);
+rt_tail* rt_tail_static(rt_fn fn, rt_closure* self, const rt_value* args, uint16_t nargs);
+void rt_tail_call(rt_value* out, uint8_t nout, void* frame, rt_tail* tail);
 
 // ---- reference counting ----
 // reference counting for strings, tables and closures; the inline wrappers below keep every other value
@@ -783,7 +791,7 @@ static inline int32_t rt_std_bnot(rt_value a) {
     X(rt_le) X(rt_tonumber_arith_slow) X(rt_arith_fail) X(rt_for_number_slow) X(rt_bitop) X(rt_bnot) X(rt_tostring) X(rt_peek_op) \
     X(rt_arg_int_slow) X(rt_arg_opt_int_slow) X(rt_arg_opt_bool) \
     X(rt_npow) X(rt_expand_results) X(rt_expand_values) X(rt_expand_end) X(rt_values_keep) X(rt_values_drop) X(rt_frame_enter) X(rt_frame_leave) \
-    X(rt_rcall) X(rt_rmethod_call) X(rt_rcall_static) X(rt_yield_point) \
+    X(rt_rcall) X(rt_rmethod_call) X(rt_rcall_static) X(rt_yield_point) X(rt_tail_value) X(rt_tail_method) X(rt_tail_static) X(rt_tail_call) \
     X(rt_all_check) X(rt_pairs_check) X(rt_ipairs_check) X(rt_next_check) X(rt_inext_check) X(rt_all_next) X(rt_all_next_borrowed) X(rt_all_next_string) X(rt_all_length) X(rt_std_all) \
     X(rt_std_add) X(rt_std_insert) X(rt_std_add_args) X(rt_rnd_limit) X(rt_std_rnd_number) X(rt_std_rnd) \
     X(rt_std_pack) X(rt_std_sub) X(rt_std_chr) X(rt_std_ord) X(rt_std_setmetatable) X(rt_std_getmetatable) X(rt_std_rawget) X(rt_std_rawset) X(rt_std_rawequal) X(rt_std_rawlen) \
