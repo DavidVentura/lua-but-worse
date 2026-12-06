@@ -327,8 +327,9 @@ static rt_value all_step(rt_value t, int16_t* i, rt_value* last) {
     return value;
 }
 
+// pico-8's all walks 1 to #t reading t[i], so nil (taken as empty) and strings walk as well as tables do
 void rt_all_check(rt_value t) {
-    if (t.tag != RT_NIL) arg_table(&t, 1, 0, "all");
+    if (t.tag != RT_NIL && t.tag != RT_STR) arg_table(&t, 1, 0, "all");
 }
 
 // pairs(t) as a loop compiled to iterate t itself: nil ends at once, and anything else that isn't a table is what
@@ -359,7 +360,8 @@ void rt_bi_foreach(rt_value* out, uint8_t nout, const rt_value* args, uint16_t n
         rt_return(out, nout, NULL, 0);
         return;
     }
-    t = arg_table(args, nargs, 0, "foreach");
+    // foreach walks what all() would, a string by its characters
+    if (t.tag != RT_STR) t = arg_table(args, nargs, 0, "foreach");
     // keep the table and callback alive even if the callback drops the last other reference
     rt_incref(t);
     rt_incref(f);

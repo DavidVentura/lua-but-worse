@@ -215,3 +215,57 @@ def test_raw_steps_refuse_what_their_builtin_does(iterate, error, tmp_path, run_
     assert run.stdout.splitlines()[0] == 'done'
     assert run.returncode != 0
     assert error in run.stdout + run.stderr
+
+
+STRING_STEP = re.compile(r"rt_all_next_string\(")
+
+
+def test_all_walks_a_string_by_its_characters(tmp_path, run_cart):
+    source = '''
+    function main()
+        local s=sub("hello",1,rnd()<2 and 5 or 2)
+        local out=""
+        for c in all(s) do out=out..c.."|"..type(c).."," end
+        printh(out)
+        for c in all(sub("x",2)) do printh("never") end
+        for c in all(sub("1a2",1)) do printh(tonum(c) or c) end
+        return 0
+    end
+    '''
+    generated = compile_source(EVALUATOR, source, test_hooks=True)
+    assert len(STRING_STEP.findall(generated)) == 3
+    assert "rt_all_next(" not in generated
+    assert lines(source, tmp_path, run_cart) == ['h|string,e|string,l|string,l|string,o|string,', '1', 'a', '2']
+
+
+def test_all_over_a_string_or_a_table_steps_through_either(tmp_path, run_cart):
+    source = '''
+    function main()
+        for v in all({sub("ab",1),{1,{},"t"},nil}) do
+            for e in all(v) do printh(type(e)) end
+        end
+        for v in all(rnd()<2 and nil or "zz") do printh(v) end
+        return 0
+    end
+    '''
+    assert lines(source, tmp_path, run_cart) == ['string', 'string', 'number', 'table', 'string', 'z', 'z']
+
+
+def test_the_iterator_all_gives_and_foreach_walk_a_string_too(tmp_path, run_cart):
+    source = '''
+    function main()
+        local f=all(sub("ij",1))
+        printh(f()) printh(f()) printh(tostr(f()))
+        foreach(sub("fe",1), function(c) printh(c..type(c)) end)
+        return 0
+    end
+    '''
+    assert lines(source, tmp_path, run_cart) == ['i', 'j', '[nil]', 'fstring', 'estring']
+
+
+@pytest.mark.parametrize('walked', ['5', 'true', 'function() end'])
+def test_all_refuses_what_is_neither_a_table_nor_a_string(walked, tmp_path, run_cart):
+    source = 'function main() for v in all(' + walked + ') do printh(v) end return 0 end'
+    run = run_cart(source, tmp_path)
+    assert run.returncode != 0
+    assert "bad argument #1 to 'all'" in run.stdout + run.stderr

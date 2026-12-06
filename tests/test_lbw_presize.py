@@ -44,6 +44,7 @@ def cart(body: str, before: str = '') -> str:
     ('local t={} local s={5,6,7} for v in all(s) do add(t,v+1) end show(t)', ['3:6,7,8,']),
     ('local t={} local s={5,6,7} for i,v in ipairs(s) do t[i]=v end show(t)', ['3:5,6,7,']),
     ('local t={} local s={5,6,7} for i,v in inext,s do t[#t+1]=v*i end show(t)', ['3:5,12,21,']),
+    ('local t={} for c in all(sub("hello",2)) do add(t,c) end show(t)', ['4:e,l,l,o,']),
 ])
 def test_a_loop_adding_on_every_step_reserves_its_count_first(body, expected, tmp_path, run_cart):
     source = cart(body)
@@ -189,3 +190,10 @@ def test_a_list_rebuilt_from_the_last_one_it_built_is_reserved(tmp_path, run_car
 def test_a_loop_adding_to_the_table_it_walks_stops_where_it_would(tmp_path, run_cart):
     source = cart('local t={1,2} for i,v in ipairs(t) do if i<5 then t[#t+1]=v*10 end end show(t)')
     assert lines(source, tmp_path, run_cart) == ['6:1,2,10,20,100,200,']
+
+
+def test_all_over_a_string_or_a_table_reserves_what_either_has(tmp_path, run_cart):
+    source = cart('for s in all({sub("abc",2),{1,2,3}}) do local t={} for v in all(s) do add(t,v) end show(t) end')
+    [(kind, steps)] = reserves(source)
+    assert kind == 'appends' and 'rt_all_length(' in steps
+    assert lines(source, tmp_path, run_cart) == ['2:b,c,', '3:1,2,3,']

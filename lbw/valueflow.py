@@ -265,6 +265,12 @@ def splits(text: AbstractValue) -> bool:
     return text in (Primitive.NUMBER, Primitive.STRING) or isinstance(text, Str)
 
 
+def walks_characters(iterated: AbstractValue) -> bool:
+    """Whether all() and foreach walk what they're given by its characters: pico-8 steps through 1 to #s reading
+    s[i], so a string gives each of its characters as a string of one."""
+    return iterated == Primitive.STRING or isinstance(iterated, Str)
+
+
 def split_lengths(texts: frozenset, separators: frozenset) -> frozenset:
     """The lengths split(text, separator) can give; a table's length is unknown unless the text and separator are."""
     found = set()
@@ -1017,9 +1023,14 @@ class _Solver:
             case Iterator(site):
                 self.add_count(result, VARYING)
                 self.add(self.node(("normal", result)), {Primitive.TRUE})
-                self.watch(self.node(("iterated", site)), lambda new: [
-                    (self.edge(self.elements(t.site), self.pos(result, 0)), self.stepped(t.site, key))
-                    for t in new if isinstance(t, Table)])
+                def iterated(new):
+                    for value in new:
+                        if isinstance(value, Table):
+                            self.edge(self.elements(value.site), self.pos(result, 0))
+                            self.stepped(value.site, key)
+                        elif walks_characters(value):
+                            self.add(self.pos(result, 0), STRING)
+                self.watch(self.node(("iterated", site)), iterated)
                 for j in range(REST + 1):
                     self.add(self.pos(result, j), NIL_VALUE)
 
@@ -1810,6 +1821,9 @@ class _Solver:
             # pico-8 iterates nil as an empty table, with all, ipairs and pairs alike, where next and inext refuse it
             if any(isinstance(value, Table) or value == Primitive.NIL and kind.walks_nil for value in values):
                 self.add(normal, {Primitive.TRUE})
+            if kind.visit == ir.Visit.ELEMENTS and any(map(walks_characters, values)):
+                self.add(normal, {Primitive.TRUE})
+                self.add(targets[0], STRING)
         self.watch(self.v(function, op.state), states)
 
         def tables(site):
@@ -2510,6 +2524,10 @@ class _Solver:
             case "foreach":
                 each = self.positions(("each",) + key)
                 self.each_table(args[0], lambda s: (self.edge(self.elements(s), each[0]), self.stepped(s, key)))
+                def characters(new):
+                    if any(map(walks_characters, new)):
+                        self.add(each[0], STRING)
+                self.watch(args[0], characters)
                 gives(NIL_VALUE)
                 self.invoke_each(key, args[1], each, ("ignored",) + key)
             case "menuitem":

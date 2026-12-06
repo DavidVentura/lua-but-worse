@@ -57,6 +57,16 @@ class WalkStep(Enum):
     LENT = auto()
 
 
+class Walked(Enum):
+    """What an all() loop can walk, which picks its step."""
+    # tables or nil: a step finds its place again where the body removed the element it gave last, unless lent
+    TABLES = auto()
+    # strings or nil: a step gives the next character, which nothing the body does can move
+    STRINGS = auto()
+    # either: the generic step tells them apart
+    EITHER = auto()
+
+
 # what starting a loop that walks its table itself checks of it, as the builtin it stands for would
 WALK_CHECKS = {ir.IteratorKind.PAIRS: "rt_pairs_check", ir.IteratorKind.NEXT: "rt_next_check",
                ir.IteratorKind.IPAIRS: "rt_ipairs_check", ir.IteratorKind.INEXT: "rt_inext_check"}
@@ -2508,11 +2518,16 @@ class FunctionEmitter:
             self.permanent.add(table)
             self.fill_copy(self.slot_ref(table), self.value_c(op.table), self.ownership[op.table])
             self.emit(f"rt_all_check({self.slot_ref(table)});")
-            self.reserve(op.result, self.walk_length(self.slot_ref(table)))
+            walked = self.walked(op.table)
+            if walked == Walked.TABLES:
+                self.reserve(op.result, self.walk_length(self.slot_ref(table)))
+            else:
+                self.reserve(op.result, f"rt_all_length({self.slot_ref(table)})")
             cursor = self.new_label("cursor", persistent=True)
             self.declare(CType.NUMBER, cursor, "1")
-            state.update(table=table, cursor=cursor, borrowed=self.borrowed_loop(op.result), elements=self.elements(op.table))
-            if not state["borrowed"]:
+            state.update(table=table, cursor=cursor, walked=walked,
+                         borrowed=walked == Walked.TABLES and self.borrowed_loop(op.result), elements=self.elements(op.table))
+            if not state["borrowed"] and walked != Walked.STRINGS:
                 last = self.slot()
                 self.permanent.add(last)
                 self.expect_empty(self.slot_ref(last))
@@ -2543,6 +2558,12 @@ class FunctionEmitter:
             state["triple"] = base
         self.iterators[op.result] = state
 
+    def walked(self, iterated: ir.Value) -> Walked:
+        t = self.flow.get(iterated)
+        if not t & STR:
+            return Walked.TABLES
+        return Walked.STRINGS if only(t, STR | NIL) else Walked.EITHER
+
     @staticmethod
     def walk_length(table: str) -> str:
         """How many elements a checked table walked by all() or ipairs has, nil walking as none."""
@@ -2553,6 +2574,11 @@ class FunctionEmitter:
         wanted = max(self.bundles[op.result].picks, 1)
         if op.kind == ir.IteratorKind.ALL:
             table = self.slot_ref(state["table"])
+            if state["walked"] == Walked.STRINGS:
+                slot = self.slot()
+                self.fill(self.slot_ref(slot), f"rt_all_next_string({table}, &{state['cursor']})")
+                self.bundle_items[op.result] = [Emitted(Repr.VALUE, self.slot_ref(slot), owned=slot)]
+                return
             if state["borrowed"]:
                 element = self.new_label("e", op.result)
                 self.declare(CType.VALUE, element, self.all_step("rt_all_next_borrowed", state["elements"],

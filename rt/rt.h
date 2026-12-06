@@ -667,6 +667,10 @@ void rt_inext_check(rt_value t);
 rt_value rt_all_next(rt_value t, int32_t* cursor, rt_value* last);
 // borrowed; for a loop that can't write the table's integer keys, so no element can move or go
 rt_value rt_all_next_borrowed(rt_value t, int32_t* cursor);
+// all() over a string (or nil): each character as a string of one, from the position the cursor holds on
+rt_value rt_all_next_string(rt_value s, int32_t* cursor);
+// how many steps all() takes over a table, string or nil
+uint16_t rt_all_length(rt_value t);
 rt_value rt_std_all(rt_value t);
 rt_value rt_std_add(rt_value t, rt_value v);
 rt_value rt_std_insert(rt_value t, rt_value v, rt_value position);
@@ -778,7 +782,7 @@ static inline int32_t rt_std_bnot(rt_value a) {
     X(rt_arg_int_slow) X(rt_arg_opt_int_slow) X(rt_arg_opt_bool) \
     X(rt_npow) X(rt_expand_results) X(rt_expand_values) X(rt_expand_end) X(rt_values_keep) X(rt_values_drop) X(rt_frame_enter) X(rt_frame_leave) \
     X(rt_rcall) X(rt_rmethod_call) X(rt_rcall_static) X(rt_yield_point) \
-    X(rt_all_check) X(rt_pairs_check) X(rt_ipairs_check) X(rt_next_check) X(rt_inext_check) X(rt_all_next) X(rt_all_next_borrowed) X(rt_std_all) \
+    X(rt_all_check) X(rt_pairs_check) X(rt_ipairs_check) X(rt_next_check) X(rt_inext_check) X(rt_all_next) X(rt_all_next_borrowed) X(rt_all_next_string) X(rt_all_length) X(rt_std_all) \
     X(rt_std_add) X(rt_std_insert) X(rt_std_add_args) X(rt_rnd_limit) X(rt_std_rnd_number) X(rt_std_rnd) \
     X(rt_std_pack) X(rt_std_sub) X(rt_std_chr) X(rt_std_ord) X(rt_std_setmetatable) X(rt_std_getmetatable) X(rt_std_rawget) X(rt_std_rawset) X(rt_std_rawequal) X(rt_std_rawlen) \
     X(rt_num_slow) X(fix32_atan2) \

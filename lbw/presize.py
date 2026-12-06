@@ -20,7 +20,7 @@ from typing import Callable, Optional
 from . import ir
 from .effect_facts import Effects
 from .flow_facts import FunctionFacts, operation_key
-from .lattice import NIL, TAB, only
+from .lattice import NIL, STR, TAB, only
 from .loops import Domain, domains
 from .resolve import GlobalRef, LocalRef, UpvalueRef
 from .table_writes import NUMBER_KEYS, TableWrites, Writes
@@ -95,7 +95,10 @@ def _presized(domain: Domain, enclosing: tuple[Domain, ...], function: ir.Functi
         # all() and ipairs run as many steps as the walked table has elements if the body removes none; the writes
         # counted only add elements, so even where one grows the walked table the loop runs no fewer steps
         walked = writes.sites(function.index, domain.source)
-        if not walked or others.affects(walked, NUMBER_KEYS):
+        # all() walks a string by its characters, which no write can change
+        if not walked and not (domain.visit == ir.Visit.ELEMENTS and facts.values.get(domain.source, NIL) & STR):
+            return ()
+        if others.affects(walked, NUMBER_KEYS):
             return ()
     found = []
     for binding in dict.fromkeys(write.binding for write in candidates):

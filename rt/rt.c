@@ -1526,8 +1526,26 @@ rt_value rt_all_next_borrowed(rt_value t, int32_t* cursor) {
     return next;
 }
 
+rt_value rt_all_next_string(rt_value s, int32_t* cursor) {
+    if (s.tag == RT_NIL) return RT_NIL_V;
+    int32_t i = *cursor;
+    if (i > rt_str_len(s)) return RT_NIL_V;
+    *cursor = i + 1;
+    return rt_str_new(rt_str_data(s) + i - 1, 1);
+}
+
+uint16_t rt_all_length(rt_value t) {
+    switch (t.tag) {
+        case RT_NIL: return 0;
+        case RT_STR: return rt_str_len(t);
+        default: return rt_rawlen(t);
+    }
+}
+
 rt_value rt_all_next(rt_value t, int32_t* cursor, rt_value* last) {
     if (t.tag == RT_NIL) return RT_NIL_V;
+    // a string's characters can't move under the loop, so the step needs no element given last
+    if (t.tag == RT_STR) return rt_all_next_string(t, cursor);
     int16_t i = (int16_t)*cursor;
     rt_table* table = tab(t);
     rt_value cur = rawget_borrowed(table, RT_INT(i));
