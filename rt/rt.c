@@ -1931,9 +1931,17 @@ static rt_value present_element(const rt_table* t, int32_t key) {
 
 rt_value rt_get_num(rt_value obj, int32_t key) {
     if (rt_is_table(obj)) {
-        // a present element is found before any metatable would be asked
-        rt_value element = present_element(tab(obj), key);
-        if (element.tag != RT_NIL) return element;
+        const rt_table* t = tab(obj);
+        const rt_table_parts* parts = table_read_parts(t);
+        uint16_t i;
+        // a present element is found before any metatable would be asked; the reads the compiler couldn't type are
+        // mostly of boxed or number arrays, so those two are read here and only the other kinds call out
+        if (element_index(parts, key, &i)) {
+            rt_value element = t->elements == RT_SLOT_BOXED   ? ((const rt_value*)parts->arr)[i]
+                               : t->elements == RT_SLOT_NUMBER ? RT_NUM_BITS(((const int32_t*)parts->arr)[i])
+                                                               : element_load(t->elements, parts, i);
+            if (element.tag != RT_NIL) return element;
+        }
     }
     return rt_get(obj, RT_NUM_BITS(key));
 }
