@@ -238,6 +238,34 @@ def test_varargs_forward_directly_to_normal_entries():
     assert "rt_expand_values(" not in generated
 
 
+def test_varargs_of_a_known_count_reach_builtins_and_constructors(tmp_path, runtime):
+    # every call passes the same number of arguments, so the varargs' count is known and no expansion is made
+    source = """
+    function between(...) return mid(...) == ... end
+    function largest(a, ...) return max(a, ...) end
+    function listed(...) local t = {...} return #t * 16 + t[2] end
+    function main()
+        __internal_debug_assert_eq(between(0, 1, 16), false)
+        __internal_debug_assert_eq(between(5, 1, 16), true)
+        __internal_debug_assert_eq(largest(1, 7), 7)
+        __internal_debug_assert_eq(listed(4, 5, 6), 53)
+        return 0
+    end
+    main()
+    """
+    generated = compile_source(EVALUATOR, source)
+    assert "rt_expand_values(" not in generated
+    assert "varargs[2]" in generated
+    harness = """
+    uint8_t rt_peek(uint16_t addr) { (void)addr; return 0; }
+    int main(void) { cart_exports()->run_main(); return 0; }
+    """
+    cart = tmp_path / "cart.c"
+    cart.write_text(generated + harness)
+    run = runtime.run(runtime.build([cart], tmp_path / "cart"))
+    assert run.returncode == 0, run.stdout + run.stderr
+
+
 def test_typed_normal_entries_run_with_inferred_parameters(tmp_path, runtime):
     source = """
     local captured = 7

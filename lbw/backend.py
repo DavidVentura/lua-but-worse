@@ -1748,7 +1748,16 @@ class FunctionEmitter:
         if bundle not in self.bundles:
             # a builtin lowered to its own operation gives exactly its one value
             return [self.values[bundle]]
+        if isinstance(self.definitions_of(bundle), ir.Variadic):
+            count = self.flow.count(bundle).value
+            assert count is not None, "varargs of unknown count are read through their expansion"
+            return [self.vararg(index) for index in range(count)]
         return self.bundle_items.setdefault(bundle, [])
+
+    def vararg(self, index: int) -> Emitted:
+        base = len(self.info.params)
+        return Emitted(Repr.VALUE, f"(nvarargs > {index} ? varargs[{index}] : RT_NIL_V)"
+                       if self.positional_entry else argument_or_nil(base + index))
 
     def pick(self, result: ir.Value, bundle: ir.Value, index: int):
         source = self.definitions_of(bundle)
@@ -1766,9 +1775,7 @@ class FunctionEmitter:
             self.define(result, Repr.VALUE, CExpression(f"rt_arg({array}, {count}, {fixed + index})"), Validity.MUTABLE, bundle)
             return
         if isinstance(source, ir.Variadic):
-            base = len(self.info.params)
-            self.values[result] = Emitted(Repr.VALUE, f"(nvarargs > {index} ? varargs[{index}] : RT_NIL_V)"
-                                          if self.positional_entry else argument_or_nil(base + index))
+            self.values[result] = self.vararg(index)
             return
         items = self.items(bundle)
         if index >= len(items):
@@ -2235,8 +2242,7 @@ class FunctionEmitter:
             array, count, fixed = self.expanded[values.tail]
             return Emitted(Repr.VALUE, f"rt_arg({array}, {count}, 0)")
         if isinstance(self.definitions_of(values.tail), ir.Variadic):
-            expression = "(nvarargs > 0 ? varargs[0] : RT_NIL_V)" if self.positional_entry else argument_or_nil(len(self.info.params))
-            return Emitted(Repr.VALUE, expression)
+            return self.vararg(0)
         items = self.items(values.tail)
         return items[0] if items else Emitted(Repr.SCALAR, "RT_NIL_V")
 
