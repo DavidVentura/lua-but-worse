@@ -698,9 +698,9 @@ static void split_piece(rt_value t, uint16_t n, const uint8_t* data, uint16_t le
 
 void rt_bi_split(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
     rt_value arg = rt_arg(args, nargs, 0);
-    // pico-8 gives nil for anything but text or a number, which carts pass for "no list"
+    // pico-8 gives nothing for anything but text or a number, which carts pass for "no list"
     if (arg.tag != RT_STR && arg.tag != RT_NUM) {
-        ret1(out, nout, RT_NIL_V);
+        rt_return(out, nout, NULL, 0);
         return;
     }
     // pico-8 splits a number's text

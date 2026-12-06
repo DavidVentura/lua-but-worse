@@ -129,8 +129,9 @@ BUILTINS = {
     "chr": Builtin(results=ResultCount(1), type=STR, retains=Retains.NOTHING, reads=False, writes=False,
                    array_writes=False, allocates=True, external=False, suspends=False, calls=Calls.NEVER,
                    numeric=None),
-    # the table split gives is on the heap, which the analyses must see as a foreign result
-    "split": Builtin(results=ResultCount(1), type=TAB | NIL, retains=Retains.EVERYTHING, reads=False, writes=False,
+    # the table split gives is on the heap, which the analyses must see as a foreign result; of anything but text or
+    # a number it gives nothing
+    "split": Builtin(results=VARYING, type=TAB | NIL, retains=Retains.EVERYTHING, reads=False, writes=False,
                      array_writes=False, allocates=True, external=False, suspends=False, calls=Calls.NEVER,
                      numeric=None),
     # pack keeps its arguments in the table it gives

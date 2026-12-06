@@ -313,6 +313,54 @@ def test_split_of_an_unknown_string_can_give_either():
     assert valueflow.kinds(flow.variable(variable(infos, "main", "n"))) & ~NIL == NUM | STR
 
 
+def test_split_gives_a_table_only_of_text_or_a_number():
+    flow, infos = solved('''
+    messages = {greet="hi,there"}
+    function pieces(s) return split(s) end
+    function nothing() return split(nil) end
+    function either(s) return split(messages[s]) end
+    function main()
+      local name = rnd() < 0.5 and "greet" or "gone"
+      local text, number, missing, maybe = split("a,b"), split(12), split(nil), split(messages[name])
+      pieces("a,b") nothing() either(name)
+      return 0
+    end
+    ''')
+    def kinds(name):
+        return valueflow.kinds(flow.variable(variable(infos, "main", name)))
+    assert kinds("text") == TAB
+    assert kinds("number") == TAB
+    assert kinds("missing") == NIL
+    assert kinds("maybe") == TAB | NIL
+    # pico-8's split gives no result at all of anything but text or a number
+    def returned(name):
+        return flow.return_count(id(function(infos, name)), valueflow.Body.GENERIC)
+    assert returned("pieces") == valueflow.ResultCount(1)
+    assert returned("nothing") == valueflow.ResultCount(0)
+    assert returned("either") == valueflow.VARYING
+
+
+def test_a_string_position_reads_nil_unless_its_key_is_bounded_within_the_string():
+    flow, infos = solved('''
+    word = "pico"
+    function main()
+      local s = tostr(rnd())
+      local first, past, anywhere = word[1], word[5], s[flr(rnd(9))]
+      local spelled, named = word["2"], word["len"]
+      for i = 1, #s do local c = s[i] end
+      return 0
+    end
+    ''')
+    def kinds(name):
+        return valueflow.kinds(flow.variable(variable(infos, "main", name)))
+    assert kinds("first") == STR
+    assert kinds("past") == STR | NIL
+    assert kinds("anywhere") == STR | NIL
+    assert kinds("c") == STR
+    assert kinds("spelled") == STR | NIL
+    assert kinds("named") == NIL
+
+
 def test_top_level_code_reads_a_builtin_before_the_cart_overrides_it():
     flow, _ = solved('''
     saved = tostr

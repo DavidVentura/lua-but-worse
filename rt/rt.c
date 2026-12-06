@@ -2364,14 +2364,32 @@ static void call_binary_mm(rt_value* out, rt_value handler, rt_value a, rt_value
 static rt_value borrow_ring[BORROW_RING];
 static uint8_t borrow_next;
 
-// pico-8 indexes strings by position: s[i] is sub(s, i, i), and any other key gives nil
+// numbers, and strings that spell one: lua coerces those wherever it wants a number
+static bool coerce_number(rt_value v, fix32_t* n) {
+    if (v.tag == RT_NUM) {
+        *n = v.num;
+        return true;
+    }
+    return v.tag == RT_STR && rt_parse_number(rt_str_data(v), rt_str_len(v), n);
+}
+
+// pico-8 indexes strings by position, rounded down and counted from the end when negative, a string spelling a
+// number included; since 0.2.5d a position past either end gives nil rather than sub's "", which carts walking a
+// string until s[i] is nil rely on, and any other key gives nil
 static void string_index(rt_value* out, rt_value s, rt_value key) {
-    if (key.tag != RT_NUM) {
+    fix32_t position;
+    if (!coerce_number(key, &position)) {
         rt_store(out, RT_NIL_V);
         return;
     }
-    rt_value args[3] = {s, key, key};
-    rt_bi_sub(out, 1, args, 3);
+    int32_t len = rt_str_len(s);
+    int32_t i = position.i;
+    int32_t at = i > 0 ? i - 1 : len + i;
+    if (at < 0 || at >= len) {
+        rt_store(out, RT_NIL_V);
+        return;
+    }
+    rt_move(out, rt_str_new(rt_str_data(s) + at, 1));
 }
 
 rt_value rt_get(rt_value obj, rt_value key) {
@@ -2967,15 +2985,6 @@ void rt_setindex(rt_value obj, rt_value key, rt_value value) {
         obj = handler;
     }
     rt_error("loop in settable");
-}
-
-// numbers, and strings that spell one: lua coerces those wherever it wants a number
-static bool coerce_number(rt_value v, fix32_t* n) {
-    if (v.tag == RT_NUM) {
-        *n = v.num;
-        return true;
-    }
-    return v.tag == RT_STR && rt_parse_number(rt_str_data(v), rt_str_len(v), n);
 }
 
 _Noreturn void rt_arith_fail(uint32_t tag) {

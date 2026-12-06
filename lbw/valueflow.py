@@ -247,11 +247,16 @@ def _split_pieces(text: AbstractValue, separator: AbstractValue) -> Optional[lis
     return text.value.split(b",")
 
 
+def splits(text: AbstractValue) -> bool:
+    """Whether split makes a table of text: pico-8 gives nothing for anything but text or a number."""
+    return text in (Primitive.NUMBER, Primitive.STRING) or isinstance(text, Str)
+
+
 def split_lengths(texts: frozenset, separators: frozenset) -> frozenset:
     """The lengths split(text, separator) can give; a table's length is unknown unless the text and separator are."""
     found = set()
     for text in texts:
-        if text not in (Primitive.NUMBER, Primitive.STRING) and not isinstance(text, Str):
+        if not splits(text):
             continue
         for separator in separators:
             pieces = _split_pieces(text, separator)
@@ -264,8 +269,7 @@ def split_elements(texts: frozenset, separators: frozenset, conversions: frozens
     converts = {value != Primitive.FALSE for value in conversions}
     found = set()
     for text in texts:
-        # pico-8 gives nil for anything but text or a number, so no table at all
-        if text not in (Primitive.NUMBER, Primitive.STRING) and not isinstance(text, Str):
+        if not splits(text):
             continue
         for separator in separators:
             for convert in converts:
@@ -1105,19 +1109,30 @@ class _Solver:
         if mode != ir.IndexMode.LUA:
             return
 
+        # pico-8 gives nil for a position past either end of the string, which only a bounded key rules out
+        bound = self.bounded.get(key)
+
         def characters(keys):
             self.add(self.node(("normal access", key)), {Primitive.TRUE})
-            if Primitive.NUMBER in keys:
+            # a string spelling a number is a position too
+            positions = [k for k in keys if k in (Primitive.NUMBER, Primitive.STRING)
+                         or isinstance(k, Str) and reads_as_number(k.value)]
+            if positions:
                 self.add(result, STRING)
-            if keys - NUMBER:
+            if len(positions) < len(keys) or bound is None:
                 self.add(result, NIL_VALUE)
         indexed = False
 
         def strings(new):
             nonlocal indexed
-            if not indexed and any(isinstance(o, Str) or o == Primitive.STRING for o in new):
+            found = [o for o in new if isinstance(o, Str) or o == Primitive.STRING]
+            if not found:
+                return
+            if not indexed:
                 indexed = True
                 self.watch(field_key, characters)
+            if bound is not None and not all(bound.within(len(o.value) if isinstance(o, Str) else None) for o in found):
+                self.add(result, NIL_VALUE)
         self.watch(owner, strings)
 
     def read_site(self, key: tuple, site: int, k: AbstractValue, result: int, mode: ir.IndexMode):
@@ -2124,10 +2139,12 @@ class _Solver:
             # an entry taking words is only for builtins whose results don't vary (builtins_from)
             entry = next((entry for entry in entries if entry.fits(arity_found, types, [False] * len(types))), None)
             self.add_count(result, VARYING if entry is None else ResultCount(int(entry.entry.result.name != "NONE")))
-        self.watch(normal, publish_count)
-        self.watch_count(self.keys[args[0]][0], publish_count)
-        for argument in set(tracked_args):
-            self.watch(argument, publish_count)
+        # split's count follows what it splits, which its own case publishes
+        if name != "split":
+            self.watch(normal, publish_count)
+            self.watch_count(self.keys[args[0]][0], publish_count)
+            for argument in set(tracked_args):
+                self.watch(argument, publish_count)
         if name not in ("assert", "coresume", "yield"):
             self.add(normal, {Primitive.TRUE})
         # a call in the cart is a site of its own; a builtin the cart's values make run elsewhere (as __index, from
@@ -2206,7 +2223,15 @@ class _Solver:
                 # each of its arguments gaining a value can change what the pieces are, so all three are watched
                 self.split_arguments(site, args[:3])
                 self.add(self.table_keys(site), NUMBER)
-                self.add(out[0], {Table(site)})
+
+                def split_result(texts):
+                    if any(splits(text) for text in texts):
+                        self.add(out[0], {Table(site)})
+                        self.add_count(result, ResultCount(1))
+                    if not all(splits(text) for text in texts):
+                        self.add(out[0], NIL_VALUE)
+                        self.add_count(result, ResultCount(0))
+                self.watch(args[0], split_result)
                 nil_after(1)
             case "all":
                 self.edge(args[0], self.node(("iterated", site)))

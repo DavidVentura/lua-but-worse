@@ -38,3 +38,27 @@ def test_an_api_function_cannot_shadow_a_runtime_builtin(tmp_path):
     path.write_text("#define API(X) X(rnd, 1, NUMBER, NONE)\n#define DIRECT(X)\n")
     with pytest.raises(ValueError, match="already a builtin"):
         builtins_from(EVALUATOR, [(path, "API", "p8_", "DIRECT")])
+
+
+def test_split_gives_nothing_for_anything_but_text_or_a_number(tmp_path, run_cart):
+    run = run_cart('''
+    messages = {greet="hi,there"}
+    function lookup(name)
+        local pieces = split(messages[name])
+        if not pieces then return "none" end
+        return pieces[2]
+    end
+    function main()
+        __internal_debug_assert_eq(lookup("greet"), "there")
+        __internal_debug_assert_eq(lookup("missing"), "none")
+        __internal_debug_assert_eq(split(false), nil)
+        __internal_debug_assert_eq(select("#", split(nil)), 0)
+        __internal_debug_assert_eq(select("#", split()), 0)
+        __internal_debug_assert_eq(select("#", split("a")), 1)
+        __internal_debug_assert_eq(#split(12), 1)
+        printh("ok")
+        return 0
+    end
+    ''', tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['ok']
