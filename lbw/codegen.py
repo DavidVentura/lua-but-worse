@@ -356,7 +356,7 @@ class CartGen:
         if grown:
             self.lowered_functions = grow_constructors(self.lowered_functions, grown)
             self.type_summaries = replace(self.type_summaries, shape_keys=constructor_keys(self.lowered_functions))
-            self.analyses = FunctionAnalyses(res, self.lowered_functions, self.type_summaries)
+            self.analyses.grown(self.lowered_functions, self.type_summaries)
         self.flow = flow
         self.slot_contents = valueflow.slot_contents(flow, self.type_summaries.shape_keys)
         # functions no call reaches keep only their closures, which can still be stored, compared and printed

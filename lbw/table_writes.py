@@ -56,7 +56,8 @@ def _merged(sites: Iterable[SiteKeys]) -> dict[int, Keys]:
     found: dict[int, Keys] = {}
     for each in sites:
         for site, keys in each.items():
-            found[site] = found.get(site, frozenset()) | keys
+            held = found.get(site)
+            found[site] = keys if held is None else held | keys
     return found
 
 
@@ -76,6 +77,12 @@ class Writes:
 
     def join(self, other: "Writes") -> "Writes":
         return Writes(self.anything or other.anything, self.writes + other.writes)
+
+    @staticmethod
+    def joined(many: Iterable["Writes"]) -> "Writes":
+        # in one go: joining each in turn copies the writes so far every time
+        many = tuple(many)
+        return Writes(any(each.anything for each in many), tuple(write for each in many for write in each.writes))
 
     def sites(self) -> dict[int, Keys]:
         return _merged(write.sites for write in self.writes)
@@ -105,12 +112,10 @@ class TableWrites:
         own: dict[int, Writes] = {}
         calls: dict[int, list[ir.Call]] = {}
         for fid, function in functions.items():
-            own[fid], calls[fid] = Writes(), []
-            for op in (op for block in function.blocks for op in block.operations):
-                if isinstance(op, ir.Call) and not isinstance(op.target, ir.Builtin):
-                    calls[fid].append(op)
-                else:
-                    own[fid] = own[fid].join(self.of(fid, op))
+            operations = [op for block in function.blocks for op in block.operations]
+            calls[fid] = [op for op in operations if isinstance(op, ir.Call) and not isinstance(op.target, ir.Builtin)]
+            own[fid] = Writes.joined(self.of(fid, op) for op in operations
+                                     if not (isinstance(op, ir.Call) and not isinstance(op.target, ir.Builtin)))
         # summaries only grow, from nothing written, until each function's agrees with its calls'
         while True:
             found = {fid: self.summarize(fid, own[fid], (self.of(fid, call) for call in calls[fid]))
@@ -206,9 +211,7 @@ class TableWrites:
 
     def summarize(self, fid: int, own: Writes, calls: Iterable[Writes]) -> Summary:
         scan = self.scans[fid]
-        everything = own
-        for call in calls:
-            everything = everything.join(call)
+        everything = Writes.joined((own, *calls))
         older: list[SiteKeys] = []
         passed: dict[int, list[SiteKeys]] = {}
         for write in everything.writes:

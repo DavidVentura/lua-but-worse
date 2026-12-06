@@ -46,15 +46,29 @@ _ESCAPED = None
 _State = Optional[_Fresh]
 
 
-def _transfer(state: _State, block: ir.Block, allocation: ir.Allocate, constants: dict,
-              escape: Callable[[_Fresh], None]) -> _State:
-    for op in block.operations:
+def _transfer(state: _State, block: ir.Block, allocation: ir.Allocate, position: Optional[int], constants: dict,
+              uses: dict[int, tuple[ir.Value, ...]], escape: Callable[[_Fresh], None]) -> _State:
+    """`position` is where the constructor is in the block, if it's there."""
+    operations = block.operations
+    at = 0
+    while at < len(operations):
+        if state is _ESCAPED:
+            # nothing more is learnt on this path until the constructor builds the table again, and a block holds
+            # one at most: going through every operation would take time growing with the square of a block
+            # building many tables
+            if position is None or at > position:
+                return _ESCAPED
+            at = position
+        op = operations[at]
+        at += 1
         if op is allocation:
             if state is not _ESCAPED:
                 escape(state)
             state = _Fresh(frozenset(), frozenset(), frozenset({op.result}))
             continue
-        if state is _ESCAPED:
+        # most operations neither touch the table nor bind it, and leave it be
+        if not isinstance(op, (ir.Load, ir.Store)) and state.values.isdisjoint(uses[id(op)]) \
+                and (not state.exposed or isinstance(op, _INERT)):
             continue
         match op:
             case ir.StoreIndex(owner, key, value, _) if owner in state.values and key not in state.values:
@@ -91,18 +105,20 @@ def _transfer(state: _State, block: ir.Block, allocation: ir.Allocate, constants
                                                    for c in captures):
                 state = state.but(exposed=True)
                 continue
-        if state.values.intersection(ir.operands(op)) or state.exposed and not isinstance(op, _INERT):
+        if state.values.intersection(uses[id(op)]) or state.exposed and not isinstance(op, _INERT):
             escape(state)
             state = _ESCAPED
-    if state is not _ESCAPED and (state.values.intersection(ir.operands(block.end))
+    if state is not _ESCAPED and (state.values.intersection(uses[id(block.end)])
                                   or state.exposed and isinstance(block.end, ir.Return)):
         escape(state)
         state = _ESCAPED
     return state
 
 
-def _escapes(function: ir.Function, allocation: ir.Allocate, at: int) -> list[_Fresh]:
-    """What was done to the table at each point where it can escape."""
+def _escapes(function: ir.Function, allocation: ir.Allocate, at: int, position: int,
+             uses: dict[int, tuple[ir.Value, ...]]) -> list[_Fresh]:
+    """What was done to the table the constructor at `position` in block `at` builds at each point where it can
+    escape, given the values each operation and block end of the function uses by its id."""
     blocks = {block.index: block for block in function.blocks}
     predecessors: dict[int, list[int]] = {index: [] for index in blocks}
     for block in function.blocks:
@@ -137,10 +153,14 @@ def _escapes(function: ir.Function, allocation: ir.Allocate, at: int) -> list[_F
     def ignore(_state):
         pass
 
+    def transfer(state: _State, index: int, escape: Callable[[_Fresh], None]) -> _State:
+        return _transfer(state, blocks[index], allocation, position if index == at else None, function.constants,
+                         uses, escape)
+
     pending = [at]
     while pending:
         index = pending.pop()
-        state = _transfer(entry(index), blocks[index], allocation, function.constants, ignore)
+        state = transfer(entry(index), index, ignore)
         if index in out and out[index] == state:
             continue
         out[index] = state
@@ -151,37 +171,35 @@ def _escapes(function: ir.Function, allocation: ir.Allocate, at: int) -> list[_F
         if state is _ESCAPED:
             # a path still holding a fresh table meets one where it escaped or was never built
             found.extend(out[p] for p in predecessors[index] if out.get(p) is not None)
-        _transfer(state, blocks[index], allocation, function.constants, found.append)
+        transfer(state, index, found.append)
     return found
 
 
-def constructed_fields(functions: Iterable[ir.Function]) -> dict[int, set[bytes]]:
-    """Each constructor site's constant string keys that every table it builds holds once anything else can see it.
-    Constructors sharing a site have only the keys all of them set."""
+@dataclass(frozen=True)
+class Construction:
+    # each constructor site's constant string keys that every table it builds holds once anything else can see it;
+    # constructors sharing a site have only the keys all of them set
+    fields: dict[int, set[bytes]]
+    # the constructor sites whose every table has a metatable by the time anything else can see it, so reading its
+    # metatable never finds none unless one set later is nil
+    metatabled: set[int]
+
+
+def construction(functions: Iterable[ir.Function]) -> Construction:
     found: dict[int, set[bytes]] = {}
+    given: dict[int, bool] = {}
     for function in functions:
+        uses = {id(item): ir.operands(item) for block in function.blocks
+                for item in (*block.operations, block.end)}
         for block in function.blocks:
-            for op in block.operations:
+            for position, op in enumerate(block.operations):
                 if not isinstance(op, ir.Allocate):
                     continue
-                escapes = _escapes(function, op, block.index)
+                escapes = _escapes(function, op, block.index, position, uses)
+                site = op.source.expression
+                given[site] = given.get(site, True) and all(state.metatable for state in escapes)
                 if not escapes:
                     continue
                 keys = set(frozenset.intersection(*(state.keys for state in escapes)))
-                site = op.source.expression
                 found[site] = found[site] & keys if site in found else keys
-    return found
-
-
-def metatable_sites(functions: Iterable[ir.Function]) -> set[int]:
-    """The constructor sites whose every table has a metatable by the time anything else can see it, so reading its
-    metatable never finds none unless one set later is nil."""
-    given: dict[int, bool] = {}
-    for function in functions:
-        for block in function.blocks:
-            for op in block.operations:
-                if isinstance(op, ir.Allocate):
-                    site = op.source.expression
-                    given[site] = given.get(site, True) and all(
-                        state.metatable for state in _escapes(function, op, block.index))
-    return {site for site, every in given.items() if every}
+    return Construction(found, {site for site, every in given.items() if every})

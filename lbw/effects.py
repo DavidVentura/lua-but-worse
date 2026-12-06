@@ -240,10 +240,8 @@ def borrowed_loops(writes: "TableWrites", function: ir.Function) -> frozenset[in
         table = writes.sites(function.index, states[loops[0].state].table)
         if not table:
             continue
-        written = Writes()
-        for block in _loop_body(function, header, loops[0]):
-            for op in block.operations:
-                written = written.join(writes.of(function.index, op))
+        written = Writes.joined(writes.of(function.index, op)
+                                for block in _loop_body(function, header, loops[0]) for op in block.operations)
         # a table the callee builds itself is new, so it isn't the one being walked
         # each written table must be one whose keys cannot overlap those being walked
         if not written.affects(table, NUMBER_KEYS):

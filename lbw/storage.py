@@ -1,6 +1,6 @@
 from dataclasses import dataclass, field
 from functools import cache
-from typing import Optional
+from typing import Iterable, Iterator, Optional
 
 from . import ir
 from .builtin_facts import Builtin, Retains
@@ -19,6 +19,14 @@ class Parameter:
 class Allocation:
     site: int
     path: tuple[int, ...] = ()
+    # origins are hashed at every set operation, and a dataclass would hash the call path each time
+    hashed: int = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self):
+        object.__setattr__(self, "hashed", hash((self.site, self.path)))
+
+    def __hash__(self) -> int:
+        return self.hashed
 
 
 @dataclass(frozen=True)
@@ -35,6 +43,14 @@ class Variadic:
 class Projection:
     owner: "Origin"
     key: Optional[bytes | int]
+    # a dataclass would hash the whole chain of owners each time
+    hashed: int = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self):
+        object.__setattr__(self, "hashed", hash((self.owner, self.key)))
+
+    def __hash__(self) -> int:
+        return self.hashed
 
 
 Origin = Parameter | Allocation | External | Projection | Variadic
@@ -69,6 +85,66 @@ class FunctionStorage:
     disabled: bool = False
     # IR value -> what it can be, once the analysis has settled
     values: dict[ir.Value, Origins] = field(default_factory=dict)
+    # what a caller can reach, once found: every call of the function asks, at each round of its caller
+    visible: Optional[Origins] = field(default=None, compare=False, repr=False)
+
+    def reach_from_outside(self, params: int) -> Origins:
+        """What the function's results and its `params` parameters reach, once its analysis is done."""
+        if self.visible is None:
+            self.visible = self.reach(self.results | frozenset(Parameter(i) for i in range(params)))
+        return self.visible
+
+    def cyclic(self, candidates: Iterable[Origin]) -> set[Origin]:
+        """The candidates that what they hold leads back to, found by the strongly connected components of what
+        holds what (Tarjan's), as following what each one reaches on its own goes through the others again."""
+        def successors(origin: Origin) -> set[Origin]:
+            return {value for values in self.contents.get(origin, {}).values() for value in values}
+
+        order: dict[Origin, int] = {}
+        low: dict[Origin, int] = {}
+        stack: list[Origin] = []
+        on_stack: set[Origin] = set()
+        found: set[Origin] = set()
+
+        def visit(origin: Origin, work: list):
+            order[origin] = low[origin] = len(order)
+            stack.append(origin)
+            on_stack.add(origin)
+            work.append((origin, iter(successors(origin))))
+
+        for root in candidates:
+            if root in order:
+                continue
+            work: list[tuple[Origin, Iterator[Origin]]] = []
+            visit(root, work)
+            while work:
+                origin, pending = work[-1]
+                descended = False
+                for value in pending:
+                    if value not in order:
+                        visit(value, work)
+                        descended = True
+                        break
+                    if value in on_stack:
+                        low[origin] = min(low[origin], order[value])
+                if descended:
+                    continue
+                work.pop()
+                if work:
+                    parent = work[-1][0]
+                    low[parent] = min(low[parent], low[origin])
+                if low[origin] != order[origin]:
+                    continue
+                component = []
+                while True:
+                    member = stack.pop()
+                    on_stack.discard(member)
+                    component.append(member)
+                    if member == origin:
+                        break
+                if len(component) > 1 or origin in successors(origin):
+                    found.update(component)
+        return found & set(candidates)
 
     def reach(self, roots: Origins) -> Origins:
         seen = set(roots)
@@ -100,16 +176,35 @@ class StorageAnalysis:
         # stack of a function it rests on.
         self.provisional: dict[int, FunctionStorage] = {}
         self.resting: dict[int, int] = {}
+        # one object for each origin: the same objects named again at each call and each round are found in sets
+        # by identity, without comparing their fields
+        self.origins: dict[Origin, Origin] = {}
+        # what a function that rests on one being analysed was found to do, by the stack it was analysed on and with
+        # the lowest position on it that it rests on. It holds until a function's provisional summary changes, so the
+        # function's other calls in the same round take it rather than analysing it again, and their callees again
+        # in turn, which grows with the depth of the calls within a recursion.
+        self.unsettled: dict[tuple[int, ...], tuple[FunctionStorage, int]] = {}
+
+    def rest(self, position: int):
+        """Each function on the stack above `position` rests on the one there."""
+        for above in self.active[position + 1:]:
+            self.resting[above] = min(self.resting.get(above, position), position)
+
+    def origin(self, origin: Origin) -> Origin:
+        return self.origins.setdefault(origin, origin)
 
     def function_id(self, ident: int) -> FunctionStorage:
         if ident in self.summaries:
             return self.summaries[ident]
         if ident in self.active:
-            position = self.active.index(ident)
-            for above in self.active[position + 1:]:
-                self.resting[above] = min(self.resting.get(above, position), position)
+            self.rest(self.active.index(ident))
             self.provisional.setdefault(ident, FunctionStorage(retained=EMPTY))
             return self.provisional[ident]
+        stack = (*self.active, ident)
+        if stack in self.unsettled:
+            result, resting = self.unsettled[stack]
+            self.rest(resting)
+            return result
         function = self.functions[ident]
         position = len(self.active)
         self.active.append(ident)
@@ -119,13 +214,17 @@ class StorageAnalysis:
                 break
             previous = self.provisional[ident]
             self.provisional[ident] = result
+            self.unsettled.clear()
             if (previous.results, previous.retained, previous.contents) == (result.results, result.retained, result.contents):
                 break
         else:
             raise AssertionError(f"storage of recursive function {function.index} never settled")
         self.active.pop()
-        self.provisional.pop(ident, None)
-        if self.resting.pop(ident, position) < position:
+        if self.provisional.pop(ident, None) is not None:
+            self.unsettled.clear()
+        resting = self.resting.pop(ident, position)
+        if resting < position:
+            self.unsettled[stack] = result, resting
             return result
         self.summaries[ident] = result
         return result
@@ -138,6 +237,14 @@ class _Function:
         self.result = FunctionStorage(disabled=function.index in analysis.resumable or function.has_goto)
         self.env = {binding: frozenset({Parameter(i)}) for i, binding in enumerate(function.params)}
         self.values: dict[ir.Value, Origins] = {}
+        # the writes made so far: contents only grow, so one made again adds nothing. Each round of the analysis
+        # makes every call's writes again, each of many values into many owners.
+        self.written: set[tuple[Origins, Optional[bytes | int], Origins]] = set()
+        # likewise each read made so far, with when it was made, and when each owner's contents last grew: a read
+        # of owners none of whose contents grew since gives what it gave then, and does nothing more
+        self.reads: dict[tuple[Origins, Optional[bytes | int]], tuple[Origins, int]] = {}
+        self.grown: dict[Origin, int] = {}
+        self.clock = 0
         self.constants = function.constants
         self.regions = function.regions
 
@@ -159,11 +266,7 @@ class _Function:
                     for value in block.end.values.values():
                         self.result.results |= self.get(value)
             self.retain(self.result.reach(self.result.retained))
-        cyclic = set()
-        for origin in self.result.objects:
-            children = frozenset(v for values in self.result.contents.get(origin, {}).values() for v in values)
-            if origin in self.result.reach(children):
-                cyclic.add(origin)
+        cyclic = self.result.cyclic(self.result.objects)
         self.retain(self.result.reach(frozenset(cyclic)))
         retained = self.result.reach(self.result.retained)
         self.result.retained = retained
@@ -193,14 +296,22 @@ class _Function:
         self.result.values = dict(self.values)
         return self.result
 
+    def grow(self, owner: Origin):
+        self.clock += 1
+        self.grown[owner] = self.clock
+
     def read(self, owners: Origins, key) -> Origins:
-        values = EMPTY
+        made = self.reads.get((owners, key))
+        if made is not None and all(self.grown.get(owner, 0) <= made[1] for owner in owners):
+            return made[0]
+        # gathered in one set: a union for each owner would copy what the others hold again each time
+        values = set()
         for owner in owners:
             fields = self.result.contents.get(owner, {})
             if key is None:
-                values = values.union(*fields.values())
+                values.update(*fields.values())
             else:
-                values |= fields.get(key, EMPTY) | fields.get(None, EMPTY)
+                values.update(fields.get(key, EMPTY), fields.get(None, EMPTY))
             if not isinstance(owner, Allocation):
                 depth, parent = 0, owner
                 while isinstance(parent, Projection):
@@ -212,12 +323,17 @@ class _Function:
                 # below a parameter's own fields, one object stands for every field: naming each path would
                 # multiply objects by the number of keys at every level, and their contents by that again
                 projected = FOREIGN if owner == EXTERNAL or depth >= 3 else \
-                    frozenset({Projection(owner, key if depth == 0 else None)})
-                values |= projected
+                    frozenset({self.analysis.origin(Projection(owner, key if depth == 0 else None))})
+                values.update(projected)
                 if owner != EXTERNAL:
                     contents = self.result.contents.setdefault(owner, {})
-                    contents[key] = contents.get(key, EMPTY) | projected
-        return values
+                    held = contents.get(key, EMPTY)
+                    if not projected <= held:
+                        contents[key] = held | projected
+                        self.grow(owner)
+        found = frozenset(values)
+        self.reads[owners, key] = found, self.clock
+        return found
 
     def linger(self, origins: Origins):
         self.result.lingering = self.result.lingering | origins
@@ -232,14 +348,22 @@ class _Function:
             self.retain(keys)
 
     def write(self, owners: Origins, key, values: Origins):
+        if (owners, key, values) in self.written:
+            return
+        self.written.add((owners, key, values))
+        contents = self.result.contents
         for owner in owners:
-            fields = self.result.contents.setdefault(owner, {})
+            # most writes find their owner there and add nothing: a call's summary is written again each round
+            fields = contents.get(owner)
+            if fields is None:
+                fields = contents[owner] = {}
             held = fields.get(key, EMPTY)
             # what the field already held was retained or not when it arrived, by regions that don't change
-            new = values - held
-            if not new:
+            if values <= held:
                 continue
+            new = values - held
             fields[key] = held | new
+            self.grow(owner)
             if owner == EXTERNAL:
                 self.retain(new)
             parent_region = self.result.objects[owner].region if isinstance(owner, Allocation) else ()
@@ -279,7 +403,7 @@ class _Function:
             case ir.Variadic(result):
                 self.put(result, frozenset({VARIADIC}))
             case ir.Allocate(result, source, fields):
-                origin = Allocation(source.expression)
+                origin = self.analysis.origin(Allocation(source.expression))
                 # frame and caller storage hold at most MAX_KEYS fields: a bigger table is the heap's
                 self.result.objects[origin] = Object(source.expression, source.region, fields if fields <= MAX_KEYS else 0)
                 self.put(result, frozenset({origin}))
@@ -394,7 +518,7 @@ class _Function:
                       function: int):
         callee = self.analysis.functions[function]
         summary = self.analysis.function_id(function)
-        visible = summary.reach(summary.results | frozenset(Parameter(i) for i in range(len(callee.params))))
+        visible = summary.reach_from_outside(len(callee.params))
         imported = {}
         # a call back into a function still being analysed builds its objects at a depth of calls no storage here
         # can follow, and naming them by the call would grow their paths at every round, so they are foreign
@@ -403,14 +527,14 @@ class _Function:
             # what the callee retains is foreign to every caller as well: a copy of it at each call would multiply
             # with the depth of the calls that reach it, and could only be retained in turn
             if isinstance(origin, Allocation) and origin not in summary.retained:
-                new = Allocation(origin.site, (source.expression,) + origin.path)
+                new = self.analysis.origin(Allocation(origin.site, (source.expression,) + origin.path))
                 imported[origin] = new
                 obj = summary.objects[origin]
                 expression = source.expression if direct and origin in summary.results else None
                 self.result.objects[new] = Object(expression, source.region, obj.fields)
 
         @cache
-        def substitute(origin):
+        def substitute_root(origin):
             if isinstance(origin, Parameter):
                 if origin.index < len(arguments.prefix):
                     return self.get(arguments.prefix[origin.index])
@@ -422,9 +546,20 @@ class _Function:
                 return tail
             if isinstance(origin, Allocation):
                 return frozenset({imported[origin]}) if origin in imported else FOREIGN
-            if isinstance(origin, Projection):
-                return self.read(substitute(origin.owner), origin.key)
             return FOREIGN
+
+        # a projection is read down its chain of keys rather than by substitute calling itself: a cached function
+        # that does is a cycle, holding every set it gave until a full collection
+        @cache
+        def substitute(origin):
+            keys = []
+            while isinstance(origin, Projection):
+                keys.append(origin.key)
+                origin = origin.owner
+            found = substitute_root(origin)
+            for key in reversed(keys):
+                found = self.read(found, key)
+            return found
 
         # a summary's fields often hold the very same sets, which are substituted once
         @cache

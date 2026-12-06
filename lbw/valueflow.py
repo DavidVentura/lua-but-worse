@@ -15,6 +15,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, field
 from enum import Enum
+from functools import cache
 from typing import Callable, Iterable, Optional
 
 from . import ir, p8scii
@@ -24,7 +25,7 @@ from .results import ResultCount, VARYING
 from .lattice import ARITHMETIC, BITWISE, BOOL, COMPARISON, FALSE, FUN, METAMETHODS, NIL, NONE, \
     NUM, STR, TAB, THREAD, TRUE, Body, Contents, FunctionRecord, Parameters, Shapes, TypeSummaries, operator_metamethods
 from .bounds import Bound, access_bounds
-from .construction import constructed_fields, metatable_sites
+from .construction import construction
 from .resolve import EnvRef, FunctionInfo, GlobalRef, LocalRef, Resolution, UpvalueRef, Var
 
 
@@ -35,6 +36,10 @@ class Primitive(Enum):
     NUMBER = "number"
     # a string that isn't one of the cart's constants: computed, or given by the console
     STRING = "string"
+
+    # each member is the one object equal to it, and Enum's own hash runs Python code each time a set of values is
+    # built
+    __hash__ = object.__hash__
 
 
 @dataclass(frozen=True)
@@ -251,13 +256,20 @@ def split_elements(texts: frozenset, separators: frozenset, conversions: frozens
         if text not in (Primitive.NUMBER, Primitive.STRING) and not isinstance(text, Str):
             continue
         for separator in separators:
-            pieces = _split_pieces(text, separator)
             for convert in converts:
-                if pieces is None:
-                    found |= NUMBER | STRING if convert else STRING
-                    continue
-                found |= {Primitive.NUMBER if convert and reads_as_number(piece) else Primitive.STRING for piece in pieces}
+                found |= _piece_kinds(text, separator, convert)
     return frozenset(found)
+
+
+# the solver asks again each time what it splits gains a value, and a cart's data string can make thousands of pieces
+@cache
+def _piece_kinds(text: AbstractValue, separator: AbstractValue, convert: bool) -> frozenset:
+    """What the pieces split makes of text by separator can be, converted to numbers where they read as one if
+    convert."""
+    pieces = _split_pieces(text, separator)
+    if pieces is None:
+        return NUMBER | STRING if convert else STRING
+    return frozenset(Primitive.NUMBER if convert and reads_as_number(piece) else Primitive.STRING for piece in pieces)
 
 
 def constant(value: bytes | int | bool | None) -> AbstractValue:
@@ -324,13 +336,16 @@ class ValueFlow:
     def _get(self, key) -> frozenset:
         found = self.decoded.get(key)
         if found is None:
-            bits, values = self.bits.get(key, 0), []
-            while bits:
-                low = bits & -bits
-                values.append(self.values[low.bit_length() - 1])
-                bits ^= low
-            found = self.decoded[key] = frozenset(values)
+            found = self.decoded[key] = self._decode(self.bits.get(key, 0))
         return found
+
+    def _decode(self, bits: int) -> frozenset:
+        values = []
+        while bits:
+            low = bits & -bits
+            values.append(self.values[low.bit_length() - 1])
+            bits ^= low
+        return frozenset(values)
 
     def keys(self, kind: str) -> list[tuple]:
         """What holds sets of one kind ("field", "var", ...), without the kind."""
@@ -351,8 +366,19 @@ class ValueFlow:
         return values if position == 0 else NIL_VALUE if values else frozenset()
 
     def body_bundle(self, function: int, body: Body, value: ir.Value, position: int) -> frozenset:
-        return frozenset(found for context in self.body_contexts(function, body)
-                         for found in self.context_bundle(context, value, position))
+        if position < 0:
+            raise ValueError("bundle position must be nonnegative")
+        # the contexts' sets joined as bits, then decoded once: a function can have many contexts
+        bits, nil = 0, False
+        for context in self.body_contexts(function, body):
+            if (context, value) in self.bundles:
+                bits |= self.bits.get((("b", context, value), min(position, REST)), 0)
+            elif position == 0:
+                bits |= self.bits.get(("v", context, value), 0)
+            elif self.bits.get(("v", context, value), 0):
+                nil = True
+        found = self._decode(bits)
+        return found | NIL_VALUE if nil else found
 
     def body_contexts(self, function: int, body: Body) -> frozenset[Context]:
         found = self.bodies.get((function, body))
@@ -372,8 +398,10 @@ class ValueFlow:
         return self._get(("param", context, index))
 
     def body_value(self, function: int, body: Body, value: ir.Value) -> frozenset:
-        return frozenset(found for context in self.body_contexts(function, body)
-                         for found in self.context_value(context, value))
+        bits = 0
+        for context in self.body_contexts(function, body):
+            bits |= self.bits.get(("v", context, value), 0)
+        return self._decode(bits)
 
     def return_count(self, function: int, body: Body) -> Optional[ResultCount]:
         counts = [self.counts[("ret", context)] for context in self.body_contexts(function, body)
@@ -473,9 +501,10 @@ class _Solver:
         self.cart_names_unknown = False
         # constant string fields each constructor's tables have once anything but the code building them can see
         # them (construction.py), which reading never finds absent
-        self.constructed: dict[int, set[bytes]] = {GLOBALS: set()} | constructed_fields(functions.values())
+        constructed = construction(functions.values())
+        self.constructed: dict[int, set[bytes]] = {GLOBALS: set()} | constructed.fields
         # sites whose tables have a metatable from when anything but the code building them can see them
-        self.metatabled: set[int] = metatable_sites(functions.values())
+        self.metatabled: set[int] = constructed.metatabled
         # sites that build one table at most: a constructor of the main chunk, which runs once, that no path there
         # comes back to, so a table of one is the same table wherever it's found (solve sets them)
         self.single_sites: set[int] = set()
@@ -2256,12 +2285,16 @@ def solve_roots(res: Resolution, functions: dict[int, ir.Function], is_builtin: 
 def _finish(solver: _Solver) -> ValueFlow:
     solver.run()
     bits = {key: solver.sets[index] for key, index in solver.ids.items() if solver.sets[index]}
-    return ValueFlow(bits, solver.values, frozenset(solver.through_values),
+    flow = ValueFlow(bits, solver.values, frozenset(solver.through_values),
                      {site: frozenset(names) for site, names in solver.constructed.items()}, frozenset(solver.initialized),
                      frozenset(solver.invoked), CartNames(frozenset(solver.cart_names), solver.cart_names_unknown),
                      frozenset(key[1] for key in solver.done if key[0] == "function"),
                      frozenset((key[1], key[2], key[3]) for key in solver.done if key[0] == "cfg edge"),
                      frozenset(solver.points), solver.counts, frozenset(solver.bundles), frozenset(solver.metatabled))
+    # the reactions close over the solver, so it would wait for a full collection, which compile_cart makes rare,
+    # to free all it built: without them it goes as soon as it's done
+    solver.watchers = solver.count_watchers = None
+    return flow
 
 
 def _contents(values: frozenset) -> Contents:

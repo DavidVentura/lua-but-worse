@@ -8,7 +8,7 @@ from . import ir
 from .lattice import Body
 from .resolve import LocalRef
 from .table_facts import TableFacts
-from .table_writes import TableWrites, Writes, overlaps
+from .table_writes import KeyClass, TableWrites, Writes
 from .valueflow import ValueFlow
 
 
@@ -99,11 +99,11 @@ class _Forwarding:
                           and not isinstance(op.value, bool)}
         self.tables = TableFacts(flow)
         self.plain_owners: dict[tuple[ir.Value, ir.IndexMode], bool] = {}
-        # every field any state has known, by the allocation sites of its owner, so a write finds the fields it
-        # may change without going through every field known
-        self.at_site: dict[int, set] = {}
-        # every value any known field has had as its owner or value: only these a redefinition can make stale
-        self.mentioned: set[ir.Value] = set()
+        # every field any state has known, by the allocation sites of its owner and its key, so a write finds the
+        # fields it may change without going through every field known, of its table or any other
+        self.at_site: dict[int, dict[bytes | int, set]] = {}
+        # what each operation writes, by its id: the fixpoint steps through each operation many times
+        self.op_writes: dict[int, Writes] = {}
 
     @staticmethod
     def tracked(binding) -> bool:
@@ -127,58 +127,97 @@ class _Forwarding:
             mode = ir.IndexMode.LUA
         return same.get(owner, owner), constant, mode
 
-    def kept(self, fields: Fields, writes: Writes) -> Fields:
-        if writes.anything:
-            return {}
-        written = writes.sites()
-        changed = {field for site, keys in written.items() for field in self.at_site.get(site, ())
-                   if field in fields and overlaps(keys, frozenset({field[1]}))}
+    def written(self, op) -> Writes:
+        found = self.op_writes.get(id(op))
+        if found is None:
+            found = self.op_writes[id(op)] = self.writes.of(self.fid, op)
+        return found
+
+    def kept(self, fields: Fields, writes: Writes):
+        """Forgets the known fields the writes may change."""
         # a long run of operations writing nothing known mustn't copy every field known at each
-        if not changed:
-            return fields
-        return {field: value for field, value in fields.items() if field not in changed}
+        for write in writes.writes:
+            # a call can write to tables of hundreds of sites, of which few have fields known
+            if len(self.at_site) < len(write.sites):
+                written = ((site, write.sites[site]) for site in self.at_site if site in write.sites)
+            else:
+                written = ((site, keys) for site, keys in write.sites.items() if site in self.at_site)
+            for site, keys in written:
+                by_key = self.at_site[site]
+                # a known field's key is a constant, which only these classes of keys overlap
+                if KeyClass.ANY in keys:
+                    changed = list(by_key)
+                else:
+                    changed = [key for key in keys if not isinstance(key, KeyClass)]
+                    if KeyClass.NUMBERS in keys:
+                        changed += [key for key in by_key if isinstance(key, int)]
+                    if KeyClass.STRINGS in keys:
+                        changed += [key for key in by_key if isinstance(key, bytes)]
+                for key in changed:
+                    for field in by_key.get(key, ()):
+                        fields.pop(field, None)
 
-    def known(self, fields: Fields, field, value: ir.Value) -> Fields:
+    def known(self, fields: Fields, field, value: ir.Value):
         for site in self.writes.sites(self.fid, field[0]):
-            self.at_site.setdefault(site, set()).add(field)
-        self.mentioned.update((field[0], value))
-        return {**fields, field: value}
+            self.at_site.setdefault(site, {}).setdefault(field[1], set()).add(field)
+        fields[field] = value
 
-    def step(self, op, known: Known) -> tuple[Optional[ir.Alias], Known]:
+    @staticmethod
+    def mentioned(known: Known) -> set[ir.Value]:
+        """The values a state mentions. In a block run from it, an operation's results can only be among what's known
+        already when it runs again, which means they were in what the block started from: it defines nothing twice,
+        and uses nothing before defining it."""
+        fields, locals_, same = known
+        found = {value for (owner, _, _), value in fields.items() for value in (owner, value)}
+        found.update(locals_.values())
+        found.update(same.keys())
+        found.update(same.values())
+        return found
+
+    def step(self, op, known: Known, mentioned: set[ir.Value]) -> Optional[ir.Alias]:
+        """Steps the state over the operation, changing it in place: a block runs on a copy of its own, as copying
+        every field known at each operation of a long block would take time growing with its square. `mentioned` is
+        what the state the block started from mentions."""
         fields, locals_, same = known
         # in a loop an operation defines its results again, so what was known of their last values no longer holds
         defined = set(ir.results(op))
-        if defined:
-            if not self.mentioned.isdisjoint(defined):
-                fields = {field: value for field, value in fields.items()
-                          if field[0] not in defined and value not in defined}
-            locals_ = {binding: value for binding, value in locals_.items() if value not in defined}
-            same = {value: origin for value, origin in same.items() if value not in defined and origin not in defined}
+        if not mentioned.isdisjoint(defined):
+            for field in [field for field, value in fields.items() if field[0] in defined or value in defined]:
+                del fields[field]
+            for binding in [binding for binding, value in locals_.items() if value in defined]:
+                del locals_[binding]
+            for value in [value for value, origin in same.items() if value in defined or origin in defined]:
+                del same[value]
         match op:
             case ir.Load(result, binding) if self.tracked(binding):
                 if binding in locals_:
-                    same = {**same, result: locals_[binding]}
+                    same[result] = locals_[binding]
                 else:
-                    locals_ = {**locals_, binding: result}
-                return None, (fields, locals_, same)
+                    locals_[binding] = result
+                return None
             case ir.Store(binding, value, _) if self.tracked(binding):
-                return None, (fields, {**locals_, binding: same.get(value, value)}, same)
+                locals_[binding] = same.get(value, value)
+                return None
             case ir.Alias(result, value) | ir.SetMetatable(result, value, _) | ir.Pick(result, value, 0):
-                same = {**same, result: same.get(value, value)}
-                return None, (fields, locals_, same)
+                same[result] = same.get(value, value)
+                return None
             case ir.LoadIndex(result, owner, key, mode) if (field := self.field(owner, key, mode, same)) is not None:
                 if field in fields:
-                    return ir.Alias(result, fields[field]), (fields, locals_, same)
-                return None, (self.known(fields, field, result), locals_, same)
+                    return ir.Alias(result, fields[field])
+                self.known(fields, field, result)
+                return None
             case ir.StoreIndex(owner, key, value, mode) if (field := self.field(owner, key, mode, same)) is not None:
                 # a write by one key changes no other key, of this table or any other; the owner's metatables
                 # cannot redirect this write, so __newindex can't run here
-                writes = replace(self.writes.of(self.fid, op), anything=False)
-                return None, (self.known(self.kept(fields, writes), field, value), locals_, same)
-        writes = self.writes.of(self.fid, op)
+                self.kept(fields, self.written(op))
+                self.known(fields, field, value)
+                return None
+        writes = self.written(op)
         if writes.anything:
-            return None, ({}, locals_, same)
-        return None, (self.kept(fields, writes), locals_, same)
+            fields.clear()
+            return None
+        self.kept(fields, writes)
+        return None
 
     def run(self) -> dict[tuple[int, int], ir.Value]:
         reached = self.flow.reached(self.fid, Body.GENERIC)
@@ -207,10 +246,12 @@ class _Forwarding:
             if ins.get(index) == known and index in outs:
                 continue
             ins[index] = known
+            mentioned = self.mentioned(known)
+            known = self.copy(known)
             for position, op in enumerate(blocks[index].operations):
                 if (index, position) not in reached:
                     break
-                _, known = self.step(op, known)
+                self.step(op, known, mentioned)
             if outs.get(index) == known:
                 continue
             outs[index] = known
@@ -219,13 +260,20 @@ class _Forwarding:
                 pending.add(target)
         replacements = {}
         for index, known in ins.items():
+            mentioned = self.mentioned(known)
+            known = self.copy(known)
             for position, op in enumerate(blocks[index].operations):
                 if (index, position) not in reached:
                     break
-                alias, known = self.step(op, known)
+                alias = self.step(op, known, mentioned)
                 if alias is not None:
                     replacements[index, position] = alias.value
         return replacements
+
+    @staticmethod
+    def copy(known: Known) -> Known:
+        fields, locals_, same = known
+        return dict(fields), dict(locals_), dict(same)
 
     @staticmethod
     def meet(states: list[Known]) -> Known:

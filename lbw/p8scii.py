@@ -3,6 +3,7 @@
 Strings are P8SCII bytes at runtime: `#"⬅️"` is 1, and print draws each byte's glyph. The runtime's printh has
 the same table in C (rt/builtins.c); tests/test_lbw_p8scii.py keeps the two in step.
 """
+from functools import cache
 
 # the unicode for each code; the arrows and the o/x buttons carry a variation selector in .p8 files
 CHARS: list[str] = (
@@ -33,6 +34,8 @@ def code_at(text: str, pos: int) -> tuple[int, int]:
     return _CODES.get(text[pos], -1), 1
 
 
+# the analyses encode the same names of globals and fields at every operation that may touch them
+@cache
 def encode(text: str) -> bytes:
     """`text` as P8SCII; raises ValueError naming the first character pico-8 can't represent."""
     out = bytearray()

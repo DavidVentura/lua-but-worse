@@ -5,6 +5,7 @@ from lbw.codegen import CartGen
 from lbw.compile import builtins_from
 from lbw.parser import parse
 from lbw.resolve import resolve
+from lbw.storage import Allocation, FunctionStorage, Parameter, Projection
 from conftest import EVALUATOR
 
 
@@ -713,3 +714,19 @@ def test_a_coroutine_keeps_the_arguments_its_first_resume_lent_it(tmp_path, run_
     ''', tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['1']
+
+
+def test_cyclic_objects_are_those_what_they_hold_leads_back_to():
+    a, b, c, d, e = (Allocation(site) for site in range(5))
+    p = Parameter(0)
+    storage = FunctionStorage(contents={
+        a: {b"next": frozenset({b})},
+        b: {None: frozenset({p})},
+        p: {b"back": frozenset({a, c})},
+        # c holds itself, d only reaches the cycle, and e holds nothing
+        c: {b"self": frozenset({c})},
+        d: {1: frozenset({a, Projection(p, b"x")})},
+    })
+    assert storage.cyclic((a, b, c, d, e)) == {a, b, c}
+    # the parameter is on the cycle too, but only the candidates asked about are given
+    assert storage.cyclic((d, e)) == set()

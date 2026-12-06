@@ -11,6 +11,7 @@ Expressions whose type isn't known here are ANY: parameters, upvalues, globals, 
 of calls into Lua code.
 """
 from dataclasses import replace
+from types import MappingProxyType
 from typing import Optional
 
 from . import ast, ir
@@ -51,6 +52,16 @@ class FunctionAnalyses:
             else:
                 self.bodies.pop((fid, Body.DIRECT), None)
         self.functions = dict(functions)
+
+    def grown(self, functions: dict[int, ir.Function], summaries: TypeSummaries):
+        """The analyses once constructors grew slots, given the summaries with the keys they now have: only the
+        functions with grown constructors are projected again, as nothing but the keys their facts carry changed for
+        the others."""
+        self.summaries = summaries
+        shape_keys = MappingProxyType(summaries.shape_keys)
+        kept = {id(facts): replace(facts, shape_keys=shape_keys) for facts in self.bodies.values()}
+        self.bodies = {key: kept[id(facts)] for key, facts in self.bodies.items()}
+        self.rewrite(functions)
 
     def body(self, function: int, role: Body = Body.GENERIC) -> FunctionFacts:
         return self.bodies[function, role]

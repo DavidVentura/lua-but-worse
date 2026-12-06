@@ -200,7 +200,11 @@ def invariant_candidates(chunk: ast.Block, res: Resolution, pure: frozenset[str]
     parents = {id(child): parent for parent in ast.nodes(chunk) for child in children(parent)}
     assigned: dict[str, int] = {}
     env_names = []
+    # each global's names in the chunk, found once rather than by walking the chunk for each candidate's
+    global_names: dict[str, list[ast.Name]] = {}
     for node in ast.nodes(chunk):
+        if isinstance(node, ast.Name) and isinstance(res.binding(node), GlobalRef):
+            global_names.setdefault(node.name, []).append(node)
         if isinstance(node, ast.Name) and res.binding(node) == GlobalRef("_ENV"):
             env_names.append(node)
         if isinstance(node, (ast.Assign, ast.CompoundAssign)):
@@ -236,9 +240,8 @@ def invariant_candidates(chunk: ast.Block, res: Resolution, pure: frozenset[str]
                 and all(isinstance(t, ast.Name) and isinstance(res.binding(t), GlobalRef) for t in stmt.targets):
             names = frozenset(t.name for t in stmt.targets if assigned[t.name] == 1)
             indexed = frozenset(name for name in names if env_only_called and all(
-                read_by_index(node, parents) for node in ast.nodes(chunk)
-                if isinstance(node, ast.Name) and node.name == name and isinstance(res.binding(node), GlobalRef)
-                and not any(node is t for t in stmt.targets)))
+                read_by_index(node, parents) for node in global_names.get(name, ())
+                if not any(node is t for t in stmt.targets)))
             found.append(Candidate(stmt, names, indexed))
             continue
         if not harmless(stmt):

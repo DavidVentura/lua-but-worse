@@ -35,6 +35,10 @@ class IndexMode(Enum):
     RAW = auto()
     LUA = auto()
 
+    # each member is the one object equal to it, and Enum's own hash runs Python code on every lookup of a field
+    # known by its mode
+    __hash__ = object.__hash__
+
 
 class Condition(Enum):
     TRUTHY = auto()

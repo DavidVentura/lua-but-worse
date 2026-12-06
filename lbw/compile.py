@@ -3,7 +3,9 @@
 usage: python -m lbw.compile cart.lua [--api header.h:MACRO:PREFIX:DIRECT]... > cart.c
 """
 import argparse
+import gc
 import sys
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -43,6 +45,22 @@ def builtins_from(evaluator: Evaluator, apis: list[tuple[Path, str, str, str]]) 
     return Builtins(functions, direct, evaluator)
 
 
+# a full collection walks every object the analyses keep, millions for a large cart, and at Python's default the
+# heap growing by a quarter starts one, so they come again and again as the value flow grows. What the analyses
+# leave is freed as they finish, without waiting for one.
+FULL_COLLECTION_THRESHOLD = 1000
+
+
+@contextmanager
+def full_collections_rare():
+    thresholds = gc.get_threshold()
+    gc.set_threshold(thresholds[0], thresholds[1], FULL_COLLECTION_THRESHOLD)
+    try:
+        yield
+    finally:
+        gc.set_threshold(*thresholds)
+
+
 @dataclass(frozen=True)
 class CompiledCart:
     c: str
@@ -54,12 +72,13 @@ def compile_cart(evaluator: Evaluator, src: str, apis: list[tuple[Path, str, str
                  source_name: str = "cart.lua", test_hooks: bool = False,
                  kind_checks: KindChecks = KindChecks.TRUSTED,
                  folding: Folding = Folding.BUILTINS_AND_FUNCTIONS) -> CompiledCart:
-    tree = parse(src)
-    res = resolve(tree)
-    headers = [h.name for h, _, _, _ in apis]
-    cart = CartGen(tree, res, builtins_from(evaluator, list(apis)), headers, source_name, test_hooks, kind_checks,
-                   folding)
-    return CompiledCart(cart.generate(entry), cart.type_summaries.flow.cart_names)
+    with full_collections_rare():
+        tree = parse(src)
+        res = resolve(tree)
+        headers = [h.name for h, _, _, _ in apis]
+        cart = CartGen(tree, res, builtins_from(evaluator, list(apis)), headers, source_name, test_hooks, kind_checks,
+                       folding)
+        return CompiledCart(cart.generate(entry), cart.type_summaries.flow.cart_names)
 
 
 def compile_source(evaluator: Evaluator, src: str, apis: list[tuple[Path, str, str, str]] = (), entry: str = "cart_exports",
