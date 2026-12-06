@@ -42,6 +42,7 @@ from .slots import Layout, SlotKind, arrangements, element_kind
 from .resumable import resumable_functions
 from .results import ResultCount, VARYING
 from .resolve import EnvRef, FunctionInfo, GlobalRef, Resolution, resolve
+from .lexer import GLYPH_GLOBALS
 
 
 def boxed_words(upvalues: list) -> list[str]:
@@ -752,17 +753,26 @@ class CartGen:
             self.const_str(p8scii.encode(name))
         for i, name in enumerate(builtins):
             entries[self.consts[p8scii.encode(name)]] = "{ENV_REFUSED, 0}" if refused(name) else f"{{ENV_BUILTIN, {i}}}"
+        # the glyph globals the cart never assigns are compiled as constants, but are on pico-8's _ENV all the same,
+        # so an object whose __index is _ENV reads ⬅️ under a local _ENV
+        glyphs = sorted(n for n in GLYPH_GLOBALS if n not in self.globals)
+        for name in glyphs:
+            self.const_str(p8scii.encode(name))
+        for i, name in enumerate(glyphs):
+            entries[self.consts[p8scii.encode(name)]] = "{ENV_REFUSED, 0}" if refused(name) else f"{{ENV_GLYPH, {i}}}"
+        glyph_bits = [f"0x{GLYPH_GLOBALS[n] & 0xFFFFFFFF:08x}" for n in glyphs]
         unknown = '        rt_error("_ENV: a folded call reads %.*s", rt_str_len(args[1]), rt_str_data(args[1]));' \
             if self.hosted is not None else "        rt_rawget(&v, ENV_REST, args[1]);"
         wrappers = [self.builtin_wrapper(n) for n in builtins]
         lines = [
-            "enum { ENV_NONE, ENV_SLOT, ENV_FIXED, ENV_BUILTIN, ENV_REFUSED };",
+            "enum { ENV_NONE, ENV_SLOT, ENV_FIXED, ENV_BUILTIN, ENV_GLYPH, ENV_REFUSED };",
             "typedef struct { uint8_t kind; uint16_t index; } env_name;",
             f"static const env_name ENV_NAMES[{len(self.consts)}] = {{",
         ] + [f"    [{k}] = {v}," for k, v in sorted(entries.items())] + [
             "};",
             f"static const rt_fn ENV_BUILTIN_FN[{max(len(wrappers), 1)}] = {{{', '.join(wrappers) or 'NULL'}}};",
             f"static uint32_t* const ENV_BUILTIN_CACHE[{max(len(wrappers), 1)}] = {{{', '.join(f'&{w}_cache' for w in wrappers) or 'NULL'}}};",
+            f"static const int32_t ENV_GLYPH_BITS[{max(len(glyph_bits), 1)}] = {{{', '.join(glyph_bits) or '0'}}};",
             "static uint32_t env_index_cache, env_newindex_cache;",
             "",
             "// cart strings are handles 0..K-1, so a key's handle finds its entry",
@@ -780,6 +790,8 @@ class CartGen:
             "    rt_value v = RT_NIL_V;",
             "    if (n.kind == ENV_BUILTIN) {",
             "        rt_closure_static(&v, ENV_BUILTIN_FN[n.index], ENV_BUILTIN_CACHE[n.index]);",
+            "    } else if (n.kind == ENV_GLYPH) {",
+            "        v = RT_NUM_BITS(ENV_GLYPH_BITS[n.index]);",
             "    } else {",
             unknown,
             "    }",
@@ -789,7 +801,7 @@ class CartGen:
             "",
             closure_signature("env_newindex") + " {",
             "    env_name n = env_name_of(args[1]);",
-            "    if (n.kind == ENV_FIXED || n.kind == ENV_BUILTIN || n.kind == ENV_REFUSED) {",
+            "    if (n.kind == ENV_FIXED || n.kind == ENV_BUILTIN || n.kind == ENV_GLYPH || n.kind == ENV_REFUSED) {",
             '        rt_error("_ENV: %.*s is called directly by the compiled cart and can\'t be replaced", rt_str_len(args[1]), rt_str_data(args[1]));',
             "    }",
             "    if (n.kind == ENV_SLOT) {",
@@ -824,6 +836,10 @@ class CartGen:
         seeding = [
             f"    rt_closure_static(&G[{gi}], {self.builtin_wrapper(name)}, &{self.builtin_wrapper(name)}_cache);"
             for name, gi in sorted(self.globals.items(), key=lambda kv: kv[1]) if name in self.builtins
+        ] + [
+            # pico-8 starts the glyph globals at their buttons and patterns, and a cart may assign them
+            f"    G[{gi}] = RT_NUM_BITS(0x{GLYPH_GLOBALS[name] & 0xFFFFFFFF:08x});"
+            for name, gi in sorted(self.globals.items(), key=lambda kv: kv[1]) if name in GLYPH_GLOBALS
         ]
         lines = [
             "static void run_main(void) {",

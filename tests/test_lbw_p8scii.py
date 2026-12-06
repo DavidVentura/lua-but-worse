@@ -1,5 +1,8 @@
 from pathlib import Path
 
+import pytest
+
+from lbw.lexer import LexError, tokenize
 from lbw.p8scii import CHARS, encode
 
 
@@ -41,3 +44,8 @@ def test_names_with_glyphs_are_the_p8scii_strings_that_spell_them(tmp_path: Path
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ["face", "5", "121", "2"]
+
+
+def test_names_pico8_cannot_represent_are_refused():
+    with pytest.raises(LexError, match="can't represent"):
+        tokenize("x€ = 1")

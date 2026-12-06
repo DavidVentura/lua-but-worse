@@ -27,6 +27,7 @@ from .lattice import ARITHMETIC, BITWISE, BOOL, COMPARISON, FALSE, FUN, METAMETH
 from .bounds import Bound, Range, access_bounds
 from .construction import construction
 from .resolve import EnvRef, FunctionInfo, GlobalRef, LocalRef, Resolution, UpvalueRef, Var
+from .lexer import GLYPH_GLOBALS, GLYPH_KEYS
 
 
 class Primitive(Enum):
@@ -1580,6 +1581,9 @@ class _Solver:
             # the builtins are globals too, though nothing in the cart assigns them
             names = [k.value.decode("latin1")] if isinstance(k, Str) else self.facts if k == Primitive.STRING else []
             self.add(node, {Native(name) for name in names if self.is_builtin(name)})
+            # and so are the glyphs, holding their buttons and patterns until the cart assigns them
+            glyphs = [k.value] if isinstance(k, Str) else list(GLYPH_KEYS) if k == Primitive.STRING else []
+            self.add(node, {constant(GLYPH_KEYS[key]) for key in glyphs if key in GLYPH_KEYS})
         match k:
             case Str(name):
                 self.edge(self.field(site, name), node)
@@ -1802,13 +1806,18 @@ class _Solver:
         if name in self.initialized:
             self.start_reads[name].append(result)
             return
-        self.add(result, NIL_VALUE)
+        self.add(result, self.unassigned(name))
+
+    @staticmethod
+    def unassigned(name: str) -> frozenset:
+        # pico-8 starts the glyph globals at their buttons and patterns, every other global at nil
+        return frozenset({constant(GLYPH_GLOBALS[name])}) if name in GLYPH_GLOBALS else NIL_VALUE
 
     def uninitialize(self, names: set[str]):
         self.initialized -= names
         for name in names:
             for result in self.start_reads.pop(name, ()):
-                self.add(result, NIL_VALUE)
+                self.add(result, self.unassigned(name))
 
     def load(self, function: int, op: ir.Load):
         result = self.v(function, op.result)
@@ -3054,7 +3063,7 @@ def type_summaries(flow: ValueFlow, res: Resolution, functions: dict[int, ir.Fun
     globals_ = {}
     for name in res.assigned_globals:
         values = flow.global_(name) | held("strings", GLOBALS)
-        globals_[name] = kinds(values) | (NONE if name in flow.initialized else NIL)
+        globals_[name] = kinds(values) | (NONE if name in flow.initialized else kinds(_Solver.unassigned(name)))
     records = {}
     for fid in infos:
         counts = tuple((source, count) for source, call in sorted(functions[fid].calls.items())
