@@ -1637,8 +1637,9 @@ class FunctionEmitter:
             elif allocate.keys or allocate.grown:
                 n, arranged = self.cart.layout(allocate.keys + allocate.grown)
                 assert sorted(slotted) == list(range(len(allocate.keys)))
-                # a grown key's slot starts nil
-                values: list[Item] = [None] * len(arranged.kinds)
+                # a grown key's slot starts nil, but for one that keeps only numbers: the key is then written after
+                # the run and before anything can read it, so it starts 0, as construct leaves it
+                values: list[Item] = [0 if kind == SlotKind.NUMBER else None for kind in arranged.kinds]
                 for i, value in slotted.items():
                     values[arranged.slots[i]] = item(value)
                 begin = Shaped(layouts.setdefault(n, len(layouts)), arranged, tuple(values))

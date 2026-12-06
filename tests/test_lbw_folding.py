@@ -506,3 +506,24 @@ def test_folded_tables_built_from_data_take_the_frame_storage_the_analysis_gave_
     run = run_cart(src, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ["42"]
+
+
+def test_a_key_written_after_a_folded_table_built_from_data_and_before_anything_reads_it_keeps_its_number(tmp_path, run_cart):
+    src = '''
+    function makespr() return {x = 2, y = 0} end
+    function _init()
+      plr = makespr()
+      plr.spd = 1.25
+    end
+    function main()
+      printh(plr.spd + plr.x)
+      plr.spd += 1
+      printh(plr.spd)
+      return 0
+    end
+    '''
+    c = compile_source(EVALUATOR, src, test_hooks=True)
+    assert "rt_tables_from_data(" in c
+    run = run_cart(src, tmp_path, Runner.INIT)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ["3.25", "2.25"]
