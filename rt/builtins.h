@@ -16,7 +16,7 @@ bool rt_parse_number(const uint8_t* s, uint16_t len, fix32_t* result);
 // Every builtin is rt_bi_<name>, with the builtin calling convention. The compiler reads this list to know
 // which global names are builtins, so this is the only place that defines them.
 #define RT_BUILTINS(X) \
-    X(printh) X(tostring) X(tostr) X(tonum) X(type) X(assert) \
+    X(printh) X(tostring) X(tostr) X(trace) X(tonum) X(type) X(assert) \
     X(add) X(del) X(deli) X(count) X(foreach) X(all) X(next) X(pairs) X(ipairs) X(inext) X(unpack) X(pack) X(select) \
     X(setmetatable) X(getmetatable) X(rawget) X(rawset) X(rawequal) X(rawlen) \
     X(sub) X(chr) X(ord) X(split) X(cocreate) X(coresume) X(costatus) X(yield) \

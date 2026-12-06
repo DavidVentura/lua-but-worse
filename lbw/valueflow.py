@@ -2783,6 +2783,13 @@ class _Solver:
                                 self.edge(self.pos(("resumed", coroutine.site), j), out[j])
                     self.watch(self.node(("coroutines", context)), yielding)
                 gives(NIL_VALUE)
+            case "trace":
+                # a message that isn't text comes back as it is, from the first argument or, after a coroutine, the
+                # second
+                self.add(out[0], STRING)
+                self.edge(args[0], out[0])
+                self.edge(args[1], out[0])
+                nil_after(1)
             case "costatus" | "type" | "tostr" | "tostring" | "chr" | "sub":
                 self.add(out[0], STRING)
                 nil_after(1)

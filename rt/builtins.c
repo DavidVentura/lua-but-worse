@@ -56,6 +56,35 @@ void rt_bi_tostring(rt_value* out, uint8_t nout, const rt_value* args, uint16_t 
     ret1_owned(out, nout, s);
 }
 
+// trace([coroutine,] [message [, level]]), pico-8's debug.traceback: the message and a line under it, then the stack
+// traceback's heading. Compiled code keeps no record of the calls it's in, so the heading has no frames under it. A
+// message that is neither a string, a number nor nil comes back as it is.
+void rt_bi_trace(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
+    uint16_t first = nargs > 0 && args[0].tag == RT_THREAD ? 1 : 0;
+    rt_value message = rt_arg(args, nargs, first);
+    if (message.tag != RT_NIL && message.tag != RT_STR && message.tag != RT_NUM) {
+        ret1(out, nout, message);
+        return;
+    }
+    static const char heading[] = "stack traceback:";
+    if (message.tag == RT_NIL) {
+        ret1_owned(out, nout, rt_str_new((const uint8_t*)heading, sizeof(heading) - 1));
+        return;
+    }
+    rt_value text = RT_NIL_V;
+    rt_tostring(&text, message);
+    uint16_t len = rt_str_len(text);
+    uint8_t* joined = malloc(len + 1 + sizeof(heading) - 1);
+    if (joined == NULL) rt_error("out of memory");
+    memcpy(joined, rt_str_data(text), len);
+    joined[len] = '\n';
+    memcpy(joined + len + 1, heading, sizeof(heading) - 1);
+    rt_value traced = rt_str_new(joined, len + 1 + sizeof(heading) - 1);
+    free(joined);
+    rt_decref(text);
+    ret1_owned(out, nout, traced);
+}
+
 void rt_bi_tostr(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
     rt_value v = rt_arg(args, nargs, 0);
     char buf[32];
@@ -790,6 +819,15 @@ static uint32_t rng_next(void) {
     rng_hi = ((rng_hi >> 16) | (rng_hi << 16)) + rng_lo;
     rng_lo += rng_hi;
     return rng_hi;
+}
+
+rt_rng rt_rng_state(void) {
+    return (rt_rng){.hi = rng_hi, .lo = rng_lo};
+}
+
+void rt_rng_state_set(rt_rng state) {
+    rng_hi = state.hi;
+    rng_lo = state.lo;
 }
 
 void rt_bi_srand(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {

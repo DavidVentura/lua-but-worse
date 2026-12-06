@@ -686,6 +686,12 @@ rt_value rt_std_add(rt_value t, rt_value v);
 rt_value rt_std_insert(rt_value t, rt_value v, rt_value position);
 rt_value rt_std_add_args(const rt_value* args, uint16_t nargs);
 int32_t rt_rnd_limit(int32_t limit);
+// the random number generator's state, which the console shows to carts in memory
+typedef struct {
+    uint32_t hi, lo;
+} rt_rng;
+rt_rng rt_rng_state(void);
+void rt_rng_state_set(rt_rng state);
 int32_t rt_std_rnd_number(rt_value a);
 rt_value rt_std_rnd(rt_value a);
 rt_value rt_std_pack(const rt_value* args, uint16_t nargs);

@@ -123,6 +123,10 @@ BUILTINS = {
     "tostr": Builtin(results=ResultCount(1), type=STR, retains=Retains.NOTHING, reads=False, writes=False,
                      array_writes=False, allocates=True, external=False, suspends=False, calls=Calls.NEVER,
                      numeric=None),
+    # trace gives back a message that isn't text as it is
+    "trace": Builtin(results=ResultCount(1), type=ANY, retains=Retains.EVERYTHING, reads=False, writes=False,
+                     array_writes=False, allocates=True, external=False, suspends=False, calls=Calls.NEVER,
+                     numeric=None),
     "tostring": Builtin(results=ResultCount(1), type=STR, retains=Retains.NOTHING, reads=False, writes=False,
                         array_writes=False, allocates=True, external=False, suspends=False, calls=Calls.NEVER,
                         numeric=None),
