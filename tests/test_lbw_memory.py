@@ -8,7 +8,7 @@ from lbw.codegen import CartGen
 from lbw.compile import builtins_from
 from lbw.parser import parse
 from lbw.resolve import resolve
-from conftest import Runtime, Sanitizers
+from conftest import Runner, Runtime, Sanitizers
 from test_lbw_cases import ROOT
 from conftest import EVALUATOR
 
@@ -394,7 +394,7 @@ def test_sequential_coroutine_scratch_does_not_grow_with_statement_count(tmp_pat
     frame = cart.function_name(worker) + '_frame'
     c = tmp_path / 'cart.c'
     c.write_text(generated + '\n_Static_assert(sizeof(' + frame + ') < 256, "coroutine scratch grew with statements");\n')
-    run = runtime.run(runtime.build([c, runtime.runner], tmp_path / 'cart'))
+    run = runtime.run(runtime.build([c, runtime.runners[Runner.MAIN]], tmp_path / 'cart'))
     assert run.returncode == 0, run.stdout + run.stderr
 
 

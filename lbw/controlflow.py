@@ -8,7 +8,7 @@ from . import ir
 from .lattice import Body
 from .resolve import LocalRef
 from .table_facts import TableFacts
-from .table_writes import TableWrites, Writes
+from .table_writes import TableWrites, Writes, overlaps
 from .valueflow import ValueFlow
 
 
@@ -99,6 +99,11 @@ class _Forwarding:
                           and not isinstance(op.value, bool)}
         self.tables = TableFacts(flow)
         self.plain_owners: dict[tuple[ir.Value, ir.IndexMode], bool] = {}
+        # every field any state has known, by the allocation sites of its owner, so a write finds the fields it
+        # may change without going through every field known
+        self.at_site: dict[int, set] = {}
+        # every value any known field has had as its owner or value: only these a redefinition can make stale
+        self.mentioned: set[ir.Value] = set()
 
     @staticmethod
     def tracked(binding) -> bool:
@@ -123,15 +128,30 @@ class _Forwarding:
         return same.get(owner, owner), constant, mode
 
     def kept(self, fields: Fields, writes: Writes) -> Fields:
-        return {field: value for field, value in fields.items()
-                if not writes.affects(self.writes.sites(self.fid, field[0]), frozenset({field[1]}))}
+        if writes.anything:
+            return {}
+        written = writes.sites()
+        changed = {field for site, keys in written.items() for field in self.at_site.get(site, ())
+                   if field in fields and overlaps(keys, frozenset({field[1]}))}
+        # a long run of operations writing nothing known mustn't copy every field known at each
+        if not changed:
+            return fields
+        return {field: value for field, value in fields.items() if field not in changed}
+
+    def known(self, fields: Fields, field, value: ir.Value) -> Fields:
+        for site in self.writes.sites(self.fid, field[0]):
+            self.at_site.setdefault(site, set()).add(field)
+        self.mentioned.update((field[0], value))
+        return {**fields, field: value}
 
     def step(self, op, known: Known) -> tuple[Optional[ir.Alias], Known]:
         fields, locals_, same = known
         # in a loop an operation defines its results again, so what was known of their last values no longer holds
         defined = set(ir.results(op))
         if defined:
-            fields = {field: value for field, value in fields.items() if field[0] not in defined and value not in defined}
+            if not self.mentioned.isdisjoint(defined):
+                fields = {field: value for field, value in fields.items()
+                          if field[0] not in defined and value not in defined}
             locals_ = {binding: value for binding, value in locals_.items() if value not in defined}
             same = {value: origin for value, origin in same.items() if value not in defined and origin not in defined}
         match op:
@@ -149,12 +169,12 @@ class _Forwarding:
             case ir.LoadIndex(result, owner, key, mode) if (field := self.field(owner, key, mode, same)) is not None:
                 if field in fields:
                     return ir.Alias(result, fields[field]), (fields, locals_, same)
-                return None, ({**fields, field: result}, locals_, same)
+                return None, (self.known(fields, field, result), locals_, same)
             case ir.StoreIndex(owner, key, value, mode) if (field := self.field(owner, key, mode, same)) is not None:
                 # a write by one key changes no other key, of this table or any other; the owner's metatables
                 # cannot redirect this write, so __newindex can't run here
                 writes = replace(self.writes.of(self.fid, op), anything=False)
-                return None, ({**self.kept(fields, writes), field: value}, locals_, same)
+                return None, (self.known(self.kept(fields, writes), field, value), locals_, same)
         writes = self.writes.of(self.fid, op)
         if writes.anything:
             return None, ({}, locals_, same)

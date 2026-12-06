@@ -5,6 +5,7 @@ from typing import Optional
 
 from . import ast
 from .evaluate import Folded, FoldedTable
+from .startfold import StartFold
 from .fix32 import ARITHMETIC, COMPARISON, Fix32, negate
 from .folding import Folder
 from .layout import MAX_ELEMENTS, MAX_KEYS
@@ -746,6 +747,10 @@ class Lowerer:
         args = self.arguments(e.args)
         result = self.value()
         builtin = self.res.builtin_name(e.func, self.is_builtin)
+        start = self.folder.start_fold(id(e))
+        if start is not None:
+            self.started(start, result)
+            return result
         if builtin is not None and self.fold(e, args, result, lambda inputs: self.folder.fold(builtin, inputs)):
             return result
         if callee is not None and self.folder.folds_function(e.func.name) \
@@ -831,17 +836,81 @@ class Lowerer:
         self.folded_tables[table] = (item, source, self.current.index, len(self.current.operations))
         return table
 
-    def constructor(self, result: Value, source: Source, table: FoldedTable) -> list[Operation]:
+    def started(self, start: StartFold, result: Value):
+        """What a call at the start of _init worked out leaves where it was: the console calls it made, the
+        globals it changed and its results, each table among them built once wherever it is held."""
+        items = [arg for _, args in start.evaluation.console for arg in args] \
+            + [value for _, value in start.written] + list(start.evaluation.results)
+        held: dict[int, int] = {}
+        given: list[FoldedTable] = []
+        new: list[FoldedTable] = []
+
+        def count(item):
+            if not isinstance(item, FoldedTable):
+                return
+            held[id(item)] = held.get(id(item), 0) + 1
+            if held[id(item)] > 1:
+                return
+            if id(item) in start.paths:
+                given.append(item)
+                return
+            for inner in list(item.array) + [x for pair in item.hash for x in pair]:
+                count(inner)
+            new.append(item)
+
+        for item in items:
+            count(item)
+        built: dict[int, Value] = {}
+        # the tables the call was given, read from where they are before the stores below change them
+        for table in given:
+            name, keys = start.paths[id(table)]
+            value = self.value()
+            self.emit(Load(value, GlobalRef(name)))
+            for key in keys:
+                inner = self.value()
+                self.emit(LoadIndex(inner, value, self.constant(key), IndexMode.RAW))
+                value = inner
+            built[id(table)] = value
+        # new is in the order tables finish, so a table held in several places is built before what holds it
+        for table in new:
+            if held[id(table)] > 1:
+                built[id(table)] = self.built_table(table, built)
+
+        def value_of(item: Folded) -> Value:
+            if not isinstance(item, FoldedTable):
+                return self.constant(item)
+            return built[id(item)] if id(item) in built else self.built_table(item, built)
+
+        for name, console_args in start.evaluation.console:
+            source = Source(self.folder.nested_site(), self.region, self.repeated)
+            arguments = Arguments(tuple(value_of(item) for item in console_args))
+            made = self.value()
+            self.calls[source.expression] = Invocation(made, Builtin(name), arguments)
+            self.emit(Call(made, Builtin(name), arguments, source))
+        for name, item in start.written:
+            self.emit(Store(GlobalRef(name), value_of(item)))
+        self.spread[result] = tuple(value_of(item) for item in start.evaluation.results)
+
+    def built_table(self, table: FoldedTable, built: dict[int, Value]) -> Value:
+        value = self.value()
+        for op in self.constructor(value, Source(self.folder.nested_site(), self.region, self.repeated), table, built):
+            self.emit(op)
+        return value
+
+    def constructor(self, result: Value, source: Source, table: FoldedTable,
+                    built: Optional[dict[int, Value]] = None) -> list[Operation]:
         """The operations of a constructor that makes a folded table, as the cart's own constructor of those
-        constants would be lowered."""
+        constants would be lowered; a table within it that is in `built` is the value there."""
         operations: list[Operation] = []
 
         def constant(item) -> Value:
+            if isinstance(item, FoldedTable) and built is not None and id(item) in built:
+                return built[id(item)]
             value = self.value()
             if isinstance(item, FoldedTable):
                 # made just before the table holding it, a constructor of its own
                 nested = Source(self.folder.nested_site(), source.region, source.repeated)
-                operations.extend(self.constructor(value, nested, item))
+                operations.extend(self.constructor(value, nested, item, built))
             else:
                 operations.append(Constant(value, item))
             return value

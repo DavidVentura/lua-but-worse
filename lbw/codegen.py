@@ -22,7 +22,8 @@ from .builtin_facts import BUILTINS, NUMERIC, Builtin, Calls, Retains
 from .evaluate import Evaluator, Folded
 from .folding import Folder
 from .cartfold import CartFolder, Effects, Folding, definitions, foldable_builtin, foldable_functions, \
-    invariant_candidates, invariant_values, pure_functions, recorded_console
+    invariant_candidates, invariant_values, pure_functions, recorded_console, start_functions
+from .startfold import Start, StartFold, start_folds, start_reached, start_seeds
 from .c import KindChecks, closure_signature
 from .api import Identifier, Invocation, Number, ParseError, flags, identifier, natural, read_macro
 from .lattice import ANY, BOOL, NIL, NONE, NUM, SCALAR, STR, TAB, Body, only
@@ -321,10 +322,10 @@ class CartGen:
         runtime = {name: function for name, function in builtins.functions.items() if name in BUILTINS}
         builtin_folder = Folder(builtins.evaluator,
                                 {name: (function.symbol, function.facts) for name, function in runtime.items()})
-        functions = None
+        functions, starts = None, {}
         if folding == Folding.BUILTINS_AND_FUNCTIONS:
-            functions = self.function_folder(builtins, runtime, builtin_folder, defined)
-        folder = replace(builtin_folder, functions=functions)
+            functions, starts = self.function_folder(builtins, runtime, builtin_folder, defined)
+        folder = replace(builtin_folder, functions=functions, starts=starts)
         try:
             self.lowered_functions = lower_functions(self.res, self.function_bodies(), self.known_globals,
                                                      self.is_builtin, folder)
@@ -608,9 +609,10 @@ class CartGen:
         return "\n".join(out) + "\n"
 
     def function_folder(self, builtins: Builtins, runtime: dict[str, BuiltinFunction], builtin_folder: Folder,
-                        defined: dict[str, FunctionInfo]) -> CartFolder:
+                        defined: dict[str, FunctionInfo]) -> tuple[CartFolder, dict[int, StartFold]]:
         """What folds calls of the cart's functions: those reading only their arguments, and those reading the
-        globals the start of the cart gives constants for good too, or making console calls."""
+        globals the start of the cart gives constants for good too, or making console calls; and the calls at the
+        start of _init worked out from what the globals hold there."""
         evaluator = builtins.evaluator
         # console calls are recorded in the evaluator, and made where the folded call was
         console = tuple(sorted(name for name in builtins.functions if recorded_console(name)))
@@ -618,22 +620,31 @@ class CartGen:
                                       for name in console}, {}, evaluator)
         folding_builtins = frozenset(name for name in runtime if foldable_builtin(name)) | frozenset(console)
 
-        def folder(names: frozenset[str], invariants: dict[str, Folded]) -> CartFolder:
-            readable = names | frozenset(invariants) | folding_builtins
+        def folder(names: frozenset[str], anywhere: frozenset[str], seeds: tuple[tuple[str, Folded], ...]) -> CartFolder:
+            readable = anywhere | frozenset(name for name, _ in seeds) | folding_builtins
             return CartFolder(evaluator, definitions(self.chunk, self.res, {n: defined[n] for n in names}),
-                              lambda chunk: folding_cart(chunk, hosting, readable, console), invariants, console)
+                              lambda chunk: folding_cart(chunk, hosting, readable, console), seeds, console, anywhere)
+
+        def constant(functions: CartFolder):
+            return lambda name, args: builtin_folder.fold(name, args) if self.is_builtin(name) \
+                else functions.fold(name, args) if functions.folds(name) else None
 
         pure = pure_functions(self.res, defined, self.is_builtin)
-        pure_folder = folder(pure, {})
+        pure_folder = folder(pure, pure, ())
         candidates = invariant_candidates(self.chunk, self.res, pure, self.is_builtin)
-        invariants = invariant_values(candidates, builtin_folder.fold, pure_folder.fold,
-                                      self.is_builtin)
-        foldable = foldable_functions(self.res, defined, self.is_builtin, frozenset(invariants), Effects.CONSOLE)
-        if foldable == pure:
-            return pure_folder
+        invariants = tuple(sorted(invariant_values(candidates, constant(pure_folder)).items(), key=lambda item: item[0]))
+        foldable = foldable_functions(self.res, defined, self.is_builtin, frozenset(name for name, _ in invariants),
+                                      Effects.CONSOLE)
+        start = Start(self.chunk, self.res, defined, self.is_builtin,
+                      start_functions(self.res, defined, self.is_builtin), constant(pure_folder))
+        starting = start_reached(start)
+        seeds = start_seeds(start) if starting else ()
+        if foldable == pure and not starting:
+            return pure_folder, {}
         pure_folder.close()
         # what the pure functions gave stays true in a cart with more functions
-        return replace(folder(foldable, invariants), folded=dict(pure_folder.folded))
+        functions = replace(folder(foldable | starting, foldable, invariants + seeds), folded=dict(pure_folder.folded))
+        return functions, start_folds(replace(start, fold_constant=constant(functions)), functions, seeds)
 
     def env_support(self) -> list[str]:
         """The global _ENV: a table whose metamethods reach the globals' slots by name.
@@ -657,7 +668,7 @@ class CartGen:
         for name in builtins:
             self.const_str(name.encode())
         for i, name in enumerate(builtins):
-            entries[self.consts[name.encode()]] = f"{{ENV_REFUSED, 0}}" if refused(name) else f"{{ENV_BUILTIN, {i}}}"
+            entries[self.consts[name.encode()]] = "{ENV_REFUSED, 0}" if refused(name) else f"{{ENV_BUILTIN, {i}}}"
         unknown = '        rt_error("_ENV: a folded call reads %.*s", rt_str_len(args[1]), rt_str_data(args[1]));' \
             if self.hosted is not None else "        rt_rawget(&v, ENV_REST, args[1]);"
         wrappers = [self.builtin_wrapper(n) for n in builtins]

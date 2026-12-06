@@ -4,6 +4,7 @@ from typing import Optional
 
 from .builtin_facts import Builtin, Calls, Retains
 from .cartfold import CartFolder
+from .startfold import StartFold
 from .evaluate import Evaluation, Evaluator, Folded, FoldedTable
 
 
@@ -18,6 +19,8 @@ class Folder:
     # the constructor sites of tables folded inside others, which no expression of the cart makes: numbered apart
     # from expressions, whose sites are their ids
     nested_sites: itertools.count = field(default_factory=lambda: itertools.count(-1, -1))
+    # the calls at the start of _init worked out, by the id of their call expression
+    starts: dict[int, StartFold] = field(default_factory=dict)
 
     def fold(self, name: str, args: tuple[Folded, ...]) -> Evaluation | None:
         if name not in self.builtins:
@@ -37,6 +40,9 @@ class Folder:
 
     def fold_function(self, name: str, args: tuple[Folded, ...]) -> Evaluation | None:
         return self.functions.fold(name, args)
+
+    def start_fold(self, call: int) -> Optional[StartFold]:
+        return self.starts.get(call)
 
     def nested_site(self) -> int:
         return next(self.nested_sites)

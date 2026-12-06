@@ -5,9 +5,9 @@ import hashlib
 import os
 import subprocess
 from dataclasses import dataclass
-from enum import IntEnum
+from enum import Enum, IntEnum, auto
 from pathlib import Path
-from typing import Union
+from typing import Optional, Union
 
 from .slots import SlotKind
 
@@ -64,8 +64,33 @@ class _Value(ctypes.Union):
 
 
 class _Unreadable(Exception):
-    """A result the compiler can't write as constants: a function, a coroutine, a table with a metatable, or a
-    table reached twice, whose identity a copy would lose."""
+    """A result the compiler can't write as constants: a function, a coroutine, a table with a metatable, a table
+    within itself, or a table reached twice where the compiler would copy it."""
+
+
+class Sharing(Enum):
+    # a table reached twice is refused: what reads the results builds each place's table apart
+    REFUSED = auto()
+    # a table reached twice is the one FoldedTable, which what reads the results builds once
+    KEPT = auto()
+
+
+class _Reading:
+    """What reading the values one call left reads each table as, and the tables the call was given: each reads as
+    the FoldedTable it was made from while it holds what it was given."""
+
+    def __init__(self, sharing: Sharing, given: dict[int, tuple[FoldedTable, bool]]):
+        self.sharing = sharing
+        self.done: dict[int, FoldedTable] = {}
+        self.open: set[int] = set()
+        # a given table's handle -> what it was made from, and whether the call may change what it holds
+        self.given = given
+
+
+@dataclass(frozen=True)
+class Globals:
+    """The globals whose values a folded call changed: each one's index in G and what it left there."""
+    written: dict[int, "Folded"]
 
 
 class Evaluator:
@@ -103,7 +128,8 @@ class Evaluator:
     def call(self, symbol: str, args: tuple[Folded, ...]) -> tuple[Folded, ...] | None:
         """Every result of the builtin with C symbol `symbol` on `args`, or None when the call errors or gives
         something that isn't constant data."""
-        return self.results(lambda values, count: self.evaluate(symbol, values, count), args)
+        return self.results(lambda values, count: self.evaluate(symbol, values, count), args,
+                            _Reading(Sharing.REFUSED, {}))
 
     def call_function(self, function: _Value, args: tuple[Folded, ...], console: tuple[str, ...]) -> Evaluation | None:
         """The same for a cart's function, a value its compiled code made in this runtime, with the console calls
@@ -113,21 +139,57 @@ class Evaluator:
             if not self.lib.lbw_evaluate_function(function, values, count, ctypes.byref(results), ctypes.byref(given)):
                 return None
             return self.hold(results, given)
+        return self.evaluation(run, args, console, _Reading(Sharing.REFUSED, {}))
+
+    def call_with_globals(self, function: _Value, args: tuple[Folded, ...], console: tuple[str, ...], globals_,
+                          given: dict[int, Folded], changing: frozenset[int]) -> tuple[Evaluation, Globals] | None:
+        """The same, with each global at an index in `given` first set to its value there, and what the call left
+        in them: the tables it was given may change only where they are the values of the globals in `changing`,
+        and a table reached from several places is one FoldedTable."""
+        made: dict[int, _Value] = {}
+        tables: dict[int, FoldedTable] = {}
+        for index, value in given.items():
+            old = _Value()
+            ctypes.memmove(ctypes.byref(old), ctypes.byref(globals_[index]), ctypes.sizeof(_Value))
+            globals_[index] = self.make(value, made, tables)
+            self.lib.lbw_drop(old)
+        changeable = {id(given[index]) for index in changing if isinstance(given.get(index), FoldedTable)}
+        reading = _Reading(Sharing.KEPT, {value_key(made[key]): (tables[key], key in changeable) for key in made})
+
+        def run(values, count):
+            results, returned = ctypes.POINTER(_Value)(), ctypes.c_uint16()
+            if not self.lib.lbw_evaluate_function(function, values, count, ctypes.byref(results), ctypes.byref(returned)):
+                return None
+            return self.hold(results, returned)
+        evaluation = self.evaluation(run, args, console, reading)
+        if evaluation is None:
+            return None
+        written = {}
+        try:
+            for index, value in given.items():
+                left = self.read(globals_[index], reading)
+                if not same(left, value):
+                    written[index] = left
+        except _Unreadable:
+            return None
+        return evaluation, Globals(written)
+
+    def evaluation(self, run, args: tuple[Folded, ...], console: tuple[str, ...], reading: _Reading) -> Evaluation | None:
         self.lib.lbw_log_clear()
-        results = self.results(run, args)
-        calls = self.recorded(console)
+        results = self.results(run, args, reading)
+        calls = self.recorded(console, reading)
         self.lib.lbw_log_clear()
         if results is None or calls is None:
             return None
         return Evaluation(results, calls)
 
-    def recorded(self, console: tuple[str, ...]) -> tuple[tuple[str, tuple[Folded, ...]], ...] | None:
+    def recorded(self, console: tuple[str, ...], reading: _Reading) -> tuple[tuple[str, tuple[Folded, ...]], ...] | None:
         calls = []
         for i in range(self.lib.lbw_log_count()):
             which, count = ctypes.c_uint8(), ctypes.c_uint16()
             args = self.lib.lbw_log_call(i, ctypes.byref(which), ctypes.byref(count))
             try:
-                calls.append((console[which.value], tuple(self.read(args[j], set()) for j in range(count.value))))
+                calls.append((console[which.value], tuple(self.read(args[j], reading) for j in range(count.value))))
             except _Unreadable:
                 return None
         return tuple(calls)
@@ -143,7 +205,7 @@ class Evaluator:
             raise RuntimeError(f"{library}: the top-level code of a cart of function definitions failed")
         return LoadedCart(self, getattr(lib, globals_accessor)(), console)
 
-    def results(self, run, args: tuple[Folded, ...]) -> tuple[Folded, ...] | None:
+    def results(self, run, args: tuple[Folded, ...], reading: _Reading) -> tuple[Folded, ...] | None:
         values = (_Value * max(len(args), 1))()
         for i, arg in enumerate(args):
             values[i] = self.make(arg)
@@ -153,7 +215,7 @@ class Evaluator:
         if results is None:
             return None
         try:
-            return tuple(self.read(value, set()) for value in results)
+            return tuple(self.read(value, reading) for value in results)
         except _Unreadable:
             return None
         finally:
@@ -187,8 +249,10 @@ class Evaluator:
         self.lib.lbw_release(results, given)
         return held
 
-    def make(self, folded: Folded) -> _Value:
-        """An owned runtime value for `folded`."""
+    def make(self, folded: Folded, made: Optional[dict[int, _Value]] = None,
+             tables: Optional[dict[int, FoldedTable]] = None) -> _Value:
+        """An owned runtime value for `folded`; with `made`, a FoldedTable reached twice is the one table, and
+        `made` and `tables` keep each table made and what it was made from, by the FoldedTable's id."""
         value = _Value()
         if folded is None:
             return value
@@ -201,18 +265,25 @@ class Evaluator:
         if type(folded) is bytes:
             return self.lib.rt_str_new(folded, len(folded))
         assert isinstance(folded, FoldedTable), folded
+        if made is not None and id(folded) in made:
+            ctypes.memmove(ctypes.byref(value), ctypes.byref(made[id(folded)]), ctypes.sizeof(_Value))
+            self.lib.lbw_hold(value)
+            return value
         elements = self.lib.rt_array_begin(len(folded.array), SlotKind.BOXED.value, None, ctypes.byref(value))
+        if made is not None:
+            made[id(folded)] = value
+            tables[id(folded)] = folded
         # the table takes the references made for its elements
         for i, element in enumerate(folded.array):
-            elements[i] = self.make(element)
+            elements[i] = self.make(element, made, tables)
         for key, item in folded.hash:
-            k, v = self.make(key), self.make(item)
+            k, v = self.make(key, made, tables), self.make(item, made, tables)
             self.lib.rt_setindex(value, k, v)
             self.lib.lbw_drop(k)
             self.lib.lbw_drop(v)
         return value
 
-    def read(self, value: _Value, seen: set[int]) -> Folded:
+    def read(self, value: _Value, reading: _Reading) -> Folded:
         match value.tag:
             case _Tag.NIL:
                 return None
@@ -223,13 +294,18 @@ class Evaluator:
             case _Tag.STR:
                 return bytes(self.lib.rt_str_data(value)[:self.lib.rt_str_len(value)])
             case _Tag.TAB:
-                return self.read_table(value, seen)
+                return self.read_table(value, reading)
         raise _Unreadable(value.tag)
 
-    def read_table(self, table: _Value, seen: set[int]) -> FoldedTable:
-        if value_key(table) in seen:
-            raise _Unreadable("a table reached twice")
-        seen.add(value_key(table))
+    def read_table(self, table: _Value, reading: _Reading) -> FoldedTable:
+        handle = value_key(table)
+        if handle in reading.done:
+            if reading.sharing == Sharing.REFUSED:
+                raise _Unreadable("a table reached twice")
+            return reading.done[handle]
+        if handle in reading.open:
+            raise _Unreadable("a table within itself")
+        reading.open.add(handle)
         metatable = self.evaluate("rt_bi_getmetatable", (_Value * 1)(table), 1)
         if metatable is None or any(m.tag != _Tag.NIL for m in metatable):
             raise _Unreadable("a metatable")
@@ -243,7 +319,7 @@ class Evaluator:
                     break
                 entries.append((step[0], step[1] if len(step) > 1 else _Value()))
                 key = step[0]
-            pairs = [(self.read(k, seen), self.read(v, seen)) for k, v in entries]
+            pairs = [(self.read(k, reading), self.read(v, reading)) for k, v in entries]
         finally:
             for k, v in entries:
                 self.lib.lbw_drop(k)
@@ -254,7 +330,16 @@ class Evaluator:
             length += 1
         array = tuple(positions[(i + 1) << 16] for i in range(length))
         rest = tuple((k, v) for k, v in pairs if not (type(k) is int and 0 < k <= length << 16 and k & 0xFFFF == 0))
-        return FoldedTable(array, rest)
+        found = FoldedTable(array, rest)
+        reading.open.discard(handle)
+        if handle in reading.given:
+            original, changes = reading.given[handle]
+            if same(found, original):
+                found = original
+            elif not changes:
+                raise _Unreadable("a table the call was given, and something else may hold, changed")
+        reading.done[handle] = found
+        return found
 
 
 @dataclass(frozen=True)
@@ -266,6 +351,38 @@ class LoadedCart:
     def call(self, index: int, args: tuple[Folded, ...]) -> Evaluation | None:
         """Calling the function in global `index` on `args`, as Evaluator.call_function gives it."""
         return self.evaluator.call_function(self.globals[index], args, self.console)
+
+    def call_with_globals(self, index: int, args: tuple[Folded, ...], given: dict[int, Folded],
+                          changing: frozenset[int]) -> tuple[Evaluation, Globals] | None:
+        """The same with the globals `given`, as Evaluator.call_with_globals gives it."""
+        return self.evaluator.call_with_globals(self.globals[index], args, self.console, self.globals, given, changing)
+
+
+def same(left: Folded, right: Folded) -> bool:
+    """Whether two values are the same to the cart: scalars of one kind and value, or tables whose entries are,
+    with any table within them the very same one."""
+    if not (isinstance(left, FoldedTable) and isinstance(right, FoldedTable)):
+        return same_item(left, right)
+    if left is right:
+        return True
+    if len(left.array) != len(right.array) or len(left.hash) != len(right.hash):
+        return False
+    if not all(same_item(item, other) for item, other in zip(left.array, right.array)):
+        return False
+    # a table made again from what was read may iterate its keys in another order
+    entries = {item_key(k): v for k, v in right.hash}
+    return all(item_key(k) in entries and same_item(v, entries[item_key(k)]) for k, v in left.hash)
+
+
+def item_key(item: Folded) -> tuple:
+    return ("table", id(item)) if isinstance(item, FoldedTable) else (type(item), item)
+
+
+def same_item(left: Folded, right: Folded) -> bool:
+    if isinstance(left, FoldedTable) or isinstance(right, FoldedTable):
+        return left is right
+    # Python takes 0 for False
+    return type(left) is type(right) and left == right
 
 
 def value_key(table: _Value) -> int:

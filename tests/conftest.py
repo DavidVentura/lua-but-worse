@@ -46,6 +46,13 @@ class Lifetimes(Enum):
         return Lifetimes.CHECKED if setting == "checked" else Lifetimes.TRUSTED
 
 
+class Runner(Enum):
+    """How a test cart starts once its main chunk ran: by main() alone, or by _init() as the engine calls it, then
+    main()."""
+    MAIN = "runner"
+    INIT = "init_runner"
+
+
 class Runtime:
     """The runtime and the test runner, built once per session for every test to link its own C against: compiling
     the runtime took most of each test's build."""
@@ -55,7 +62,8 @@ class Runtime:
         self.compile = ["gcc", "-std=gnu11", "-g", "-O0", *sanitizers.value, *lifetimes.value, f"-I{ROOT / 'rt'}",
                         f"-I{ROOT}"]
         sources = [ROOT / "rt" / "rt.c", ROOT / "rt" / "builtins.c", ROOT / "fix32.c",
-                   ROOT / "tests" / "lbw_support" / "exit_on_crash.c", ROOT / "tests" / "lbw_support" / "runner.c"]
+                   ROOT / "tests" / "lbw_support" / "exit_on_crash.c"] \
+            + [ROOT / "tests" / "lbw_support" / f"{runner.value}.c" for runner in Runner]
         objects = [directory / f"{source.stem}.o" for source in sources]
         with ThreadPoolExecutor() as pool:
             builds = [pool.submit(subprocess.run, [*self.compile, "-c", str(source), "-o", str(target)],
@@ -63,7 +71,8 @@ class Runtime:
                       for source, target in zip(sources, objects)]
             for build in builds:
                 build.result()
-        *self.objects, self.runner = objects
+        self.objects = objects[:-len(Runner)]
+        self.runners = dict(zip(Runner, objects[-len(Runner):]))
 
     def build(self, sources: list[Path], exe: Path) -> Path:
         subprocess.run([*self.compile, *map(str, sources), *map(str, self.objects), "-lm", "-o", str(exe)],
@@ -74,11 +83,11 @@ class Runtime:
         return subprocess.run([str(exe)], capture_output=True, text=True,
                               env=dict(os.environ, ASAN_OPTIONS=asan_options), timeout=60)
 
-    def run_cart(self, src: str, directory: Path) -> subprocess.CompletedProcess:
+    def run_cart(self, src: str, directory: Path, runner: Runner = Runner.MAIN) -> subprocess.CompletedProcess:
         """Compiles `src`, builds it with the test runner and runs its main()."""
         c = directory / "cart.c"
         c.write_text(compile_source(EVALUATOR, src, test_hooks=True, kind_checks=KindChecks.CHECKED))
-        return self.run(self.build([c, self.runner], directory / "cart"))
+        return self.run(self.build([c, self.runners[runner]], directory / "cart"))
 
 
 SANITIZERS = pytest.StashKey[Sanitizers]()

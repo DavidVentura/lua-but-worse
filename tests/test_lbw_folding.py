@@ -4,8 +4,8 @@ from lbw import ir, valueflow
 from lbw.codegen import CartGen, folding_cart
 from lbw.compile import builtins_from
 from lbw.parser import parse
-from lbw.resolve import resolve
-from conftest import EVALUATOR
+from lbw.resolve import GlobalRef, resolve
+from conftest import EVALUATOR, Runner
 from test_lbw_call_coverage import CONSOLE
 
 
@@ -322,3 +322,90 @@ def test_a_global_assigned_after_a_call_of_a_cart_function_is_read_when_the_cart
     function main() printh(scaled(1)) return 0 end
     ''')
     assert len(direct_calls(operations)) == 1
+
+
+# a cart loading its data at the start: rows of strings become objects, each also named in a table held only by
+# glob, and found again there by the rows of the next table
+LOADING = '''
+glob = {}
+function data(s, kind)
+  local rows, props = {}, nil
+  for line in all(split(s, "/")) do
+    local values = split(line)
+    if props == nil then
+      props = values
+    else
+      local o = {}
+      for i = 1, #values do
+        local v = values[i]
+        o[props[i]] = glob[v] or v
+      end
+      rows[o.name] = o
+      add(rows, o)
+      if kind then glob[kind .. "." .. o.name] = o end
+    end
+  end
+  return rows
+end
+function loaddata()
+  models = data("name,size/cessna,3/pitts,2", "mdl")
+  planes = data("name,mdl,stars/c,mdl.cessna,0/p,mdl.pitts,15")
+  cls(1)
+end
+'''
+
+
+def test_a_call_at_the_start_of_init_folds_into_what_it_left_with_tables_held_in_several_places_built_once(tmp_path, run_cart):
+    src = LOADING + '''
+    function _init() loaddata() end
+    function main()
+      printh(tostr(planes.c.mdl == models.cessna) .. " " .. tostr(glob["mdl.pitts"] == models[2]))
+      printh(planes.p.mdl.size + planes[2].stars .. " " .. #planes .. " " .. #models)
+      return 0
+    end
+    '''
+    operations = lowered(src, "_init", apis=[CONSOLE])
+    assert direct_calls(operations) == []
+    assert builtin_calls(operations) == ["cls"]
+    stored = {op.binding.name for op in operations if isinstance(op, ir.Store) and isinstance(op.binding, GlobalRef)}
+    assert stored == {"glob", "models", "planes"}
+    run = run_cart(src.replace("cls(1)", ""), tmp_path, Runner.INIT)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ["true true", "17 2 2"]
+
+
+def test_a_call_at_the_start_reading_what_other_code_may_have_changed_is_left_to_the_cart(tmp_path, run_cart):
+    src = '''
+    function link() inner = {n = 1} outer = {inner = inner} end
+    function nudge() outer.inner.n += flr(rnd(1)) + 1 end
+    function tally() total = inner.n * 10 end
+    function _init() link() nudge() tally() end
+    function main() printh(total) return 0 end
+    '''
+    operations = lowered(src, "_init")
+    # nudge changes the table inner holds too: what tally reads is only known when the cart runs
+    assert len(direct_calls(operations)) == 2
+    stored = {op.binding.name for op in operations if isinstance(op, ir.Store) and isinstance(op.binding, GlobalRef)}
+    assert stored == {"inner", "outer"}
+    run = run_cart(src, tmp_path, Runner.INIT)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ["20"]
+
+
+def test_calls_at_the_start_fold_only_where_init_runs_once_from_top_to_bottom():
+    loading = LOADING.replace("cls(1)", "")
+    calling_init_again = loading + 'function _init() loaddata() end\nfunction _update() _init() end'
+    naming_env = loading + 'function _init() loaddata() end\nfunction _update() _ENV["_init"]() end'
+    in_a_loop = loading + 'function _init() for i = 1, 2 do loaddata() end end'
+    going_back = loading + 'function _init() ::again:: loaddata() if #planes < 2 then goto again end end'
+    for src in (calling_init_again, naming_env, in_a_loop, going_back):
+        assert len(direct_calls(lowered(src, "_init"))) == 1, src
+
+
+def test_a_call_at_the_start_reading_the_console_or_assigning_a_function_is_left_to_the_cart():
+    src = '''
+    function pressed() held = btn(0) end
+    function define() handler = function() return 1 end end
+    function _init() pressed() define() end
+    '''
+    assert len(direct_calls(lowered(src, "_init", apis=[CONSOLE]))) == 2

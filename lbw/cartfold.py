@@ -6,6 +6,7 @@ function. Those functions are compiled into a cart of their own, built against t
 child process, so a call that never ends or crashes costs the compile a timeout and leaves the call to the cart."""
 import copy
 import hashlib
+import io
 import os
 import pickle
 import signal
@@ -18,7 +19,7 @@ from typing import Callable, Optional
 
 from . import ast
 from .builtin_facts import BUILTINS
-from .evaluate import COMPILE, Evaluation, Evaluator, Folded, FoldedTable
+from .evaluate import COMPILE, Evaluation, Evaluator, Folded, FoldedTable, item_key
 from .resolve import EnvRef, FunctionInfo, GlobalRef, LocalRef, Resolution, UpvalueRef, is_constant_glyph
 
 # builtins with their own state or whose values can't be read back as constants: coroutines and metatables
@@ -85,31 +86,61 @@ def pure_functions(res: Resolution, defined: dict[str, FunctionInfo], is_builtin
 
 def foldable_functions(res: Resolution, defined: dict[str, FunctionInfo], is_builtin: Callable[[str], bool],
                        invariants: frozenset[str], effects: Effects) -> frozenset[str]:
-    """The functions in `defined` whose calls on constants can be worked out at compile time: what they give and
-    do depends on nothing but their arguments and the globals in `invariants`, and what they do is no more than
-    `effects` allows."""
-    foldable = set(defined)
-    reads: dict[str, set[str]] = {}
-    for name, info in defined.items():
-        globals_read = function_globals(res, info, is_builtin, invariants, effects)
-        if globals_read is None:
-            foldable.discard(name)
-        else:
-            reads[name] = globals_read
-    # a function reading one that isn't foldable isn't either
+    """The functions in `defined` whose calls on constants can be worked out at compile time anywhere: what they
+    give and do depends on nothing but their arguments and the globals in `invariants`, they assign no global, and
+    what they do is no more than `effects` allows."""
+    uses = {name: global_use(res, info, is_builtin, effects) for name, info in defined.items()}
+    return closed(frozenset(name for name, use in uses.items() if use is not None and not use.writes),
+                  lambda name: uses[name].names - invariants)
+
+
+def start_functions(res: Resolution, defined: dict[str, FunctionInfo],
+                    is_builtin: Callable[[str], bool]) -> dict[str, "GlobalUse"]:
+    """The functions in `defined` whose calls at the start of the cart can be worked out at compile time from the
+    globals as the start leaves them, with every global each reads and assigns, through the functions it names."""
+    uses = {name: global_use(res, info, is_builtin, Effects.CONSOLE) for name, info in defined.items()}
+    # a global function assigned anew would be called directly by compiled code all the same
+    foldable = closed(frozenset(name for name, use in uses.items() if use is not None and not use.writes & defined.keys()),
+                      lambda name: uses[name].names & defined.keys())
+    found = {}
+    for name in foldable:
+        reached, pending = set(), [name]
+        while pending:
+            current = pending.pop()
+            if current not in reached:
+                reached.add(current)
+                pending.extend(uses[current].names & defined.keys())
+        found[name] = GlobalUse(frozenset().union(*(uses[n].names - defined.keys() for n in reached)),
+                                frozenset().union(*(uses[n].writes for n in reached)), frozenset(reached))
+    return found
+
+
+def closed(candidates: frozenset[str], needs: Callable[[str], frozenset[str]]) -> frozenset[str]:
+    """The candidates whose needs are all candidates that stay, however deep."""
+    kept = set(candidates)
     changed = True
     while changed:
         changed = False
-        for name in list(foldable):
-            if not reads[name] <= foldable:
-                foldable.discard(name)
+        for name in list(kept):
+            if not needs(name) <= kept:
+                kept.discard(name)
                 changed = True
-    return frozenset(foldable)
+    return frozenset(kept)
 
 
-def function_globals(res: Resolution, info: FunctionInfo, is_builtin: Callable[[str], bool],
-                     invariants: frozenset[str], effects: Effects) -> Optional[set[str]]:
-    """The cart functions `info` reads by name, or None if it touches anything else outside itself."""
+@dataclass(frozen=True)
+class GlobalUse:
+    """The globals a function names, reading them or calling them, but for builtins, and those it assigns; through
+    the functions it reaches, `functions`, where it says so."""
+    names: frozenset[str]
+    writes: frozenset[str]
+    functions: frozenset[str] = frozenset()
+
+
+def global_use(res: Resolution, info: FunctionInfo, is_builtin: Callable[[str], bool],
+               effects: Effects) -> Optional[GlobalUse]:
+    """The globals `info` names and assigns, or None if it reaches anything else outside itself: an enclosing
+    function's variable, a global by a name only known when it runs, or a builtin a folded call can't make."""
     inside = nested(info)
     # what a call statement calls: its results go nowhere, so a console call there can be made again as it was
     statement_callees = {id(node.call.func) for node in ast.nodes(info.node.body)
@@ -118,16 +149,18 @@ def function_globals(res: Resolution, info: FunctionInfo, is_builtin: Callable[[
     env_callees = {id(node.call.func.obj) for node in ast.nodes(info.node.body)
                    if isinstance(node, ast.CallStmt) and isinstance(node.call, ast.Call)
                    and isinstance(node.call.func, ast.Index) and isinstance(node.call.func.obj, ast.Name)}
-    functions: set[str] = set()
+    names: set[str] = set()
+    writes: set[str] = set()
     for node in ast.nodes(info.node.body):
         if isinstance(node, (ast.Assign, ast.CompoundAssign)):
-            targets = node.targets if isinstance(node, ast.Assign) else (node.target,)
-            if any(isinstance(t, ast.Name) and isinstance(res.binding(t), (GlobalRef, EnvRef)) for t in targets):
-                return None
+            for target in node.targets if isinstance(node, ast.Assign) else (node.target,):
+                if isinstance(target, ast.Name) and isinstance(res.binding(target), EnvRef):
+                    return None
+                if isinstance(target, ast.Name) and isinstance(res.binding(target), GlobalRef):
+                    writes.add(target.name)
         if not isinstance(node, ast.Name):
             continue
-        binding = res.binding(node)
-        match binding:
+        match res.binding(node):
             case LocalRef(var) | UpvalueRef(var):
                 if id(var.func) not in inside:
                     return None
@@ -135,8 +168,6 @@ def function_globals(res: Resolution, info: FunctionInfo, is_builtin: Callable[[
                 if effects != Effects.CONSOLE or id(node) not in env_callees:
                     return None
             case GlobalRef(name):
-                if name in invariants:
-                    continue
                 if is_builtin(name):
                     if foldable_builtin(name):
                         continue
@@ -144,10 +175,11 @@ def function_globals(res: Resolution, info: FunctionInfo, is_builtin: Callable[[
                         continue
                     return None
                 if not is_constant_glyph(res, name):
-                    functions.add(name)
+                    names.add(name)
             case _:
                 return None
-    return functions
+    # an assigned global is named too: what the function leaves there can depend on what was there
+    return GlobalUse(frozenset(names), frozenset(writes))
 
 
 @dataclass(frozen=True)
@@ -267,37 +299,68 @@ def literal(e):
             return bits
         case ast.String(_, value):
             return value
+        case ast.Table(_, fields):
+            return literal_table(fields)
+        case ast.UnOp(_, "-", ast.Number(_, bits)) if bits != -(1 << 31):
+            return -bits
     return NOT_LITERAL
 
 
-def invariant_values(candidates: tuple[Candidate, ...], fold_builtin: Callable[[str, tuple[Folded, ...]], Optional[Evaluation]],
-                     fold_function: Callable[[str, tuple[Folded, ...]], Optional[Evaluation]],
-                     is_builtin: Callable[[str], bool]) -> dict[str, Folded]:
+def literal_table(fields) -> Folded:
+    """A constructor of literals as the table it builds, if the elements it gives by position are a sequence from
+    1 that its keys don't reach into."""
+    array, entries = [], []
+    for item in fields:
+        value = literal(item.value)
+        if value is NOT_LITERAL:
+            return NOT_LITERAL
+        if item.key is None:
+            if value is None:
+                return NOT_LITERAL
+            array.append(value)
+            continue
+        key = literal(item.key)
+        if key is NOT_LITERAL or key is None or isinstance(key, FoldedTable) or type(key) is int and key & 0xFFFF == 0:
+            return NOT_LITERAL
+        if value is not None:
+            entries.append((key, value))
+    if len({item_key(key) for key, _ in entries}) != len(entries):
+        return NOT_LITERAL
+    return FoldedTable(tuple(array), tuple(entries))
+
+
+def invariant_values(candidates: tuple[Candidate, ...],
+                     fold_constant: Callable[[str, tuple[Folded, ...]], Optional[Evaluation]]) -> dict[str, Folded]:
     """The value of each candidate's global that is a scalar, or a table of scalars only ever read by index."""
     found = {}
     for candidate in candidates:
-        values: list[Folded] = []
-        stmt = candidate.statement
-        for i, e in enumerate(stmt.values):
-            if isinstance(e, ast.Call):
-                args = tuple(literal(a) for a in e.args)
-                evaluation = fold_builtin(e.func.name, args) if is_builtin(e.func.name) else fold_function(e.func.name, args)
-                if evaluation is None:
-                    break
-                results = evaluation.results
-                values.extend(results if i == len(stmt.values) - 1 else results[:1] or (None,))
-            else:
-                values.append(literal(e))
-        else:
-            values.extend([None] * (len(stmt.targets) - len(values)))
-            for target, value in zip(stmt.targets, values):
-                if target.name not in candidate.names:
-                    continue
-                if not isinstance(value, FoldedTable):
-                    found[target.name] = value
-                elif target.name in candidate.indexed and not any(isinstance(item, FoldedTable) for item in table_items(value)):
-                    found[target.name] = value
+        values = constant_values(candidate.statement, fold_constant)
+        if values is None:
+            continue
+        for target, value in zip(candidate.statement.targets, values):
+            if target.name not in candidate.names:
+                continue
+            if not isinstance(value, FoldedTable):
+                found[target.name] = value
+            elif target.name in candidate.indexed and not any(isinstance(item, FoldedTable) for item in table_items(value)):
+                found[target.name] = value
     return found
+
+
+def constant_values(stmt: ast.Assign, fold_constant: Callable[[str, tuple[Folded, ...]], Optional[Evaluation]]) \
+        -> Optional[list[Folded]]:
+    """What an assignment of constant expressions gives each target, if `fold_constant` works out its calls."""
+    values: list[Folded] = []
+    for i, e in enumerate(stmt.values):
+        if isinstance(e, ast.Call):
+            evaluation = fold_constant(e.func.name, tuple(literal(a) for a in e.args))
+            if evaluation is None or evaluation.console:
+                return None
+            results = evaluation.results
+            values.extend(results if i == len(stmt.values) - 1 else results[:1] or (None,))
+        else:
+            values.append(literal(e))
+    return (values + [None] * len(stmt.targets))[:len(stmt.targets)]
 
 
 def table_items(table: FoldedTable) -> list[Folded]:
@@ -332,16 +395,19 @@ class CartFolder:
     statements: dict[str, ast.Assign]
     # compiles a chunk into a cart's C, giving it and the index in G of each global
     compile_chunk: Callable[[ast.Block], tuple[str, dict[str, int]]]
-    # the invariant globals the functions read, given their values before the functions are defined
-    invariants: dict[str, Folded] = field(default_factory=dict)
+    # assignments of constants to globals made before the functions are defined: the values of the invariant
+    # globals, and every value the globals start calls read can hold, for the folding cart's analysis to see
+    seeds: tuple[tuple[str, Folded], ...] = ()
     # the console functions whose calls the cart records, by the index lbw_record takes
     console: tuple[str, ...] = ()
+    # the functions whose calls fold anywhere: the others assign globals, and fold only at the start
+    anywhere: frozenset[str] = frozenset()
     library: Optional[tuple[Path, dict[str, int]]] = None
     child: Optional[_Child] = None
     folded: dict[tuple[str, tuple[tuple[type, Folded], ...]], Optional[Evaluation]] = field(default_factory=dict)
 
     def folds(self, name: str) -> bool:
-        return name in self.statements
+        return name in self.anywhere
 
     def fold(self, name: str, args: tuple[Folded, ...]) -> Optional[Evaluation]:
         # a table passed in would be the call's own copy, and the cart's own table the function changes isn't
@@ -355,9 +421,32 @@ class CartFolder:
 
     def ask(self, name: str, args: tuple[Folded, ...]) -> Optional[Evaluation]:
         _, globals_at = self.built()
+        return self.request((globals_at[name], args, None), ())
+
+    def fold_start(self, name: str, args: tuple[Folded, ...], values: dict[str, Folded], data_globals: frozenset[str],
+                   changing: frozenset[str]) -> Optional[tuple[Evaluation, dict[str, Folded]]]:
+        """A call at the start of the cart with each of the cart's `data_globals` the folding cart has given its
+        value in `values`, nil where it has none: what it gives and does, and the globals it changed with what it
+        left there. Tables given stay the very objects they were where the call left them as they were; only the
+        values of globals in `changing` may change."""
+        _, globals_at = self.built()
+        # every one, so what an earlier call left is gone
+        indices = {index: values.get(global_name) for global_name, index in globals_at.items()
+                   if global_name in data_globals}
+        reply = self.request((globals_at[name], args, (indices, frozenset(globals_at[n] for n in changing
+                                                                          if n in globals_at))),
+                             tables_within(tuple(value for _, value in sorted(indices.items()))))
+        if reply is None:
+            return None
+        evaluation, written = reply
+        names = {index: name for name, index in globals_at.items()}
+        return evaluation, {names[index]: value for index, value in written.written.items()}
+
+    def request(self, request, given_tables: list[FoldedTable]):
+        self.built()
         child = self.child or self.spawn()
         try:
-            write_message(child.requests, pickle.dumps((globals_at[name], args)))
+            write_message(child.requests, pickle.dumps(request))
             reply = read_message(child.replies)
         except BrokenPipeError:
             reply = None
@@ -365,7 +454,9 @@ class CartFolder:
             # it ran out of time or crashed: the cart makes the call when it runs
             self.close()
             return None
-        return pickle.loads(reply)
+        unpickler = pickle.Unpickler(io.BytesIO(reply))
+        unpickler.persistent_load = lambda index: given_tables[index]
+        return unpickler.load()
 
     def built(self) -> tuple[Path, dict[str, int]]:
         if self.library is None:
@@ -373,9 +464,8 @@ class CartFolder:
         return self.library
 
     def build(self) -> tuple[Path, dict[str, int]]:
-        invariants = tuple(ast.Assign(0, (ast.Name(0, name),), (literal_node(value, 0),))
-                           for name, value in sorted(self.invariants.items(), key=lambda item: item[0]))
-        chunk = ast.Block(invariants + tuple(copy.deepcopy(self.statements[n]) for n in sorted(self.statements)))
+        seeds = tuple(ast.Assign(0, (ast.Name(0, name),), (literal_node(value, 0),)) for name, value in self.seeds)
+        chunk = ast.Block(seeds + tuple(copy.deepcopy(self.statements[n]) for n in sorted(self.statements)))
         c, globals_at = self.compile_chunk(chunk)
         c += f"\nrt_value* {GLOBALS_ACCESSOR}(void) {{ return G; }}\nvoid {START}(void) {{ run_main(); }}\n"
         digest = hashlib.sha256(" ".join(COMPILE).encode() + self.evaluator.lib._name.encode() + c.encode())
@@ -449,9 +539,40 @@ def serve(evaluator: Evaluator, library: Path, console: tuple[str, ...], request
     cart = evaluator.load_cart(library, GLOBALS_ACCESSOR, START, console)
     write_message(replies, READY)
     while (request := read_message(requests)) is not None:
-        index, args = pickle.loads(request)
+        index, args, globals_ = pickle.loads(request)
         # the process's own time, so a busy machine changes nothing that folds: SIGVTALRM ends the process
         signal.setitimer(signal.ITIMER_VIRTUAL, CPU_SECONDS)
-        results = cart.call(index, args)
+        if globals_ is None:
+            results, given = cart.call(index, args), []
+        else:
+            given_values, changing = globals_
+            results = cart.call_with_globals(index, args, given_values, changing)
+            given = tables_within(tuple(value for _, value in sorted(given_values.items())))
         signal.setitimer(signal.ITIMER_VIRTUAL, 0)
-        write_message(replies, pickle.dumps(results))
+        # the tables it was given go back as where they are among them, so the compiler finds its own
+        positions = {id(table): i for i, table in enumerate(given)}
+        reply = io.BytesIO()
+        pickler = pickle.Pickler(reply)
+        pickler.persistent_id = lambda obj: positions.get(id(obj)) if isinstance(obj, FoldedTable) else None
+        pickler.dump(results)
+        write_message(replies, reply.getvalue())
+
+
+def tables_within(values: tuple[Folded, ...]) -> list[FoldedTable]:
+    """Every table within `values`, each once, in an order that depends on nothing but what they hold."""
+    found, seen = [], set()
+
+    def walk(value):
+        if not isinstance(value, FoldedTable) or id(value) in seen:
+            return
+        seen.add(id(value))
+        found.append(value)
+        for item in value.array:
+            walk(item)
+        for key, item in value.hash:
+            walk(key)
+            walk(item)
+
+    for value in values:
+        walk(value)
+    return found
