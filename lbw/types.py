@@ -81,7 +81,7 @@ class _StartOrder:
         self.read: set[str] = set()
         self.active: set[int] = set()
         self.local_reads = {}
-        self.cache = {}
+        self.cache: dict[int, tuple[frozenset[str], frozenset[str]]] = {}
         self.written: set[str] = set()
         self.nonreturning: set[int] = set()
 
@@ -141,13 +141,21 @@ class _StartOrder:
         if fid in self.active:
             self.read |= self.reads_of(fid) - initial
             return initial
-        key = fid, frozenset(initial)
-        if key in self.cache:
-            done, reads = self.cache[key]
-            self.read |= reads
-            return set(done)
+        summary = self.cache.get(fid)
+        if summary is None:
+            summary = self.cache[fid] = self.summarize(fid)
+        writes, reads = summary
+        self.read |= reads - initial
+        return initial | writes
+
+    def summarize(self, fid) -> tuple[frozenset[str], frozenset[str]]:
+        """The globals a call of fid surely assigns, and those it reads before it assigns them, from a start
+        where none are. What a call starts with only adds to the first and takes from the second, so one summary
+        serves every call: told apart by what each starts with, a cart whose calls start with many different
+        sets would follow each function again for every one."""
+        outer, self.read = self.read, set()
         self.active.add(fid)
-        before = set(self.read)
+        initial = set()
         edges, exits = {}, {}
         changed = True
         while changed:
@@ -182,9 +190,9 @@ class _StartOrder:
         self.active.remove(fid)
         if not exits:
             self.nonreturning.add(fid)
-        result = set.intersection(*(set(p) for p in exits.values())) if exits else set(initial)
-        self.cache[key] = frozenset(result), self.read - before
-        return result
+        writes = frozenset(set.intersection(*(set(p) for p in exits.values()))) if exits else frozenset()
+        reads, self.read = frozenset(self.read), outer
+        return writes, reads
 
     def initialized(self, main: int, init: Optional[int]):
         done = self.call(main, set())

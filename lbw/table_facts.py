@@ -3,7 +3,7 @@ from enum import Enum
 from dataclasses import dataclass
 
 from . import ir
-from .lattice import ANY_SHAPE, NO_SHAPES, Shapes, TypeSummaries
+from .lattice import NO_SHAPES, Shapes, TypeSummaries
 from .valueflow import AbstractValue, Primitive, Str, Table, ValueFlow, _functions
 
 
@@ -37,7 +37,9 @@ class TableFacts:
             return Indexing(shapes, NO_SHAPES, False)
         name = '__newindex' if access == Access.WRITE else '__index'
         pending, seen = [shapes], set(shapes.sites)
-        redirected, invokes = NO_SHAPES, False
+        # gathered as sites, then made shapes once: an access of many tables can be redirected to as many
+        redirected_sites: set[int] = set()
+        unknown, invokes = False, False
         while pending:
             current = pending.pop()
             if isinstance(key, bytes) and self.flow is not None and not current.unknown:
@@ -52,17 +54,17 @@ class TableFacts:
             if handlers is None:
                 possible = self.summaries is None or self.summaries.may_define(name)
                 invokes |= possible if access == Access.WRITE or self.summaries is None else self.summaries.may_call_index()
-                if possible:
-                    redirected |= ANY_SHAPE
+                unknown |= possible
                 continue
             if any(_functions(handler) for handler in handlers):
                 invokes = True
             for handler in handlers:
                 if isinstance(handler, Table):
-                    redirected |= Shapes(frozenset({handler.site}))
+                    redirected_sites.add(handler.site)
                     if handler.site not in seen:
                         seen.add(handler.site)
                         pending.append(Shapes(frozenset({handler.site})))
+        redirected = Shapes(frozenset(redirected_sites), unknown)
         return Indexing(shapes | redirected, redirected, invokes)
 
     def index_invokes(self, shapes: Shapes, mode: ir.IndexMode, key: bytes | int | None = None,

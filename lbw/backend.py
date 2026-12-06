@@ -3,7 +3,7 @@
 # releases whatever is still held, so an error or any other exit leaks nothing.
 from dataclasses import dataclass
 from enum import Enum, auto
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Iterator, Optional
 
 from . import ir
 from .c import Declaration as CDeclaration, KindChecks, Locals as CLocals, Type as CType, argument_or_nil, arguments_from, \
@@ -905,22 +905,31 @@ class FunctionEmitter:
         elif kind == "builder":
             self.emit(f"rt_builder_clear(&{name});")
 
-    def block_liveness(self, block: ir.Block, uses_at: list[set]) -> tuple[list[set], list[set]]:
-        """What is live after each operation, and before it."""
+    def block_liveness(self, block: ir.Block, uses_at: list[set]) -> Iterator[tuple[set, set]]:
+        """What is live after each operation, and before it, in order."""
         count = len(block.operations)
         live = self.live_out[block.index] | self.phi_inputs(block)
         live |= self.with_sources(uses_at[count])
-        after = [set() for _ in range(count)]
-        before = [set() for _ in range(count)]
+        # only what each operation changes is kept, and the two sets given are changed in place by it: a set per
+        # operation would grow with the operations times what is live across them, which a long block building the
+        # cart's data makes too much to hold, or to copy
+        changes: list[tuple[set, set]] = []
         for i in range(count - 1, -1, -1):
             op = block.operations[i]
-            after[i] = set(live)
-            live -= set(ir.results(op))
-            live -= self.binding_definitions(op)
-            live |= self.with_sources(uses_at[i])
-            live |= self.binding_uses(op)
-            before[i] = set(live)
-        return after, before
+            used = self.with_sources(uses_at[i]) | self.binding_uses(op)
+            defined = {item for item in set(ir.results(op)) | self.binding_definitions(op)
+                       if item in live and item not in used}
+            dying = {item for item in used if item not in live}
+            live -= defined
+            live |= dying
+            changes.append((defined, dying))
+        before, after = live, set(live)
+        for defined, dying in reversed(changes):
+            after -= dying
+            after |= defined
+            yield after, before
+            before -= dying
+            before |= defined
 
     def with_sources(self, items: set) -> set:
         # a borrowed value is only as alive as what it was read from
@@ -937,8 +946,10 @@ class FunctionEmitter:
         defined = self.binding_definitions(op)
         # what wasn't live before this operation holds nothing, unless the operation filled it: a local's slot
         # isn't, since a store nothing reads is skipped
-        held = self.live_before | set(ir.results(op)) | {binding for binding in defined if self.kinds.get(binding) != "slot"}
-        items = self.with_sources(set(ir.results(op)) | used | self.binding_uses(op) | defined) & held
+        results = set(ir.results(op))
+        items = {item for item in self.with_sources(results | used | self.binding_uses(op) | defined)
+                 if item in self.live_before or item in results
+                 or item in defined and self.kinds.get(item) != "slot"}
         self.release_set(items - live_after)
 
     def edge(self, source: ir.Block, target: int, dying: set) -> list[str]:
@@ -989,6 +1000,9 @@ class FunctionEmitter:
         self.iterators: dict[ir.Value, dict] = {}
         self.numeric_loops: dict[ir.Value, tuple[str, str, str]] = {}
         self.pending_constructors: dict[ir.Value, list] = {}
+        # how many of a pending constructor's values are still to come: a cart's data can be a constructor of
+        # thousands, which looking through on every store would make quadratic
+        self.unfilled: dict[ir.Value, int] = {}
         self.element_values: dict[object, ir.Value] = {}
         self.const_strs: dict[ir.Value, int] = {}
         self.dying_here: set = set()
@@ -1009,20 +1023,20 @@ class FunctionEmitter:
         for block in self.function.blocks:
             self.label(f"B{block.index}")
             uses_at = self.block_uses(block)
-            live_after, live_before = self.block_liveness(block, uses_at)
             self.c_locals.begin_statement()
-            for i, op in enumerate(block.operations):
+            for (i, op), (live_after, live_before) in zip(enumerate(block.operations),
+                                                          self.block_liveness(block, uses_at), strict=True):
                 if isinstance(op, ir.Line):
                     self.c_locals.end_statement()
                     self.c_locals.begin_statement()
                     self.line = op.number
-                self.dying_here = uses_at[i] - live_after[i]
-                self.live_here = live_after[i]
-                self.live_before = live_before[i]
+                self.dying_here = uses_at[i] - live_after
+                self.live_here = live_after
+                self.live_before = live_before
                 self.operation(op)
                 if self.cart.kind_checks == KindChecks.CHECKED:
                     self.check_kinds(ir.results(op))
-                self.release_after(op, live_after[i], uses_at[i])
+                self.release_after(op, live_after, uses_at[i])
             self.terminator(block, uses_at[len(block.operations)])
             self.c_locals.end_statement()
         return self.assemble(node, ReturnKind)
@@ -1224,6 +1238,7 @@ class FunctionEmitter:
             case ir.Allocate(result, _, fields, _, keys, array, hash, grown):
                 if keys or op.positional:
                     self.pending_constructors[result] = [None] * (len(keys) or fields)
+                    self.unfilled[result] = len(keys) or fields
                 elif grown:
                     # only slots that start nil: nothing to wait for
                     self.pending_constructors[result] = []
@@ -1237,8 +1252,11 @@ class FunctionEmitter:
             case ir.StoreIndex(owner, key, value, mode):
                 if id(op) in self.constructors:
                     target, k = self.constructors[id(op)]
-                    self.pending_constructors[target][k] = value
-                    if all(v is not None for v in self.pending_constructors[target]):
+                    pending = self.pending_constructors[target]
+                    if pending[k] is None:
+                        self.unfilled[target] -= 1
+                    pending[k] = value
+                    if not self.unfilled[target]:
                         self.construct(target)
                 elif mode == ir.IndexMode.RAW and isinstance(self.definitions_of(owner), ir.Allocate):
                     self.emit(f"rt_rawset({self.value_c(owner)}, {self.value_c(key)}, {self.value_c(value)});")

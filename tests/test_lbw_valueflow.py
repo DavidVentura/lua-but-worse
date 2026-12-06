@@ -723,3 +723,89 @@ def test_a_field_set_after_a_closure_captured_the_table_keeps_nil(tmp_path, run_
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['[nil]', '1']
+
+
+def test_calls_that_reach_many_functions_follow_each_function_once():
+    count = valueflow.MEGAMORPHIC + 6
+    functions = "\n".join(f"fs[{i}]=function(a) return a end" for i in range(1, count + 1))
+    flow, infos = solved(f'''
+    fs={{}}
+    {functions}
+    function main()
+      for i=1,#fs do fs[i](1) end
+      for f in all(fs) do f("x") end
+      return 0
+    end
+    ''')
+    reached = [info for info in infos.values() if info.node is not None and info.node.name is None]
+    assert len(reached) == count
+    for info in reached:
+        assert len(flow.function_contexts[id(info)]) == 1
+        assert flow.parameter(info, 0) == {Primitive.NUMBER, Str(b"x")}
+
+
+def test_a_merged_call_of_a_table_calls_its_handler_without_nesting():
+    count = valueflow.MEGAMORPHIC + 6
+    functions = "\n".join(f"fs[{i}]=function(a) return a end" for i in range(1, count))
+    flow, infos = solved(f'''
+    fs={{}}
+    {functions}
+    callable=setmetatable({{}},{{__call=function(self,a) return fs[a](a) end}})
+    add(fs,callable)
+    function main()
+      for i=1,#fs do fs[i](i) end
+      return 0
+    end
+    ''')
+    handler = next(info for info in infos.values() if info.node is not None and info.node.name is None
+                   and [var.name for var in info.params] == ["self", "a"])
+    assert len(flow.function_contexts[id(handler)]) == 1
+
+
+def test_an_index_function_is_one_call_of_each_access_whatever_tables_it_reads():
+    flow, infos = solved('''
+    mt={__index=function(t,k) return 0 end}
+    function make() return setmetatable({},mt) end
+    function other() return setmetatable({y=1},mt) end
+    function main()
+      local o=rnd(1)<0.5 and make() or other()
+      return o.x
+    end
+    ''')
+    index = next(info for info in infos.values() if info.node is not None and info.node.name is None)
+    assert len(flow.function_contexts[id(index)]) == 1
+    assert len(sites(flow.parameter(index, 0))) == 2
+    assert flow.parameter(index, 1) == {Str(b"x")}
+
+
+def test_a_builtin_comparing_with_itself_as_eq_settles():
+    flow, infos = solved('''
+    mt={__eq=foreach}
+    a=setmetatable({},mt)
+    a[1]=a
+    t={a}
+    function main()
+      foreach(t,print)
+      for v in all(t) do print(v) end
+      return 0
+    end
+    ''')
+    assert flow.invoked
+
+
+def test_a_cocreate_running_in_many_contexts_starts_few_bodies():
+    count = valueflow.COROUTINE_CONTEXTS + 8
+    calls = "\n".join(f"      run(function(x) return x+{i} end)" for i in range(count))
+    flow, infos = solved(f'''
+    function run(f)
+      local c=cocreate(function(a) yield(f(a)) end)
+      coresume(c,1)
+    end
+    function main()
+{calls}
+      return 0
+    end
+    ''')
+    body = next(info for info in infos.values() if info.node is not None and info.node.name is None
+                and [var.name for var in info.params] == ["a"])
+    assert len(flow.function_contexts[id(body)]) == valueflow.COROUTINE_CONTEXTS + 1
