@@ -41,7 +41,7 @@ from .layout import layout
 from .slots import Layout, SlotKind, arrangements, element_kind
 from .resumable import resumable_functions
 from .results import ResultCount, VARYING
-from .resolve import FunctionInfo, GlobalRef, Resolution, resolve
+from .resolve import EnvRef, FunctionInfo, GlobalRef, Resolution, resolve
 
 
 def boxed_words(upvalues: list) -> list[str]:
@@ -348,6 +348,11 @@ class CartGen:
         self.known_globals = self.find_known_globals(defined)
         # the global _ENV is a table only for carts that name it
         self.uses_env = any(isinstance(b, GlobalRef) and b.name == "_ENV" for b in res.bindings.values())
+        if res.chunk_env is not None:
+            # free names reach the globals through the chunk's _ENV, which the _ENV table keeps in their slots
+            for binding in res.bindings.values():
+                if isinstance(binding, EnvRef) and binding.env.var is res.chunk_env:
+                    self.global_index(binding.name)
         self.constant_functions = {} if self.uses_env else defined
         # tests call main() by name, so with test hooks it's one more way in from outside
         entry_points = ENTRY_POINTS + ("main",) if test_hooks else ENTRY_POINTS

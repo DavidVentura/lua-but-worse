@@ -15,7 +15,7 @@ from .results import VARYING
 from .cartfold import Folding
 from .codegen import RT_DIR, BuiltinFunction, Builtins, CartGen, api_functions, builtin_names, direct_calls
 from .parser import parse
-from .resolve import resolve
+from .resolve import resolve_cart
 from .evaluate import Evaluator, evaluator_cache, load_evaluator
 from .valueflow import CartNames
 
@@ -71,8 +71,7 @@ def compile_cart(evaluator: Evaluator, src: str, apis: list[tuple[Path, str, str
                  kind_checks: KindChecks = KindChecks.TRUSTED,
                  folding: Folding = Folding.BUILTINS_AND_FUNCTIONS) -> CompiledCart:
     with collections_paused():
-        tree = parse(src)
-        res = resolve(tree)
+        tree, res = resolve_cart(parse(src))
         headers = [h.name for h, _, _, _ in apis]
         cart = CartGen(tree, res, builtins_from(evaluator, list(apis)), headers, source_name, test_hooks, kind_checks,
                        folding)

@@ -4,7 +4,7 @@ A variable referenced from a nested function is captured. Captured variables tha
 declaration need a shared box, so the declaring function and its closures see each other's writes; all other
 captured variables are copied into the closure when it is created.
 """
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Callable, Optional, Union
 
 from . import ast
@@ -113,6 +113,8 @@ class Resolution:
     # globals assigned somewhere in the cart; predefined glyph globals that are never assigned are constants
     assigned_globals: set[str]
     goto_targets: dict[int, ast.Label]          # id(ast.Goto) -> label
+    # the main chunk's _ENV, declared for a cart that assigns the global _ENV (resolve_cart)
+    chunk_env: Optional[Var] = None
 
     def function(self, node: ast.Function) -> FunctionInfo:
         return self.functions[id(node)]
@@ -387,6 +389,22 @@ class Resolver:
 
 def resolve(chunk: ast.Block) -> Resolution:
     return Resolver().resolve(chunk)
+
+
+def resolve_cart(chunk: ast.Block) -> tuple[ast.Block, Resolution]:
+    """The cart as Lua 5.2 runs it, and its resolution. There the main chunk's _ENV is a local every function
+    captures, and a free name a field of it. The compiler gives free names the globals' slots instead, as `_ENV`
+    can only change where the cart declares its own; a cart that assigns the global _ENV declares the chunk's
+    one first, so that assigning it rebinds every free name of the cart, the globals reached through the _ENV
+    table as before."""
+    res = resolve(chunk)
+    if "_ENV" not in res.assigned_globals:
+        return chunk, res
+    declaration = ast.Local(0, ("_ENV",), (ast.Name(0, "_ENV"),))
+    declared = ast.Block((declaration,) + chunk.stmts)
+    res = resolve(declared)
+    [env] = res.declarations[id(declaration)]
+    return declared, replace(res, chunk_env=env)
 
 
 def is_constant_glyph(res: Resolution, name: str) -> bool:
