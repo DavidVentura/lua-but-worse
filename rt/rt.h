@@ -643,6 +643,11 @@ int32_t rt_rnd_limit(int32_t limit);
 int32_t rt_std_rnd_number(rt_value a);
 rt_value rt_std_rnd(rt_value a);
 rt_value rt_std_pack(const rt_value* args, uint16_t nargs);
+// sub, chr and ord for a call that wants at most one result, which is the generic entry's first: sub and chr give
+// it owned, nil where sub gives nothing; ord's position and count are numbers, 1 when the call leaves them out
+rt_value rt_std_sub(rt_value s, rt_value first, rt_value last);
+rt_value rt_std_chr(rt_value code);
+rt_value rt_std_ord(rt_value s, int32_t at, int32_t count);
 rt_value rt_std_setmetatable(rt_value t, rt_value meta);
 rt_value rt_std_getmetatable(rt_value t);
 rt_value rt_std_rawget(rt_value t, rt_value key);
@@ -743,7 +748,7 @@ static inline int32_t rt_std_bnot(rt_value a) {
     X(rt_rcall) X(rt_rmethod_call) X(rt_rcall_static) X(rt_yield_point) \
     X(rt_all_check) X(rt_pairs_check) X(rt_all_next) X(rt_all_next_borrowed) X(rt_std_all) \
     X(rt_std_add) X(rt_std_insert) X(rt_std_add_args) X(rt_rnd_limit) X(rt_std_rnd_number) X(rt_std_rnd) \
-    X(rt_std_pack) X(rt_std_setmetatable) X(rt_std_getmetatable) X(rt_std_rawget) X(rt_std_rawset) X(rt_std_rawequal) X(rt_std_rawlen) \
+    X(rt_std_pack) X(rt_std_sub) X(rt_std_chr) X(rt_std_ord) X(rt_std_setmetatable) X(rt_std_getmetatable) X(rt_std_rawget) X(rt_std_rawset) X(rt_std_rawequal) X(rt_std_rawlen) \
     X(rt_num_slow) X(fix32_atan2) \
     X(fix32_sqrt) X(fix32_sin) X(fix32_cos)
 

@@ -2243,7 +2243,10 @@ class FunctionEmitter:
                     return None
                 symbol, entry = direct.symbol, direct.entry
             case ir.Builtin(name) if name in NATIVE_BUILTINS:
-                entry, symbol = NATIVE_BUILTINS[name], "rt_std_" + name
+                native = self.flow.fitting_entry(NATIVE_BUILTINS[name], arguments)
+                if native is None:
+                    return None
+                symbol, entry = native.symbol, native.entry
             case _:
                 return None
         tail = arguments.tail

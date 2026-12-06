@@ -491,7 +491,16 @@ void rt_register_cart_strs(const char* bytes, const uint16_t* offsets, uint16_t 
     }
 }
 
+// each one-character string's handle plus one, 0 until made: those stay once made (str_intern), so finding one
+// again needn't hash and probe for it
+static uint16_t single_chars[256];
+
 rt_value rt_str_new(const uint8_t* data, uint16_t len) {
+    if (len == 1) {
+        uint16_t* id = &single_chars[data[0]];
+        if (*id == 0) *id = str_intern(data, 1, STRING_OWNED) + 1u;
+        return RT_STR_V(*id - 1u);
+    }
     return RT_STR_V(str_intern(data, len, STRING_OWNED));
 }
 
@@ -3485,6 +3494,7 @@ void rt_reset(void) {
     free(intern);
     intern = NULL;
     intern_cap = intern_filled = 0;
+    memset(single_chars, 0, sizeof(single_chars));
     free(table_refs);
     free(table_shape);
     free(table_fields);

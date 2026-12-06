@@ -170,17 +170,6 @@ class NativeEntry:
         return f"static {self.result.value[0]} {name}_{self.result.value[1]}({', '.join(args) or 'void'})"
 
 
-NATIVE_BUILTINS = {
-    "all": NativeEntry(ReturnKind.VALUE, (ANY,)),
-    "pack": NativeEntry(ReturnKind.VALUE, (), vararg=True),
-    "getmetatable": NativeEntry(ReturnKind.VALUE, (ANY,)),
-    "rawequal": NativeEntry(ReturnKind.SCALAR, (ANY, ANY)),
-    "rawlen": NativeEntry(ReturnKind.NUMBER, (ANY,)),
-}
-
-NATIVE_BUILTINS.update({name: NativeEntry(ReturnKind.NUMBER, (ANY,) * builtin.arity) for name, builtin in NUMERIC.items()})
-
-
 @dataclass(frozen=True)
 class DirectCall:
     """An engine function that calls to a builtin can reach in place of its generic entry: an entry in an API's
@@ -201,6 +190,29 @@ class DirectCall:
         # a constant is read as a number when the cart is compiled, as the runtime would read it
         return self.entry.words is None or all(types[i] == NUM or constant[i]
                                                for i in range(len(self.entry.params), arity.value))
+
+
+def native_builtin(name: str, entry: NativeEntry, fewest: int = 0, most: Optional[int] = None) -> tuple[DirectCall]:
+    return (DirectCall("rt_std_" + name, fewest, most, entry),)
+
+
+# the runtime's entries for builtins that give a call wanting at most one result the generic entry's first, by name
+NATIVE_BUILTINS: dict[str, tuple[DirectCall, ...]] = {
+    "all": native_builtin("all", NativeEntry(ReturnKind.VALUE, (ANY,))),
+    "pack": native_builtin("pack", NativeEntry(ReturnKind.VALUE, (), vararg=True)),
+    "getmetatable": native_builtin("getmetatable", NativeEntry(ReturnKind.VALUE, (ANY,))),
+    "rawequal": native_builtin("rawequal", NativeEntry(ReturnKind.SCALAR, (ANY, ANY))),
+    "rawlen": native_builtin("rawlen", NativeEntry(ReturnKind.NUMBER, (ANY,))),
+    # a missing position or end reads as nil does
+    "sub": native_builtin("sub", NativeEntry(ReturnKind.VALUE, (ANY, ANY, ANY))),
+    # chr of several codes joins them
+    "chr": native_builtin("chr", NativeEntry(ReturnKind.VALUE, (ANY,)), fewest=1, most=1),
+    # a missing position or count is 1, where nil, which a number parameter never is, is 0
+    "ord": native_builtin("ord", NativeEntry(ReturnKind.SCALAR, (ANY, NUM, NUM), defaults=(1 << 16, 1 << 16))),
+}
+
+NATIVE_BUILTINS.update({name: native_builtin(name, NativeEntry(ReturnKind.NUMBER, (ANY,) * builtin.arity))
+                        for name, builtin in NUMERIC.items()})
 
 
 @dataclass(frozen=True)

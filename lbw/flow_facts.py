@@ -50,7 +50,10 @@ class FlowQueries:
 
     def direct_entry(self, name, args):
         """The first of a builtin's direct entries that a call to it fits, if any does."""
-        calls = self.direct[name]
+        return self.fitting_entry(self.direct[name], args)
+
+    def fitting_entry(self, calls, args):
+        """The first of these entries that a call with these arguments fits, if any does."""
         count = self.argument_count(args)
         width = max([len(c.entry.params) for c in calls] + [count.value or 0])
         inputs = self.arguments(args, width)
