@@ -409,7 +409,8 @@ class FunctionEmitter:
                 self.kinds[binding] = "num"
             elif only(t, SCALAR):
                 self.kinds[binding] = "scalar"
-            elif var in params and not var.reassigned:
+            elif var in params and not var.reassigned and id(self.info) not in self.cart.coroutine_bodies:
+                # a coroutine's arguments are held only by the coresume that starts it, and its frame outlives that
                 self.kinds[binding] = "param"
             elif self.borrowed_element(binding, stored.get(binding, ())):
                 self.kinds[binding] = "element"

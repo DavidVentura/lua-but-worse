@@ -363,6 +363,7 @@ class CartGen:
         self.unreached = frozenset(fid for fid in self.lowered_functions if fid != id(res.main) and fid not in flow.invoked)
         records, self.effects = infer_effects(self.lowered_functions, self.analyses)
         self.resumable = resumable_functions({fid: scan.callees for fid, scan in self.effects.scans.items()}, flow)
+        self.coroutine_bodies = flow.coroutine_bodies()
         self.type_summaries = replace(self.type_summaries, functions=records)
         self.table_writes = TableWrites(self.lowered_functions, self.effects, flow)
         if not self.uses_env:

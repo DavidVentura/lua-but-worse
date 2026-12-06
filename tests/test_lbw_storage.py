@@ -688,3 +688,28 @@ def test_a_shaped_table_growing_elements_where_an_array_was_built_in_the_arena_k
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['2', '9']
 
+
+def test_a_coroutine_keeps_the_arguments_its_first_resume_lent_it(tmp_path, run_cart):
+    run = run_cart('''
+    function mover(kspd)
+        yield()
+        printh(kspd.dx)
+    end
+    function launch(fn, ...)
+        local co=cocreate(fn)
+        coresume(co, ...)
+        return co
+    end
+    function start()
+        return launch(mover, {dx=1,dy=2})
+    end
+    function main()
+        local co=start()
+        local junk={}
+        for i=1,10 do junk[i]={x=i,y=i,m=i} end
+        coresume(co)
+        return 0
+    end
+    ''', tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['1']
