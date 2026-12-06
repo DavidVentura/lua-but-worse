@@ -106,6 +106,12 @@ class Context:
 
 
 @dataclass(frozen=True)
+class FieldLoad:
+    owner: ir.Value
+    name: bytes
+
+
+@dataclass(frozen=True)
 class ExplicitRoot:
     function: int
     arguments: tuple[frozenset[AbstractValue], ...]
@@ -589,6 +595,9 @@ class _Solver:
         self.block_bindings: dict[tuple[int, int], dict] = {}
         self.exit_bindings: dict[tuple[int, int], dict] = {}
         self.load_bindings: dict[tuple[Context, ir.Value], tuple] = {}
+        # the reads of a constant name by context and result, which a call of what they read with their owner first
+        # makes a method call
+        self.field_loads: dict[tuple[Context, ir.Value], FieldLoad] = {}
         self.points: set[tuple[Context, int, int]] = set()
         self.counts: dict[tuple, ResultCount] = {}
         self.count_watchers: dict[tuple, list] = {}
@@ -1027,6 +1036,56 @@ class _Solver:
                 self.handled[caller.function, operation].add(callee)
             case ("megamorphic",):
                 self.add(self.node(("merged reached",)), {callee})
+
+    def method_call(self, key: tuple, access: tuple, receivers: int, name: bytes, method: int, args: list[int],
+                    result: tuple):
+        """Calls what method holds, which the access of key access read under name from receivers, with the receiver
+        first. What a site's tables hold under name, themselves or along their __index tables, is called with only
+        that site's tables first: called with every table receivers can hold, each object's own method, called over
+        a list of several kinds of objects, would get the objects of every kind, and grow, read and type their keys.
+        A function several sites hold gets each of them. What __index functions give can be found from any receiver,
+        so it gets them all, as does every callee of a call that reaches more than MEGAMORPHIC (invoke_each)."""
+        callees: set[AbstractValue] = set()
+        merged = False
+
+        def call(new, given):
+            nonlocal merged
+            if merged:
+                return
+            callees.update(new)
+            if len(callees) > MEGAMORPHIC:
+                merged = True
+                self.megamorphic(key, method, args, result, lambda value: True)
+                return
+            for c in new:
+                self.invoke(key, c, given, result)
+        self.watch(self.node(("index results", access)), lambda new: call(new, args))
+
+        def sites(new):
+            for o in new:
+                if isinstance(o, Table):
+                    given = [self.receiver(args, o.site)] + args[1:]
+                    self.watch(self.site_lookup(o.site, Str(name), ir.IndexMode.LUA),
+                               lambda found, given=given: call(found, given))
+        self.watch(receivers, sites)
+
+    def receiver(self, args: list[int], site: int) -> int:
+        """The first position of the bundle args, as only site's tables, of a bundle as long as args."""
+        source = self.keys[args[0]][0]
+        bundle = ("receiver", source, site)
+        first = self.pos(bundle, 0)
+        if self.once(bundle):
+            self.add(first, {Table(site)})
+            self.watch_count(source, lambda count: self.add_count(bundle, count))
+        return first
+
+    def same_value(self, function: Context, first: ir.Value, second: ir.Value) -> bool:
+        """Whether two values of function are surely the same: loads of a variable read the node it holds, which a
+        store or a join of paths replaces."""
+        if first == second:
+            return True
+        loaded, other = self.load_bindings.get((function, first)), self.load_bindings.get((function, second))
+        return loaded is not None and other is not None and loaded[1] == other[1]
 
     def invoke_each(self, key: tuple, callee: int, args: list[int], result: tuple,
                     accept: Callable[[AbstractValue], bool] = lambda value: True, megamorphic: int = MEGAMORPHIC):
@@ -1631,14 +1690,21 @@ class _Solver:
             case ir.Direct(callee):
                 self.invoke(key, Fn(callee), args, result, through_value=False)
             case ir.Indirect(callee):
-                self.invoke_each(key, self.v(function, callee), args, result)
+                # o.m(o, ...) is o:m(...) when both are the same value
+                looked_up = self.field_loads.get((function, callee))
+                if looked_up is not None and op.arguments.prefix \
+                        and self.same_value(function, looked_up.owner, op.arguments.prefix[0]):
+                    self.method_call(key, ("load", function, callee), self.v(function, op.arguments.prefix[0]),
+                                     looked_up.name, self.v(function, callee), args, result)
+                else:
+                    self.invoke_each(key, self.v(function, callee), args, result)
             case ir.Method(name):
                 method = self.node(("method", function, op.result))
                 if isinstance(function, Context):
                     self.edge(method, self.node(("method", function.function, op.result)))
-                self.read(key, self.v(function, op.arguments.prefix[0]), self.constant_node(frozenset({Str(name)})), method,
-                          ir.IndexMode.LUA)
-                self.invoke_each(key, method, args, result)
+                receivers = self.v(function, op.arguments.prefix[0])
+                self.read(key, receivers, self.constant_node(frozenset({Str(name)})), method, ir.IndexMode.LUA)
+                self.method_call(key, key, receivers, name, method, args, result)
             case ir.Builtin(name):
                 arity = ResultCount(len(op.arguments.prefix)) if op.arguments.tail is None else VARYING
                 self.builtin(name, args, result, key, arity)
@@ -1803,6 +1869,9 @@ class _Solver:
                         self.add(self.node(("lengths", source.expression)), {Length(op.array)})
                 self.add(self.v(function, result), {Table(source.expression)})
             case ir.LoadIndex(result, owner, key, mode):
+                name = self.functions[function].constants.get(key)
+                if mode == ir.IndexMode.LUA and isinstance(name, bytes):
+                    self.field_loads[function, result] = FieldLoad(owner, name)
                 if (function.function, result) in self.bounds:
                     self.bounded[("load", function, result)] = self.bounds[function.function, result]
                 self.read(("load", function, result), self.v(function, owner), self.v(function, key), self.v(function, result), mode)
