@@ -629,3 +629,24 @@ def test_a_table_kept_from_the_last_iteration_takes_the_arena(tmp_path, run_cart
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['5', '3']
+
+
+def test_a_table_stored_into_what_an_index_table_gives_is_kept_off_the_frame(tmp_path, run_cart):
+    run = run_cart("""
+    keep = {}
+    mt = {__index = {box = keep}}
+    function stash(n)
+        local p = setmetatable({x = n}, mt)
+        local b = p.box
+        b.item = {y = n}
+    end
+    function main()
+        stash(1)
+        stash(2)
+        local junk = {y = 9}
+        printh(keep.item.y)
+        return 0
+    end
+    """, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ["2"]

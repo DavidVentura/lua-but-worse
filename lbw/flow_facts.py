@@ -172,6 +172,9 @@ def project_body(function: ir.Function, summaries: TypeSummaries, body: Body) ->
         custom = invocations.custom(op.kind, op.table) if isinstance(op, ir.IteratorState) else \
             invocations.custom_state(op.kind, op.state) if isinstance(op, (ir.IteratorControl, ir.IteratorNext)) else False
         local_access = sites_access = None
+        if isinstance(op, ir.LoadIndex):
+            local_access = invocations.tables.indexing(shapes.get(op.owner, NO_SHAPES), op.mode,
+                                                       function.constants.get(op.key))
         if isinstance(op, ir.StoreIndex):
             key = function.constants.get(op.key)
             local_access = invocations.tables.indexing(shapes.get(op.owner, NO_SHAPES), op.mode, key, Access.WRITE)

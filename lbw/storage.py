@@ -286,6 +286,11 @@ class _Function:
                 owners = self.get(owner)
                 if mode == ir.IndexMode.LUA:
                     self.index_key(owners, self.get(key))
+                access = self.analysis.invocations[self.function.index].operation_facts[operation_key(op)].local_access
+                assert access is not None
+                # what an __index table gives comes from a metatable's contents, which setmetatable retained
+                if access.redirected.sites or access.redirected.unknown:
+                    self.put(result, FOREIGN)
                 self.put(result, self.read(owners, self.constants.get(key)))
             case ir.StoreIndex(owner, key, value, mode):
                 owners = self.get(owner)
