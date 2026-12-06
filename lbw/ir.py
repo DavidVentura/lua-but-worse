@@ -3,7 +3,7 @@ from enum import Enum, auto
 from functools import cached_property
 from typing import Optional
 
-from . import ast
+from . import ast, p8scii
 from .evaluate import Folded, FoldedTable
 from .startfold import StartFold
 from .fix32 import ARITHMETIC, COMPARISON, Fix32, negate
@@ -622,7 +622,7 @@ class Lowerer:
     def load(self, binding) -> Value:
         if isinstance(binding, EnvRef):
             owner = self.load(binding.env)
-            key = self.constant(binding.name.encode())
+            key = self.constant(p8scii.encode(binding.name))
             result = self.value()
             self.emit(LoadIndex(result, owner, key, IndexMode.LUA))
             return result
@@ -739,8 +739,8 @@ class Lowerer:
                 arguments = self.arguments(args)
                 result = self.value()
                 arguments = Arguments((obj,) + arguments.prefix, arguments.tail)
-                self.calls[id(e)] = Invocation(result, Method(method.encode()), arguments)
-                self.emit(Call(result, Method(method.encode()), arguments, self.source(e)))
+                self.calls[id(e)] = Invocation(result, Method(p8scii.encode(method)), arguments)
+                self.emit(Call(result, Method(p8scii.encode(method)), arguments, self.source(e)))
                 return result
             case ast.BinOp(_, op, left, right) if op in ("and", "or"):
                 lhs = self.expr(left)
@@ -1000,7 +1000,7 @@ class Lowerer:
         if isinstance(target, ast.Name):
             binding = self.res.binding(target)
             if isinstance(binding, EnvRef):
-                return self.load(binding.env), self.constant(binding.name.encode())
+                return self.load(binding.env), self.constant(p8scii.encode(binding.name))
             return binding
         return self.expr(target.obj), self.expr(target.key)
 

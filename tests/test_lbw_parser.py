@@ -145,7 +145,8 @@ def test_shorthand_if_needs_parens():
     ("for k, v in pairs(t) do end", "(forin k v : (call pairs t) [])"),
     ("repeat x = x + 1 until x > 3", "(repeat (= x : (+ x 1)) (> x 3))"),
     ("::top:: goto top", "(label top) (goto top)"),
-    ("h.⧗drop = 16", "(= (idx h '⧗drop') : 16)"),
+    # a name's glyphs are P8SCII in the string it indexes with, as in a literal
+    ("h.⧗drop = 16", "(= (idx h '\\\\x93drop') : 16)"),
     ("btn(⬅️)", "(call btn ⬅)"),
 ])
 def test_statements(src, expected):

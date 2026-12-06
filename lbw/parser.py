@@ -1,7 +1,7 @@
 """Recursive-descent parser for the PICO-8 dialect of Lua."""
 from typing import Optional
 
-from . import ast
+from . import ast, p8scii
 from .fix32 import literal
 from .lexer import Kind, Token, tokenize
 
@@ -265,9 +265,9 @@ class Parser:
             full_name += sep + part
             if sep == ":":
                 method = part
-                target = ast.Index(line, target, ast.String(line, part.encode()))
+                target = ast.Index(line, target, ast.String(line, p8scii.encode(part)))
                 break
-            target = ast.Index(line, target, ast.String(line, part.encode()))
+            target = ast.Index(line, target, ast.String(line, p8scii.encode(part)))
         func = self.function_body(line, full_name, is_method=method is not None)
         return ast.Assign(line, (target,), (func,))
 
@@ -397,7 +397,7 @@ class Parser:
             if self.check("."):
                 self.advance()
                 name = self.expect_name("after '.'")
-                e = ast.Index(t.line, e, ast.String(t.line, name.encode()))
+                e = ast.Index(t.line, e, ast.String(t.line, p8scii.encode(name)))
             elif self.check("["):
                 self.advance()
                 key = self.expr()
@@ -439,7 +439,7 @@ class Parser:
             elif self.tok.kind == Kind.NAME and self.peek().kind == Kind.OP and self.peek().value == "=":
                 name = self.advance()
                 self.advance()
-                fields.append(ast.TableField(ast.String(name.line, name.value.encode()), self.expr()))
+                fields.append(ast.TableField(ast.String(name.line, p8scii.encode(name.value)), self.expr()))
             else:
                 fields.append(ast.TableField(None, self.expr()))
             if not (self.accept(",") or self.accept(";")):

@@ -15,7 +15,7 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Iterable, Optional
 
-from . import ast, ir
+from . import ast, ir, p8scii
 from .allocation import plan_allocations
 from .fix32 import decimal_bits
 from .builtin_facts import BUILTINS, NUMERIC, Builtin, Calls, Retains
@@ -737,7 +737,7 @@ class CartGen:
         replaced, since those calls wouldn't see the new value; names the cart never uses as globals live in
         a table of their own."""
         for name in list(self.globals):
-            self.const_str(name.encode())
+            self.const_str(p8scii.encode(name))
         index_key = self.const_str(b"__index")
         newindex_key = self.const_str(b"__newindex")
         entries = {}
@@ -745,13 +745,13 @@ class CartGen:
         refused = (lambda name: name not in self.hosted.readable) if self.hosted is not None else (lambda name: False)
         for name, gi in self.globals.items():
             kind = "ENV_REFUSED" if refused(name) else "ENV_FIXED" if name in self.known_globals else "ENV_SLOT"
-            entries[self.consts[name.encode()]] = f"{{{kind}, {gi}}}"
+            entries[self.consts[p8scii.encode(name)]] = f"{{{kind}, {gi}}}"
         # names can be built at runtime (forlorn splits them out of strings), so every builtin is reachable
         builtins = sorted(n for n in self.builtins if n not in self.globals and self.is_builtin(n))
         for name in builtins:
-            self.const_str(name.encode())
+            self.const_str(p8scii.encode(name))
         for i, name in enumerate(builtins):
-            entries[self.consts[name.encode()]] = "{ENV_REFUSED, 0}" if refused(name) else f"{{ENV_BUILTIN, {i}}}"
+            entries[self.consts[p8scii.encode(name)]] = "{ENV_REFUSED, 0}" if refused(name) else f"{{ENV_BUILTIN, {i}}}"
         unknown = '        rt_error("_ENV: a folded call reads %.*s", rt_str_len(args[1]), rt_str_data(args[1]));' \
             if self.hosted is not None else "        rt_rawget(&v, ENV_REST, args[1]);"
         wrappers = [self.builtin_wrapper(n) for n in builtins]
