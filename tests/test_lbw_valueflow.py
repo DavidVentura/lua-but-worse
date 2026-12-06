@@ -1,5 +1,6 @@
 """The whole-cart value flow (lbw/valueflow.py): what each variable, parameter and field can hold."""
 from lbw import valueflow
+from lbw.cartfold import Folding
 from lbw.codegen import CartGen, ENTRY_POINTS
 from lbw.compile import builtins_from
 from lbw.lattice import FUN, NIL, NUM, STR, TAB
@@ -17,7 +18,8 @@ CONSOLE = (ROOT.parent / "src" / "console_api.h", "CONSOLE_API", "p8_", "CONSOLE
 def solved(src: str, apis: tuple = ()):
     tree = parse(src)
     res = resolve(tree)
-    cart = CartGen(tree, res, builtins_from(EVALUATOR, list(apis)), [], "cart.lua", True)
+    # these look at what calls pass and give, which calls of the cart's functions on constants would no longer do
+    cart = CartGen(tree, res, builtins_from(EVALUATOR, list(apis)), [], "cart.lua", True, folding=Folding.BUILTINS)
     flow = valueflow.solve(res, cart.lowered_functions, cart.is_builtin, cart.direct, cart.facts, ENTRY_POINTS + ("main",),
                            cart.constant_functions.get("_init"))
     return flow, valueflow._infos(res)

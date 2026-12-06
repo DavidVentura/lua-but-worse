@@ -34,11 +34,35 @@ def executable(function: ir.Function, flow: ValueFlow, body: Body = Body.GENERIC
         blocks.append(replace(block, operations=operations, end=end))
     if not blocks:
         blocks = [ir.Block(function.blocks[0].index, (), ir.Unreachable())]
-    blocks = reverse_postorder(blocks)
+    blocks = without_unfinished_constructors(reverse_postorder(blocks))
     results = {value for block in blocks for op in block.operations for value in ir.results(op)}
+    # a body of known kinds can run less than the generic one storage was planned for
+    targets = {op.storage if isinstance(op, ir.Allocate) else op.result_storage
+               for block in blocks for op in block.operations if isinstance(op, (ir.Allocate, ir.Call))}
     return replace(function, blocks=tuple(blocks), unreachable=(),
+                   frame_storage=tuple(target for target in function.frame_storage if target in targets),
                    calls={source: call for source, call in function.calls.items() if call.result in results},
                    expressions={source: value for source, value in function.expressions.items() if value in results})
+
+
+def without_unfinished_constructors(blocks: list[ir.Block]) -> list[ir.Block]:
+    """The blocks without the constructors whose last store never runs: a field value that always fails leaves a
+    table nothing but the constructor's own stores ever sees."""
+    needed = {op.result: len(op.keys) or op.fields for block in blocks for op in block.operations
+              if isinstance(op, ir.Allocate) and (op.keys or op.positional)}
+    finished = {op.owner for block in blocks for op in block.operations
+                if isinstance(op, ir.StoreIndex) and op.slot is not None and op.slot == needed[op.owner] - 1}
+    unfinished = needed.keys() - finished
+    if not unfinished:
+        return blocks
+    kept = [replace(block, operations=tuple(
+        op for op in block.operations
+        if not (isinstance(op, ir.Allocate) and op.result in unfinished)
+        and not (isinstance(op, ir.StoreIndex) and op.slot is not None and op.owner in unfinished)))
+        for block in blocks]
+    assert not any(value in unfinished for block in kept for op in block.operations for value in ir.operands(op)), \
+        "an unfinished constructor's table is used by more than its own stores"
+    return kept
 
 
 def reverse_postorder(blocks: list[ir.Block]) -> list[ir.Block]:

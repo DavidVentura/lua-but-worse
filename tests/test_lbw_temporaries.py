@@ -1,12 +1,17 @@
+from functools import partial
 import re
 
 import pytest
 
+from lbw.cartfold import Folding
 from lbw.codegen import CartGen
 from lbw.compile import builtins_from, compile_source
 from lbw.parser import parse
 from lbw.resolve import resolve
 from conftest import EVALUATOR
+
+# these look at calls of the cart's own functions, which on constants would be worked out at compile time instead
+compile_source = partial(compile_source, folding=Folding.BUILTINS)
 
 
 @pytest.mark.parametrize('initial,expected', [

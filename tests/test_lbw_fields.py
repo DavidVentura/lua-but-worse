@@ -1,4 +1,5 @@
 """Field forwarding (lbw/fields.py): which reads of a table's field become a value the function already has."""
+from lbw.cartfold import Folding
 from lbw import ir
 from lbw.codegen import CartGen
 from lbw.compile import builtins_from
@@ -11,7 +12,8 @@ def field_reads(source: str, function: str = "f") -> int:
     """How many reads of a field the named function still makes."""
     tree = parse(source)
     res = resolve(tree)
-    cart = CartGen(tree, res, builtins_from(EVALUATOR, []), [], "fields.lua", True)
+    # these look at calls of the cart's own functions, which on constants would be worked out at compile time instead
+    cart = CartGen(tree, res, builtins_from(EVALUATOR, []), [], "fields.lua", True, folding=Folding.BUILTINS)
     info = next(info for info in res.functions.values() if info.node is not None and info.node.name == function)
     return sum(isinstance(op, ir.LoadIndex) for block in cart.lowered_functions[id(info)].blocks
                for op in block.operations)

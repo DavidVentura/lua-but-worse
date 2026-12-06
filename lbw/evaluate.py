@@ -61,11 +61,19 @@ class _Unreadable(Exception):
 
 
 class Evaluator:
-    def __init__(self, library: ctypes.CDLL):
+    def __init__(self, library: ctypes.CDLL, cache: Path):
         self.lib = library
+        # where what the evaluator builds besides itself is kept: the carts it folds calls of
+        self.cache = cache
         library.lbw_evaluate.restype = ctypes.c_bool
         library.lbw_evaluate.argtypes = [ctypes.c_void_p, ctypes.POINTER(_Value), ctypes.c_uint16,
                                          ctypes.POINTER(ctypes.POINTER(_Value)), ctypes.POINTER(ctypes.c_uint16)]
+        library.lbw_evaluate_function.restype = ctypes.c_bool
+        library.lbw_evaluate_function.argtypes = [_Value, ctypes.POINTER(_Value), ctypes.c_uint16,
+                                                  ctypes.POINTER(ctypes.POINTER(_Value)),
+                                                  ctypes.POINTER(ctypes.c_uint16)]
+        library.lbw_run.restype = ctypes.c_bool
+        library.lbw_run.argtypes = [ctypes.c_void_p]
         library.lbw_release.argtypes = [ctypes.POINTER(_Value), ctypes.c_uint16]
         library.lbw_hold.argtypes = [_Value]
         library.lbw_drop.argtypes = [_Value]
@@ -84,10 +92,33 @@ class Evaluator:
     def call(self, symbol: str, args: tuple[Folded, ...]) -> tuple[Folded, ...] | None:
         """Every result of the builtin with C symbol `symbol` on `args`, or None when the call errors or gives
         something that isn't constant data."""
+        return self.results(lambda values, count: self.evaluate(symbol, values, count), args)
+
+    def call_function(self, function: _Value, args: tuple[Folded, ...]) -> tuple[Folded, ...] | None:
+        """The same for a cart's function, a value its compiled code made in this runtime."""
+        def run(values, count):
+            results, given = ctypes.POINTER(_Value)(), ctypes.c_uint16()
+            if not self.lib.lbw_evaluate_function(function, values, count, ctypes.byref(results), ctypes.byref(given)):
+                return None
+            return self.hold(results, given)
+        return self.results(run, args)
+
+    def load_cart(self, library: Path, globals_accessor: str, start: str) -> "LoadedCart":
+        """A cart compiled to be folded, loaded into this runtime, emptied of everything else as a cart starting on
+        the console finds it, with its top-level code run."""
+        lib = ctypes.CDLL(str(library))
+        getattr(lib, globals_accessor).restype = ctypes.POINTER(_Value)
+        # a cart's constant strings must be the runtime's first
+        self.lib.rt_reset()
+        if not self.lib.lbw_run(ctypes.cast(getattr(lib, start), ctypes.c_void_p)):
+            raise RuntimeError(f"{library}: the top-level code of a cart of function definitions failed")
+        return LoadedCart(self, getattr(lib, globals_accessor)())
+
+    def results(self, run, args: tuple[Folded, ...]) -> tuple[Folded, ...] | None:
         values = (_Value * max(len(args), 1))()
         for i, arg in enumerate(args):
             values[i] = self.make(arg)
-        results = self.evaluate(symbol, values, len(args))
+        results = run(values, len(args))
         for i in range(len(args)):
             self.lib.lbw_drop(values[i])
         if results is None:
@@ -115,6 +146,9 @@ class Evaluator:
         if not self.lib.lbw_evaluate(ctypes.cast(getattr(self.lib, symbol), ctypes.c_void_p), values, count,
                                      ctypes.byref(results), ctypes.byref(given)):
             return None
+        return self.hold(results, given)
+
+    def hold(self, results, given) -> list[_Value]:
         held = []
         for i in range(given.value):
             value = _Value()
@@ -194,6 +228,16 @@ class Evaluator:
         return FoldedTable(array, rest)
 
 
+@dataclass(frozen=True)
+class LoadedCart:
+    evaluator: Evaluator
+    globals: object     # its G
+
+    def call(self, index: int, args: tuple[Folded, ...]) -> tuple[Folded, ...] | None:
+        """Every result of calling the function in global `index` on `args`, as Evaluator.call gives them."""
+        return self.evaluator.call_function(self.globals[index], args)
+
+
 def value_key(table: _Value) -> int:
     # a heap table's handle: the runtime gives the compiler no table in a frame's storage
     return table.b
@@ -217,4 +261,5 @@ def load_evaluator(cache: Path) -> Evaluator:
         subprocess.run([*COMPILE, *map(str, SOURCES), "-lm", "-o", str(partial)], check=True, capture_output=True,
                        text=True)
         os.replace(partial, library)
-    return Evaluator(ctypes.CDLL(str(library)))
+    # global, so the carts it folds calls of, loaded after it, take their runtime from it
+    return Evaluator(ctypes.CDLL(str(library), mode=ctypes.RTLD_GLOBAL), cache)

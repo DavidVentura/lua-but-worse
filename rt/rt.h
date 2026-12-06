@@ -572,6 +572,8 @@ bool rt_arg_opt_bool(const rt_value* args, uint16_t nargs, uint16_t i, bool dflt
 
 // ---- console hooks, implemented by the engine (or the test host) ----
 uint8_t rt_peek(uint16_t addr);
+// tostr of a table, function or coroutine, whose address the compiler's runtime can't give as the cart's
+void rt_address_shown(void);
 // pico-8's @ (1 byte), % (2 bytes) and $ (4 bytes, as 16.16) peek operators
 void rt_peek_op(rt_value* out, uint8_t size, rt_value addr);
 

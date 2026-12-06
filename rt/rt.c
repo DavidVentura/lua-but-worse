@@ -295,6 +295,11 @@ __attribute__((weak)) _Noreturn void rt_error(const char* fmt, ...) {
     abort();
 }
 
+// weak: the compiler's runtime gives up on working out a call at compile time that shows an object's address,
+// which differs when the cart runs
+__attribute__((weak)) void rt_address_shown(void) {
+}
+
 const char* rt_typename(rt_value v) {
     switch (v.tag) {
         case RT_NIL: return "nil";
@@ -2782,15 +2787,19 @@ void rt_tostring(rt_value* out, rt_value v) {
             strcpy(buf, v.b ? "true" : "false");
             break;
         case RT_LOCAL_TAB:
+            rt_address_shown();
             snprintf(buf, sizeof(buf), "table: 0x%08x", (unsigned)(uintptr_t)v.local);
             break;
         case RT_TAB:
+            rt_address_shown();
             snprintf(buf, sizeof(buf), "table: 0x%08x", (unsigned)v.idx);
             break;
         case RT_FUN:
+            rt_address_shown();
             snprintf(buf, sizeof(buf), "function: 0x%08x", (unsigned)v.idx);
             break;
         case RT_THREAD:
+            rt_address_shown();
             snprintf(buf, sizeof(buf), "thread: 0x%08x", (unsigned)v.idx);
             break;
     }

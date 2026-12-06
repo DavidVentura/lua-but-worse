@@ -1,7 +1,7 @@
 import re
 
 from lbw import ir, valueflow
-from lbw.codegen import CartGen
+from lbw.codegen import CartGen, folding_cart
 from lbw.compile import builtins_from
 from lbw.parser import parse
 from lbw.resolve import resolve
@@ -40,7 +40,7 @@ def test_split_of_a_constant_string_becomes_a_constructor_of_its_pieces():
 
 def test_a_folded_call_spreads_its_results_into_the_arguments_of_the_next():
     operations = lowered('''
-    function f(a, b, c) return a end
+    function f(a, b, c) printh(a) end
     function main() f(unpack(split"1,a,0x2")) return 0 end
     ''')
     assert builtin_calls(operations) == []
@@ -54,7 +54,7 @@ def test_a_folded_call_spreads_its_results_into_the_arguments_of_the_next():
 
 def test_calls_fold_inside_out_and_through_locals_assigned_once():
     operations = lowered('''
-    function f(a, b) return a end
+    function f(a, b) printh(a) end
     function main()
       local s = sub("hello", tonum"2")
       local n = ord(s, 2)
@@ -121,3 +121,123 @@ def runtime_values(expressions: list[str]) -> str:
 def through(expression: str) -> str:
     return re.sub(r"\b(tostr|tonum|sub|chr|ord|sqrt|sin|atan2|band|lshr|rotl|mid|select|unpack|split|rawget|next|pack)\b",
                   r"b.\1", expression)
+
+
+def test_a_cart_function_on_constants_folds_into_a_constructor_of_its_result():
+    operations = lowered('''
+    function parse(s)
+      local t = {}
+      for v in all(split(s)) do add(t, tonum(v) or v) end
+      return t
+    end
+    function main() local t = parse"1,a,0x2" printh(t[2]) return 0 end
+    ''')
+    assert direct_calls(operations) == []
+    allocate = next(op for op in operations if isinstance(op, ir.Allocate))
+    known = constants(operations)
+    stored = [known[op.value] for op in operations if isinstance(op, ir.StoreIndex) and op.owner == allocate.result]
+    assert stored == [1 << 16, b"a", 2 << 16]
+
+
+def test_tables_within_a_folded_result_are_constructors_of_their_own_sites():
+    operations = lowered('''
+    function rows(s)
+      local t = {}
+      for row in all(split(s, "|")) do add(t, {name = row, size = #row}) end
+      return t
+    end
+    function main() local t = rows"ab|cde" printh(t[2].size) return 0 end
+    ''')
+    assert direct_calls(operations) == []
+    allocates = [op for op in operations if isinstance(op, ir.Allocate)]
+    assert len(allocates) == 3
+    assert len({op.source.expression for op in allocates}) == 3
+    assert sorted(op.keys for op in allocates if op.keys) == [(b"name", b"size")] * 2
+
+
+def test_functions_that_depend_on_more_than_their_arguments_are_called():
+    operations = lowered('''
+    scale = 2
+    log = {}
+    function from_global(x) return x * scale end
+    function writes_global(x) last = x return x end
+    function writes_table(x) add(log, x) return x end
+    function random(x) return x + rnd(1) end
+    function console(x) return x + btn(0) end
+    function calls_impure(x) return random(x) end
+    function main()
+      printh(from_global(1) + writes_global(1) + writes_table(1) + random(1) + calls_impure(1))
+      printh(console(1))
+      return 0
+    end
+    ''')
+    assert len(direct_calls(operations)) == 6
+
+
+def test_a_function_reading_a_local_of_the_chunk_is_called():
+    operations = lowered('''
+    local base = 10
+    function offset(x) return x + base end
+    function main() printh(offset(1)) return 0 end
+    ''')
+    assert len(direct_calls(operations)) == 1
+
+
+def test_recursion_and_local_closures_fold():
+    operations = lowered('''
+    function depth(s, i)
+      local n, best = 0, 0
+      local function step(c) if c == "(" then n += 1 elseif c == ")" then n -= 1 end best = max(best, n) end
+      for j = 1, #s do step(sub(s, j, j)) end
+      if i > 0 then return depth(s .. "()", i - 1) end
+      return best
+    end
+    function main() printh(depth("(())", 2)) return 0 end
+    ''')
+    assert direct_calls(operations) == []
+    assert 2 << 16 in constants(operations).values()
+
+
+def test_a_call_that_errors_or_never_ends_is_left_to_the_cart():
+    operations = lowered('''
+    function fails(x) return x.y end
+    function forever(x) while true do x += 1 end end
+    function main() if rnd(1) > 0.5 then printh(fails(1)) else printh(forever(1)) end return 0 end
+    ''')
+    assert len(direct_calls(operations)) == 2
+
+
+def test_a_function_given_a_table_is_called():
+    operations = lowered('''
+    function first(t) return t[1] end
+    function main() printh(first(split"1,2")) return 0 end
+    ''')
+    assert len(direct_calls(operations)) == 1
+
+
+def test_a_function_showing_an_address_is_called():
+    operations = lowered('''
+    function name(x) return tostring({}) .. x end
+    function main() printh(name"a") return 0 end
+    ''')
+    assert len(direct_calls(operations)) == 1
+
+
+def test_functions_failing_on_scalars_give_a_cart_to_fold_with():
+    # called with scalars, below never reaches the tables the generic body has frame storage for
+    folding_cart(parse('''
+    function vec(x, y) return {x=x, y=y} end
+    function below(p, a, b)
+     local v1 = vec(b.x - a.x, b.y - a.y)
+     local v2 = vec(p.x - a.x, p.y - a.y)
+     return v1.x * v2.y - v1.y * v2.x > 0
+    end
+    function inside(p, obj)
+     local pnts = {}
+     for pnt in all(obj.collider) do add(pnts, {x=pnt.x, y=pnt.y}) end
+     for i = 1, #pnts do
+      if not below(p, pnts[i], pnts[i % #pnts + 1]) then return false end
+     end
+     return true
+    end
+    '''), builtins_from(EVALUATOR, []))

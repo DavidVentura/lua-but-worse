@@ -1,12 +1,17 @@
+from functools import partial
 import re
 
 import pytest
 
+from lbw.cartfold import Folding
 from lbw.compile import compile_source
 from lbw.builtin_facts import NUMERIC
 from lbw.codegen import NATIVE_BUILTINS, builtin_names, RT_DIR
 from test_lbw_cases import ROOT
 from conftest import EVALUATOR
+
+# these look at calls of the cart's own functions, which on constants would be worked out at compile time instead
+compile_source = partial(compile_source, folding=Folding.BUILTINS)
 
 
 def inline_symbols() -> set[str]:

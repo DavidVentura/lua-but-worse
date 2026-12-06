@@ -1,5 +1,6 @@
 import pytest
 
+from lbw.cartfold import Folding
 from lbw import ir
 from lbw.allocation import FrameBudget, plan_allocations
 from lbw.codegen import CartGen
@@ -30,7 +31,8 @@ def targets(function):
 def cart(source):
     tree = parse(source)
     res = resolve(tree)
-    return CartGen(tree, res, builtins_from(EVALUATOR, []), [], 'allocation.lua', True)
+    # these look at calls of the cart's own functions, which on constants would be worked out at compile time instead
+    return CartGen(tree, res, builtins_from(EVALUATOR, []), [], 'allocation.lua', True, folding=Folding.BUILTINS)
 
 
 def test_planning_assigns_buffers_before_emission_without_changing_logical_ir():

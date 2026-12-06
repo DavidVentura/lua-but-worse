@@ -21,6 +21,7 @@ from .fix32 import decimal_bits
 from .builtin_facts import BUILTINS, NUMERIC, Builtin, Calls, Retains
 from .evaluate import Evaluator
 from .folding import Folder
+from .cartfold import CartFolder, Folding, definitions, pure_functions
 from .c import KindChecks, closure_signature
 from .api import Identifier, Invocation, Number, ParseError, flags, identifier, natural, read_macro
 from .lattice import ANY, BOOL, NIL, NONE, NUM, SCALAR, STR, TAB, Body, only
@@ -37,7 +38,7 @@ from .layout import layout
 from .slots import Layout, SlotKind, arrangements, element_kind
 from .resumable import resumable_functions
 from .results import ResultCount, VARYING
-from .resolve import FunctionInfo, GlobalRef, Resolution
+from .resolve import FunctionInfo, GlobalRef, Resolution, resolve
 
 
 class CodegenError(Exception):
@@ -273,7 +274,8 @@ def frame_built(functions: Iterable[tuple[int, ir.Function]]) -> frozenset[int]:
 
 class CartGen:
     def __init__(self, chunk: ast.Block, res: Resolution, builtins: Builtins, extra_headers: list[str],
-                 source_name: str, test_hooks: bool, kind_checks: KindChecks = KindChecks.TRUSTED):
+                 source_name: str, test_hooks: bool, kind_checks: KindChecks = KindChecks.TRUSTED,
+                 folding: Folding = Folding.BUILTINS_AND_FUNCTIONS, host_calls: tuple[str, ...] = ()):
         self.chunk = chunk
         self.test_hooks = test_hooks
         self.kind_checks = kind_checks
@@ -302,15 +304,25 @@ class CartGen:
         self.constant_functions = {} if self.uses_env else defined
         # tests call main() by name, so with test hooks it's one more way in from outside
         entry_points = ENTRY_POINTS + ("main",) if test_hooks else ENTRY_POINTS
-        escaping = escaping_functions(res, chunk, self.known_globals, entry_points, self.uses_env)
+        escaping = escaping_functions(res, chunk, self.known_globals, entry_points + host_calls, self.uses_env)
         self.escaping = escaping
         # only the runtime's own builtins are in the evaluator; the engine's aren't
-        folder = Folder(builtins.evaluator, {name: (function.symbol, function.facts)
-                                             for name, function in builtins.functions.items() if name in BUILTINS})
-        self.lowered_functions = lower_functions(self.res, self.function_bodies(), self.known_globals, self.is_builtin,
-                                                 folder)
+        runtime = {name: function for name, function in builtins.functions.items() if name in BUILTINS}
+        functions = None
+        if folding == Folding.BUILTINS_AND_FUNCTIONS:
+            pure = pure_functions(res, defined, self.is_builtin)
+            functions = CartFolder(builtins.evaluator, definitions(chunk, res, {n: defined[n] for n in pure}),
+                                   lambda folded: folding_cart(folded, Builtins(runtime, {}, builtins.evaluator)))
+        folder = Folder(builtins.evaluator, {name: (function.symbol, function.facts) for name, function in runtime.items()},
+                        functions)
+        try:
+            self.lowered_functions = lower_functions(self.res, self.function_bodies(), self.known_globals,
+                                                     self.is_builtin, folder)
+        finally:
+            if functions is not None:
+                functions.close()
         flow = valueflow.solve(res, self.lowered_functions, self.is_builtin, self.direct, self.facts, entry_points,
-                               defined.get("_init"))
+                               defined.get("_init"), host_calls)
         self.lowered_functions = {fid: executable(function, flow) for fid, function in self.lowered_functions.items()}
         self.type_summaries = valueflow.type_summaries(flow, res, self.lowered_functions, self.direct, self.facts)
         self.analyses = FunctionAnalyses(res, self.lowered_functions, self.type_summaries)
@@ -750,6 +762,13 @@ class CartGen:
                 # octal escapes, which unlike \x stop after three digits
                 out += f"\\{b:03o}"
         return out + '"'
+
+
+def folding_cart(chunk: ast.Block, builtins: Builtins) -> tuple[str, dict[str, int]]:
+    """The C of a cart of the functions a cart's calls are folded with, and where each global is in it."""
+    names = tuple(sorted(stmt.targets[0].name for stmt in chunk.stmts))
+    cart = CartGen(chunk, resolve(chunk), builtins, [], "fold.lua", False, KindChecks.TRUSTED, Folding.BUILTINS, names)
+    return cart.generate("lbw_fold_cart"), cart.globals
 
 
 def generate(chunk: ast.Block, res: Resolution, builtins: Builtins, extra_headers: list[str],

@@ -736,7 +736,10 @@ class Lowerer:
         args = self.arguments(e.args)
         result = self.value()
         builtin = self.res.builtin_name(e.func, self.is_builtin)
-        if builtin is not None and self.fold(e, builtin, args, result):
+        if builtin is not None and self.fold(e, args, result, lambda inputs: self.folder.fold(builtin, inputs)):
+            return result
+        if callee is not None and self.folder.folds_function(e.func.name) \
+                and self.fold(e, args, result, lambda inputs: self.folder.fold_function(e.func.name, inputs)):
             return result
         action = BUILTIN_ACTIONS.get(builtin)
         # where every result counts, these give nothing back in cases an action's single result can't show:
@@ -779,9 +782,10 @@ class Lowerer:
             self.emit(Call(result, target, args, self.source(e)))
         return result
 
-    def fold(self, e: ast.Call, builtin: str, args: Arguments, result: Value) -> bool:
-        """Works the call out at compile time if every argument is a constant, giving result as a bundle of its
-        results; a table among the arguments is a folded call's own, which nothing else can have changed."""
+    def fold(self, e: ast.Call, args: Arguments, result: Value, evaluate) -> bool:
+        """Works the call out at compile time with `evaluate` if every argument is a constant, giving result as a
+        bundle of its results; a table among the arguments is a folded call's own, which nothing else can have
+        changed."""
         if args.tail is not None:
             return False
         inputs: list[Folded] = []
@@ -792,10 +796,9 @@ class Lowerer:
                 inputs.append(self.folded_tables[value][0])
             else:
                 return False
-        folded = self.folder.fold(builtin, tuple(inputs))
-        # a table within a table would be made apart from the one holding it
-        if folded is None or any(isinstance(item, FoldedTable) and any(isinstance(x, FoldedTable) for x in table_items(item))
-                                 for item in folded):
+        folded = evaluate(tuple(inputs))
+        # a table as a key would be a new one, which no lookup with the cart's own table finds
+        if folded is None or any(isinstance(item, FoldedTable) and table_keyed_by_table(item) for item in folded):
             return False
         values = []
         for item in folded:
@@ -815,7 +818,12 @@ class Lowerer:
 
         def constant(item) -> Value:
             value = self.value()
-            operations.append(Constant(value, item))
+            if isinstance(item, FoldedTable):
+                # made just before the table holding it, a constructor of its own
+                nested = Source(self.folder.nested_site(), source.region, source.repeated)
+                operations.extend(self.constructor(value, nested, item))
+            else:
+                operations.append(Constant(value, item))
             return value
 
         keys = [key for key, _ in table.hash]
@@ -1045,8 +1053,10 @@ class Lowerer:
                         tuple(b for b in all_blocks if b.index not in reachable))
 
 
-def table_items(table: FoldedTable) -> list[Folded]:
-    return list(table.array) + [x for pair in table.hash for x in pair]
+def table_keyed_by_table(table: FoldedTable) -> bool:
+    """Whether the table or one within it has a table as a key."""
+    return any(isinstance(key, FoldedTable) for key, _ in table.hash) or any(
+        isinstance(item, FoldedTable) and table_keyed_by_table(item) for item in list(table.array) + [v for _, v in table.hash])
 
 
 def lower(res, functions, known_globals, is_builtin, folder: Folder, may_equal=True) -> dict[int, Function]:

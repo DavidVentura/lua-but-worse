@@ -1,8 +1,13 @@
+from functools import partial
 import pytest
 
 from conftest import EVALUATOR
+from lbw.cartfold import Folding
 from lbw.bounds import Bound
 from lbw.compile import compile_source
+
+# these look at calls of the cart's own functions, which on constants would be worked out at compile time instead
+compile_source = partial(compile_source, folding=Folding.BUILTINS)
 
 
 @pytest.mark.parametrize('bound, length, expected', [

@@ -1,6 +1,7 @@
 from dataclasses import replace
 from enum import Enum, auto
 
+from lbw.cartfold import Folding
 from lbw import ir
 from lbw.types import FunctionAnalyses
 from lbw.parser import parse
@@ -17,7 +18,8 @@ def infer(src: str):
     from test_lbw_call_coverage import CONSOLE
     tree = parse(src)
     res = resolve(tree)
-    cart = CartGen(tree, res, builtins_from(EVALUATOR, [CONSOLE]), [], "cart.lua", False)
+    # these look at calls of the cart's own functions, which on constants would be worked out at compile time instead
+    cart = CartGen(tree, res, builtins_from(EVALUATOR, [CONSOLE]), [], "cart.lua", False, folding=Folding.BUILTINS)
     return tree, res, cart.type_summaries, cart.known_globals, cart.escaping
 
 

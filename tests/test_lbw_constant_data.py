@@ -1,12 +1,17 @@
+from functools import partial
 import re
 
 import pytest
 
+from lbw.cartfold import Folding
 from lbw.codegen import CodegenError, direct_calls
 from lbw.compile import builtins_from, compile_source
 from lbw.results import ResultCount
 from lbw.valueflow import NUM, STR
 from conftest import EVALUATOR
+
+# these look at calls of the cart's own functions, which on constants would be worked out at compile time instead
+compile_source = partial(compile_source, folding=Folding.BUILTINS)
 
 
 def test_constructors_of_constant_numbers_copy_their_fix32_words_from_data(tmp_path, run_cart):

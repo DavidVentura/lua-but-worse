@@ -10,6 +10,7 @@ from pathlib import Path
 from .c import KindChecks
 from .builtin_facts import BUILTINS
 from .results import VARYING
+from .cartfold import Folding
 from .codegen import RT_DIR, BuiltinFunction, Builtins, CartGen, api_functions, builtin_names, direct_calls
 from .parser import parse
 from .resolve import resolve
@@ -51,18 +52,21 @@ class CompiledCart:
 
 def compile_cart(evaluator: Evaluator, src: str, apis: list[tuple[Path, str, str, str]] = (), entry: str = "cart_exports",
                  source_name: str = "cart.lua", test_hooks: bool = False,
-                 kind_checks: KindChecks = KindChecks.TRUSTED) -> CompiledCart:
+                 kind_checks: KindChecks = KindChecks.TRUSTED,
+                 folding: Folding = Folding.BUILTINS_AND_FUNCTIONS) -> CompiledCart:
     tree = parse(src)
     res = resolve(tree)
     headers = [h.name for h, _, _, _ in apis]
-    cart = CartGen(tree, res, builtins_from(evaluator, list(apis)), headers, source_name, test_hooks, kind_checks)
+    cart = CartGen(tree, res, builtins_from(evaluator, list(apis)), headers, source_name, test_hooks, kind_checks,
+                   folding)
     return CompiledCart(cart.generate(entry), cart.type_summaries.flow.cart_names)
 
 
 def compile_source(evaluator: Evaluator, src: str, apis: list[tuple[Path, str, str, str]] = (), entry: str = "cart_exports",
                    source_name: str = "cart.lua", test_hooks: bool = False,
-                   kind_checks: KindChecks = KindChecks.TRUSTED) -> str:
-    return compile_cart(evaluator, src, apis, entry, source_name, test_hooks, kind_checks).c
+                   kind_checks: KindChecks = KindChecks.TRUSTED,
+                   folding: Folding = Folding.BUILTINS_AND_FUNCTIONS) -> str:
+    return compile_cart(evaluator, src, apis, entry, source_name, test_hooks, kind_checks, folding).c
 
 
 def main():

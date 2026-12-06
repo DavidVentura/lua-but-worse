@@ -2134,9 +2134,11 @@ def _initialized(res: Resolution, functions: dict[int, ir.Function], facts: dict
 
 
 def solve(res: Resolution, functions: dict[int, ir.Function], is_builtin: Callable[[str], bool],
-          direct: dict, facts: dict[str, Builtin], entry_points: Iterable[str], init: Optional[FunctionInfo] = None) -> ValueFlow:
+          direct: dict, facts: dict[str, Builtin], entry_points: Iterable[str], init: Optional[FunctionInfo] = None,
+          host_calls: Iterable[str] = ()) -> ValueFlow:
     """Every set in the cart; entry_points are the globals the engine calls, with no arguments, after the main
-    chunk has run."""
+    chunk has run, and host_calls those the compiler's evaluator calls then with any number of scalars and
+    strings."""
     infos = _infos(res)
     solver = _Solver(res, functions, infos, is_builtin, direct, facts, set(res.assigned_globals))
     nothing = solver.values_bundle(("engine",), [])
@@ -2146,6 +2148,16 @@ def solve(res: Resolution, functions: dict[int, ir.Function], is_builtin: Callab
     solver.single_sites = {op.source.expression for op in _loop_free_allocations(functions[id(res.main)])
                            if built[op.source.expression] == 1}
     entries = tuple(entry_points)
+    hosted = tuple(host_calls)
+
+    def start_host_calls():
+        given = solver.positions(("host",))
+        solver.add_count(("host",), VARYING)
+        for position in given:
+            solver.add(position, primitives(CONSOLE_KINDS))
+        for name in hosted:
+            solver.invoke_each(("host call", name), solver.field(GLOBALS, p8scii.encode(name)), given,
+                               ("host call result", name))
 
     def start_entries(_values):
         if not solver.once(("engine entries",)):
@@ -2159,6 +2171,7 @@ def solve(res: Resolution, functions: dict[int, ir.Function], is_builtin: Callab
     def start_engine(_values):
         if not solver.once(("engine startup",)):
             return
+        start_host_calls()
         if init is None or "_init" not in entries:
             start_entries(_values)
             return

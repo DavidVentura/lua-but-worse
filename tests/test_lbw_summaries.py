@@ -1,3 +1,4 @@
+from lbw.cartfold import Folding
 from lbw.codegen import CartGen
 from lbw.compile import builtins_from
 from lbw.parser import parse
@@ -9,7 +10,8 @@ from conftest import EVALUATOR
 def counts(src: str) -> dict[str, ResultCount | None]:
     tree = parse(src)
     res = resolve(tree)
-    cart = CartGen(tree, res, builtins_from(EVALUATOR, []), [], 'counts.lua', True)
+    # these look at calls of the cart's own functions, which on constants would be worked out at compile time instead
+    cart = CartGen(tree, res, builtins_from(EVALUATOR, []), [], 'counts.lua', True, folding=Folding.BUILTINS)
     return {name: cart.type_summaries.functions[id(info)].result_count
             for name, info in cart.known_globals.items() if name != 'main'}
 

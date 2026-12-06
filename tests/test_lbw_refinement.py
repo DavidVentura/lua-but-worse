@@ -1,3 +1,4 @@
+from lbw.cartfold import Folding
 from lbw import ir, valueflow
 from lbw.codegen import CartGen
 from lbw.compile import builtins_from
@@ -26,7 +27,8 @@ def test_matched_call_contexts_preserve_each_result(monkeypatch):
         printh(text)
     end
     ''')
-    cart = CartGen(tree, resolve(tree), builtins_from(EVALUATOR, []), [], 'refinement.lua', True)
+    # these look at calls of the cart's own functions, which on constants would be worked out at compile time instead
+    cart = CartGen(tree, resolve(tree), builtins_from(EVALUATOR, []), [], 'refinement.lua', True, folding=Folding.BUILTINS)
     main = next(info for info in cart.function_infos.values() if info.node is not None and info.node.name == 'main')
     identity = cart.known_globals['identity']
     calls = [op for block in cart.lowered_functions[id(main)].blocks for op in block.operations
@@ -41,5 +43,6 @@ def test_unexecuted_branch_does_not_publish_a_global_write():
     if false then shared="dead" end
     function main() printh(shared) end
     ''')
-    cart = CartGen(tree, resolve(tree), builtins_from(EVALUATOR, []), [], 'refinement.lua', True)
+    # these look at calls of the cart's own functions, which on constants would be worked out at compile time instead
+    cart = CartGen(tree, resolve(tree), builtins_from(EVALUATOR, []), [], 'refinement.lua', True, folding=Folding.BUILTINS)
     assert cart.type_summaries.globals['shared'] == NUM

@@ -1,5 +1,6 @@
 import pytest
 
+from lbw.cartfold import Folding
 from lbw.codegen import CartGen
 from lbw.compile import builtins_from, compile_source
 from lbw.effect_facts import CapturedTable, GlobalTable, Parameter, Reached, UNKNOWN_TABLE
@@ -12,7 +13,8 @@ from conftest import EVALUATOR
 def summaries(source: str):
     tree = parse(source)
     res = resolve(tree)
-    cart = CartGen(tree, res, builtins_from(EVALUATOR, []), [], "test.lua", True)
+    # these look at calls of the cart's own functions, which on constants would be worked out at compile time instead
+    cart = CartGen(tree, res, builtins_from(EVALUATOR, []), [], "test.lua", True, folding=Folding.BUILTINS)
     functions = {info.node.name: info for info, _ in cart.function_bodies() if info.node is not None}
     effects = {name: cart.type_summaries.functions[id(info)].effect for name, info in functions.items()}
     return effects, cart, functions

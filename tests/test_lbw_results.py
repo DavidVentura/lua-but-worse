@@ -1,5 +1,6 @@
 import pytest
 
+from lbw.cartfold import Folding
 from lbw.parser import parse
 from lbw.resolve import resolve
 from lbw.results import Position, ResultCount, VARYING, project
@@ -44,7 +45,8 @@ def test_reachable_ir_preserves_zero_and_unknown_tails():
     function prefix() return 1, empty() end
     function spread() return 1, unpack({}) end
     function main() prefix() spread() end''')
-    cart = CartGen(tree, resolve(tree), builtins_from(EVALUATOR, []), [], 'counts.lua', True)
+    # these look at calls of the cart's own functions, which on constants would be worked out at compile time instead
+    cart = CartGen(tree, resolve(tree), builtins_from(EVALUATOR, []), [], 'counts.lua', True, folding=Folding.BUILTINS)
     counts = {name: cart.type_summaries.functions[id(info)].result_count
               for name, info in cart.known_globals.items()}
     assert counts['prefix'] == ResultCount(1)

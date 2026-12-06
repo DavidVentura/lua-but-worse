@@ -17,6 +17,10 @@ uint8_t rt_peek(uint16_t addr) {
     rt_error("peek");
 }
 
+void rt_address_shown(void) {
+    rt_error("an address");
+}
+
 typedef void (*lbw_builtin)(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs);
 
 static rt_value inline_results[RT_EXPAND_INLINE];
@@ -28,6 +32,25 @@ bool lbw_evaluate(lbw_builtin call, const rt_value* args, uint16_t nargs, rt_val
     if (setjmp(here)) return false;
     call(NULL, RT_MULTRET, args, nargs);
     *results = rt_expand_results(inline_results, 0, count);
+    return true;
+}
+
+// the same for a cart function, a value of a cart compiled into the evaluator to fold calls of it
+bool lbw_evaluate_function(rt_value f, const rt_value* args, uint16_t nargs, rt_value** results, uint16_t* count) {
+    jmp_buf here;
+    failing = &here;
+    if (setjmp(here)) return false;
+    rt_call(NULL, RT_MULTRET, f, args, nargs);
+    *results = rt_expand_results(inline_results, 0, count);
+    return true;
+}
+
+// a cart's top-level code, false if it errors
+bool lbw_run(void (*run)(void)) {
+    jmp_buf here;
+    failing = &here;
+    if (setjmp(here)) return false;
+    run();
     return true;
 }
 
