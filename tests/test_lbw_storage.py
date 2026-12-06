@@ -41,6 +41,14 @@ def local_tables(source: str, function: str | None = None) -> list:
             if isinstance(op, ir.Allocate) and op.storage != ir.HEAP_STORAGE]
 
 
+def stored_calls(source: str, function: str) -> list:
+    """The storage each call in the named function passes for its result, where it passes any."""
+    cart, emitted = emitted_plans(source)
+    return [op.result_storage for fid, plans in emitted.items() if named(cart, fid, function)
+            for planned in plans for block in planned.blocks for op in block.operations
+            if isinstance(op, ir.Call) and op.result_storage != ir.HEAP_STORAGE]
+
+
 def builds_into_caller(source: str, function: str) -> bool:
     cart, emitted = emitted_plans(source)
     return any(len(plans) > 1 for fid, plans in emitted.items() if named(cart, fid, function))
@@ -164,8 +172,10 @@ def test_loop_carried_and_iteration_local_lifetimes(tmp_path, run_cart):
         return 0
     end
     '''
-    # only the temporary is built in the frame: make's result is kept, so make gets no copy building into its caller
-    assert local_tables(source, "main") and not builds_into_caller(source, "make")
+    # the temporary reuses one storage in the frame, and each of make's results, kept in the box past its
+    # iteration, takes its own from the arena
+    assert local_tables(source, "main") == [ir.FrameStorage(0, 1)]
+    assert stored_calls(source, "main") == [ir.ArenaStorage(1)] and builds_into_caller(source, "make")
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['465']
@@ -331,10 +341,9 @@ def test_runtime_reset_after_local_storage_frame_unwinds(tmp_path, runtime):
     static const rt_layout shape={4,0x8001,1,1,0,0,0,0,0,RT_SLOT_BOXED,sizeof(rt_value),sizeof(rt_value),keys,index_slots};
     uint8_t rt_peek(uint16_t addr) { return 0; }
     static void create_and_unwind(void) {
-        rt_value fields[1];
-        rt_table_storage storage={.fields=fields,.capacity=1};
+        rt_table_storage* storage=rt_arena_storage(1);
         rt_value child=rt_table_new(0,0);
-        rt_value table=shaped(&shape,&child,checked,1,&storage);
+        rt_value table=shaped(&shape,&child,checked,1,storage);
         rt_decref(child);
         rt_rawset(table,RT_INT(1),RT_INT(7));
         rt_rawset(table,RT_INT(3),RT_INT(9));
@@ -348,12 +357,13 @@ def test_runtime_reset_after_local_storage_frame_unwinds(tmp_path, runtime):
         rt_reset();
         assert(rt_debug_tables_used()==0);
         rt_register_cart_strs("x",strings_offsets,1,ids);
-        rt_value fields[1];
-        rt_table_storage storage={.fields=fields,.capacity=1};
-        rt_value value=RT_INT(7);
-        rt_value table=shaped(&shape,&value,NULL,0,&storage);
+        rt_arena_mark mark=rt_arena_now();
+        rt_value child=rt_table_new(0,0);
+        rt_value table=shaped(&shape,&child,checked,1,rt_arena_storage(1));
+        rt_decref(child);
         rt_decref(table);
-        assert(storage.table.tag==RT_NIL);
+        rt_arena_rewind(mark);
+        assert(rt_debug_tables_used()==0);
         rt_reset();
         return 0;
     }
@@ -453,3 +463,169 @@ def test_what_a_builtin_hands_back_from_a_table_escapes_with_its_holder(tmp_path
     ''', tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['5']
+
+
+def test_a_recursive_function_builds_the_tables_it_keeps_to_itself_in_its_frame(tmp_path, run_cart):
+    # each level's vector is its own, however deep the recursion goes
+    source = '''
+    function scaled(t,k) return {t[1]*k,t[2]*k} end
+    function walk(node,k)
+        local v=scaled(node.v,k)
+        local s=v[1]+v[2]
+        if node.c then s+=walk(node.c,k+1) end
+        return s
+    end
+    function main()
+        local tree={v={1,2}}
+        local at=tree
+        for i=1,40 do at.c={v={i,1}} at=at.c end
+        printh(walk(tree,1))
+        return 0
+    end
+    '''
+    assert stored_calls(source, 'walk')
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == [str(3 + sum((i + 1) * (k + 1) for k, i in enumerate(range(1, 41), 1)))]
+
+
+# walk keeps only its second table itself, and passes its first as the second of the call it makes, so it keeps
+# its first only through that call
+@pytest.mark.parametrize('walk', [
+    '''
+    function walk(n,t,kept)
+        if n==0 then add(keep,kept) return end
+        walk(n-1,kept,t)
+    end
+    ''',
+    # the same through two functions calling each other
+    '''
+    function walk(n,t,kept)
+        if n==0 then add(keep,kept) return end
+        other(n-1,kept,t)
+    end
+    function other(n,t,kept) walk(n,t,kept) end
+    ''',
+])
+def test_a_table_a_recursion_keeps_at_its_deepest_call_is_the_heaps(tmp_path, run_cart, walk):
+    source = 'keep={}\n' + walk + '''
+    function main()
+        for i=1,3 do
+            local t={x=i}
+            walk(3,t,{x=0})
+        end
+        for t in all(keep) do printh(t.x) end
+        return 0
+    end
+    '''
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['1', '2', '3']
+
+
+def test_a_recursive_function_builds_its_result_from_the_one_its_call_gave(tmp_path, run_cart):
+    source = '''
+    function build(n)
+        if n==0 then return {v=0} end
+        local r=build(n-1)
+        return {v=r.v+1}
+    end
+    function fill(n,out)
+        if n==0 then return end
+        out[n]={n*10}
+        fill(n-1,out)
+    end
+    function main()
+        for i=1,3 do
+            local b=build(i*5)
+            printh(b.v)
+        end
+        local o={}
+        fill(3,o)
+        for i=1,3 do printh(o[i][1]) end
+        return 0
+    end
+    '''
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['5', '10', '15', '10', '20', '30']
+
+
+RENDER = '''
+function transform(m,v) return {v[1]*m+1,v[2]*m+2} end
+function project(pt) return {pt=pt,cf=pt[1]>40 and 1 or 0} end
+function render(model,m)
+    local projected={}
+    for v in all(model) do
+        local pt=transform(m,v)
+        add(projected,project(pt))
+    end
+    local s=0
+    for p in all(projected) do s+=p.pt[1]+p.pt[2]+p.cf end
+    return s
+end
+'''
+
+
+def test_tables_kept_past_their_iteration_until_the_frame_returns_take_the_arena(tmp_path, run_cart):
+    # enough of them to fill more than one of the arena's chunks, and the frame rewound and refilled each call
+    source = RENDER + '''
+    function main()
+        local model={}
+        for i=1,300 do add(model,{i%10,i%7}) end
+        for m=1,3 do printh(render(model,m)) end
+        return 0
+    end
+    '''
+    assert stored_calls(source, "render") == [ir.ArenaStorage(2), ir.ArenaStorage(2)]
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    expected = [sum((i % 10) * m + 1 + (i % 7) * m + 2 + (1 if (i % 10) * m + 1 > 40 else 0) for i in range(1, 301))
+                for m in (1, 2, 3)]
+    assert run.stdout.splitlines() == [str(e) for e in expected]
+
+
+@pytest.mark.parametrize('keep', [
+    # the list leaves the frame, and what it holds with it
+    'return projected',
+    'kept=projected return 0',
+])
+def test_tables_kept_past_their_iteration_and_the_frame_are_the_heaps(tmp_path, run_cart, keep):
+    source = '''
+    function transform(m,v) return {v[1]*m,v[2]*m} end
+    function render(model,m)
+        local projected={}
+        for v in all(model) do add(projected,transform(m,v)) end
+        ''' + keep + '''
+    end
+    function main()
+        local model={{1,2},{3,4}}
+        local a=render(model,1)
+        local b=render(model,10)
+        local got=kept or a
+        for p in all(got) do printh(p[1]+p[2]) end
+        return 0
+    end
+    '''
+    assert not stored_calls(source, "render") and not local_tables(source, "render")
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == (['30', '70'] if 'kept' in keep else ['3', '7'])
+
+
+def test_a_table_kept_from_the_last_iteration_takes_the_arena(tmp_path, run_cart):
+    source = '''
+    function main()
+        local last
+        for i=1,5 do last={x=i} end
+        printh(last.x)
+        local n=0
+        while #{n} < 2 and n < 3 do n+=1 end
+        printh(n)
+        return 0
+    end
+    '''
+    assert ir.ArenaStorage(1) in local_tables(source, "main")
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['5', '3']

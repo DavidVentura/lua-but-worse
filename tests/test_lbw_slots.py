@@ -227,3 +227,26 @@ def test_a_value_that_can_be_nil_goes_into_its_unboxed_slot_through_the_checked_
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['[nil] [nil] [nil] 1', 'p2 [nil] true 2', 'p3 6 true 3']
+
+
+def test_unboxed_fields_a_constructor_leaves_nil_read_nil_in_reused_memory(tmp_path, run_cart):
+    # the first tables fill every field and die, so the later ones are built where they were
+    source = '''
+    function make(i)
+        local t={a=i}
+        if i>2 then t.s="x" t.f=true t.m=i end
+        return t
+    end
+    function main()
+        for i=6,1,-1 do
+            local t=make(i)
+            printh(tostr(t.s==nil).." "..tostr(t.f==nil).." "..tostr(t.m==nil))
+        end
+        return 0
+    end
+    '''
+    generated = compile_source(EVALUATOR, source, test_hooks=True)
+    assert all(kind in generated for kind in ("uint16_t", "uint8_t", "RT_PRESENCE("))
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['false false false'] * 4 + ['true true true'] * 2

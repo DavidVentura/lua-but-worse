@@ -269,7 +269,7 @@ def frame_built(functions: Iterable[tuple[int, ir.Function]]) -> frozenset[int]:
                and not isinstance(op.result_storage, ir.HeapStorage)}
     return frozenset(op.source.expression for fid, function in functions for block in function.blocks
                      for op in block.operations
-                     if isinstance(op, ir.Allocate) and (isinstance(op.storage, ir.FrameStorage)
+                     if isinstance(op, ir.Allocate) and (isinstance(op.storage, (ir.FrameStorage, ir.ArenaStorage))
                                                          or isinstance(op.storage, ir.CallerStorage) and fid in framing))
 
 

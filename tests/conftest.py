@@ -32,13 +32,28 @@ class Sanitizers(Enum):
         return Sanitizers.ON if setting == "1" else Sanitizers.OFF
 
 
+class Lifetimes(Enum):
+    # checked by default: the runtime counts references to tables in frame storage and stops a cart when one outlives
+    # its storage, which is what tests the compiler's proof; trusted is what the console runs, which retires them
+    CHECKED = ("-DRT_CHECK_LOCAL_LIFETIMES",)
+    TRUSTED = ()
+
+    @staticmethod
+    def from_environment() -> "Lifetimes":
+        setting = os.environ.get("LBW_LOCAL_LIFETIMES", "checked")
+        if setting not in ("checked", "trusted"):
+            raise pytest.UsageError(f"LBW_LOCAL_LIFETIMES must be checked or trusted, not {setting!r}")
+        return Lifetimes.CHECKED if setting == "checked" else Lifetimes.TRUSTED
+
+
 class Runtime:
     """The runtime and the test runner, built once per session for every test to link its own C against: compiling
     the runtime took most of each test's build."""
 
-    def __init__(self, directory: Path, sanitizers: Sanitizers):
+    def __init__(self, directory: Path, sanitizers: Sanitizers, lifetimes: Lifetimes):
         self.sanitizers = sanitizers
-        self.compile = ["gcc", "-std=gnu11", "-g", "-O0", *sanitizers.value, f"-I{ROOT / 'rt'}", f"-I{ROOT}"]
+        self.compile = ["gcc", "-std=gnu11", "-g", "-O0", *sanitizers.value, *lifetimes.value, f"-I{ROOT / 'rt'}",
+                        f"-I{ROOT}"]
         sources = [ROOT / "rt" / "rt.c", ROOT / "rt" / "builtins.c", ROOT / "fix32.c",
                    ROOT / "tests" / "lbw_support" / "exit_on_crash.c", ROOT / "tests" / "lbw_support" / "runner.c"]
         objects = [directory / f"{source.stem}.o" for source in sources]
@@ -67,15 +82,17 @@ class Runtime:
 
 
 SANITIZERS = pytest.StashKey[Sanitizers]()
+LIFETIMES = pytest.StashKey[Lifetimes]()
 
 
 def pytest_configure(config):
     config.stash[SANITIZERS] = Sanitizers.from_environment()
+    config.stash[LIFETIMES] = Lifetimes.from_environment()
 
 
 @pytest.fixture(scope="session")
 def runtime(tmp_path_factory, pytestconfig) -> Runtime:
-    return Runtime(tmp_path_factory.mktemp("runtime"), pytestconfig.stash[SANITIZERS])
+    return Runtime(tmp_path_factory.mktemp("runtime"), pytestconfig.stash[SANITIZERS], pytestconfig.stash[LIFETIMES])
 
 
 @pytest.fixture(scope="session")

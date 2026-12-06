@@ -60,6 +60,10 @@ class FunctionStorage:
     results: Origins = EMPTY
     retained: Origins = FOREIGN
     local: dict[int, int] = field(default_factory=dict)
+    # objects that outlive the iteration of the loop building them while staying in the frame, and the sites of
+    # those that nothing else keeps, which take new storage each time they're built
+    lingering: Origins = EMPTY
+    arena: dict[int, int] = field(default_factory=dict)
     returned: frozenset[int] = frozenset()
     result_fields: int = 0
     disabled: bool = False
@@ -87,25 +91,39 @@ class StorageAnalysis:
         self.callees = callees
         self.summaries: dict[int, FunctionStorage] = {}
         self.active: list[int] = []
-        self.recursive: set[int] = set()
+        # A call back into a function still being analysed takes what that function was last found to do, starting
+        # from nothing, and the function is analysed again until that stops changing. What the functions between
+        # found meanwhile rests on it, so they are only kept once it settles: by each, the lowest position on the
+        # stack of a function it rests on.
+        self.provisional: dict[int, FunctionStorage] = {}
+        self.resting: dict[int, int] = {}
 
     def function_id(self, ident: int) -> FunctionStorage:
-        function = self.functions[ident]
-        if ident in self.active:
-            self.recursive.update(self.active[self.active.index(ident):])
-            retained = frozenset(Parameter(i) for i in range(len(function.params)))
-            if function.variadic:
-                retained |= frozenset({VARIADIC})
-            return FunctionStorage(results=FOREIGN, retained=retained)
         if ident in self.summaries:
             return self.summaries[ident]
+        if ident in self.active:
+            position = self.active.index(ident)
+            for above in self.active[position + 1:]:
+                self.resting[above] = min(self.resting.get(above, position), position)
+            self.provisional.setdefault(ident, FunctionStorage(retained=EMPTY))
+            return self.provisional[ident]
+        function = self.functions[ident]
+        position = len(self.active)
         self.active.append(ident)
-        result = _Function(self, function).analyze()
+        for rounds in range(100):
+            result = _Function(self, function).analyze()
+            if ident not in self.provisional:
+                break
+            previous = self.provisional[ident]
+            self.provisional[ident] = result
+            if (previous.results, previous.retained, previous.contents) == (result.results, result.retained, result.contents):
+                break
+        else:
+            raise AssertionError(f"storage of recursive function {function.index} never settled")
         self.active.pop()
-        if ident in self.recursive:
-            result.disabled = True
-            result.local.clear()
-            result.result_fields = 0
+        self.provisional.pop(ident, None)
+        if self.resting.pop(ident, position) < position:
+            return result
         self.summaries[ident] = result
         return result
 
@@ -151,9 +169,15 @@ class _Function:
         for origin, obj in self.result.objects.items():
             if obj.expression is not None:
                 placements.setdefault(obj.expression, []).append(origin)
+        # what a lingering object holds lingers with it
+        lingering = self.result.reach(self.result.lingering)
         for expression, origins in placements.items():
             if not self.result.disabled and all(o not in retained and o not in outward and self.result.objects[o].fields for o in origins):
-                self.result.local[expression] = max(self.result.objects[o].fields for o in origins)
+                fields = max(self.result.objects[o].fields for o in origins)
+                if any(o in lingering for o in origins):
+                    self.result.arena[expression] = fields
+                else:
+                    self.result.local[expression] = fields
         fresh = [o for o in self.result.results if isinstance(o, Allocation)]
         sites = {self.result.objects[o].expression for o in fresh}
         tail_sites = {block.end.source for block in self.function.blocks if isinstance(block.end, ir.Return)}
@@ -192,6 +216,9 @@ class _Function:
                     contents[key] = contents.get(key, EMPTY) | projected
         return values
 
+    def linger(self, origins: Origins):
+        self.result.lingering = self.result.lingering | origins
+
     def retain(self, origins: Origins):
         # Substitution can retain aliases while reading projections; evaluate it before merging retention.
         self.result.retained = self.result.retained | origins
@@ -217,7 +244,7 @@ class _Function:
                 if isinstance(value, Allocation):
                     region = self.result.objects[value].region
                     if region and parent_region[:len(region)] != region:
-                        self.retain(frozenset({value}))
+                        self.linger(frozenset({value}))
 
     def bind(self, binding, values: Origins):
         self.env[binding] = self.env.get(binding, EMPTY) | values
@@ -225,7 +252,7 @@ class _Function:
             if isinstance(value, Allocation):
                 region = self.result.objects[value].region
                 if region and self.regions.get(binding, ())[:len(region)] != region:
-                    self.retain(frozenset({value}))
+                    self.linger(frozenset({value}))
         if isinstance(binding, LocalRef) and binding.var.captured:
             self.retain(values)
 
@@ -254,7 +281,7 @@ class _Function:
                 self.result.objects[origin] = Object(source.expression, source.region, fields if fields <= MAX_KEYS else 0)
                 self.put(result, frozenset({origin}))
                 if source.repeated:
-                    self.retain(frozenset({origin}))
+                    self.linger(frozenset({origin}))
             case ir.LoadIndex(result, owner, key, mode):
                 owners = self.get(owner)
                 if mode == ir.IndexMode.LUA:
@@ -350,7 +377,10 @@ class _Function:
         summary = self.analysis.function_id(function)
         visible = summary.reach(summary.results | frozenset(Parameter(i) for i in range(len(callee.params))))
         imported = {}
-        for origin in visible:
+        # a call back into a function still being analysed builds its objects at a depth of calls no storage here
+        # can follow, and naming them by the call would grow their paths at every round, so they are foreign
+        recursive = function in self.analysis.active
+        for origin in () if recursive else visible:
             # what the callee retains is foreign to every caller as well: a copy of it at each call would multiply
             # with the depth of the calls that reach it, and could only be retained in turn
             if isinstance(origin, Allocation) and origin not in summary.retained:
@@ -389,5 +419,5 @@ class _Function:
             self.retain(substitute(origin))
         result = substitute_all(summary.results)
         if op.source.repeated:
-            self.retain(result)
+            self.linger(result)
         self.put(op.result, result)

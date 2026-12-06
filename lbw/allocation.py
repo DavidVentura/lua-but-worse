@@ -34,6 +34,8 @@ class _Planner:
             return ir.HEAP_STORAGE
         if self.result is not None and expression in self.summary.returned:
             return self.result
+        if expression in self.summary.arena:
+            return ir.ArenaStorage(self.summary.arena[expression])
         fields = self.summary.local.get(expression, 0)
         if not fields:
             return ir.HEAP_STORAGE

@@ -120,6 +120,8 @@ class FunctionEmitter:
         self.boxes: list[str] = []
         self.builders: list[str] = []
         self.local_tables: dict[ir.FrameStorage, str] = {}
+        # whether anything takes storage from the arena as it's built, which the frame gives back when it returns
+        self.takes_arena = False
         self.resume_points = 0
         self.values: dict[ir.Value, Emitted] = {}
         self.bindings: dict[object, tuple[str, str]] = {}     # binding -> (kind, C name)
@@ -1439,16 +1441,18 @@ class FunctionEmitter:
         return Proof.UNPROVEN, self.value_c(value)
 
     def store_unboxed(self, values_c: str, place: Placement, value: ir.Value) -> Proof:
-        """Writes a value into an unboxed slot or element of memory the runtime zeroed, but for a present
-        maybe-number's presence bit, which the caller sets with the others in its word."""
+        """Writes a value into an unboxed slot or element, nil as 0, but for a maybe-number's presence bit, which
+        the caller sets with the others in its word before."""
         slot = f"RT_SLOT({values_c}, {UNBOXED_TYPES[place.kind]}, {place.offset})"
         if place.kind == SlotKind.NUMBER:
             self.emit(f"{slot} = {self.stored_number(value)};")
             return Proof.PRESENT
         proof, c = self.proof(place.kind, value)
         match proof, place.kind:
-            case Proof.ABSENT, _:
+            case Proof.ABSENT, SlotKind.MAYBE_NUMBER:
                 pass
+            case Proof.ABSENT, _:
+                self.emit(f"{slot} = 0;")
             case Proof.PRESENT, _:
                 self.emit(f"{slot} = {c};")
             case Proof.UNPROVEN, SlotKind.MAYBE_NUMBER:
@@ -1506,19 +1510,28 @@ class FunctionEmitter:
             if field < boxed:
                 self.emit(f"{fields}[{field}] = RT_NIL_V;")
             start = field + 1
-        # rt_shape_begin zeroed the unboxed values, which is nil in every kind; the presence bits of the
-        # maybe-numbers known present are set a word at a time, named by any slot in that word's group
+        # rt_shape_begin leaves the unboxed values as it found them, so every one is written here, nil as 0 in
+        # every kind, which lets the C compiler drop what a later store overwrites rather than clearing them in a
+        # call. The presence words go first, a word at a time, named by any slot in that word's group, with the
+        # bits of the maybe-numbers known present; an unproven one sets its own bit when it isn't nil
         presence: dict[int, tuple[Placement, int]] = {}
         for field in range(boxed, len(by_slot)):
-            value = by_slot[field]
-            if value is None:
-                continue
             place = arranged.place(field)
-            if self.store_unboxed(fields, place, value) == Proof.PRESENT and place.kind == SlotKind.MAYBE_NUMBER:
-                named, mask = presence.get(place.bit // 32, (place, 0))
-                presence[place.bit // 32] = (named, mask | 1 << place.bit % 32)
+            if place.kind != SlotKind.MAYBE_NUMBER:
+                continue
+            value = by_slot[field]
+            present = value is not None and self.proof(place.kind, value)[0] == Proof.PRESENT
+            named, mask = presence.get(place.bit // 32, (place, 0))
+            presence[place.bit // 32] = (named, mask | (1 << place.bit % 32 if present else 0))
         for named, mask in presence.values():
-            self.emit(f"RT_PRESENCE({fields}, {named.offset}, {named.bit}) |= 0x{mask:08x}u;")
+            self.emit(f"RT_PRESENCE({fields}, {named.offset}, {named.bit}) = 0x{mask:08x}u;")
+        for field in range(boxed, len(by_slot)):
+            value = by_slot[field]
+            place = arranged.place(field)
+            if value is not None:
+                self.store_unboxed(fields, place, value)
+            elif place.kind != SlotKind.MAYBE_NUMBER:
+                self.emit(f"RT_SLOT({fields}, {UNBOXED_TYPES[place.kind]}, {place.offset}) = 0;")
         if checked:
             self.emit(f"rt_shape_refs({target}, {refs}, {len(checked)});")
         self.values[result] = Emitted(Repr.VALUE, target, owned=slot)
@@ -1598,7 +1611,10 @@ class FunctionEmitter:
                 assert target in self.function.frame_storage
                 if target not in self.local_tables:
                     self.local_tables[target] = self.new_label("table")
-                return "&" + self.local_tables[target]
+                return self.local_tables[target]
+            case ir.ArenaStorage(fields):
+                self.takes_arena = True
+                return f"rt_arena_storage({fields})"
         raise AssertionError(target)
 
     def compute(self, op: ir.Compute):
@@ -2336,8 +2352,10 @@ class FunctionEmitter:
         for builder in self.builders:
             self.emit(f"rt_builder_free(&{builder});")
         assert set(self.local_tables) == set(self.function.frame_storage)
-        for name in self.local_tables.values():
-            self.emit(f'if ({name}.table.tag != RT_NIL) rt_error("local table outlived its storage");')
+        assert not (self.resumable and (self.local_tables or self.takes_arena)), "a frame that can suspend keeps no storage"
+        arena = self.new_label("arena") if self.local_tables or self.takes_arena else None
+        if arena is not None:
+            self.emit(f"rt_arena_rewind({arena});")
         epilogue = self.lines
         body = lines + epilogue
         header = [closure_signature(self.c_name) + " {"]
@@ -2351,10 +2369,10 @@ class FunctionEmitter:
         prologue += [f"    rt_box* {box} = NULL;" for box in self.boxes]
         prologue += [f"    rt_builder {builder} = {{0}};" for builder in self.builders]
         prologue += ["    " + line for line in self.hoisted]
+        if arena is not None:
+            prologue.append(f"    rt_arena_mark {arena} = rt_arena_now();")
         for target, name in self.local_tables.items():
-            count = target.fields
-            prologue += [f"    rt_value {name}_fields[{count}];",
-                         f"    rt_table_storage {name} = {{.fields = {name}_fields, .capacity = {count}}};"]
+            prologue.append(f"    rt_table_storage* {name} = rt_arena_storage({target.fields});")
         if self.native_entry:
             entry = self.native_entry
             if entry.result == ReturnKind.NUMBER:

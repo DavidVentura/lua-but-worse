@@ -574,6 +574,111 @@ static rt_table_storage* table_storage(rt_table* t) {
     return (rt_table_storage*)((char*)t - offsetof(rt_table_storage, header));
 }
 
+// The tables the compiler proved die with a frame are built in the arena: a frame notes where the arena reached
+// when it started and rewinds to that when it returns, so they take nothing from the heap or the table handles.
+// Its chunks stay once taken for the frames after, so it holds the most any chain of frames used until the cart
+// ends; an error ends the cart, which rt_reset rewinds all of.
+#define ARENA_CHUNK 4096
+typedef struct {
+    uint8_t* data;
+    uint32_t size;
+} arena_chunk;
+static arena_chunk* arena_chunks;
+static uint16_t arena_chunk_count, arena_chunk_cap;
+static uint16_t arena_current;
+static uint32_t arena_used;
+// the storage taken last, whose `below` lead to the rest
+static rt_table_storage* arena_live;
+
+rt_arena_mark rt_arena_now(void) {
+    return (rt_arena_mark){.chunk = arena_current, .used = arena_used, .live = arena_live};
+}
+
+static rt_value* storage_fields(rt_table_storage* storage) {
+    return (rt_value*)(storage + 1);
+}
+
+static void table_destroy(rt_table* t);
+
+// what a table in the storage holds goes back once nothing can read the table, which the compiler proved by the
+// storage's next table or the frame's end; a build checking that proof wants it already released by then
+static void storage_retire(rt_table_storage* storage) {
+    if (storage->table.tag == RT_NIL) return;
+#ifdef RT_CHECK_LOCAL_LIFETIMES
+    rt_error("local table outlived its storage");
+#endif
+    table_destroy(&storage->header);
+}
+
+void rt_arena_rewind(rt_arena_mark mark) {
+    while (arena_live != mark.live) {
+        rt_table_storage* storage = arena_live;
+        arena_live = storage->below;
+        storage_retire(storage);
+    }
+    for (uint16_t i = mark.chunk; i < arena_chunk_count && i <= arena_current; i++) {
+        uint32_t from = i == mark.chunk ? mark.used : 0;
+        POOL_POISON(arena_chunks[i].data + from, arena_chunks[i].size - from);
+    }
+    arena_current = mark.chunk;
+    arena_used = mark.used;
+}
+
+// the chunk after the current one, big enough for a block of size bytes: the chunks past the current one hold
+// nothing, so one too small is replaced
+static void arena_next(uint32_t size) {
+    uint16_t next = arena_chunk_count ? arena_current + 1 : 0;
+    if (next == arena_chunk_count) {
+        if (arena_chunk_count == arena_chunk_cap) {
+            arena_chunk_cap = arena_chunk_cap ? arena_chunk_cap * 2 : 8;
+            arena_chunks = realloc(arena_chunks, arena_chunk_cap * sizeof(arena_chunk));
+            if (arena_chunks == NULL) rt_error("out of memory for the frame arena");
+        }
+        arena_chunks[arena_chunk_count++] = (arena_chunk){0};
+    }
+    arena_chunk* chunk = &arena_chunks[next];
+    if (chunk->size < size) {
+        free(chunk->data);
+        chunk->size = size > ARENA_CHUNK ? size : ARENA_CHUNK;
+        chunk->data = xmalloc(chunk->size);
+        POOL_POISON(chunk->data, chunk->size);
+    }
+    arena_current = next;
+    arena_used = 0;
+}
+
+void* rt_arena_take(uint32_t bytes) {
+    uint32_t size = (bytes + 7u) & ~7u;
+    if (arena_chunk_count == 0 || arena_used + size > arena_chunks[arena_current].size) arena_next(size);
+    uint8_t* p = arena_chunks[arena_current].data + arena_used;
+    arena_used += size;
+    POOL_UNPOISON(p, size);
+    return p;
+}
+
+rt_table_storage* rt_arena_storage(uint16_t capacity) {
+    rt_table_storage* storage = rt_arena_take(sizeof(rt_table_storage) + capacity * sizeof(rt_value));
+    storage->table = RT_NIL_V;
+    storage->below = arena_live;
+    storage->capacity = capacity;
+    storage->refs = 0;
+    arena_live = storage;
+    return storage;
+}
+
+static void arena_reset(void) {
+    for (uint16_t i = 0; i < arena_chunk_count; i++) {
+        POOL_UNPOISON(arena_chunks[i].data, arena_chunks[i].size);
+        free(arena_chunks[i].data);
+    }
+    free(arena_chunks);
+    arena_chunks = NULL;
+    arena_chunk_count = arena_chunk_cap = 0;
+    arena_current = 0;
+    arena_used = 0;
+    arena_live = NULL;
+}
+
 // A local table whose elements live in its storage's buffer, about to take a heap buffer: the elements move to the
 // heap under a shaped table of no keys, whose parts are tracked like any local shaped table's, so an error unwinding
 // the frame still frees them.
@@ -605,7 +710,7 @@ static const rt_layout* table_layout(const rt_table* t) {
 
 static rt_value* table_values(rt_table* t) {
     if (t->kind != TABLE_SHAPED) rt_error("fields of a dictionary table");
-    return t->shaped.local ? t->shaped.local->fields : (rt_value*)(t + 1);
+    return t->shaped.local ? storage_fields(t->shaped.local) : (rt_value*)(t + 1);
 }
 
 static rt_table* tab(rt_value t) {
@@ -667,16 +772,16 @@ static inline bool pinned(rt_value v) {
 }
 
 static inline void field_incref(rt_value v) {
-    if (v.tag >= RT_STR && !pinned(v)) rt_incref_obj(v);
+    if (v.tag >= RT_COUNTED_FIRST && !pinned(v)) rt_incref_obj(v);
 }
 
 static inline void field_decref(rt_value v) {
-    if (v.tag >= RT_STR && !pinned(v)) rt_decref_obj(v);
+    if (v.tag >= RT_COUNTED_FIRST && !pinned(v)) rt_decref_obj(v);
 }
 
 #define RELEASE_SLOTS 32
 static inline void mark_release(uint32_t* slots, uint16_t slot, rt_value key, rt_value value) {
-    bool releasable = (key.tag >= RT_STR && !pinned(key)) || (value.tag >= RT_STR && !pinned(value));
+    bool releasable = (key.tag >= RT_COUNTED_FIRST && !pinned(key)) || (value.tag >= RT_COUNTED_FIRST && !pinned(value));
     if (releasable && slot < RELEASE_SLOTS) *slots |= 1u << slot;
 }
 
@@ -771,9 +876,8 @@ static uint16_t ref_count(const rt_layout* layout) {
 
 
 rt_value* rt_shape_begin(const rt_layout* layout, rt_table_storage* storage, rt_value* table) {
-    if (storage && (storage->table.tag != RT_NIL || storage->capacity < layout->n)) {
-        rt_error("invalid local table storage");
-    }
+    if (storage && storage->capacity < layout->n) rt_error("invalid local table storage");
+    if (storage) storage_retire(storage);
     rt_value tv = storage ? (rt_value){.tag = RT_LOCAL_TAB, .local = storage}
                           : table_new(0, 0, layout->bytes, layout->elements);
     rt_table* t = tab(tv);
@@ -789,8 +893,7 @@ rt_value* rt_shape_begin(const rt_layout* layout, rt_table_storage* storage, rt_
     t->shaped.layout = layout;
     t->shaped.local = storage;
     rt_value* fields = table_values(t);
-    // the cart writes only the boxed values and the unboxed ones that aren't nil
-    memset(fields + layout->boxed, 0, layout->bytes - layout->boxed * sizeof(rt_value));
+    // the cart writes every value and presence word next, the nils too, so they aren't cleared here
     if (storage) {
         storage->table = tv;
     } else {
@@ -808,19 +911,20 @@ void* rt_array_begin(uint16_t n, rt_slot_kind elements, rt_table_storage* storag
         parts->arr_len = n;
         return parts->arr;
     }
-    if (storage->table.tag != RT_NIL || storage->capacity < n) rt_error("invalid local table storage");
+    if (storage->capacity < n) rt_error("invalid local table storage");
+    storage_retire(storage);
     rt_table* t = &storage->header;
     memset(t, 0, sizeof(*t));
     t->kind = TABLE_DICTIONARY;
     t->storage_array = true;
     t->elements = elements;
-    t->dictionary.arr = storage->fields;
+    t->dictionary.arr = storage_fields(storage);
     t->dictionary.arr_cap = storage->capacity;
     t->dictionary.arr_len = n;
     storage->refs = 1;
     storage->table = (rt_value){.tag = RT_LOCAL_TAB, .local = storage};
     *table = storage->table;
-    return storage->fields;
+    return storage_fields(storage);
 }
 
 void rt_values_from_nums(rt_value* values, const int32_t* nums, uint16_t n) {
@@ -845,7 +949,7 @@ void rt_shape_refs(rt_value tv, const uint8_t* checked_refs, uint8_t nchecked) {
     for (uint8_t j = 0; j < nchecked; j++) {
         uint8_t i = checked_refs[j];
         rt_value value = ref_load(t->shaped.layout, fields, i);
-        if (value.tag < RT_STR || pinned(value)) continue;
+        if (value.tag < RT_COUNTED_FIRST || pinned(value)) continue;
         rt_incref_obj(value);
         if (i < RELEASE_SLOTS) t->shaped.release_slots |= 1u << i;
     }
@@ -1348,7 +1452,7 @@ static rt_value metaname(const char* name, uint16_t* cache) {
 static uint16_t type_names[8];
 
 rt_value rt_type_name(rt_value v) {
-    _Static_assert(RT_LOCAL_TAB < 8, "a tag indexes type_names");
+    _Static_assert(RT_THREAD < 8, "a tag indexes type_names");
     return metaname(rt_typename(v), &type_names[v.tag]);
 }
 
@@ -1393,8 +1497,10 @@ void rt_incref_obj(rt_value v) {
             }
             return;
         case RT_LOCAL_TAB:
+#ifdef RT_CHECK_LOCAL_LIFETIMES
             if (v.local->refs == UINT16_MAX) rt_error("table reference count overflow");
             v.local->refs++;
+#endif
             return;
         case RT_TAB:
             if (table_refs[v.idx] == UINT16_MAX) rt_error("table reference count overflow");
@@ -1424,8 +1530,10 @@ void rt_decref_obj(rt_value v) {
             str_decref(v.idx);
             return;
         case RT_LOCAL_TAB:
+#ifdef RT_CHECK_LOCAL_LIFETIMES
             if (v.local->refs == 0) rt_error("table released more times than referenced");
             if (--v.local->refs == 0) table_destroy(&v.local->header);
+#endif
             return;
         case RT_TAB:
             if (table_refs[v.idx] == 0) rt_error("table released more times than referenced");
@@ -2265,7 +2373,7 @@ static cached icache_hit(rt_value obj, rt_value key, const rt_icache* ic) {
         rt_table* t = &obj.local->header;
         if (ic->cap > 0x8000) {
             bool same = t->kind == TABLE_SHAPED && t->shaped.layout->id == ic->cap;
-            return (cached){same ? obj.local->fields : NULL, NULL};
+            return (cached){same ? storage_fields(obj.local) : NULL, NULL};
         }
         const rt_table_parts* parts = table_read_parts(t);
         if (ic->cap == 0 || parts->hash_cap != ic->cap) return (cached){NULL, NULL};
@@ -2346,7 +2454,7 @@ rt_value rt_get_field(rt_value obj, const rt_layout* layout, uint8_t slot) {
     if (obj.tag == RT_LOCAL_TAB) {
         const rt_table* t = &obj.local->header;
         if (t->kind != TABLE_SHAPED || t->shaped.layout->id != layout->id) rt_error("field read from a table of another shape");
-        value = obj.local->fields[slot];
+        value = storage_fields(obj.local)[slot];
     } else {
         if (table_shape[obj.idx] != layout->id) rt_error("field read from a table of another shape");
         value = table_fields[obj.idx][slot];
@@ -2362,7 +2470,7 @@ void rt_set_field(rt_value obj, const rt_layout* layout, uint8_t slot, rt_value 
     if (obj.tag == RT_LOCAL_TAB) {
         const rt_table* t = &obj.local->header;
         if (t->kind != TABLE_SHAPED || t->shaped.layout->id != layout->id) rt_error("field write to a table of another shape");
-        field = &obj.local->fields[slot];
+        field = &storage_fields(obj.local)[slot];
     } else {
         if (table_shape[obj.idx] != layout->id) rt_error("field write to a table of another shape");
         field = &table_fields[obj.idx][slot];
@@ -2382,7 +2490,7 @@ static inline rt_value* unboxed_values(rt_value obj, const rt_layout* layout) {
     if (obj.tag == RT_LOCAL_TAB) {
         const rt_table* t = &obj.local->header;
         if (t->kind != TABLE_SHAPED || t->shaped.layout->id != layout->id) rt_error("unboxed field access to a table of another shape");
-        return obj.local->fields;
+        return storage_fields(obj.local);
     }
     if (obj.tag != RT_TAB) rt_error("unboxed field access to a %s value", rt_typename(obj));
     if (table_shape[obj.idx] != layout->id) rt_error("unboxed field access to a table of another shape");
@@ -3065,6 +3173,7 @@ static void release_coroutine(void* item) {
 }
 
 void rt_reset(void) {
+    arena_reset();
     while (local_parts) {
         rt_local_parts* extra = local_parts;
         local_parts = extra->next;

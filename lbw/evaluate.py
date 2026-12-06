@@ -41,11 +41,11 @@ class _Tag(IntEnum):
     NIL = 0
     BOOL = 1
     NUM = 2
-    STR = 3
-    TAB = 4
-    FUN = 5
-    THREAD = 6
-    LOCAL_TAB = 7
+    LOCAL_TAB = 3
+    STR = 4
+    TAB = 5
+    FUN = 6
+    THREAD = 7
 
 
 class _Payload(ctypes.Union):

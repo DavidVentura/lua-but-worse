@@ -146,7 +146,17 @@ class CallerStorage:
         assert 1 <= self.fields <= MAX_KEYS
 
 
-StorageTarget = HeapStorage | FrameStorage | CallerStorage
+@dataclass(frozen=True)
+class ArenaStorage:
+    # taken anew each time the table is built, as tables outliving an iteration of the loop building them are all
+    # alive at once until the frame returns
+    fields: int
+
+    def __post_init__(self):
+        assert 1 <= self.fields <= MAX_KEYS
+
+
+StorageTarget = HeapStorage | FrameStorage | CallerStorage | ArenaStorage
 HEAP_STORAGE = HeapStorage()
 
 

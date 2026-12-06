@@ -13,11 +13,12 @@ typedef enum {
     RT_NIL = 0,     // zeroed memory is nil
     RT_BOOL,
     RT_NUM,
+    // just below the counted tags, so a build trusting frame tables' lifetimes counts from RT_STR (RT_COUNTED_FIRST)
+    RT_LOCAL_TAB,
     RT_STR,
     RT_TAB,
     RT_FUN,
     RT_THREAD,      // a coroutine
-    RT_LOCAL_TAB,
 } rt_tag;
 
 // 8 bytes on 32-bit targets, so a value travels in two registers without repacking. The 64-bit member is what
@@ -116,11 +117,19 @@ void rt_reset(void);
 void rt_incref_obj(rt_value v);
 void rt_decref_obj(rt_value v);
 // out of line, rt_release, rt_store and rt_move each made a second call just to test the tag
+// A table in frame storage dies with its frame, or when its storage is next built in, as the compiler proved
+// nothing keeps it past either; so it counts no references, and values are counted from RT_STR. A build checking
+// that proof counts them too, and stops the cart when one is still referenced at its end.
+#ifdef RT_CHECK_LOCAL_LIFETIMES
+#define RT_COUNTED_FIRST RT_LOCAL_TAB
+#else
+#define RT_COUNTED_FIRST RT_STR
+#endif
 static inline __attribute__((always_inline)) void rt_incref(rt_value v) {
-    if (v.tag >= RT_STR) rt_incref_obj(v);
+    if (v.tag >= RT_COUNTED_FIRST) rt_incref_obj(v);
 }
 static inline __attribute__((always_inline)) void rt_decref(rt_value v) {
-    if (v.tag >= RT_STR) rt_decref_obj(v);
+    if (v.tag >= RT_COUNTED_FIRST) rt_decref_obj(v);
 }
 // moves an owned reference into dst, releasing what dst held
 static inline void rt_move(rt_value* dst, rt_value owned) {
@@ -263,11 +272,26 @@ typedef struct {
 } rt_table;
 struct rt_table_storage {
     rt_value table;
-    rt_value* fields;
+    // the storage taken from the arena before this one, which a rewind retires after it
+    struct rt_table_storage* below;
     uint16_t capacity;
+    // counted only when checking lifetimes (RT_COUNTED_LAST)
     uint16_t refs;
     rt_table header;
+    // then capacity values
 };
+// Where the frame arena reached, which a frame rewinds it to when it returns, giving back what it took after and
+// retiring the tables built in it
+typedef struct {
+    uint16_t chunk;
+    uint32_t used;
+    rt_table_storage* live;
+} rt_arena_mark;
+rt_arena_mark rt_arena_now(void);
+void rt_arena_rewind(rt_arena_mark mark);
+void* rt_arena_take(uint32_t bytes);
+// storage for a table of up to capacity fields, in the frame arena
+rt_table_storage* rt_arena_storage(uint16_t capacity);
 // A table of this layout, in storage or else on the heap, stored owned into *table (which holds nothing): the
 // cart then writes every one of the returned fields before anything reads the table, without references
 rt_value* rt_shape_begin(const rt_layout* layout, rt_table_storage* storage, rt_value* table);
@@ -279,7 +303,7 @@ void* rt_array_begin(uint16_t n, rt_slot_kind elements, rt_table_storage* storag
 rt_value rt_table_new_typed(uint16_t narr, uint16_t nhash, rt_slot_kind elements);
 // an unboxed slot of a table's values, at an offset in bytes the compiler worked out from its layout
 #define RT_SLOT(values, type, offset) (*(type*)((uint8_t*)(values) + (offset)))
-// a constructor's value for an unboxed slot, into values rt_shape_begin zeroed: the handle as the slot keeps it, with
+// a constructor's value for an unboxed slot: the handle as the slot keeps it, with
 // its reference taken by rt_shape_refs; a value of a kind the slot doesn't keep means the compiler's proof was wrong
 static inline uint16_t rt_shape_handle(rt_value value, rt_tag tag) {
     if (value.tag == RT_NIL) return 0;
@@ -689,7 +713,7 @@ static inline int32_t rt_std_bnot(rt_value a) {
 
 // Bumped whenever what carts and the firmware pass between them changes without changing the names below (a
 // value's layout, how it's passed): carts built for another number would load and then misbehave.
-#define RT_ABI 3
+#define RT_ABI 4
 
 // Every out-of-line symbol compiled carts may reference: the ELF loader resolves carts against this list,
 // so a function added above but missing here fails to load instead of linking against garbage.
@@ -697,6 +721,7 @@ static inline int32_t rt_std_bnot(rt_value a) {
 #define RT_EXPORTS(X) \
     X(rt_incref_obj) X(rt_decref_obj) X(rt_box_new) X(rt_box_incref) X(rt_box_decref) X(rt_error) X(rt_typename) X(rt_check_kind) X(rt_check_empty) \
     X(rt_register_const_strs) X(rt_register_cart_strs) X(rt_str_new) X(rt_str_data) X(rt_str_len) \
+    X(rt_arena_now) X(rt_arena_rewind) X(rt_arena_take) X(rt_arena_storage) \
     X(rt_table_new) X(rt_table_new_typed) X(rt_shape_begin) X(rt_array_begin) X(rt_values_from_nums) X(rt_values_from_strs) X(rt_array_trim) X(rt_get_num) X(rt_set_num) X(rt_get_element_boxed) X(rt_get_element_number) X(rt_get_element_handle) X(rt_get_element_truth) X(rt_set_element_boxed) X(rt_set_element_number) X(rt_set_element_handle) X(rt_set_element_truth) X(rt_all_next_borrowed_boxed) X(rt_all_next_borrowed_number) X(rt_all_next_borrowed_handle) X(rt_all_next_borrowed_truth) X(rt_all_next_boxed) X(rt_all_next_number) X(rt_all_next_handle) X(rt_all_next_truth) X(rt_array_values) X(rt_array_remove) X(rt_shape_refs) X(rt_get_number) X(rt_set_number) X(rt_get_maybe_number) X(rt_set_maybe_number) X(rt_set_maybe_number_bits) X(rt_get_handle) X(rt_set_handle) X(rt_get_truth) X(rt_set_truth) X(rt_get_field) X(rt_set_field) X(rt_rawget) X(rt_rawset) X(rt_rawlen) X(rt_next) X(rt_setmetatable) X(rt_getmetatable) \
     X(rt_table_setlist) X(rt_closure_new) X(rt_closure_get) X(rt_closure_static) X(rt_call) X(rt_method_call) \
     X(rt_return) X(rt_index) X(rt_get) X(rt_setindex) X(rt_register_sites) X(rt_get_site) X(rt_setindex_site) X(rt_arith) X(rt_unm_slow) X(rt_len) X(rt_concat) X(rt_builder_set) X(rt_builder_append) X(rt_builder_byte) X(rt_builder_string) X(rt_builder_clear) X(rt_builder_free) X(rt_eq) X(rt_lt) \
