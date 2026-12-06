@@ -688,11 +688,15 @@ static void arena_reset(void) {
     arena_live = NULL;
 }
 
+// The smallest hash part or layout index, as lbw/layout.py's capacity() starts from. hash_home shifts a 32-bit
+// product right by one more than the capacity's leading zeros, which for a capacity of one is the whole width.
+#define HASH_MIN_CAP 4
+
 // A local table whose elements live in its storage's buffer, about to take a heap buffer: the elements move to the
 // heap under a shaped table of no keys, whose parts are tracked like any local shaped table's, so an error unwinding
 // the frame still frees them.
-static const uint8_t no_keys_index[1];
-static const rt_layout no_keys = {.cap = 1, .index = no_keys_index};
+static const uint8_t no_keys_index[HASH_MIN_CAP];
+static const rt_layout no_keys = {.cap = HASH_MIN_CAP, .index = no_keys_index};
 
 static rt_table_parts* table_heap_parts(rt_table* t) {
     if (!t->storage_array) return table_write_parts(t);
@@ -982,7 +986,7 @@ static rt_value table_new(uint16_t narr, uint16_t nhash, uint16_t inline_bytes, 
         parts->arr_cap = pool_size(narr * size) / size;
     }
     if (nhash) {
-        uint16_t cap = 4;
+        uint16_t cap = HASH_MIN_CAP;
         while (cap * 3 < nhash * 4) cap *= 2;
         parts->hash = pool_alloc(cap * sizeof(rt_entry));
         parts->hash_cap = cap;
@@ -1401,7 +1405,7 @@ static void hash_grow(rt_table* t) {
     for (uint16_t i = 0; i < old_cap; i++) {
         if (old[i].key.tag != RT_NIL && old[i].key.tag != RT_DEAD && old[i].value.tag != RT_NIL) live++;
     }
-    uint32_t cap = 4;
+    uint32_t cap = HASH_MIN_CAP;
     while (cap * 3 <= (uint32_t)(live + 1) * 4) cap *= 2;
     if (cap > 0x8000) rt_error("table too large");
     parts->hash = pool_alloc(cap * sizeof(rt_entry));

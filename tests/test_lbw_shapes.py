@@ -165,3 +165,47 @@ def test_constructor_ownership_checks_only_unproven_values(tmp_path: Path, run_c
     assert re.search(r"rt_shape_refs\(\w+\[\d+\], LR\d+, 3\);", make)
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
+
+
+@pytest.mark.parametrize("source", [
+    '''
+    function w(t) t[#t+1]=99 t.zz=1 end
+    function main() w({10,20}) w({x=1}) printh("ok") return 0 end
+    ''',
+    '''
+    function w(t) t[#t+1]=99 t.zz=1 end
+    function main() w({x=1}) w({10,20}) printh("ok") return 0 end
+    ''',
+    '''
+    function w(t,n)
+        t[#t+1]=n
+        t.zz=n
+        t.yy=n+1
+        t.ww=n+2
+        __internal_debug_assert_eq(t.zz,n)
+        __internal_debug_assert_eq(t.yy,n+1)
+        __internal_debug_assert_eq(t.ww,n+2)
+        __internal_debug_assert_eq(t[#t],n)
+        t.zz=n+3
+        __internal_debug_assert_eq(t.zz,n+3)
+    end
+    function main()
+        for i=1,3 do
+            w({10,20},i)
+            w({x=1},i)
+            w({},i)
+            local p={1,2,3}
+            w(p,i)
+            __internal_debug_assert_eq(#p,4)
+            __internal_debug_assert_eq(p[2],2)
+        end
+        printh("ok")
+        return 0
+    end
+    ''',
+])
+def test_positional_local_table_moved_to_heap_takes_keyed_writes(source: str, tmp_path: Path, run_cart):
+    # a local positional table that grows past its storage moves to a shaped table of no keys, whose index the
+    # sites' caches then search for each key written to it
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0 and run.stdout == "ok\n", run.stdout + run.stderr
