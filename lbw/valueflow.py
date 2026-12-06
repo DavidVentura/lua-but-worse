@@ -136,6 +136,8 @@ BOOLEAN = frozenset({Primitive.FALSE, Primitive.TRUE})
 STRING = frozenset({Primitive.STRING})
 # calls whose callee can be more functions than this are merged with each other (_Solver.megamorphic)
 MEGAMORPHIC = 64
+# how many times a node gains values between two searches for cycles, for each edge the last one went over
+CYCLE_SEARCH_WORK = 32
 # likewise for the metamethods an operator or access calls: the tables it reaches answer a name with a class's
 # function or a few, and many more is the cart's functions written into metatables by keys no constant names, which
 # each of the cart's accesses calling each of would multiply
@@ -359,6 +361,9 @@ class ValueFlow:
 
     def __post_init__(self):
         self.decoded: dict[tuple, frozenset] = {}
+        # by bitset, what each large set decodes to: when every value reaches every table, most of what holds values
+        # holds the same few large sets
+        self.decoded_bits: dict[int, frozenset] = {}
         self.handler_sets: dict[tuple[frozenset[int], tuple[str, ...]], frozenset] = {}
         self.site_handler_sets: dict[tuple[int, str], frozenset] = {}
         # several passes ask the per-function queries for every function, so they must not scan the whole cart
@@ -383,6 +388,14 @@ class ValueFlow:
         return found
 
     def _decode(self, bits: int) -> frozenset:
+        if bits.bit_count() < DECODE_CACHED:
+            return self._decode_bits(bits)
+        found = self.decoded_bits.get(bits)
+        if found is None:
+            found = self.decoded_bits[bits] = self._decode_bits(bits)
+        return found
+
+    def _decode_bits(self, bits: int) -> frozenset:
         values = []
         while bits:
             low = bits & -bits
@@ -545,6 +558,14 @@ class _Solver:
         # each set is a bitset over the abstract values met so far, by their index here: unions and what's new are
         # then single integer operations, however many values a set holds
         self.sets: list[int] = []
+        # nodes on a cycle of edges end up holding the same values, so each cycle found is merged into one node, its
+        # representative, which holds, passes on and watches for all of them: a value then crosses the cycle once
+        # rather than once per node. A node's own set, edges and watchers are its representative's
+        self.representative: list[int] = []
+        # how many times a node has gained values, and how many it will have when the solver looks for cycles
+        # next: a search goes over every edge, so it waits for the solve to have done some multiple of that much work
+        self.propagated = 0
+        self.next_cycle_search = 0
         self.index: dict[AbstractValue, int] = {}
         self.values: list[AbstractValue] = []
         self.decoded: dict[int, frozenset] = {}
@@ -635,6 +656,7 @@ class _Solver:
             index = self.ids[key] = len(self.keys)
             self.keys.append(key)
             self.sets.append(0)
+            self.representative.append(index)
             self.delta.append(0)
             self.edges.append(None)
             self.watchers.append(None)
@@ -669,15 +691,31 @@ class _Solver:
             bits ^= low
         return frozenset(found)
 
+    def find(self, node: int) -> int:
+        representative = self.representative
+        while (parent := representative[node]) != node:
+            representative[node] = node = representative[parent]
+        return node
+
+    def bits_held(self, node: int) -> int:
+        if self.representative[node] != node:
+            node = self.find(node)
+        return self.sets[node]
+
     def held(self, node: int) -> frozenset:
+        if self.representative[node] != node:
+            node = self.find(node)
         return self.decode(self.sets[node])
 
     def add(self, node: int, values: Iterable[AbstractValue]):
         self.add_bits(node, self.bits(values))
 
     def add_bits(self, node: int, bits: int):
+        if self.representative[node] != node:
+            node = self.find(node)
         new = bits & ~self.sets[node]
         if new:
+            self.propagated += 1
             self.sets[node] |= new
             if not self.delta[node]:
                 self.pending.append(node)
@@ -688,6 +726,11 @@ class _Solver:
             self.watch(source, lambda new: self.add(target, new - excluded))
 
     def edge(self, source: int, target: int):
+        representative = self.representative
+        if representative[source] != source:
+            source = self.find(source)
+        if representative[target] != target:
+            target = self.find(target)
         if source == target:
             return
         targets = self.edges[source]
@@ -705,6 +748,8 @@ class _Solver:
 
     def watch(self, node: int, react: Callable[[frozenset], None]):
         """Calls react with what node holds now, and again with every value it gains."""
+        if self.representative[node] != node:
+            node = self.find(node)
         watchers = self.watchers[node]
         if watchers is None:
             self.watchers[node] = [react]
@@ -731,18 +776,134 @@ class _Solver:
                 react, values = self.reactions.pop()
                 react(self.decode(values))
                 continue
+            if self.propagated >= self.next_cycle_search:
+                edges = self.collapse_cycles()
+                self.next_cycle_search = self.propagated + CYCLE_SEARCH_WORK * edges
             node = self.pending.popleft()
+            # a node merged since it was queued, or queued again after, has nothing left to pass on
+            if self.representative[node] != node or not self.delta[node]:
+                continue
             new, self.delta[node] = self.delta[node], 0
             targets = self.edges[node]
             if isinstance(targets, int):
                 self.add_bits(targets, new)
             elif targets is not None:
-                for target in tuple(targets):
-                    self.add_bits(target, new)
+                # add_bits for each, inline: when every table can be any other, a node can pass its values to most of
+                # the cart's accesses
+                sets, delta, representative, pending = self.sets, self.delta, self.representative, self.pending
+                gained = 0
+                for target in targets:
+                    if representative[target] != target:
+                        target = self.find(target)
+                    unseen = new & ~sets[target]
+                    if unseen:
+                        gained += 1
+                        sets[target] |= unseen
+                        if not delta[target]:
+                            pending.append(target)
+                        delta[target] |= unseen
+                self.propagated += gained
             if self.watchers[node] is not None:
                 values = self.decode(new)
                 for react in tuple(self.watchers[node]):
                     react(values)
+
+    def collapse_cycles(self) -> int:
+        """Merges each strongly connected component of the edges between representatives into one of its nodes
+        (Tarjan's algorithm, iteratively, as a cart's cycles are longer than Python's stack is deep), and tells how
+        many edges it went over."""
+        edges, representative, find = self.edges, self.representative, self.find
+        count = 0
+        for node, targets in enumerate(edges):
+            if targets is None:
+                continue
+            if isinstance(targets, int):
+                target = find(targets)
+                edges[node] = None if target == node else target
+                count += 1
+                continue
+            targets = {find(target) for target in targets}
+            targets.discard(node)
+            edges[node] = targets or None
+            count += len(targets)
+        order = [0] * len(edges)
+        low = [0] * len(edges)
+        on_stack = [False] * len(edges)
+        stack: list[int] = []
+        counter = 0
+        for root, root_targets in enumerate(edges):
+            if order[root] or root_targets is None:
+                continue
+            counter += 1
+            order[root] = low[root] = counter
+            stack.append(root)
+            on_stack[root] = True
+            work = [(root, iter((root_targets,) if isinstance(root_targets, int) else root_targets))]
+            while work:
+                node, successors = work[-1]
+                for successor in successors:
+                    if not order[successor]:
+                        successor_targets = edges[successor]
+                        # a node passing nothing on is on no cycle
+                        if successor_targets is None:
+                            continue
+                        counter += 1
+                        order[successor] = low[successor] = counter
+                        stack.append(successor)
+                        on_stack[successor] = True
+                        work.append((successor, iter((successor_targets,) if isinstance(successor_targets, int)
+                                                     else successor_targets)))
+                        break
+                    if on_stack[successor] and order[successor] < low[node]:
+                        low[node] = order[successor]
+                else:
+                    work.pop()
+                    if work and low[node] < low[work[-1][0]]:
+                        low[work[-1][0]] = low[node]
+                    if low[node] != order[node]:
+                        continue
+                    component = []
+                    while True:
+                        member = stack.pop()
+                        on_stack[member] = False
+                        component.append(member)
+                        if member == node:
+                            break
+                    if len(component) > 1:
+                        self.merge(component)
+        return count
+
+    def merge(self, component: list[int]):
+        """Makes the first of component, nodes that are their own representatives, the representative of all.
+        What each has passed on so far, it passes on what the others hold besides, so every edge and watcher sees each
+        value once as before."""
+        merged = 0
+        for node in component:
+            merged |= self.sets[node]
+        head = component[0]
+        members = set(component)
+        targets: set[int] = set()
+        watchers: list[Callable] = []
+        for node in component:
+            missed = merged & ~(self.sets[node] & ~self.delta[node])
+            for target in _targets(self.edges[node], self.find):
+                if target in members:
+                    continue
+                targets.add(target)
+                if missed:
+                    self.add_bits(target, missed)
+            for react in self.watchers[node] or ():
+                watchers.append(react)
+                if missed:
+                    self.reactions.append((react, missed))
+            self.representative[node] = head
+            self.delta[node] = 0
+            self.sets[node] = 0
+            self.edges[node] = None
+            self.watchers[node] = None
+        self.sets[head] = merged
+        self.edges[head] = targets or None
+        self.watchers[head] = watchers or None
 
     def add_count(self, key: tuple, count: ResultCount):
         previous = self.counts.get(key)
@@ -1180,7 +1341,7 @@ class _Solver:
     def keys_of(self, field_key: int, new: frozenset) -> frozenset:
         """The keys an access uses: past MEGAMORPHIC constant strings, any string, which every field answers to,
         so that one access isn't followed once per name the cart has."""
-        if self.sets[field_key].bit_count() > MEGAMORPHIC:
+        if self.bits_held(field_key).bit_count() > MEGAMORPHIC:
             return frozenset(Primitive.STRING if isinstance(k, Str) else k for k in new)
         return new
 
@@ -1314,7 +1475,7 @@ class _Solver:
         node = self.node(("function handled", site, name))
         if self.once(("function handled", site, name)):
             self.watch(self.handlers(site, name), lambda new: self.add(node, {Table(site)})
-                       if not self.sets[node] and any(_functions(f) for f in new) else None)
+                       if not self.bits_held(node) and any(_functions(f) for f in new) else None)
         return node
 
     def index_call(self, key: tuple, site: int, keys: int) -> int:
@@ -1500,9 +1661,9 @@ class _Solver:
         """Whether a read the bound holds for finds an element in every table of site: one built at a known length
         with no holes, as no element can be nil, which nothing writes number keys to or gives a __len, at every
         length it can have."""
-        if site not in self.dense_sites or self.sets[self.resized(site)] or self.sets[self.handlers(site, b"__len")]:
+        if site not in self.dense_sites or self.bits_held(self.resized(site)) or self.bits_held(self.handlers(site, b"__len")):
             return False
-        if self.sets[self.elements(site)] & self.bits(NIL_VALUE):
+        if self.bits_held(self.elements(site)) & self.bits(NIL_VALUE):
             return False
         return all(bound.within(length.n) for length in self.held(self.node(("lengths", site))))
 
@@ -1514,7 +1675,7 @@ class _Solver:
             return node
 
         def check(_new):
-            if not self.sets[node] and not self.within(site, bound):
+            if not self.bits_held(node) and not self.within(site, bound):
                 self.add(node, {Primitive.TRUE})
         for watched in (self.resized(site), self.handlers(site, b"__len"), self.node(("lengths", site)),
                         self.elements(site)):
@@ -1745,7 +1906,7 @@ class _Solver:
             return
         if operator in BITWISE or operator == "~":
             def numeric(_new):
-                if all(self.sets[node] for node in inputs):
+                if all(self.bits_held(node) for node in inputs):
                     self.add(result, NUMBER)
             for node in inputs:
                 self.watch(node, numeric)
@@ -1787,7 +1948,7 @@ class _Solver:
             nonlocal ready, gave
             if ready:
                 groups = {position: new}
-            elif all(self.sets[node] for node in inputs):
+            elif all(self.bits_held(node) for node in inputs):
                 ready = True
                 groups = {i: self.held(node) for i, node in enumerate(inputs)}
             else:
@@ -2138,7 +2299,7 @@ class _Solver:
         else:
             metatables = NIL_VALUE
         compared = self.held(test.compared)
-        if any(isinstance(t, Table) and self.sets[self.handlers(t.site, b"__eq")] for t in metatables | compared):
+        if any(isinstance(t, Table) and self.bits_held(self.handlers(t.site, b"__eq")) for t in metatables | compared):
             # an __eq can make tables equal or not whatever they are
             return bool(metatables) and bool(compared)
         if test.equal:
@@ -2391,7 +2552,7 @@ class _Solver:
         def react(position: int, new: frozenset):
             held = [new if i == position else self.held(node) for i, node in enumerate(args)]
             # a piece is a number or a string, which the elements may hold already
-            if self.sets[self.elements(site)] & pieces != pieces:
+            if self.bits_held(self.elements(site)) & pieces != pieces:
                 self.add(self.elements(site), split_elements(*held))
             if position < 2:
                 self.add(self.node(("lengths", site)), split_lengths(held[0], held[1]))
@@ -2408,13 +2569,13 @@ class _Solver:
         needed = max((len(entry.entry.params) for entry in entries), default=0)
         tracked_args = [args[min(index, REST)] for index in range(needed)]
         def publish_count(_new):
-            if not self.sets[normal]:
+            if not self.bits_held(normal):
                 return
             if builtin_count != VARYING:
                 self.add_count(result, builtin_count)
                 return
             arity_found = self.counts.get(self.keys[args[0]][0])
-            if arity_found is None or any(not self.sets[node] for node in tracked_args):
+            if arity_found is None or any(not self.bits_held(node) for node in tracked_args):
                 return
             types = [kinds(self.held(node)) for node in tracked_args]
             # an entry taking words is only for builtins whose results don't vary (builtins_from)
@@ -2774,25 +2935,42 @@ def solve_roots(res: Resolution, functions: dict[int, ir.Function], is_builtin: 
     return _finish(solver)
 
 
+def _targets(targets: None | int | set[int], find: Callable[[int], int]) -> Iterable[int]:
+    if targets is None:
+        return ()
+    if isinstance(targets, int):
+        return (find(targets),)
+    return (find(target) for target in targets)
+
+
 def _finish(solver: _Solver) -> ValueFlow:
     solver.run()
     fields: dict[int, list[bytes]] = defaultdict(list)
+    lookups: dict[tuple, int] = {}
     for key in solver.ids:
         if key[0] == "field" and key[1] in solver.index_summaries:
             fields[key[1]].append(key[2])
     for site, names in fields.items():
-        for name in names:
-            name_bit = solver.index.get(Str(name))
-            if name_bit is None:
+        # by the bit of each name's string, the name: each access's keys are matched with all of them at once
+        named = {bit: name for name in names if (bit := solver.index.get(Str(name))) is not None}
+        mask = sum(1 << bit for bit in named)
+        found: dict[bytes, int] = {}
+        for keys, results in solver.index_summaries[site]:
+            matched = solver.bits_held(keys) & mask
+            if not matched:
                 continue
-            found = 0
-            for keys, results in solver.index_summaries[site]:
-                if solver.sets[keys] >> name_bit & 1:
-                    found |= solver.sets[results]
-            if found:
-                lookup = solver.node(("lookup", site, Str(name), ir.IndexMode.LUA))
-                solver.sets[lookup] |= found
-    bits = {key: solver.sets[index] for key, index in solver.ids.items() if solver.sets[index]}
+            gave = solver.bits_held(results)
+            while matched:
+                low = matched & -matched
+                name = named[low.bit_length() - 1]
+                found[name] = found.get(name, 0) | gave
+                matched ^= low
+        for name, gave in found.items():
+            if gave:
+                lookups[("lookup", site, Str(name), ir.IndexMode.LUA)] = gave
+    bits = {key: held for key, index in solver.ids.items() if (held := solver.bits_held(index))}
+    for key, found_bits in lookups.items():
+        bits[key] = bits.get(key, 0) | found_bits
     flow = ValueFlow(bits, solver.values, frozenset(solver.through_values),
                      {site: frozenset(names) for site, names in solver.constructed.items()}, frozenset(solver.initialized),
                      frozenset(solver.invoked), CartNames(frozenset(solver.cart_names), solver.cart_names_unknown),

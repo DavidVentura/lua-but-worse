@@ -890,3 +890,36 @@ def test_a_read_along_a_chain_of_more_index_tables_than_megamorphic_finds_the_la
     ''')
     assert flow.bits.get(("merged chain", b"__index"))
     assert Str(b"found") in flow.variable(variable(infos, "main", "v"))
+
+
+def test_collapsing_cycles_leaves_every_set_as_it_was(monkeypatch):
+    tree = parse('''
+    a={} b={}
+    function f(x, n) if n>0 then return g(x, n-1) end return x end
+    function g(x, n) local y=x while rnd(1)>0.5 do y=f(y, n) end y.v=x return y end
+    function main()
+      local p=f(a, 3)
+      local q=g(b, 2)
+      p.w=q q.w=p
+      return 0
+    end
+    ''')
+    res = resolve(tree)
+    cart = CartGen(tree, res, builtins_from(EVALUATOR, []), [], "cart.lua", True, folding=Folding.BUILTINS)
+
+    def solved_once():
+        return valueflow.solve(res, cart.lowered_functions, cart.is_builtin, cart.direct, cart.facts,
+                               ENTRY_POINTS + ("main",), cart.constant_functions.get("_init"))
+    merged = []
+    merge = valueflow._Solver.merge
+    monkeypatch.setattr(valueflow._Solver, "merge", lambda self, component: (merged.append(component),
+                                                                              merge(self, component)))
+    monkeypatch.setattr(valueflow, "CYCLE_SEARCH_WORK", 1)
+    collapsed = solved_once()
+    assert merged
+    monkeypatch.setattr(valueflow, "CYCLE_SEARCH_WORK", 1 << 62)
+    merged.clear()
+    apart = solved_once()
+    assert not merged
+    assert collapsed.bits.keys() == apart.bits.keys()
+    assert all(collapsed._get(key) == apart._get(key) for key in apart.bits)

@@ -1,10 +1,11 @@
 from dataclasses import dataclass, field
 from functools import cache
+from itertools import repeat
 from typing import Iterable, Iterator, Optional
 
 from . import ir
 from .builtin_facts import Builtin, Retains
-from .calls import Callees
+from .calls import Callees, call_components
 from .flow_facts import FunctionFacts, operation_key
 from .layout import MAX_KEYS
 from .resolve import LocalRef
@@ -90,6 +91,9 @@ class FunctionStorage:
     values: dict[ir.Value, Origins] = field(default_factory=dict)
     # what a caller can reach, once found: every call of the function asks, at each round of its caller
     visible: Optional[Origins] = field(default=None, compare=False, repr=False)
+    # by owner, its keys grouped by the set they hold, once found: a call writes the keys holding one set together
+    grouped: dict[Origin, tuple[tuple[Origins, tuple[Optional[bytes | int], ...]], ...]] = \
+        field(default_factory=dict, compare=False, repr=False)
 
     def reach_from_outside(self, params: int) -> Origins:
         """What the function's results and its `params` parameters reach, once its analysis is done."""
@@ -97,11 +101,22 @@ class FunctionStorage:
             self.visible = self.reach(self.results | frozenset(Parameter(i) for i in range(params)))
         return self.visible
 
+    def held_by(self, owner: Origin) -> tuple[tuple[Origins, tuple[Optional[bytes | int], ...]], ...]:
+        """What owner's keys hold, once the analysis is done, each set with the keys holding it."""
+        found = self.grouped.get(owner)
+        if found is None:
+            keys: dict[int, tuple[Origins, list[Optional[bytes | int]]]] = {}
+            for key, values in self.contents.get(owner, {}).items():
+                keys.setdefault(id(values), (values, []))[1].append(key)
+            found = self.grouped[owner] = tuple((values, tuple(held)) for values, held in keys.values())
+        return found
+
     def cyclic(self, candidates: Iterable[Origin]) -> set[Origin]:
         """The candidates that what they hold leads back to, found by the strongly connected components of what
         holds what (Tarjan's), as following what each one reaches on its own goes through the others again."""
         def successors(origin: Origin) -> set[Origin]:
-            return {value for values in self.contents.get(origin, {}).values() for value in values}
+            # fields often hold the very same set, taken in once
+            return set().union(*{id(values): values for values in self.contents.get(origin, {}).values()}.values())
 
         order: dict[Origin, int] = {}
         low: dict[Origin, int] = {}
@@ -152,8 +167,13 @@ class FunctionStorage:
     def reach(self, roots: Origins) -> Origins:
         seen = set(roots)
         pending = list(roots)
+        # fields often hold the very same set, whose values are all seen once it has been gone through
+        gone_through: dict[int, Origins] = {}
         while pending:
             for values in self.contents.get(pending.pop(), {}).values():
+                if id(values) in gone_through:
+                    continue
+                gone_through[id(values)] = values
                 for value in values - seen:
                     seen.add(value)
                     pending.append(value)
@@ -177,7 +197,10 @@ class StorageAnalysis:
         # again until none of that changes. Each one's summary is what it does whichever of them is called first,
         # which analysing each call of one by what the others were found to do with it on the stack can't give
         # without going through every order of their calls.
-        self.components = _components(functions, callees, metamethod_calls)
+        self.components = {member: component for component in call_components(functions, {
+            function: [*(callee for found in callees.get(function, {}).values() for callee in found.functions),
+                       *metamethod_calls.get(function, {}).values()] for function in functions})
+            for member in component.members}
         self.provisional: dict[int, FunctionStorage] = {}
         # one object for each origin: the same objects named again at each call and each round are found in sets
         # by identity, without comparing their fields
@@ -198,79 +221,36 @@ class StorageAnalysis:
         if ident in self.provisional:
             return self.provisional[ident]
         component = self.components[ident]
-        for member in component:
+        for member in component.members:
             self.provisional[member] = FunctionStorage(retained=EMPTY)
         for rounds in range(100):
             changed = False
-            for member in component:
+            for member in component.members:
                 result = _Function(self, self.functions[member]).analyze()
                 previous = self.provisional[member]
                 self.provisional[member] = result
                 changed |= (previous.results, previous.retained, previous.contents) != \
                     (result.results, result.retained, result.contents)
-            if not changed:
+            # a function calling none of its component's, itself included, reads no provisional summary: what one
+            # round found is what another would
+            if not changed or not component.recursive:
                 break
         else:
-            raise AssertionError(f"storage of recursive functions {sorted(self.functions[m].index for m in component)} "
+            raise AssertionError(f"storage of recursive functions {sorted(self.functions[m].index for m in component.members)} "
                                  f"never settled")
-        for member in component:
+        for member in component.members:
             self.summaries[member] = self.provisional.pop(member)
         return self.summaries[ident]
 
 
-def _components(functions: dict[int, ir.Function], callees: dict[int, dict[ir.Value, Callees]],
-                metamethod_calls: dict[int, dict[ir.Value, int]]) -> dict[int, tuple[int, ...]]:
-    """The strongly connected components of the call graph (Tarjan's), by each function in them, in the order of
-    the functions."""
-    position = {function: index for index, function in enumerate(functions)}
-    calls = {function: sorted({*(callee for found in callees.get(function, {}).values() for callee in found.functions),
-                               *metamethod_calls.get(function, {}).values()} & functions.keys(),
-                              key=position.__getitem__)
-             for function in functions}
-    order: dict[int, int] = {}
-    low: dict[int, int] = {}
-    stack: list[int] = []
-    on_stack: set[int] = set()
-    found: dict[int, tuple[int, ...]] = {}
-    for root in functions:
-        if root in order:
-            continue
-        order[root] = low[root] = len(order)
-        stack.append(root)
-        on_stack.add(root)
-        work = [(root, iter(calls[root]))]
-        while work:
-            function, pending = work[-1]
-            descended = False
-            for callee in pending:
-                if callee not in order:
-                    order[callee] = low[callee] = len(order)
-                    stack.append(callee)
-                    on_stack.add(callee)
-                    work.append((callee, iter(calls[callee])))
-                    descended = True
-                    break
-                if callee in on_stack:
-                    low[function] = min(low[function], order[callee])
-            if descended:
-                continue
-            work.pop()
-            if work:
-                caller = work[-1][0]
-                low[caller] = min(low[caller], low[function])
-            if low[function] != order[function]:
-                continue
-            component = []
-            while True:
-                member = stack.pop()
-                on_stack.discard(member)
-                component.append(member)
-                if member == function:
-                    break
-            members = tuple(sorted(component, key=position.__getitem__))
-            for member in members:
-                found[member] = members
-    return found
+@dataclass(frozen=True)
+class _Applied:
+    summary: FunctionStorage
+    # what each argument was
+    passed: tuple[Origins, ...]
+    # when it was applied, and the owners substituting the summary's projections read
+    clock: int
+    read: tuple[Origins, ...]
 
 
 class _Function:
@@ -281,13 +261,16 @@ class _Function:
         self.env = {binding: frozenset({Parameter(i)}) for i, binding in enumerate(function.params)}
         self.values: dict[ir.Value, Origins] = {}
         # the writes made so far: contents only grow, so one made again adds nothing. Each round of the analysis
-        # makes every call's writes again, each of many values into many owners.
-        self.written: set[tuple[Origins, Optional[bytes | int], Origins]] = set()
+        # makes every call's writes again, each of many values into many owners. By owners and keys, every value
+        # written to them, which a write of only some of those adds nothing to either.
+        self.written: dict[tuple[Origins, tuple[Optional[bytes | int], ...]], Origins] = {}
         # likewise each read made so far, with when it was made, and when each owner's contents last grew: a read
         # of owners none of whose contents grew since gives what it gave then, and does nothing more
         self.reads: dict[tuple[Origins, Optional[bytes | int]], tuple[Origins, int]] = {}
         self.grown: dict[Origin, int] = {}
         self.clock = 0
+        # by call and callee, the last time the call applied the callee's summary
+        self.applied: dict[tuple[ir.Value, int], _Applied] = {}
         self.constants = function.constants
         self.regions = function.regions
 
@@ -347,22 +330,29 @@ class _Function:
         self.result.values = dict(self.values)
         return self.result
 
+    def last_grown(self, owners: Origins) -> int:
+        """When the contents of any of owners last grew."""
+        return max(map(self.grown.get, owners, repeat(0)), default=0)
+
     def grow(self, owner: Origin):
         self.clock += 1
         self.grown[owner] = self.clock
 
     def read(self, owners: Origins, key) -> Origins:
         made = self.reads.get((owners, key))
-        if made is not None and all(self.grown.get(owner, 0) <= made[1] for owner in owners):
+        if made is not None and self.last_grown(owners) <= made[1]:
             return made[0]
-        # gathered in one set: a union for each owner would copy what the others hold again each time
+        # gathered in one set: a union for each owner would copy what the others hold again each time. Fields hold
+        # interned sets, and the many owners of a cart whose every value reaches every table hold the same ones,
+        # which are taken in once
         values = set()
+        gathered: dict[int, Origins] = {}
         for owner in owners:
             fields = self.result.contents.get(owner, {})
-            if key is None:
-                values.update(*fields.values())
-            else:
-                values.update(fields.get(key, EMPTY), fields.get(None, EMPTY))
+            for held in fields.values() if key is None else (fields.get(key, EMPTY), fields.get(None, EMPTY)):
+                if id(held) not in gathered:
+                    gathered[id(held)] = held
+                    values.update(held)
             if not isinstance(owner, Allocation):
                 depth, parent = 0, owner
                 while isinstance(parent, Projection):
@@ -398,31 +388,52 @@ class _Function:
         if any(not isinstance(owner, Allocation) or owner in self.result.retained for owner in owners):
             self.retain(keys)
 
-    def write(self, owners: Origins, key, values: Origins):
-        if (owners, key, values) in self.written:
+    def write(self, owners: Origins, keys: tuple[Optional[bytes | int], ...], values: Origins):
+        before = self.written.get((owners, keys), EMPTY)
+        if values <= before:
             return
-        self.written.add((owners, key, values))
+        self.written[owners, keys] = before | values
         contents = self.result.contents
+        # by the interned set an owner's field held, what it holds once written and what it gained, or the set itself
+        # when values adds nothing to it: the many owners and keys holding the same set are compared with values once,
+        # and an owner whose keys all hold sets values adds nothing to is passed over at once
+        grown: dict[int, tuple[Origins, Origins, Origins]] = {}
+        unchanged: dict[int, Origins] = {}
+        # the regions of the owners whose new values went through linger already, by the set they held
+        lingered: set[tuple[int, tuple[int, ...]]] = set()
         for owner in owners:
             # most writes find their owner there and add nothing: a call's summary is written again each round
             fields = contents.get(owner)
             if fields is None:
                 fields = contents[owner] = {}
-            held = fields.get(key, EMPTY)
-            # what the field already held was retained or not when it arrived, by regions that don't change
-            if values <= held:
+            if unchanged.keys() >= set(map(id, map(fields.get, keys))):
                 continue
-            new = values - held
-            fields[key] = self.analysis.interned(held | new)
-            self.grow(owner)
-            if owner == EXTERNAL:
-                self.retain(new)
-            parent_region = self.result.objects[owner].region if isinstance(owner, Allocation) else ()
-            for value in new:
-                if isinstance(value, Allocation):
-                    region = self.result.objects[value].region
-                    if region and parent_region[:len(region)] != region:
-                        self.linger(frozenset({value}))
+            changed = False
+            for key in keys:
+                held = fields.get(key, EMPTY)
+                if id(held) in unchanged:
+                    continue
+                found = grown.get(id(held))
+                if found is None:
+                    # what the field already held was retained or not when it arrived, by regions that don't change
+                    if values <= held:
+                        unchanged[id(held)] = held
+                        continue
+                    found = grown[id(held)] = (held, self.analysis.interned(held | values), values - held)
+                _, written, new = found
+                fields[key] = written
+                changed = True
+                if owner == EXTERNAL:
+                    self.retain(new)
+                parent_region = self.result.objects[owner].region if isinstance(owner, Allocation) else ()
+                if (id(held), parent_region) in lingered:
+                    continue
+                lingered.add((id(held), parent_region))
+                self.linger(frozenset(value for value in new if isinstance(value, Allocation)
+                                      and (region := self.result.objects[value].region)
+                                      and parent_region[:len(region)] != region))
+            if changed:
+                self.grow(owner)
 
     def bind(self, binding, values: Origins):
         self.env[binding] = self.env.get(binding, EMPTY) | values
@@ -480,12 +491,12 @@ class _Function:
                 assert access is not None
                 if access.invokes or access.redirected.sites or access.redirected.unknown:
                     self.retain(owners | self.get(key) | self.get(value))
-                self.write(owners, self.constants.get(key), self.get(value))
-                self.write(owners, None, self.get(key))
+                self.write(owners, (self.constants.get(key),), self.get(value))
+                self.write(owners, (None,), self.get(key))
             case ir.Append(owner, value, _, _):
-                self.write(self.get(owner), None, self.get(value))
+                self.write(self.get(owner), (None,), self.get(value))
             case ir.AppendResults(owner, _, bundle):
-                self.write(self.get(owner), None, self.get(bundle))
+                self.write(self.get(owner), (None,), self.get(bundle))
             case ir.Random(result, owner):
                 self.put(result, self.read(self.get(owner), None))
             case ir.SetMetatable(result, owner, metatable):
@@ -569,6 +580,16 @@ class _Function:
                       function: int):
         callee = self.analysis.functions[function]
         summary = self.analysis.function_id(function)
+        # a call made again with the same summary and arguments, none of whose substituted owners grew since it was
+        # made, would write, retain and give what it did then: every round of the analysis makes every call again,
+        # and a summary of a cart whose every value reaches every table writes each of them into each
+        passed = tuple(self.get(value) for value in arguments.values())
+        made = self.applied.get((result_value, function))
+        if made is not None and made.summary is summary and made.passed == passed \
+                and all(self.last_grown(owners) <= made.clock for owners in made.read):
+            return
+        clock = self.clock
+        read: list[Origins] = []
         visible = summary.reach_from_outside(len(callee.params))
         imported = {}
         # a call back into a function still being analysed builds its objects at a depth of calls no storage here
@@ -609,6 +630,7 @@ class _Function:
                 origin = origin.owner
             found = substitute_root(origin)
             for key in reversed(keys):
+                read.append(found)
                 found = self.read(found, key)
             return found
 
@@ -618,11 +640,12 @@ class _Function:
             return EMPTY.union(*map(substitute, origins))
 
         for owner in visible:
-            for key, values in summary.contents.get(owner, {}).items():
-                self.write(substitute(owner), key, substitute_all(values))
+            for values, keys in summary.held_by(owner):
+                self.write(substitute(owner), keys, substitute_all(values))
         for origin in summary.retained:
             self.retain(substitute(origin))
         result = substitute_all(summary.results)
         if source.repeated:
             self.linger(result)
         self.put(result_value, result)
+        self.applied[result_value, function] = _Applied(summary, passed, clock, tuple(read))

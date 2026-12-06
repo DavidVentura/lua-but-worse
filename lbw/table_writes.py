@@ -16,7 +16,7 @@ from typing import Iterable, Mapping, Optional
 
 from . import ir
 from .flow_facts import operation_key
-from .calls import Callees, resolve as resolve_callees
+from .calls import Callees, call_components, resolve as resolve_callees
 from .effect_facts import FreshTable, Parameter
 from .effects import EffectSummaries
 from .valueflow import Primitive, Str, Table, ValueFlow
@@ -54,10 +54,19 @@ def overlaps(left: Keys, right: Keys) -> bool:
 
 def _merged(sites: Iterable[SiteKeys]) -> dict[int, Keys]:
     found: dict[int, Keys] = {}
+    # the same writes reach a function through many calls, the writes of a callee's summary at each call of it
+    # say, and each is merged once
+    merged: dict[int, SiteKeys] = {}
     for each in sites:
+        if id(each) in merged:
+            continue
+        merged[id(each)] = each
         for site, keys in each.items():
             held = found.get(site)
-            found[site] = keys if held is None else held | keys
+            if held is None:
+                found[site] = keys
+            elif held is not keys and not keys <= held:
+                found[site] = held | keys
     return found
 
 
@@ -108,6 +117,10 @@ class TableWrites:
     def __init__(self, functions: dict[int, ir.Function], effects: EffectSummaries, flow: ValueFlow):
         self.functions, self.scans, self.flow = functions, effects.scans, flow
         self.held: dict[tuple[int, ir.Value], frozenset[int]] = {}
+        # one object for each write of the same keys to the same sites, and for each part of a summary a call passes
+        # the same tables to, kept with the summary's, which _merged then takes in once however many calls write it
+        self.uniform: dict[tuple[frozenset[int], Keys], SiteKeys] = {}
+        self.passed: dict[tuple[int, frozenset[int]], tuple[SiteKeys, SiteKeys]] = {}
         self.summaries = {fid: Summary() for fid in functions}
         own: dict[int, Writes] = {}
         calls: dict[int, list[ir.Call]] = {}
@@ -116,13 +129,19 @@ class TableWrites:
             calls[fid] = [op for op in operations if isinstance(op, ir.Call) and not isinstance(op.target, ir.Builtin)]
             own[fid] = Writes.joined(self.of(fid, op) for op in operations
                                      if not (isinstance(op, ir.Call) and not isinstance(op.target, ir.Builtin)))
-        # summaries only grow, from nothing written, until each function's agrees with its calls'
-        while True:
-            found = {fid: self.summarize(fid, own[fid], (self.of(fid, call) for call in calls[fid]))
-                     for fid in functions}
-            if found == self.summaries:
-                return
-            self.summaries = found
+        # summaries only grow, from nothing written, until each function's agrees with its calls': the functions
+        # calling each other together, after those they call, which are settled by then
+        callees = {fid: [callee for call in fid_calls for callee in resolve_callees(fid, call, flow).functions]
+                   for fid, fid_calls in calls.items()}
+        for component in call_components(functions, callees):
+            while True:
+                changed = False
+                for fid in component.members:
+                    found = self.summarize(fid, own[fid], (self.of(fid, call) for call in calls[fid]))
+                    changed |= found != self.summaries[fid]
+                    self.summaries[fid] = found
+                if not changed or not component.recursive:
+                    break
 
     def sites(self, fid: int, value: ir.Value) -> frozenset[int]:
         """The allocation sites of the tables the value can be."""
@@ -150,7 +169,13 @@ class TableWrites:
         return frozenset(found)
 
     def written(self, fid: int, table: ir.Value, keys: Keys) -> Write:
-        return Write(table, {site: keys for site in self.sites(fid, table)})
+        return Write(table, self.to_sites(self.sites(fid, table), keys))
+
+    def to_sites(self, sites: frozenset[int], keys: Keys) -> SiteKeys:
+        found = self.uniform.get((sites, keys))
+        if found is None:
+            found = self.uniform[sites, keys] = {site: keys for site in sites}
+        return found
 
     def of(self, fid: int, op) -> Writes:
         """What an operation of the function may write, with the tables it passes to calls as its own values."""
@@ -160,7 +185,7 @@ class TableWrites:
                 access = scan.flow.operation_facts[operation_key(op)].sites_access
                 assert access is not None
                 keys = self.keys(fid, key)
-                redirected = Write(None, {site: keys for site in access.redirected.sites})
+                redirected = Write(None, self.to_sites(access.redirected.sites, keys))
                 return Writes(anything=access.invokes or access.redirected.unknown,
                               writes=(self.written(fid, owner, keys), redirected))
             case ir.Append(owner, _, _, _) | ir.AppendResults(owner, _, _):
@@ -203,7 +228,11 @@ class TableWrites:
                 argument = arguments.prefix[index]
                 # the table written is the one passed, which can only have been built where the argument's are
                 held = self.sites(fid, argument)
-                writes.append(Write(argument, {site: keys for site, keys in sites.items() if site in held}))
+                found = self.passed.get((id(sites), held))
+                if found is None:
+                    found = self.passed[id(sites), held] = (
+                        sites, {site: keys for site, keys in sites.items() if site in held})
+                writes.append(Write(argument, found[1]))
             elif arguments.tail is not None:
                 writes.append(Write(None, sites))
             # a parameter nothing is passed to is nil, which no write goes through
