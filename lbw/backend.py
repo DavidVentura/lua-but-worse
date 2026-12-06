@@ -1660,6 +1660,7 @@ class FunctionEmitter:
         # add() picks its form by how many arguments it really gets, which a trailing call decides
         count = self.argument_count(op.arguments) if op.arguments is not None else ResultCount(2 + (op.position is not None))
         if count.value is None:
+            self.prepare_tail(op.arguments)
             array = self.arguments_array(op.arguments)
             self.emit(f"(void)rt_std_add_args({array}, {self.arguments_count(op.arguments)});")
             self.finish_tail(op, op.arguments)
@@ -1669,6 +1670,8 @@ class FunctionEmitter:
             self.emit(f"(void)rt_std_add({self.value_c(op.owner)}, {self.value_c(op.value)});")
 
     def append_results(self, owner: ir.Value, start: int, bundle: ir.Value):
+        if isinstance(self.definitions_of(bundle), ir.Variadic) and self.flow.count(bundle).value is None:
+            self.expand(bundle, None)
         if bundle in self.expanded:
             array, count, _ = self.expanded[bundle]
             self.emit(f"rt_table_setlist({self.value_c(owner)}, {start}, {array}, {count});")

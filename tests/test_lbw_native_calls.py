@@ -266,6 +266,32 @@ def test_varargs_of_a_known_count_reach_builtins_and_constructors(tmp_path, runt
     assert run.returncode == 0, run.stdout + run.stderr
 
 
+def test_varargs_of_varying_counts_reach_constructors_and_add(tmp_path, runtime):
+    # the calls pass different numbers of arguments, so the varargs are expanded where they are read
+    source = """
+    function listed(...) local t = {...} return #t end
+    function added(t, ...) add(t, ...) return #t end
+    function main()
+        __internal_debug_assert_eq(listed(4, 5), 2)
+        __internal_debug_assert_eq(listed(4, 5, 6), 3)
+        __internal_debug_assert_eq(added({}, 1), 1)
+        __internal_debug_assert_eq(added({}, 1, 1), 1)
+        return 0
+    end
+    main()
+    """
+    generated = compile_source(EVALUATOR, source)
+    assert "rt_expand_values(" in generated
+    harness = """
+    uint8_t rt_peek(uint16_t addr) { (void)addr; return 0; }
+    int main(void) { cart_exports()->run_main(); return 0; }
+    """
+    cart = tmp_path / "cart.c"
+    cart.write_text(generated + harness)
+    run = runtime.run(runtime.build([cart], tmp_path / "cart"))
+    assert run.returncode == 0, run.stdout + run.stderr
+
+
 def test_typed_normal_entries_run_with_inferred_parameters(tmp_path, runtime):
     source = """
     local captured = 7
