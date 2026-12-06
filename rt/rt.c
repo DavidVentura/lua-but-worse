@@ -2019,6 +2019,21 @@ rt_value* rt_expand_values(rt_value* inline_buf, uint16_t fixed, const rt_value*
     return values;
 }
 
+rt_value* rt_values_keep(const rt_value* values, uint16_t n) {
+    if (n == 0) return NULL;
+    rt_value* kept = rt_scratch(NULL, 0, n);
+    for (uint16_t i = 0; i < n; i++) {
+        kept[i] = values[i];
+        rt_incref(values[i]);
+    }
+    return kept;
+}
+
+void rt_values_drop(rt_value* values, uint16_t n) {
+    for (uint16_t i = 0; i < n; i++) rt_decref(values[i]);
+    free(values);
+}
+
 void rt_expand_end(rt_value* values, rt_value* inline_buf, uint16_t fixed, uint16_t count) {
     for (uint16_t i = fixed; i < count; i++) rt_release(&values[i]);
     rt_scratch_free(values, inline_buf);

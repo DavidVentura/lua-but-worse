@@ -427,6 +427,10 @@ void rt_scratch_free(rt_value* values, rt_value* inline_buf);
 // for the caller. rt_expand_end releases the expanded values and the array.
 rt_value* rt_expand_results(rt_value* inline_buf, uint16_t fixed, uint16_t* count);   // the pending RT_MULTRET results
 rt_value* rt_expand_values(rt_value* inline_buf, uint16_t fixed, const rt_value* values, uint16_t n, uint16_t* count);
+// a resumable function's varargs, which its frame keeps across suspensions as its caller's array may not live as
+// long: owned, NULL for none
+rt_value* rt_values_keep(const rt_value* values, uint16_t n);
+void rt_values_drop(rt_value* values, uint16_t n);
 void rt_expand_end(rt_value* values, rt_value* inline_buf, uint16_t fixed, uint16_t count);
 
 // t[first..last] if all of it lives in t's array part as values, else NULL; borrowed, valid until t changes
@@ -767,7 +771,7 @@ static inline int32_t rt_std_bnot(rt_value a) {
     X(rt_return) X(rt_index) X(rt_get) X(rt_setindex) X(rt_register_sites) X(rt_get_site) X(rt_setindex_site) X(rt_arith) X(rt_unm_slow) X(rt_len) X(rt_concat) X(rt_builder_set) X(rt_builder_append) X(rt_builder_byte) X(rt_builder_string) X(rt_builder_clear) X(rt_builder_free) X(rt_eq) X(rt_lt) \
     X(rt_le) X(rt_tonumber_arith_slow) X(rt_arith_fail) X(rt_for_number_slow) X(rt_bitop) X(rt_bnot) X(rt_tostring) X(rt_peek_op) \
     X(rt_arg_int_slow) X(rt_arg_opt_int_slow) X(rt_arg_opt_bool) \
-    X(rt_npow) X(rt_expand_results) X(rt_expand_values) X(rt_expand_end) X(rt_frame_enter) X(rt_frame_leave) \
+    X(rt_npow) X(rt_expand_results) X(rt_expand_values) X(rt_expand_end) X(rt_values_keep) X(rt_values_drop) X(rt_frame_enter) X(rt_frame_leave) \
     X(rt_rcall) X(rt_rmethod_call) X(rt_rcall_static) X(rt_yield_point) \
     X(rt_all_check) X(rt_pairs_check) X(rt_ipairs_check) X(rt_next_check) X(rt_inext_check) X(rt_all_next) X(rt_all_next_borrowed) X(rt_std_all) \
     X(rt_std_add) X(rt_std_insert) X(rt_std_add_args) X(rt_rnd_limit) X(rt_std_rnd_number) X(rt_std_rnd) \

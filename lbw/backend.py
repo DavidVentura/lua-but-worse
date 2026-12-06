@@ -156,6 +156,10 @@ class FunctionEmitter:
             self.native_entry = cart.native_functions.get(id(info))
         assert (function.result_storage is not None) == (self.native_entry is not None and self.native_entry.storage)
         self.positional_entry = self.native_entry is not None and self.native_entry.layout == ArgumentLayout.POSITIONAL
+        # a resumable function's caller can let go of the arguments once it suspends, so its frame keeps its own
+        # references to the varargs
+        self.kept_varargs = (self.c_locals.reference("va"), self.c_locals.reference("nva")) \
+            if self.resumable and info.node is not None and info.node.is_vararg else None
         self.numeric_entry = self.native_entry is not None and self.native_entry.result == ReturnKind.NUMBER
         self.lines: list[str] = []
         self.hoisted: list[str] = []
@@ -998,10 +1002,8 @@ class FunctionEmitter:
     # ---- the function ----
 
     def generate(self) -> list[str]:
-        from .codegen import CodegenError, ReturnKind
+        from .codegen import ReturnKind
         node = self.info.node
-        if self.resumable and node is not None and node.is_vararg:
-            raise CodegenError("a function with ... can't yield: its varargs wouldn't survive a resume", node.line)
         self.analyze()
         self.permanent: set[int] = set()
         self.expanded: dict[ir.Value, tuple[str, str, int]] = {}
@@ -1100,6 +1102,11 @@ class FunctionEmitter:
                 self.emit(f"rt_store(&{name}, {arg});")
             self.bindings[binding] = (kind, name)
             self.parameter_names.add(name)
+        if self.kept_varargs is not None:
+            values, count = arguments_from(len(self.function.params))
+            kept, kept_count = self.kept_varargs
+            self.declare(CType.COUNT, kept_count, count)
+            self.declare(CType.VALUES, kept, f"rt_values_keep({values}, {kept_count})")
 
     def new_box(self) -> str:
         box = self.c_locals.reference(f"b{len(self.boxes)}")
@@ -2074,10 +2081,19 @@ class FunctionEmitter:
             return [self.vararg(index) for index in range(count)]
         return self.bundle_items.setdefault(bundle, [])
 
+    def varargs(self) -> tuple[str, str]:
+        """The varargs as an array and its length."""
+        if self.positional_entry:
+            return "varargs", "nvarargs"
+        if self.kept_varargs is not None:
+            return self.kept_varargs
+        return arguments_from(len(self.info.params))
+
     def vararg(self, index: int) -> Emitted:
-        base = len(self.info.params)
-        return Emitted(Repr.VALUE, f"(nvarargs > {index} ? varargs[{index}] : RT_NIL_V)"
-                       if self.positional_entry else argument_or_nil(base + index))
+        if self.positional_entry or self.kept_varargs is not None:
+            values, count = self.varargs()
+            return Emitted(Repr.VALUE, f"({count} > {index} ? {values}[{index}] : RT_NIL_V)")
+        return Emitted(Repr.VALUE, argument_or_nil(len(self.info.params) + index))
 
     def pick(self, result: ir.Value, bundle: ir.Value, index: int):
         source = self.definitions_of(bundle)
@@ -2162,8 +2178,7 @@ class FunctionEmitter:
         self.declare(CType.COUNT, count)
         source = self.definitions_of(bundle)
         if isinstance(source, ir.Variadic):
-            base = len(self.info.params)
-            values, size = ("varargs", "nvarargs") if self.positional_entry else arguments_from(base)
+            values, size = self.varargs()
             self.declare(CType.VALUES, array, f"rt_expand_values({inline}, {fixed}, {values}, {size}, &{count})")
         else:
             call_emit("NULL", "RT_MULTRET")
@@ -2358,8 +2373,7 @@ class FunctionEmitter:
                     self.declare(CType.NUMBER if t == NUM else CType.VALUE, arg, value + (".num.bits" if t == NUM else ""))
                 args.append(arg)
             if forward_varargs:
-                base = len(self.info.params)
-                args += ["varargs", "nvarargs"] if self.positional_entry else list(arguments_from(base))
+                args += list(self.varargs())
             elif entry.vararg:
                 rest = values[len(entry.params):]
                 if rest:
@@ -2648,6 +2662,8 @@ class FunctionEmitter:
         self.emit("exit:;")
         if self.resumable:
             self.emit(f"for (uint16_t i = 0; i < {max(self.nslots, 1)}; i++) rt_release(&{self.owned}[i]);")
+            if self.kept_varargs is not None:
+                self.emit(f"rt_values_drop({self.kept_varargs[0]}, {self.kept_varargs[1]});")
         else:
             for slot in sorted(self.exit_slots):
                 self.emit(f"rt_release(&{slot});")
@@ -2736,6 +2752,8 @@ class FunctionEmitter:
                 f"    for (uint16_t i = 0; i < {max(self.nslots, 1)}; i++) rt_release(&F->r[i]);"]
         out += [f"    if ({box}) rt_box_decref({box});" for box in self.boxes]
         out += [f"    rt_builder_free(&{builder});" for builder in self.builders]
+        if self.kept_varargs is not None:
+            out.append(f"    rt_values_drop({self.kept_varargs[0]}, {self.kept_varargs[1]});")
         out += ["}", ""]
         prologue = [f"    {frame}* F = rt_frame_enter(sizeof({frame}), {self.c_name}, self, {self.c_name}_release);",
                     "    (void)self; (void)out; (void)nout; (void)args; (void)nargs;",
