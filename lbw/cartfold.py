@@ -18,11 +18,18 @@ from typing import Callable, Optional
 
 from . import ast
 from .builtin_facts import BUILTINS
-from .evaluate import COMPILE, Evaluator, Folded, FoldedTable
+from .evaluate import COMPILE, Evaluation, Evaluator, Folded, FoldedTable
 from .resolve import EnvRef, FunctionInfo, GlobalRef, LocalRef, Resolution, UpvalueRef, is_constant_glyph
 
 # builtins with their own state or whose values can't be read back as constants: coroutines and metatables
 UNFOLDABLE_BUILTINS = frozenset({"cocreate", "coresume", "costatus", "yield", "setmetatable", "getmetatable"})
+# console calls a folded call may not make: those reading the console's state, which isn't known when compiling,
+# and those reaching beyond the screen and memory, to sound, files, the cart's saved data, other carts or the frame.
+# Any other, as a statement, is made again where the folded call was, in the order the call made them
+UNRECORDED_CONSOLE = frozenset({
+    "btn", "btnp", "dget", "fget", "mget", "peek", "peek2", "peek4", "pget", "sget", "stat", "t", "time",
+    "cartdata", "cstore", "dset", "extcmd", "flip", "load", "ls", "menuitem", "music", "reload", "reset", "run", "sfx",
+})
 # a call taking more of the processor than this is taken to never end
 CPU_SECONDS = 1.0
 GLOBALS_ACCESSOR = "lbw_fold_globals"
@@ -61,30 +68,56 @@ def nested(info: FunctionInfo) -> set[int]:
     return found
 
 
+class Effects(Enum):
+    NONE = auto()
+    # console calls as statements, but for UNRECORDED_CONSOLE's: made again where the folded call was
+    CONSOLE = auto()
+
+
+def recorded_console(name: str) -> bool:
+    return name not in BUILTINS and name not in UNRECORDED_CONSOLE
+
+
 def pure_functions(res: Resolution, defined: dict[str, FunctionInfo], is_builtin: Callable[[str], bool]) -> frozenset[str]:
     """The functions in `defined` whose results depend on nothing but their arguments."""
-    pure = set(defined)
+    return foldable_functions(res, defined, is_builtin, frozenset(), Effects.NONE)
+
+
+def foldable_functions(res: Resolution, defined: dict[str, FunctionInfo], is_builtin: Callable[[str], bool],
+                       invariants: frozenset[str], effects: Effects) -> frozenset[str]:
+    """The functions in `defined` whose calls on constants can be worked out at compile time: what they give and
+    do depends on nothing but their arguments and the globals in `invariants`, and what they do is no more than
+    `effects` allows."""
+    foldable = set(defined)
     reads: dict[str, set[str]] = {}
     for name, info in defined.items():
-        globals_read = function_globals(res, info, is_builtin)
+        globals_read = function_globals(res, info, is_builtin, invariants, effects)
         if globals_read is None:
-            pure.discard(name)
+            foldable.discard(name)
         else:
             reads[name] = globals_read
-    # a function reading one that isn't pure isn't either
+    # a function reading one that isn't foldable isn't either
     changed = True
     while changed:
         changed = False
-        for name in list(pure):
-            if not reads[name] <= pure:
-                pure.discard(name)
+        for name in list(foldable):
+            if not reads[name] <= foldable:
+                foldable.discard(name)
                 changed = True
-    return frozenset(pure)
+    return frozenset(foldable)
 
 
-def function_globals(res: Resolution, info: FunctionInfo, is_builtin: Callable[[str], bool]) -> Optional[set[str]]:
+def function_globals(res: Resolution, info: FunctionInfo, is_builtin: Callable[[str], bool],
+                     invariants: frozenset[str], effects: Effects) -> Optional[set[str]]:
     """The cart functions `info` reads by name, or None if it touches anything else outside itself."""
     inside = nested(info)
+    # what a call statement calls: its results go nowhere, so a console call there can be made again as it was
+    statement_callees = {id(node.call.func) for node in ast.nodes(info.node.body)
+                         if isinstance(node, ast.CallStmt) and isinstance(node.call, ast.Call)}
+    # `_ENV[name](...)` as a statement: the folding cart's _ENV gives only what a folded call may reach
+    env_callees = {id(node.call.func.obj) for node in ast.nodes(info.node.body)
+                   if isinstance(node, ast.CallStmt) and isinstance(node.call, ast.Call)
+                   and isinstance(node.call.func, ast.Index) and isinstance(node.call.func.obj, ast.Name)}
     functions: set[str] = set()
     for node in ast.nodes(info.node.body):
         if isinstance(node, (ast.Assign, ast.CompoundAssign)):
@@ -98,15 +131,191 @@ def function_globals(res: Resolution, info: FunctionInfo, is_builtin: Callable[[
             case LocalRef(var) | UpvalueRef(var):
                 if id(var.func) not in inside:
                     return None
+            case GlobalRef("_ENV"):
+                if effects != Effects.CONSOLE or id(node) not in env_callees:
+                    return None
             case GlobalRef(name):
+                if name in invariants:
+                    continue
                 if is_builtin(name):
-                    if not foldable_builtin(name):
-                        return None
-                elif not is_constant_glyph(res, name):
+                    if foldable_builtin(name):
+                        continue
+                    if effects == Effects.CONSOLE and recorded_console(name) and id(node) in statement_callees:
+                        continue
+                    return None
+                if not is_constant_glyph(res, name):
                     functions.add(name)
             case _:
                 return None
     return functions
+
+
+@dataclass(frozen=True)
+class Candidate:
+    """A top-level assignment of constants to globals assigned nowhere else, run before any code that could read
+    them: `names` are its targets nothing could change, if their values turn out to be scalars or tables of
+    scalars."""
+    statement: ast.Assign
+    names: frozenset[str]
+    # those only ever read as `name[key]` or `#name`, so a table of scalars held there can't change either
+    indexed: frozenset[str]
+
+
+def invariant_candidates(chunk: ast.Block, res: Resolution, pure: frozenset[str],
+                         is_builtin: Callable[[str], bool]) -> tuple[Candidate, ...]:
+    """The assignments at the start of the main chunk that give globals a constant value for the whole run: before
+    them nothing calls more than builtins and `pure` functions, so nothing reads the globals early."""
+    parents = {id(child): parent for parent in ast.nodes(chunk) for child in children(parent)}
+    assigned: dict[str, int] = {}
+    env_names = []
+    for node in ast.nodes(chunk):
+        if isinstance(node, ast.Name) and res.binding(node) == GlobalRef("_ENV"):
+            env_names.append(node)
+        if isinstance(node, (ast.Assign, ast.CompoundAssign)):
+            for target in node.targets if isinstance(node, ast.Assign) else (node.target,):
+                if isinstance(target, ast.Name) and isinstance(res.binding(target), GlobalRef):
+                    assigned[target.name] = assigned.get(target.name, 0) + 1
+                if isinstance(target, ast.Index) and isinstance(target.obj, ast.Name) \
+                        and res.binding(target.obj) == GlobalRef("_ENV"):
+                    # a global written by name could be any of them
+                    return ()
+    # a table read out of _ENV and only called can't be changed through it
+    env_only_called = all(isinstance(parents.get(id(node)), ast.Index) and parents[id(node)].obj is node
+                          and isinstance(parents.get(id(parents[id(node)])), ast.Call)
+                          and parents[id(parents[id(node)])].func is parents[id(node)] for node in env_names)
+
+    def harmless(stmt) -> bool:
+        for node in ast.nodes(stmt):
+            if isinstance(node, ast.MethodCall):
+                return False
+            if isinstance(node, ast.Call):
+                if not (isinstance(node.func, ast.Name) and isinstance(res.binding(node.func), GlobalRef)):
+                    return False
+                name = node.func.name
+                if name in UNFOLDABLE_BUILTINS or not (name in pure or is_builtin(name)):
+                    return False
+        return True
+
+    found = []
+    for stmt in chunk.stmts:
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.values[0], ast.Function):
+            continue
+        if isinstance(stmt, ast.Assign) and harmless(stmt) and all(constant_expression(v) for v in stmt.values) \
+                and all(isinstance(t, ast.Name) and isinstance(res.binding(t), GlobalRef) for t in stmt.targets):
+            names = frozenset(t.name for t in stmt.targets if assigned[t.name] == 1)
+            indexed = frozenset(name for name in names if env_only_called and all(
+                read_by_index(node, parents) for node in ast.nodes(chunk)
+                if isinstance(node, ast.Name) and node.name == name and isinstance(res.binding(node), GlobalRef)
+                and not any(node is t for t in stmt.targets)))
+            found.append(Candidate(stmt, names, indexed))
+            continue
+        if not harmless(stmt):
+            break
+    return tuple(found)
+
+
+def children(node) -> list:
+    """The nodes directly within `node`, as ast.nodes walks them."""
+    found = []
+
+    def walk(x):
+        if isinstance(x, (list, tuple)):
+            for item in x:
+                walk(item)
+        elif hasattr(x, "__dataclass_fields__"):
+            found.append(x)
+
+    for name in node.__dataclass_fields__:
+        walk(getattr(node, name))
+    return found
+
+
+def read_by_index(node: ast.Name, parents: dict[int, object]) -> bool:
+    """Whether the global `node` names is read as `#name`, or as `name[key]` whose value goes no further than a
+    plain read: not written, indexed again or called as a method."""
+    parent = parents.get(id(node))
+    if isinstance(parent, ast.UnOp) and parent.op == "#":
+        return True
+    if not (isinstance(parent, ast.Index) and parent.obj is node):
+        return False
+    above = parents.get(id(parent))
+    if isinstance(above, ast.Assign) and any(parent is t for t in above.targets):
+        return False
+    if isinstance(above, ast.CompoundAssign) and above.target is parent:
+        return False
+    return not ((isinstance(above, ast.Index) and above.obj is parent)
+                or (isinstance(above, ast.MethodCall) and above.obj is parent))
+
+
+def constant_expression(e) -> bool:
+    """A literal, or a call of a named function on literals: what a folded call or the literal itself gives."""
+    if isinstance(e, ast.Call):
+        return isinstance(e.func, ast.Name) and all(literal(a) is not NOT_LITERAL for a in e.args)
+    return literal(e) is not NOT_LITERAL
+
+
+NOT_LITERAL = object()
+
+
+def literal(e):
+    match e:
+        case ast.Nil():
+            return None
+        case ast.Bool(_, value):
+            return value
+        case ast.Number(_, bits):
+            return bits
+        case ast.String(_, value):
+            return value
+    return NOT_LITERAL
+
+
+def invariant_values(candidates: tuple[Candidate, ...], fold_builtin: Callable[[str, tuple[Folded, ...]], Optional[Evaluation]],
+                     fold_function: Callable[[str, tuple[Folded, ...]], Optional[Evaluation]],
+                     is_builtin: Callable[[str], bool]) -> dict[str, Folded]:
+    """The value of each candidate's global that is a scalar, or a table of scalars only ever read by index."""
+    found = {}
+    for candidate in candidates:
+        values: list[Folded] = []
+        stmt = candidate.statement
+        for i, e in enumerate(stmt.values):
+            if isinstance(e, ast.Call):
+                args = tuple(literal(a) for a in e.args)
+                evaluation = fold_builtin(e.func.name, args) if is_builtin(e.func.name) else fold_function(e.func.name, args)
+                if evaluation is None:
+                    break
+                results = evaluation.results
+                values.extend(results if i == len(stmt.values) - 1 else results[:1] or (None,))
+            else:
+                values.append(literal(e))
+        else:
+            values.extend([None] * (len(stmt.targets) - len(values)))
+            for target, value in zip(stmt.targets, values):
+                if target.name not in candidate.names:
+                    continue
+                if not isinstance(value, FoldedTable):
+                    found[target.name] = value
+                elif target.name in candidate.indexed and not any(isinstance(item, FoldedTable) for item in table_items(value)):
+                    found[target.name] = value
+    return found
+
+
+def table_items(table: FoldedTable) -> list[Folded]:
+    return list(table.array) + [x for pair in table.hash for x in pair]
+
+
+def literal_node(value: Folded, line: int):
+    """The expression whose value is `value`."""
+    if value is None:
+        return ast.Nil(line)
+    if type(value) is bool:
+        return ast.Bool(line, value)
+    if type(value) is int:
+        return ast.Number(line, value)
+    if type(value) is bytes:
+        return ast.String(line, value)
+    return ast.Table(line, tuple(ast.TableField(None, literal_node(item, line)) for item in value.array)
+                     + tuple(ast.TableField(literal_node(key, line), literal_node(item, line)) for key, item in value.hash))
 
 
 @dataclass
@@ -118,19 +327,23 @@ class _Child:
 
 @dataclass
 class CartFolder:
-    """Works out calls of the cart's pure functions on constants, by name."""
+    """Works out calls of the cart's foldable functions on constants, by name."""
     evaluator: Evaluator
     statements: dict[str, ast.Assign]
     # compiles a chunk into a cart's C, giving it and the index in G of each global
     compile_chunk: Callable[[ast.Block], tuple[str, dict[str, int]]]
+    # the invariant globals the functions read, given their values before the functions are defined
+    invariants: dict[str, Folded] = field(default_factory=dict)
+    # the console functions whose calls the cart records, by the index lbw_record takes
+    console: tuple[str, ...] = ()
     library: Optional[tuple[Path, dict[str, int]]] = None
     child: Optional[_Child] = None
-    folded: dict[tuple[str, tuple[tuple[type, Folded], ...]], Optional[tuple[Folded, ...]]] = field(default_factory=dict)
+    folded: dict[tuple[str, tuple[tuple[type, Folded], ...]], Optional[Evaluation]] = field(default_factory=dict)
 
     def folds(self, name: str) -> bool:
         return name in self.statements
 
-    def fold(self, name: str, args: tuple[Folded, ...]) -> Optional[tuple[Folded, ...]]:
+    def fold(self, name: str, args: tuple[Folded, ...]) -> Optional[Evaluation]:
         # a table passed in would be the call's own copy, and the cart's own table the function changes isn't
         if any(isinstance(arg, FoldedTable) for arg in args):
             return None
@@ -140,7 +353,7 @@ class CartFolder:
             self.folded[key] = self.ask(name, args)
         return self.folded[key]
 
-    def ask(self, name: str, args: tuple[Folded, ...]) -> Optional[tuple[Folded, ...]]:
+    def ask(self, name: str, args: tuple[Folded, ...]) -> Optional[Evaluation]:
         _, globals_at = self.built()
         child = self.child or self.spawn()
         try:
@@ -160,7 +373,9 @@ class CartFolder:
         return self.library
 
     def build(self) -> tuple[Path, dict[str, int]]:
-        chunk = ast.Block(tuple(copy.deepcopy(self.statements[n]) for n in sorted(self.statements)))
+        invariants = tuple(ast.Assign(0, (ast.Name(0, name),), (literal_node(value, 0),))
+                           for name, value in sorted(self.invariants.items(), key=lambda item: item[0]))
+        chunk = ast.Block(invariants + tuple(copy.deepcopy(self.statements[n]) for n in sorted(self.statements)))
         c, globals_at = self.compile_chunk(chunk)
         c += f"\nrt_value* {GLOBALS_ACCESSOR}(void) {{ return G; }}\nvoid {START}(void) {{ run_main(); }}\n"
         digest = hashlib.sha256(" ".join(COMPILE).encode() + self.evaluator.lib._name.encode() + c.encode())
@@ -187,7 +402,7 @@ class CartFolder:
             try:
                 os.close(requests_write)
                 os.close(replies_read)
-                serve(self.evaluator, library, requests_read, replies_write)
+                serve(self.evaluator, library, self.console, requests_read, replies_write)
             finally:
                 os._exit(0)
         os.close(requests_read)
@@ -230,8 +445,8 @@ def write_message(fd: int, data: bytes):
     os.write(fd, struct.pack("<I", len(data)) + data)
 
 
-def serve(evaluator: Evaluator, library: Path, requests: int, replies: int):
-    cart = evaluator.load_cart(library, GLOBALS_ACCESSOR, START)
+def serve(evaluator: Evaluator, library: Path, console: tuple[str, ...], requests: int, replies: int):
+    cart = evaluator.load_cart(library, GLOBALS_ACCESSOR, START, console)
     write_message(replies, READY)
     while (request := read_message(requests)) is not None:
         index, args = pickle.loads(request)

@@ -29,6 +29,14 @@ class FoldedTable:
 Folded = Union[None, bool, int, bytes, FoldedTable]
 
 
+@dataclass(frozen=True)
+class Evaluation:
+    """What a folded call of a cart function gives, and the console calls it made on the way, in order: each the
+    console function's name and its arguments."""
+    results: tuple[Folded, ...]
+    console: tuple[tuple[str, tuple[Folded, ...]], ...]
+
+
 class _Tag(IntEnum):
     NIL = 0
     BOOL = 1
@@ -73,6 +81,9 @@ class Evaluator:
                                                   ctypes.POINTER(ctypes.POINTER(_Value)),
                                                   ctypes.POINTER(ctypes.c_uint16)]
         library.lbw_run.restype = ctypes.c_bool
+        library.lbw_log_count.restype = ctypes.c_uint16
+        library.lbw_log_call.restype = ctypes.POINTER(_Value)
+        library.lbw_log_call.argtypes = [ctypes.c_uint16, ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(ctypes.c_uint16)]
         library.lbw_run.argtypes = [ctypes.c_void_p]
         library.lbw_release.argtypes = [ctypes.POINTER(_Value), ctypes.c_uint16]
         library.lbw_hold.argtypes = [_Value]
@@ -94,16 +105,34 @@ class Evaluator:
         something that isn't constant data."""
         return self.results(lambda values, count: self.evaluate(symbol, values, count), args)
 
-    def call_function(self, function: _Value, args: tuple[Folded, ...]) -> tuple[Folded, ...] | None:
-        """The same for a cart's function, a value its compiled code made in this runtime."""
+    def call_function(self, function: _Value, args: tuple[Folded, ...], console: tuple[str, ...]) -> Evaluation | None:
+        """The same for a cart's function, a value its compiled code made in this runtime, with the console calls
+        it made: lbw_record's `which` is the index of each in `console`."""
         def run(values, count):
             results, given = ctypes.POINTER(_Value)(), ctypes.c_uint16()
             if not self.lib.lbw_evaluate_function(function, values, count, ctypes.byref(results), ctypes.byref(given)):
                 return None
             return self.hold(results, given)
-        return self.results(run, args)
+        self.lib.lbw_log_clear()
+        results = self.results(run, args)
+        calls = self.recorded(console)
+        self.lib.lbw_log_clear()
+        if results is None or calls is None:
+            return None
+        return Evaluation(results, calls)
 
-    def load_cart(self, library: Path, globals_accessor: str, start: str) -> "LoadedCart":
+    def recorded(self, console: tuple[str, ...]) -> tuple[tuple[str, tuple[Folded, ...]], ...] | None:
+        calls = []
+        for i in range(self.lib.lbw_log_count()):
+            which, count = ctypes.c_uint8(), ctypes.c_uint16()
+            args = self.lib.lbw_log_call(i, ctypes.byref(which), ctypes.byref(count))
+            try:
+                calls.append((console[which.value], tuple(self.read(args[j], set()) for j in range(count.value))))
+            except _Unreadable:
+                return None
+        return tuple(calls)
+
+    def load_cart(self, library: Path, globals_accessor: str, start: str, console: tuple[str, ...]) -> "LoadedCart":
         """A cart compiled to be folded, loaded into this runtime, emptied of everything else as a cart starting on
         the console finds it, with its top-level code run."""
         lib = ctypes.CDLL(str(library))
@@ -112,7 +141,7 @@ class Evaluator:
         self.lib.rt_reset()
         if not self.lib.lbw_run(ctypes.cast(getattr(lib, start), ctypes.c_void_p)):
             raise RuntimeError(f"{library}: the top-level code of a cart of function definitions failed")
-        return LoadedCart(self, getattr(lib, globals_accessor)())
+        return LoadedCart(self, getattr(lib, globals_accessor)(), console)
 
     def results(self, run, args: tuple[Folded, ...]) -> tuple[Folded, ...] | None:
         values = (_Value * max(len(args), 1))()
@@ -232,10 +261,11 @@ class Evaluator:
 class LoadedCart:
     evaluator: Evaluator
     globals: object     # its G
+    console: tuple[str, ...]    # the console functions it records calls of, by the index it records them with
 
-    def call(self, index: int, args: tuple[Folded, ...]) -> tuple[Folded, ...] | None:
-        """Every result of calling the function in global `index` on `args`, as Evaluator.call gives them."""
-        return self.evaluator.call_function(self.globals[index], args)
+    def call(self, index: int, args: tuple[Folded, ...]) -> Evaluation | None:
+        """Calling the function in global `index` on `args`, as Evaluator.call_function gives it."""
+        return self.evaluator.call_function(self.globals[index], args, self.console)
 
 
 def value_key(table: _Value) -> int:

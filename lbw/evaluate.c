@@ -54,6 +54,43 @@ bool lbw_run(void (*run)(void)) {
     return true;
 }
 
+// the console calls a folded call made, in order, for the compiler to make where the call was
+#define LOG_CALLS 256
+#define LOG_ARGS 1024
+static struct {
+    uint8_t which;
+    uint16_t first, count;
+} log_calls[LOG_CALLS];
+static rt_value log_args[LOG_ARGS];
+static uint16_t log_count, log_used;
+
+void lbw_record(uint8_t which, const rt_value* args, uint16_t nargs) {
+    if (log_count == LOG_CALLS || log_used + nargs > LOG_ARGS) rt_error("more console calls than a fold keeps");
+    log_calls[log_count].which = which;
+    log_calls[log_count].first = log_used;
+    log_calls[log_count].count = nargs;
+    log_count++;
+    for (uint16_t i = 0; i < nargs; i++) {
+        rt_incref(args[i]);
+        log_args[log_used++] = args[i];
+    }
+}
+
+uint16_t lbw_log_count(void) {
+    return log_count;
+}
+
+const rt_value* lbw_log_call(uint16_t i, uint8_t* which, uint16_t* nargs) {
+    *which = log_calls[i].which;
+    *nargs = log_calls[i].count;
+    return &log_args[log_calls[i].first];
+}
+
+void lbw_log_clear(void) {
+    for (uint16_t i = 0; i < log_used; i++) rt_decref(log_args[i]);
+    log_count = log_used = 0;
+}
+
 void lbw_release(rt_value* results, uint16_t count) {
     for (uint16_t i = 0; i < count; i++) rt_release(&results[i]);
     rt_scratch_free(results, inline_results);

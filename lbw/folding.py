@@ -4,7 +4,7 @@ from typing import Optional
 
 from .builtin_facts import Builtin, Calls, Retains
 from .cartfold import CartFolder
-from .evaluate import Evaluator, Folded, FoldedTable
+from .evaluate import Evaluation, Evaluator, Folded, FoldedTable
 
 
 @dataclass(frozen=True)
@@ -19,7 +19,7 @@ class Folder:
     # from expressions, whose sites are their ids
     nested_sites: itertools.count = field(default_factory=lambda: itertools.count(-1, -1))
 
-    def fold(self, name: str, args: tuple[Folded, ...]) -> tuple[Folded, ...] | None:
+    def fold(self, name: str, args: tuple[Folded, ...]) -> Evaluation | None:
         if name not in self.builtins:
             return None
         symbol, facts = self.builtins[name]
@@ -29,12 +29,13 @@ class Folder:
         # sees another table
         if any(isinstance(arg, FoldedTable) for arg in args) and (not facts.reads or facts.retains == Retains.EVERYTHING):
             return None
-        return self.evaluator.call(symbol, args)
+        results = self.evaluator.call(symbol, args)
+        return Evaluation(results, ()) if results is not None else None
 
     def folds_function(self, name: str) -> bool:
         return self.functions is not None and self.functions.folds(name)
 
-    def fold_function(self, name: str, args: tuple[Folded, ...]) -> tuple[Folded, ...] | None:
+    def fold_function(self, name: str, args: tuple[Folded, ...]) -> Evaluation | None:
         return self.functions.fold(name, args)
 
     def nested_site(self) -> int:

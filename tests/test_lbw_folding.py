@@ -6,12 +6,13 @@ from lbw.compile import builtins_from
 from lbw.parser import parse
 from lbw.resolve import resolve
 from conftest import EVALUATOR
+from test_lbw_call_coverage import CONSOLE
 
 
-def lowered(src: str, name: str = "main") -> list:
+def lowered(src: str, name: str = "main", apis=()) -> list:
     tree = parse(src)
     res = resolve(tree)
-    cart = CartGen(tree, res, builtins_from(EVALUATOR, []), [], "cart.lua", True)
+    cart = CartGen(tree, res, builtins_from(EVALUATOR, list(apis)), [], "cart.lua", True)
     info = next(info for info in valueflow._infos(res).values() if info.node is not None and info.node.name == name)
     return [op for block in cart.lowered_functions[id(info)].blocks for op in block.operations]
 
@@ -157,9 +158,9 @@ def test_tables_within_a_folded_result_are_constructors_of_their_own_sites():
 
 def test_functions_that_depend_on_more_than_their_arguments_are_called():
     operations = lowered('''
-    scale = 2
     log = {}
     function from_global(x) return x * scale end
+    function _update() scale = 3 end
     function writes_global(x) last = x return x end
     function writes_table(x) add(log, x) return x end
     function random(x) return x + rnd(1) end
@@ -240,7 +241,7 @@ def test_functions_failing_on_scalars_give_a_cart_to_fold_with():
      end
      return true
     end
-    '''), builtins_from(EVALUATOR, []))
+    '''), builtins_from(EVALUATOR, []), frozenset(), ())
 
 
 def test_calls_on_false_and_on_zero_are_folded_apart(tmp_path, run_cart):
@@ -254,3 +255,70 @@ def test_calls_on_false_and_on_zero_are_folded_apart(tmp_path, run_cart):
     ''', tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ["false 1"]
+
+
+
+def test_a_call_making_console_calls_folds_into_the_calls_it_made_in_order():
+    operations = lowered('''
+    function frame(c) cls(c) pal(c, 0) rectfill(0, 0, 8, 8, c) poke(0x5f2c, 3) end
+    function main() frame(3) printh("x") return 0 end
+    ''', apis=[CONSOLE])
+    assert direct_calls(operations) == []
+    assert builtin_calls(operations) == ["cls", "pal", "rectfill", "poke", "printh"]
+
+
+# a cart that names its console calls in strings, kept in a global the start of the cart gives for good
+NAMED_CALLS = '''
+function parse(s)
+  local rows, row = {}, {}
+  for v in all(split(s)) do
+    if v == "|" then add(rows, row) row = {} else add(row, tonum(v) or v) end
+  end
+  return rows
+end
+names = split"cls,pal,palt,rectfill,sfx,btn"
+function perform(s)
+  for call in all(parse(s)) do _ENV[names[call[1]]](unpack(call, 2)) end
+end
+'''
+
+
+def test_calls_naming_setters_through_an_invariant_global_fold():
+    operations = lowered(NAMED_CALLS + '''
+    function main() perform"2,14,15,|,3,0,|" printh(names[1]) return 0 end
+    ''', apis=[CONSOLE])
+    assert direct_calls(operations) == []
+    assert builtin_calls(operations) == ["pal", "palt", "printh"]
+
+
+def test_a_call_making_sound_reading_the_console_or_using_what_it_gives_is_left_to_the_cart():
+    operations = lowered(NAMED_CALLS + '''
+    function previous(c) return color(c) end
+    function pressed(b) if btn(b) then return 1 end return 0 end
+    function main() perform"5,1,|" perform"6,0,|" printh(previous(3) + pressed(0)) perform"1,|,4,0,0,1,1,7,|" return 0 end
+    ''', apis=[CONSOLE])
+    assert len(direct_calls(operations)) == 4
+    assert builtin_calls(operations) == ["printh", "cls", "rectfill"]
+
+
+def test_a_global_assigned_again_or_changed_is_read_when_the_cart_runs():
+    operations = lowered('''
+    k = 2
+    t = split"1,2"
+    function scaled(x) return x * k end
+    function at(i) return t[i] end
+    function _update() k = 3 add(t, 3) end
+    function main() printh(scaled(1)) printh(at(1)) return 0 end
+    ''')
+    assert len(direct_calls(operations)) == 2
+
+
+def test_a_global_assigned_after_a_call_of_a_cart_function_is_read_when_the_cart_runs():
+    operations = lowered('''
+    function start() printh("start") end
+    start()
+    k = 2
+    function scaled(x) return x * k end
+    function main() printh(scaled(1)) return 0 end
+    ''')
+    assert len(direct_calls(operations)) == 1

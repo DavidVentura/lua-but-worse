@@ -19,9 +19,10 @@ from . import ast, ir
 from .allocation import plan_allocations
 from .fix32 import decimal_bits
 from .builtin_facts import BUILTINS, NUMERIC, Builtin, Calls, Retains
-from .evaluate import Evaluator
+from .evaluate import Evaluator, Folded
 from .folding import Folder
-from .cartfold import CartFolder, Folding, definitions, pure_functions
+from .cartfold import CartFolder, Effects, Folding, definitions, foldable_builtin, foldable_functions, \
+    invariant_candidates, invariant_values, pure_functions, recorded_console
 from .c import KindChecks, closure_signature
 from .api import Identifier, Invocation, Number, ParseError, flags, identifier, natural, read_macro
 from .lattice import ANY, BOOL, NIL, NONE, NUM, SCALAR, STR, TAB, Body, only
@@ -272,10 +273,20 @@ def frame_built(functions: Iterable[tuple[int, ir.Function]]) -> frozenset[int]:
                                                          or isinstance(op.storage, ir.CallerStorage) and fid in framing))
 
 
+@dataclass(frozen=True)
+class Hosted:
+    """How the compiler's evaluator runs a cart of a cart's functions to fold calls of them: it calls `functions`
+    with any scalars, and the cart's _ENV gives only the `readable` names, failing the call on any other."""
+    functions: tuple[str, ...]
+    readable: frozenset[str]
+
+
 class CartGen:
     def __init__(self, chunk: ast.Block, res: Resolution, builtins: Builtins, extra_headers: list[str],
                  source_name: str, test_hooks: bool, kind_checks: KindChecks = KindChecks.TRUSTED,
-                 folding: Folding = Folding.BUILTINS_AND_FUNCTIONS, host_calls: tuple[str, ...] = ()):
+                 folding: Folding = Folding.BUILTINS_AND_FUNCTIONS, hosted: Optional[Hosted] = None):
+        self.hosted = hosted
+        host_calls = hosted.functions if hosted is not None else ()
         self.chunk = chunk
         self.test_hooks = test_hooks
         self.kind_checks = kind_checks
@@ -308,13 +319,12 @@ class CartGen:
         self.escaping = escaping
         # only the runtime's own builtins are in the evaluator; the engine's aren't
         runtime = {name: function for name, function in builtins.functions.items() if name in BUILTINS}
+        builtin_folder = Folder(builtins.evaluator,
+                                {name: (function.symbol, function.facts) for name, function in runtime.items()})
         functions = None
         if folding == Folding.BUILTINS_AND_FUNCTIONS:
-            pure = pure_functions(res, defined, self.is_builtin)
-            functions = CartFolder(builtins.evaluator, definitions(chunk, res, {n: defined[n] for n in pure}),
-                                   lambda folded: folding_cart(folded, Builtins(runtime, {}, builtins.evaluator)))
-        folder = Folder(builtins.evaluator, {name: (function.symbol, function.facts) for name, function in runtime.items()},
-                        functions)
+            functions = self.function_folder(builtins, runtime, builtin_folder, defined)
+        folder = replace(builtin_folder, functions=functions)
         try:
             self.lowered_functions = lower_functions(self.res, self.function_bodies(), self.known_globals,
                                                      self.is_builtin, folder)
@@ -597,6 +607,34 @@ class CartGen:
         out.extend(entry_lines)
         return "\n".join(out) + "\n"
 
+    def function_folder(self, builtins: Builtins, runtime: dict[str, BuiltinFunction], builtin_folder: Folder,
+                        defined: dict[str, FunctionInfo]) -> CartFolder:
+        """What folds calls of the cart's functions: those reading only their arguments, and those reading the
+        globals the start of the cart gives constants for good too, or making console calls."""
+        evaluator = builtins.evaluator
+        # console calls are recorded in the evaluator, and made where the folded call was
+        console = tuple(sorted(name for name in builtins.functions if recorded_console(name)))
+        hosting = Builtins(runtime | {name: BuiltinFunction(f"lbw_console_{name}", builtins.functions[name].facts)
+                                      for name in console}, {}, evaluator)
+        folding_builtins = frozenset(name for name in runtime if foldable_builtin(name)) | frozenset(console)
+
+        def folder(names: frozenset[str], invariants: dict[str, Folded]) -> CartFolder:
+            readable = names | frozenset(invariants) | folding_builtins
+            return CartFolder(evaluator, definitions(self.chunk, self.res, {n: defined[n] for n in names}),
+                              lambda chunk: folding_cart(chunk, hosting, readable, console), invariants, console)
+
+        pure = pure_functions(self.res, defined, self.is_builtin)
+        pure_folder = folder(pure, {})
+        candidates = invariant_candidates(self.chunk, self.res, pure, self.is_builtin)
+        invariants = invariant_values(candidates, builtin_folder.fold, pure_folder.fold,
+                                      self.is_builtin)
+        foldable = foldable_functions(self.res, defined, self.is_builtin, frozenset(invariants), Effects.CONSOLE)
+        if foldable == pure:
+            return pure_folder
+        pure_folder.close()
+        # what the pure functions gave stays true in a cart with more functions
+        return replace(folder(foldable, invariants), folded=dict(pure_folder.folded))
+
     def env_support(self) -> list[str]:
         """The global _ENV: a table whose metamethods reach the globals' slots by name.
 
@@ -609,18 +647,22 @@ class CartGen:
         index_key = self.const_str(b"__index")
         newindex_key = self.const_str(b"__newindex")
         entries = {}
+        # a folding cart has only some of the cart's globals: any other would read as nil, which it may not be
+        refused = (lambda name: name not in self.hosted.readable) if self.hosted is not None else (lambda name: False)
         for name, gi in self.globals.items():
-            kind = "ENV_FIXED" if name in self.known_globals else "ENV_SLOT"
+            kind = "ENV_REFUSED" if refused(name) else "ENV_FIXED" if name in self.known_globals else "ENV_SLOT"
             entries[self.consts[name.encode()]] = f"{{{kind}, {gi}}}"
         # names can be built at runtime (forlorn splits them out of strings), so every builtin is reachable
         builtins = sorted(n for n in self.builtins if n not in self.globals and self.is_builtin(n))
         for name in builtins:
             self.const_str(name.encode())
         for i, name in enumerate(builtins):
-            entries[self.consts[name.encode()]] = f"{{ENV_BUILTIN, {i}}}"
+            entries[self.consts[name.encode()]] = f"{{ENV_REFUSED, 0}}" if refused(name) else f"{{ENV_BUILTIN, {i}}}"
+        unknown = '        rt_error("_ENV: a folded call reads %.*s", rt_str_len(args[1]), rt_str_data(args[1]));' \
+            if self.hosted is not None else "        rt_rawget(&v, ENV_REST, args[1]);"
         wrappers = [self.builtin_wrapper(n) for n in builtins]
         lines = [
-            "enum { ENV_NONE, ENV_SLOT, ENV_FIXED, ENV_BUILTIN };",
+            "enum { ENV_NONE, ENV_SLOT, ENV_FIXED, ENV_BUILTIN, ENV_REFUSED };",
             "typedef struct { uint8_t kind; uint16_t index; } env_name;",
             f"static const env_name ENV_NAMES[{len(self.consts)}] = {{",
         ] + [f"    [{k}] = {v}," for k, v in sorted(entries.items())] + [
@@ -645,7 +687,7 @@ class CartGen:
             "    if (n.kind == ENV_BUILTIN) {",
             "        rt_closure_static(&v, ENV_BUILTIN_FN[n.index], ENV_BUILTIN_CACHE[n.index]);",
             "    } else {",
-            "        rt_rawget(&v, ENV_REST, args[1]);",
+            unknown,
             "    }",
             "    rt_return(out, nout, &v, 1);",
             "    rt_release(&v);",
@@ -653,7 +695,7 @@ class CartGen:
             "",
             closure_signature("env_newindex") + " {",
             "    env_name n = env_name_of(args[1]);",
-            "    if (n.kind == ENV_FIXED || n.kind == ENV_BUILTIN) {",
+            "    if (n.kind == ENV_FIXED || n.kind == ENV_BUILTIN || n.kind == ENV_REFUSED) {",
             '        rt_error("_ENV: %.*s is called directly by the compiled cart and can\'t be replaced", rt_str_len(args[1]), rt_str_data(args[1]));',
             "    }",
             "    if (n.kind == ENV_SLOT) {",
@@ -764,11 +806,18 @@ class CartGen:
         return out + '"'
 
 
-def folding_cart(chunk: ast.Block, builtins: Builtins) -> tuple[str, dict[str, int]]:
-    """The C of a cart of the functions a cart's calls are folded with, and where each global is in it."""
-    names = tuple(sorted(stmt.targets[0].name for stmt in chunk.stmts))
-    cart = CartGen(chunk, resolve(chunk), builtins, [], "fold.lua", False, KindChecks.TRUSTED, Folding.BUILTINS, names)
-    return cart.generate("lbw_fold_cart"), cart.globals
+def folding_cart(chunk: ast.Block, builtins: Builtins, readable: frozenset[str],
+                 console: tuple[str, ...]) -> tuple[str, dict[str, int]]:
+    """The C of a cart of the functions a cart's calls are folded with, and where each global is in it: its
+    `console` functions record their calls by their index there."""
+    names = tuple(sorted(stmt.targets[0].name for stmt in chunk.stmts if isinstance(stmt.values[0], ast.Function)))
+    cart = CartGen(chunk, resolve(chunk), builtins, [], "fold.lua", False, KindChecks.TRUSTED, Folding.BUILTINS,
+                   Hosted(names, readable))
+    recorders = [f"void lbw_console_{name}(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) "
+                 f"{{ lbw_record({i}, args, nargs); rt_return(out, nout, NULL, 0); }}"
+                 for i, name in enumerate(console)]
+    prelude = ["#include \"rt.h\"", "void lbw_record(uint8_t which, const rt_value* args, uint16_t nargs);"] + recorders
+    return "\n".join(prelude) + "\n" + cart.generate("lbw_fold_cart"), cart.globals
 
 
 def generate(chunk: ast.Block, res: Resolution, builtins: Builtins, extra_headers: list[str],

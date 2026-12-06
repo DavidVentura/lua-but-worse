@@ -796,20 +796,30 @@ class Lowerer:
                 inputs.append(self.folded_tables[value][0])
             else:
                 return False
-        folded = evaluate(tuple(inputs))
-        # a table as a key would be a new one, which no lookup with the cart's own table finds
-        if folded is None or any(isinstance(item, FoldedTable) and table_keyed_by_table(item) for item in folded):
+        evaluation = evaluate(tuple(inputs))
+        if evaluation is None:
             return False
-        values = []
-        for item in folded:
-            if isinstance(item, FoldedTable):
-                table = self.value()
-                self.folded_tables[table] = (item, self.source(e), self.current.index, len(self.current.operations))
-                values.append(table)
-            else:
-                values.append(self.constant(item))
-        self.spread[result] = tuple(values)
+        # a table as a key would be a new one, which no lookup with the cart's own table finds
+        if any(isinstance(item, FoldedTable) and table_keyed_by_table(item)
+               for item in evaluation.results + tuple(arg for _, args in evaluation.console for arg in args)):
+            return False
+        # the console calls the call made, made again where it was
+        for name, console_args in evaluation.console:
+            source = Source(self.folder.nested_site(), self.region, self.repeated)
+            arguments = Arguments(tuple(self.folded_value(source, item) for item in console_args))
+            made = self.value()
+            self.calls[source.expression] = Invocation(made, Builtin(name), arguments)
+            self.emit(Call(made, Builtin(name), arguments, source))
+        self.spread[result] = tuple(self.folded_value(self.source(e), item) for item in evaluation.results)
         return True
+
+    def folded_value(self, source: Source, item: Folded) -> Value:
+        """A value of what a folded call gave: a constant, or a table built here by a constructor of `source`."""
+        if not isinstance(item, FoldedTable):
+            return self.constant(item)
+        table = self.value()
+        self.folded_tables[table] = (item, source, self.current.index, len(self.current.operations))
+        return table
 
     def constructor(self, result: Value, source: Source, table: FoldedTable) -> list[Operation]:
         """The operations of a constructor that makes a folded table, as the cart's own constructor of those
