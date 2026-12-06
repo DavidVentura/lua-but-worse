@@ -72,7 +72,7 @@ def builtin_names(header: Path, macro: str) -> list[str]:
     return names
 
 
-API_KINDS = {"NUMBER": NUM, "BOOLEAN": BOOL, "STRING": STR, "TABLE": TAB}
+API_KINDS = {"NUMBER": NUM, "BOOLEAN": BOOL, "STRING": STR, "TABLE": TAB, "NIL": NIL}
 API_EFFECTS = frozenset({"RETAINS", "READS", "CALLS", "SUSPENDS", "ALLOCATES"})
 
 

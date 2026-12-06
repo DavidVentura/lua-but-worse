@@ -7,7 +7,7 @@ from lbw.api import Identifier, Invocation, Number, ParseError, read_macro
 from lbw.results import ResultCount, VARYING
 from lbw.codegen import api_functions, builtin_names, direct_calls
 from lbw.builtin_facts import Builtin, Calls, Retains
-from lbw.lattice import BOOL, NIL, NONE, NUM, TAB
+from lbw.lattice import BOOL, NIL, NONE, NUM, STR, TAB
 from lbw.fix32 import literal
 
 
@@ -64,6 +64,12 @@ def test_api_functions_declare_what_they_give(tmp_path):
     assert (found['bar'].results, found['bar'].type) == (ResultCount(0), NONE)
     # past the values a call gives is nil
     assert (found['baz'].results, found['baz'].type) == (VARYING, NUM | NIL)
+
+
+def test_api_functions_can_give_nil(tmp_path):
+    path = tmp_path / 'api.h'
+    path.write_text('#define API(X) X(foo, 1, STRING|NIL, NONE)\n')
+    assert api_functions(path, 'API')['foo'].type == STR | NIL
 
 
 def test_api_functions_take_every_fact_from_the_header(tmp_path):
