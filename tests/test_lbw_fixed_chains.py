@@ -174,3 +174,26 @@ def test_a_chain_something_can_break_stays_a_walk(tmp_path, run_cart, kind_check
     assert code.count("rt_has_meta(") == 1 and len(re.findall(r"CHAIN\d+\(", main)) == 3
     assert len(WALK.findall(main)) == 2
     check(source, tmp_path, run_cart, kind_checks, ['a', 'b', 'a', '[nil]', 'a', '[nil]'])
+
+
+@MODES
+def test_reads_whose_chains_differ_only_in_where_their_keys_are_share_a_function(tmp_path, run_cart, kind_checks):
+    source = '''
+    Class={a=1,b=2,c=3,d=true,e=false}
+    Class.__index=Class
+    function Class.f() return 10 end
+    function Class.g() return 20 end
+    function new() return setmetatable({},Class) end
+    function main()
+      local o=new()
+      local f,g=o.f,o.g
+      printh(o.a+o.b+o.c.." "..tostr(o.d).." "..tostr(o.e).." "..f()+g())
+      return 0
+    end
+    '''
+    code = compile_source(EVALUATOR, source, test_hooks=True, kind_checks=kind_checks)
+    calls = re.findall(r"(CHAIN\d+)\(", function_body(code, "main"))
+    # numbers, functions and truths read differently, each in one function for all the keys of its kind
+    assert len(calls) == 7 and len(set(calls)) == 3
+    assert len(re.findall(r"^static inline rt_value CHAIN\d+\(", code, re.M)) == 3
+    check(source, tmp_path, run_cart, kind_checks, ['6 true false 30'])

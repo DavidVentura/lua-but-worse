@@ -762,11 +762,11 @@ class CartGen:
             self.globals[name] = len(self.globals)
         return self.globals[name]
 
-    def global_slot(self, key: bytes) -> str:
-        """The C of the global a key of the global table names: a slot the _ENV table then reads it in too
+    def global_of(self, key: bytes) -> int:
+        """The index in G of the global a key of the global table names: a slot the _ENV table then reads it in too
         (env_support), which starts as the builtin or the glyph's value a name without one gives."""
         named = (name for name in (*self.globals, *GLYPH_GLOBALS) if p8scii.encode(name) == key)
-        return f"G[{self.global_index(next(named, ''.join(p8scii.CHARS[byte] for byte in key)))}]"
+        return self.global_index(next(named, ''.join(p8scii.CHARS[byte] for byte in key)))
 
     def is_builtin(self, name: str) -> bool:
         # a cart may define its own function under a builtin's name
@@ -840,7 +840,7 @@ class CartGen:
                                    if any(isinstance(value, valueflow.Table) and value.site in framed
                                           for value in self.flow.elements(site)))
         self.arranged = arrangements(shape_keys, self.slot_contents, boxed, elements, boxed_elements)
-        self.fields = FieldCode(self.layout, shape_keys, self.const_str, framed, self.kind_checks, self.global_slot)
+        self.fields = FieldCode(self.layout, shape_keys, self.const_str, framed, self.kind_checks, self.global_of)
         # only the tables compiled constructors build keep elements unboxed: the runtime builds its own boxed
         built = {op.source.expression for _, function, _ in emitted for block in function.blocks
                  for op in block.operations if isinstance(op, ir.Allocate)}

@@ -19,6 +19,54 @@ class Guard(Enum):
     LOOKUP = auto()
 
 
+class Param(Enum):
+    """The C type of a constant a chain function takes as a parameter."""
+    OFFSET = "uint16_t"
+    BIT = "uint8_t"
+    ROW = "const uint32_t*"
+    ROW_LENGTH = "uint16_t"
+    LAYOUT = "const rt_layout*"
+    KEY = "uint16_t"
+    INHERIT_ROWS = "const rt_inherit_rows*"
+    GLOBAL = "uint16_t"
+
+
+# the C of a constant in a read's code, given its parameter's type and its value
+Constant = Callable[[Param, str], str]
+
+
+def written(_: Param, value: str) -> str:
+    return value
+
+
+class Parameters:
+    """The constants of a chain function's code as its parameters, which each call passes, so reads that differ
+    only in where their keys are share one function."""
+
+    def __init__(self):
+        self.taken: list[tuple[Param, str]] = []
+
+    def __call__(self, param: Param, value: str) -> str:
+        self.taken.append((param, value))
+        return f"c{len(self.taken) - 1}"
+
+
+@dataclass(frozen=True)
+class Chain:
+    """A chain function and the constants a read passes it."""
+    name: str
+    arguments: tuple[tuple[Param, str], ...]
+
+    def call(self, value: Optional[str], t: str, constant: Constant) -> str:
+        """The C of what the read gives: value when it is not nil, made only then what the function finds; value
+        None for a table of no slot for the key."""
+        found = f"{self.name}({', '.join([t, *(constant(param, c) for param, c in self.arguments)])})"
+        if value is None:
+            return found
+        # the test at the read rather than in the function, so a read its own table answers makes no call
+        return f"({{ rt_value own = {value}; own.tag != RT_NIL ? own : {found}; }})"
+
+
 class Form(Enum):
     # int32_t fixed-point bits
     NUMBER = auto()
@@ -46,23 +94,25 @@ class Slot:
     bit: int = 0
 
 
-def exact_read(values: str, layout: Layout, slot: int) -> CRead:
+def exact_read(values: str, layout: Layout, slot: int, constant: Constant = written) -> CRead:
     place = layout.place(slot)
+    offset = constant(Param.OFFSET, str(place.offset))
     match place.kind:
         case SlotKind.NUMBER:
-            return CRead(Form.NUMBER, f"rt_number_at({values}, {place.offset})")
+            return CRead(Form.NUMBER, f"rt_number_at({values}, {offset})")
         case SlotKind.BOXED:
-            return CRead(Form.VALUE, f"rt_value_at({values}, {place.offset})")
+            return CRead(Form.VALUE, f"rt_value_at({values}, {offset})")
         case SlotKind.MAYBE_NUMBER:
-            return CRead(Form.VALUE, f"rt_maybe_number_at({values}, {place.offset}, {place.bit % 32})")
+            bit = constant(Param.BIT, str(place.bit % 32))
+            return CRead(Form.VALUE, f"rt_maybe_number_at({values}, {offset}, {bit})")
         case SlotKind.TRUTH:
-            return CRead(Form.VALUE, f"rt_truth_at({values}, {place.offset})")
+            return CRead(Form.VALUE, f"rt_truth_at({values}, {offset})")
         case SlotKind.TABLE:
-            return CRead(Form.VALUE, f"rt_table_at({values}, {place.offset})")
+            return CRead(Form.VALUE, f"rt_table_at({values}, {offset})")
         case SlotKind.STRING:
-            return CRead(Form.VALUE, f"rt_string_at(&TV, {values}, {place.offset})")
+            return CRead(Form.VALUE, f"rt_string_at(&TV, {values}, {offset})")
         case SlotKind.FUNCTION:
-            return CRead(Form.VALUE, f"rt_function_at(&TV, {values}, {place.offset})")
+            return CRead(Form.VALUE, f"rt_function_at(&TV, {values}, {offset})")
     raise AssertionError(f"no reader for a slot of kind {place.kind}")
 
 
@@ -75,18 +125,19 @@ def place_c(layout: Layout, slot: int) -> str:
 class FieldCode:
     def __init__(self, layout: Callable[[tuple[bytes, ...]], tuple[int, Layout]], keys: Mapping[int, tuple[bytes, ...]],
                  const_str: Callable[[bytes], int], framed: frozenset[int], checks: KindChecks,
-                 global_c: Callable[[bytes], str]):
+                 global_index: Callable[[bytes], int]):
         self.layout, self.keys, self.const_str, self.framed, self.checks = layout, keys, const_str, framed, checks
-        # the C of the cart's global of a name, for reads that go on to the global table
-        self.global_c = global_c
+        # the index in G of the cart's global of a name, for reads that go on to the global table
+        self.global_index = global_index
         # by key, where it is in each layout number some row access expects
         self.rows: dict[bytes, dict[int, Optional[str]]] = {}
         # the keys reads find through __index tables, each with its rt_inherit_rows
         self.inherited: set[bytes] = set()
-        # by plan, the function of each read through metatables that always hold a table as __index, after those it
-        # calls
-        self.chains: dict[Through | Global, str] = {}
-        self.chain_functions: list[str] = []
+        # by plan, the function of each read through metatables that always hold a table as __index with what the
+        # read passes it
+        self.chains: dict[Through | Global, Chain] = {}
+        # by the code of a function with its parameters, its name, after the functions it calls
+        self.chain_functions: dict[tuple[tuple[str, ...], tuple[Param, ...]], str] = {}
 
     def kept(self, site: int, key: bytes) -> tuple[int, Layout, Optional[int]]:
         """The layout number of a site's tables, their layout, and the slot of key in it."""
@@ -118,15 +169,15 @@ class FieldCode:
                 kinds.add(layout.kinds[slot])
         return f"ROW{self.const_str(key)}", kinds, complete
 
-    def place_of(self, o: str, row: str, guard: Guard) -> str:
+    def place_of(self, o: str, row: str, guard: Guard, constant: Constant = written) -> str:
         if self.checks == KindChecks.CHECKED:
-            return f"rt_checked_place({o}, {row}, sizeof({row}) / sizeof({row}[0]))"
+            return f"rt_checked_place({o}, {constant(Param.ROW, row)}, " \
+                   f"{constant(Param.ROW_LENGTH, f'sizeof({row}) / sizeof({row}[0])')})"
         layout = f"rt_table_layout(&TV, {o})" if guard == Guard.ERROR else f"rt_layout_of(&TV, {o})"
-        return f"{row}[{layout}]"
+        return f"{constant(Param.ROW, row)}[{layout}]"
 
-    def read(self, o: str, read: Read, guard: Guard) -> CRead:
-        key = self.const_str(read.key)
-        lookup = f"rt_get({o}, RT_CONST_STR({key}))"
+    def read(self, o: str, read: Read, guard: Guard, constant: Constant = written) -> CRead:
+        """The C of a read, with constant giving the C of each constant it takes."""
         # a key no layout has needs no table's values, so a nil owner goes to the lookup that errors for it
         if isinstance(read.placement, Missing) and guard == Guard.ERROR:
             guard = Guard.LOOKUP
@@ -135,12 +186,12 @@ class FieldCode:
             case Exact(site):
                 n, layout, slot = self.kept(site, read.key)
                 assert slot is not None
-                values = f"rt_checked_values({o}, &LAYOUT{n})" if self.checks == KindChecks.CHECKED \
-                    else self.values_c(o, read.sites, inner)
-                found = exact_read(values, layout, slot)
+                values = f"rt_checked_values({o}, {constant(Param.LAYOUT, f'&LAYOUT{n}')})" \
+                    if self.checks == KindChecks.CHECKED else self.values_c(o, read.sites, inner)
+                found = exact_read(values, layout, slot, constant)
             case Rows(members):
                 row, kinds, complete = self.row(read.key, members)
-                place = self.place_of(o, row, inner)
+                place = self.place_of(o, row, inner, constant)
                 if kinds == {SlotKind.NUMBER} and complete:
                     found = CRead(Form.NUMBER, f"rt_place_number(&TV, {o}, {place})")
                 elif len(kinds) == 1:
@@ -150,56 +201,70 @@ class FieldCode:
             case _:
                 found = None
         if found is None or found.form == Form.VALUE:
-            found = self.absent(o, found.code if found is not None else None, read.absent, key)
+            found = self.absent(o, found.code if found is not None else None, read.absent, read.key, constant)
         if guard != Guard.LOOKUP:
             return found
         code = f"RT_NUM_BITS({found.code})" if found.form == Form.NUMBER else found.code
-        return CRead(Form.VALUE, f"(rt_is_table({o}) ? {code} : {lookup})")
+        key = constant(Param.KEY, str(self.const_str(read.key)))
+        return CRead(Form.VALUE, f"(rt_is_table({o}) ? {code} : rt_get({o}, RT_CONST_STR({key})))")
 
-    def absent(self, o: str, code: Optional[str], absent: Absence | Inherit | Through | Global, key: int) -> CRead:
+    def absent(self, o: str, code: Optional[str], absent: Absence | Inherit | Through | Global, key: bytes,
+               constant: Constant) -> CRead:
         """A read's value with what it finds when the table has nothing; code None for a table of no slot for it."""
         match absent:
             case Absence.NIL:
                 return CRead(Form.VALUE, code if code is not None else "RT_NIL_V")
             case Absence.LOOKUP:
-                return CRead(Form.VALUE, f"rt_or_get({code}, {o}, {key})" if code is not None
-                             else f"rt_get({o}, RT_CONST_STR({key}))")
+                index = constant(Param.KEY, str(self.const_str(key)))
+                return CRead(Form.VALUE, f"rt_or_get({code}, {o}, {index})" if code is not None
+                             else f"rt_get({o}, RT_CONST_STR({index}))")
             case Inherit():
-                rows = self.inherit(absent)
+                rows = constant(Param.INHERIT_ROWS, self.inherit(absent))
                 return CRead(Form.VALUE, f"rt_or_inherit({code}, {o}, {rows})" if code is not None
                              else f"rt_inherit({o}, {rows})")
             case Global(name, Metatables.ALWAYS):
-                found = self.global_c(name)
+                found = f"G[{constant(Param.GLOBAL, str(self.global_index(name)))}]"
                 # the global's slot is one load, cheaper to make than to skip
                 return CRead(Form.VALUE, f"rt_or({code}, {found})" if code is not None else found)
             case Global() | Through():
-                return CRead(Form.VALUE, f"{self.chain(absent)}({code if code is not None else 'RT_NIL_V'}, {o})")
+                return CRead(Form.VALUE, self.chain(absent).call(code, o, constant))
         raise AssertionError(absent)
 
-    def chain(self, absent: Through | Global) -> str:
+    def chain(self, absent: Through | Global) -> Chain:
         """The function that gives a read's value, or when it is nil what it finds through its tables' metatables,
-        made only then."""
+        made only then. Its code has a parameter for each constant, so reads whose chains differ only in where
+        their keys are share one."""
         if absent in self.chains:
             return self.chains[absent]
-        lines = ["    if (value.tag != RT_NIL) return value;"]
+        parameters = Parameters()
+        lines = []
         if absent.metatables == Metatables.MAYBE:
             lines.append("    if (!rt_has_meta(&TV, t)) return RT_NIL_V;")
         match absent:
             case Global(name):
-                lines.append(f"    return {self.global_c(name)};")
+                lines.append(f"    return G[{parameters(Param.GLOBAL, str(self.global_index(name)))}];")
             case Through(index, inherited, metatables):
                 meta = "rt_checked_meta(t)" if self.checks == KindChecks.CHECKED and metatables == Metatables.ALWAYS \
                     else "rt_meta_of(&TV, t)"
                 lines.append(f"    rt_value meta = {meta};")
-                handler = self.read("meta", index, Guard.NONE)
+                handler = self.read("meta", index, Guard.NONE, parameters)
                 assert handler.form == Form.VALUE, index
                 lines.append(f"    rt_value handler = {handler.code};")
-                found = self.read("handler", inherited, Guard.NONE)
+                found = self.read("handler", inherited, Guard.NONE, parameters)
                 lines.append(f"    return {f'RT_NUM_BITS({found.code})' if found.form == Form.NUMBER else found.code};")
-        name = f"CHAIN{len(self.chains)}"
-        self.chains[absent] = name
-        self.chain_functions += [f"static inline rt_value {name}(rt_value value, rt_value t) {{", *lines, "}"]
-        return name
+        shape = (tuple(lines), tuple(param for param, _ in parameters.taken))
+        if shape not in self.chain_functions:
+            self.chain_functions[shape] = f"CHAIN{len(self.chain_functions)}"
+        chain = Chain(self.chain_functions[shape], tuple(parameters.taken))
+        self.chains[absent] = chain
+        return chain
+
+    def chain_definitions(self) -> list[str]:
+        out = []
+        for (lines, params), name in self.chain_functions.items():
+            signature = ", ".join(["rt_value t", *(f"{p.value} c{i}" for i, p in enumerate(params))])
+            out += [f"static inline rt_value {name}({signature}) {{", *lines, "}"]
+        return out
 
     def inherit(self, inherit: Inherit) -> str:
         """rt_inherit's rows for a read's key, which take where the key is in each __index table along its chain and
@@ -238,4 +303,4 @@ class FieldCode:
             row, index = f"ROW{self.const_str(key)}", f"ROW{self.const_str(b'__index')}"
             out.append(f"static const rt_inherit_rows INHERIT{self.const_str(key)} = {{{row}, {index}, "
                        f"{self.const_str(key)}, sizeof({row}) / sizeof({row}[0]), sizeof({index}) / sizeof({index}[0])}};")
-        return out + self.chain_functions
+        return out + self.chain_definitions()
