@@ -572,7 +572,7 @@ void rt_pin_table(rt_value* table, uint16_t handle);
 // reports
 #define RT_PLACE_ABSENT 0x40000000u
 #define RT_PLACE_PRESENT(place) ((place) >> 31)
-#define RT_PLACE_KIND_MASK 7u
+#define RT_PLACE_KIND_MASK 15u
 _Static_assert(RT_SLOT_KINDS <= RT_PLACE_KIND_MASK + 1, "a place has room for every slot kind");
 #define RT_PLACE_KIND(place) ((rt_slot_kind)((place) >> 24 & RT_PLACE_KIND_MASK))
 #define RT_PLACE_BIT(place) ((uint8_t)((place) >> 16 & 31u))
@@ -632,10 +632,31 @@ static inline rt_value rt_table_at(const rt_tables_view* view, const rt_value* v
 static inline rt_value rt_counted_table_at(const rt_tables_view* view, const rt_value* values, uint16_t offset) {
     return rt_handle_at(view->pinned, values, offset, RT_SLOT_COUNTED_TABLE);
 }
+// slots of what the compiler proved only ever pinned, whose handles needn't be tested
+static inline rt_value rt_pinned_string_at(const rt_tables_view* view, const rt_value* values, uint16_t offset) {
+    return rt_handle_at(view->pinned, values, offset, RT_SLOT_PINNED_STRING);
+}
+static inline rt_value rt_pinned_table_at(const rt_tables_view* view, const rt_value* values, uint16_t offset) {
+    return rt_handle_at(view->pinned, values, offset, RT_SLOT_PINNED_TABLE);
+}
+static inline rt_value rt_pinned_function_at(const rt_tables_view* view, const rt_value* values, uint16_t offset) {
+    return rt_handle_at(view->pinned, values, offset, RT_SLOT_PINNED_FUNCTION);
+}
+// rt_handle_at for a kind whose values the compiler proved never or always count, as a checking build reads it: the
+// handle's place among the pinned ones has to agree
+static inline rt_value rt_checked_handle_at(const rt_tables_view* view, const rt_value* values, uint16_t offset,
+                                            rt_slot_kind kind) {
+    rt_value found = rt_handle_at(view->pinned, values, offset, kind);
+    if (found.tag == RT_NIL) return found;
+    bool pinned = found.idx < rt_pinned_count(view->pinned, rt_kind_type(kind));
+    if (pinned == ((found.tag & RT_COUNTED) != 0)) {
+        rt_error("a %s %s in a slot the compiler proved holds %s ones only", pinned ? "pinned" : "counted",
+                 rt_typename(found), pinned ? "counted" : "pinned");
+    }
+    return found;
+}
 static inline rt_value rt_checked_counted_table_at(const rt_tables_view* view, const rt_value* values, uint16_t offset) {
-    rt_value t = rt_table_at(view, values, offset);
-    if (t.tag == RT_TAB_PINNED) rt_error("a pinned table in a slot the compiler proved holds counted ones only");
-    return t;
+    return rt_checked_handle_at(view, values, offset, RT_SLOT_COUNTED_TABLE);
 }
 static inline rt_value rt_function_at(const rt_tables_view* view, const rt_value* values, uint16_t offset) {
     return rt_handle_at(view->pinned, values, offset, RT_SLOT_FUNCTION);
@@ -656,6 +677,9 @@ static inline rt_value rt_load(const rt_tables_view* view, const rt_value* value
         case RT_SLOT_TABLE: return rt_table_at(view, values, offset);
         case RT_SLOT_COUNTED_TABLE: return rt_counted_table_at(view, values, offset);
         case RT_SLOT_FUNCTION: return rt_function_at(view, values, offset);
+        case RT_SLOT_PINNED_STRING: return rt_pinned_string_at(view, values, offset);
+        case RT_SLOT_PINNED_TABLE: return rt_pinned_table_at(view, values, offset);
+        case RT_SLOT_PINNED_FUNCTION: return rt_pinned_function_at(view, values, offset);
     }
     rt_error("not a slot kind: %u", (unsigned)RT_PLACE_KIND(place));
 }
@@ -721,6 +745,10 @@ static inline void rt_put_number(rt_value* values, uint16_t offset, int32_t bits
 }
 static inline void rt_put_truth(rt_value* values, uint16_t offset, uint8_t truth) {
     RT_SLOT(values, uint8_t, offset) = truth;
+}
+// a handle into a slot of a kind that never counts, which has no reference to take or release
+static inline void rt_put_handle(rt_value* values, uint16_t offset, uint16_t handle) {
+    RT_SLOT(values, uint16_t, offset) = handle;
 }
 static inline void rt_put_maybe_bits(rt_value* values, uint16_t offset, uint8_t bit, int32_t bits) {
     RT_SLOT(values, int32_t, offset) = bits;
@@ -1025,7 +1053,7 @@ static inline int32_t rt_std_bnot(rt_value a) {
 
 // Bumped whenever what carts and the firmware pass between them changes without changing the names below (a
 // value's layout, how it's passed): carts built for another number would load and then misbehave.
-#define RT_ABI 16
+#define RT_ABI 17
 
 // Every out-of-line symbol compiled carts may reference: the ELF loader resolves carts against this list,
 // so a function added above but missing here fails to load instead of linking against garbage.

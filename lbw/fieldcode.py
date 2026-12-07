@@ -7,7 +7,7 @@ from typing import Callable, Mapping, Optional
 
 from .access import Absence, Exact, Global, Inherit, Metatables, Missing, Read, Rows, Through
 from .c import KindChecks
-from .slots import Layout, SlotKind
+from .slots import Holds, Layout, Repr, SlotKind, read_as
 
 
 class Guard(Enum):
@@ -106,7 +106,8 @@ class Slot:
     bit: int = 0
 
 
-def exact_read(values: str, layout: Layout, slot: int, tables: str, constant: Constant = written) -> CRead:
+def exact_read(values: str, layout: Layout, slot: int, tables: str, checks: KindChecks,
+               constant: Constant = written) -> CRead:
     """The read of a slot, `tables` the start of the call of the reader of a slot of tables (HeldTables.reader)."""
     place = layout.place(slot)
     offset = constant(Param.OFFSET, str(place.offset))
@@ -122,8 +123,12 @@ def exact_read(values: str, layout: Layout, slot: int, tables: str, constant: Co
             return CRead(Form.VALUE, f"rt_truth_at({values}, {offset})")
         case SlotKind.TABLE:
             return CRead(Form.VALUE, f"{tables}{values}, {offset})")
-        case SlotKind.COUNTED_TABLE:
-            return CRead(Form.VALUE, f"rt_counted_table_at(&TV, {values}, {offset})")
+        # what the kind says of its handles' counting, which a checking build verifies; otherwise each kind's reader,
+        # one function per kind, as a call at each read is smaller than what it does
+        case kind if kind.facts.repr == Repr.HANDLE and kind.facts.holds != Holds.TAG_SAYS:
+            if checks == KindChecks.CHECKED:
+                return CRead(Form.VALUE, f"rt_checked_handle_at(&TV, {values}, {offset}, {kind.c})")
+            return CRead(Form.VALUE, f"rt_{kind.name.lower()}_at(&TV, {values}, {offset})")
         case SlotKind.STRING:
             return CRead(Form.VALUE, f"rt_string_at(&TV, {values}, {offset})")
         case SlotKind.FUNCTION:
@@ -206,14 +211,14 @@ class FieldCode:
                 values = f"rt_checked_values({o}, {constant(Param.LAYOUT, f'&LAYOUT{n}')})" \
                     if self.checks == KindChecks.CHECKED else self.values_c(o, read.sites, inner)
                 tables = self.tables(read.sites, read.key).reader(self.checks)
-                found = exact_read(values, layout, slot, tables, constant)
+                found = exact_read(values, layout, slot, tables, self.checks, constant)
             case Rows(members):
                 row, kinds, complete = self.row(read.key, members)
                 place = self.place_of(o, row, inner, constant)
                 if kinds == {SlotKind.NUMBER} and complete:
                     found = CRead(Form.NUMBER, f"rt_place_number(&TV, {o}, {place})")
-                elif len(kinds) == 1:
-                    found = CRead(Form.VALUE, f"rt_place_get_as(&TV, {o}, {place}, {next(iter(kinds)).c})")
+                elif (kind := read_as(kinds)) is not None:
+                    found = CRead(Form.VALUE, f"rt_place_get_as(&TV, {o}, {place}, {kind.c})")
                 else:
                     found = CRead(Form.VALUE, f"rt_place_get(&TV, {o}, {place})")
             case _:

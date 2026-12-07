@@ -10,9 +10,12 @@ typedef enum {
     RT_SLOT_TABLE,
     RT_SLOT_COUNTED_TABLE,
     RT_SLOT_FUNCTION,
+    RT_SLOT_PINNED_STRING,
+    RT_SLOT_PINNED_TABLE,
+    RT_SLOT_PINNED_FUNCTION,
     RT_SLOT_TRUTH,
 } rt_slot_kind;
-#define RT_SLOT_KINDS 8
+#define RT_SLOT_KINDS 11
 // how a kind keeps a value: as itself, as a fix32's bits, as its handle plus one (0 for nil), or as a byte
 typedef enum { RT_REPR_BOXED, RT_REPR_WORD, RT_REPR_HANDLE, RT_REPR_BYTE } rt_slot_repr;
 // whether the values a kind holds count references: never, as each one's tag says, or always
@@ -27,7 +30,10 @@ typedef enum { RT_HOLDS_NEVER_COUNTED, RT_HOLDS_TAG_SAYS, RT_HOLDS_ALWAYS_COUNTE
 #define RT_KINDS_HANDLE (1u << RT_SLOT_STRING \
     | 1u << RT_SLOT_TABLE \
     | 1u << RT_SLOT_COUNTED_TABLE \
-    | 1u << RT_SLOT_FUNCTION)
+    | 1u << RT_SLOT_FUNCTION \
+    | 1u << RT_SLOT_PINNED_STRING \
+    | 1u << RT_SLOT_PINNED_TABLE \
+    | 1u << RT_SLOT_PINNED_FUNCTION)
 static inline __attribute__((always_inline)) rt_slot_repr rt_kind_repr(rt_slot_kind kind) {
     switch (kind) {
         case RT_SLOT_BOXED: return RT_REPR_BOXED;
@@ -37,6 +43,9 @@ static inline __attribute__((always_inline)) rt_slot_repr rt_kind_repr(rt_slot_k
         case RT_SLOT_TABLE: return RT_REPR_HANDLE;
         case RT_SLOT_COUNTED_TABLE: return RT_REPR_HANDLE;
         case RT_SLOT_FUNCTION: return RT_REPR_HANDLE;
+        case RT_SLOT_PINNED_STRING: return RT_REPR_HANDLE;
+        case RT_SLOT_PINNED_TABLE: return RT_REPR_HANDLE;
+        case RT_SLOT_PINNED_FUNCTION: return RT_REPR_HANDLE;
         case RT_SLOT_TRUTH: return RT_REPR_BYTE;
     }
     rt_error("not a slot kind: %u", (unsigned)kind);
@@ -50,6 +59,9 @@ static inline __attribute__((always_inline)) rt_slot_holds rt_kind_holds(rt_slot
         case RT_SLOT_TABLE: return RT_HOLDS_TAG_SAYS;
         case RT_SLOT_COUNTED_TABLE: return RT_HOLDS_ALWAYS_COUNTED;
         case RT_SLOT_FUNCTION: return RT_HOLDS_TAG_SAYS;
+        case RT_SLOT_PINNED_STRING: return RT_HOLDS_NEVER_COUNTED;
+        case RT_SLOT_PINNED_TABLE: return RT_HOLDS_NEVER_COUNTED;
+        case RT_SLOT_PINNED_FUNCTION: return RT_HOLDS_NEVER_COUNTED;
         case RT_SLOT_TRUTH: return RT_HOLDS_NEVER_COUNTED;
     }
     rt_error("not a slot kind: %u", (unsigned)kind);
@@ -64,6 +76,9 @@ static inline __attribute__((always_inline)) rt_type rt_kind_type(rt_slot_kind k
         case RT_SLOT_TABLE: return RT_TYPE_TAB;
         case RT_SLOT_COUNTED_TABLE: return RT_TYPE_TAB;
         case RT_SLOT_FUNCTION: return RT_TYPE_FUN;
+        case RT_SLOT_PINNED_STRING: return RT_TYPE_STR;
+        case RT_SLOT_PINNED_TABLE: return RT_TYPE_TAB;
+        case RT_SLOT_PINNED_FUNCTION: return RT_TYPE_FUN;
         case RT_SLOT_TRUTH: return RT_TYPE_NIL;
     }
     rt_error("not a slot kind: %u", (unsigned)kind);
@@ -78,6 +93,9 @@ static inline __attribute__((always_inline)) uint8_t rt_kind_size(rt_slot_kind k
         case RT_SLOT_TABLE: return 2;
         case RT_SLOT_COUNTED_TABLE: return 2;
         case RT_SLOT_FUNCTION: return 2;
+        case RT_SLOT_PINNED_STRING: return 2;
+        case RT_SLOT_PINNED_TABLE: return 2;
+        case RT_SLOT_PINNED_FUNCTION: return 2;
         case RT_SLOT_TRUTH: return 1;
     }
     rt_error("not a slot kind: %u", (unsigned)kind);

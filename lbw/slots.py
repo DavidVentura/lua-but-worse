@@ -75,7 +75,12 @@ class SlotKind(Enum):
     # an array part's tables, which are never pinned, so the runtime's loops over one read a handle without testing it
     COUNTED_TABLE = KindFacts(5, Repr.HANDLE, Handle.TAB, Holds.ALWAYS_COUNTED)
     FUNCTION = KindFacts(6, Repr.HANDLE, Handle.FUN, Holds.TAG_SAYS)
-    TRUTH = KindFacts(7, Repr.BYTE, None, Holds.NEVER_COUNTED)
+    # what holds only pinned objects, the cart's constant strings, closures without upvalues and pinned tables, takes
+    # no reference when it is stored, and a table freed never reads it
+    PINNED_STRING = KindFacts(7, Repr.HANDLE, Handle.STR, Holds.NEVER_COUNTED)
+    PINNED_TABLE = KindFacts(8, Repr.HANDLE, Handle.TAB, Holds.NEVER_COUNTED)
+    PINNED_FUNCTION = KindFacts(9, Repr.HANDLE, Handle.FUN, Holds.NEVER_COUNTED)
+    TRUTH = KindFacts(10, Repr.BYTE, None, Holds.NEVER_COUNTED)
 
     @property
     def facts(self) -> KindFacts:
@@ -117,10 +122,12 @@ def admits(holds: Holds, counts: Counts) -> bool:
     raise AssertionError(holds)
 
 
-# the handle kinds a slot and an array part's elements are kept as: an array of tables only as counted ones, as a
-# pinned or frame-built one keeps it boxed
-SLOT_HANDLES = (SlotKind.STRING, SlotKind.TABLE, SlotKind.FUNCTION)
-ELEMENT_HANDLES = (SlotKind.STRING, SlotKind.COUNTED_TABLE, SlotKind.FUNCTION)
+# the handle kinds a slot and an array part's elements are kept as: an array of tables only as all counted or all
+# pinned ones, as one that may hold either or a frame-built one keeps it boxed
+SLOT_HANDLES = (SlotKind.STRING, SlotKind.TABLE, SlotKind.FUNCTION, SlotKind.PINNED_STRING, SlotKind.PINNED_TABLE,
+                SlotKind.PINNED_FUNCTION)
+ELEMENT_HANDLES = (SlotKind.STRING, SlotKind.COUNTED_TABLE, SlotKind.FUNCTION, SlotKind.PINNED_STRING,
+                   SlotKind.PINNED_TABLE, SlotKind.PINNED_FUNCTION)
 
 
 def unboxed(held: Held, handles: tuple[SlotKind, ...]) -> Optional[SlotKind]:
@@ -139,6 +146,17 @@ def unboxed(held: Held, handles: tuple[SlotKind, ...]) -> Optional[SlotKind]:
     if held.kinds and not held.kinds & ~(BOOL | NIL):
         return SlotKind.TRUTH
     return None
+
+
+def read_as(kinds: set[SlotKind]) -> Optional[SlotKind]:
+    """The one kind a read of slots of these kinds reads them all as: theirs when they are of one, or for handles of
+    one type the kind that tests each handle's tag, which reads those of the others too."""
+    if len(kinds) == 1:
+        return next(iter(kinds))
+    handles = {kind.facts.handle for kind in kinds}
+    if len(handles) != 1 or None in handles:
+        return None
+    return next(kind for kind in SLOT_HANDLES if kind.facts.handle in handles and kind.facts.holds == Holds.TAG_SAYS)
 
 
 def slot_kind(held: Held) -> SlotKind:

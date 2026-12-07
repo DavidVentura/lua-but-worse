@@ -867,11 +867,16 @@ static rt_value table_new(uint16_t narr, uint16_t nhash, uint16_t inline_bytes, 
 // rt_handle_value and rt_shape_handle for a kind known only at run time: one dispatch, after which each kind's facts
 // fold
 static inline __attribute__((always_inline)) rt_value handle_value(rt_slot_kind kind, uint16_t idx) {
+    // arrays of tables are the handle arrays most read, and a dispatch over every handle kind is a jump table
+    if (kind == RT_SLOT_COUNTED_TABLE) return rt_handle_value(pinned, RT_SLOT_COUNTED_TABLE, idx);
     switch (kind) {
         case RT_SLOT_STRING: return rt_handle_value(pinned, RT_SLOT_STRING, idx);
         case RT_SLOT_TABLE: return rt_handle_value(pinned, RT_SLOT_TABLE, idx);
         case RT_SLOT_COUNTED_TABLE: return rt_handle_value(pinned, RT_SLOT_COUNTED_TABLE, idx);
         case RT_SLOT_FUNCTION: return rt_handle_value(pinned, RT_SLOT_FUNCTION, idx);
+        case RT_SLOT_PINNED_STRING: return rt_handle_value(pinned, RT_SLOT_PINNED_STRING, idx);
+        case RT_SLOT_PINNED_TABLE: return rt_handle_value(pinned, RT_SLOT_PINNED_TABLE, idx);
+        case RT_SLOT_PINNED_FUNCTION: return rt_handle_value(pinned, RT_SLOT_PINNED_FUNCTION, idx);
         case RT_SLOT_BOXED:
         case RT_SLOT_MAYBE_NUMBER:
         case RT_SLOT_NUMBER:
@@ -887,6 +892,9 @@ static inline __attribute__((always_inline)) uint16_t value_handle(rt_value valu
         case RT_SLOT_TABLE: return rt_shape_handle(value, RT_SLOT_TABLE);
         case RT_SLOT_COUNTED_TABLE: return rt_shape_handle(value, RT_SLOT_COUNTED_TABLE);
         case RT_SLOT_FUNCTION: return rt_shape_handle(value, RT_SLOT_FUNCTION);
+        case RT_SLOT_PINNED_STRING: return rt_shape_handle(value, RT_SLOT_PINNED_STRING);
+        case RT_SLOT_PINNED_TABLE: return rt_shape_handle(value, RT_SLOT_PINNED_TABLE);
+        case RT_SLOT_PINNED_FUNCTION: return rt_shape_handle(value, RT_SLOT_PINNED_FUNCTION);
         case RT_SLOT_BOXED:
         case RT_SLOT_MAYBE_NUMBER:
         case RT_SLOT_NUMBER:
@@ -915,6 +923,8 @@ static inline rt_value handle_element(rt_slot_kind kind, const rt_table_parts* p
 static rt_value element_load(rt_slot_kind elements, const rt_table_parts* parts, uint16_t i) {
     // the generic paths serve what the compiler couldn't type, mostly boxed arrays, so those skip the dispatch
     if (__builtin_expect(elements == RT_SLOT_BOXED, 1)) return ((const rt_value*)parts->arr)[i];
+    // and arrays of tables are the handle arrays most read, which a dispatch over every handle kind would jump to
+    if (elements == RT_SLOT_COUNTED_TABLE) return handle_element(RT_SLOT_COUNTED_TABLE, parts, i);
     switch (elements) {
         case RT_SLOT_BOXED:
             return ((const rt_value*)parts->arr)[i];
@@ -924,14 +934,13 @@ static rt_value element_load(rt_slot_kind elements, const rt_table_parts* parts,
             uint8_t truth = ((const uint8_t*)parts->arr)[i];
             return truth ? (rt_value){.tag = RT_BOOL, .b = truth - 1u} : RT_NIL_V;
         }
-        case RT_SLOT_STRING:
-        case RT_SLOT_TABLE:
-        case RT_SLOT_COUNTED_TABLE:
-        case RT_SLOT_FUNCTION: {
-            uint16_t handle = ((const uint16_t*)parts->arr)[i];
-            if (!handle) return RT_NIL_V;
-            return handle_value(elements, handle - 1u);
-        }
+        case RT_SLOT_STRING: return handle_element(RT_SLOT_STRING, parts, i);
+        case RT_SLOT_TABLE: return handle_element(RT_SLOT_TABLE, parts, i);
+        case RT_SLOT_COUNTED_TABLE: return handle_element(RT_SLOT_COUNTED_TABLE, parts, i);
+        case RT_SLOT_FUNCTION: return handle_element(RT_SLOT_FUNCTION, parts, i);
+        case RT_SLOT_PINNED_STRING: return handle_element(RT_SLOT_PINNED_STRING, parts, i);
+        case RT_SLOT_PINNED_TABLE: return handle_element(RT_SLOT_PINNED_TABLE, parts, i);
+        case RT_SLOT_PINNED_FUNCTION: return handle_element(RT_SLOT_PINNED_FUNCTION, parts, i);
         case RT_SLOT_MAYBE_NUMBER:
             break;
     }
@@ -1372,6 +1381,9 @@ static void elements_free(rt_slot_kind elements, const rt_table_parts* parts) {
         case RT_SLOT_TABLE: handles_free(RT_SLOT_TABLE, parts); return;
         case RT_SLOT_COUNTED_TABLE: handles_free(RT_SLOT_COUNTED_TABLE, parts); return;
         case RT_SLOT_FUNCTION: handles_free(RT_SLOT_FUNCTION, parts); return;
+        case RT_SLOT_PINNED_STRING: handles_free(RT_SLOT_PINNED_STRING, parts); return;
+        case RT_SLOT_PINNED_TABLE: handles_free(RT_SLOT_PINNED_TABLE, parts); return;
+        case RT_SLOT_PINNED_FUNCTION: handles_free(RT_SLOT_PINNED_FUNCTION, parts); return;
         case RT_SLOT_NUMBER:
         case RT_SLOT_TRUTH:
             return;
@@ -1517,6 +1529,9 @@ static rt_value slot_load(rt_value* values, slot_place place) {
         case RT_SLOT_TABLE: return rt_handle_at(pinned, values, place.offset, RT_SLOT_TABLE);
         case RT_SLOT_COUNTED_TABLE: return rt_handle_at(pinned, values, place.offset, RT_SLOT_COUNTED_TABLE);
         case RT_SLOT_FUNCTION: return rt_handle_at(pinned, values, place.offset, RT_SLOT_FUNCTION);
+        case RT_SLOT_PINNED_STRING: return rt_handle_at(pinned, values, place.offset, RT_SLOT_PINNED_STRING);
+        case RT_SLOT_PINNED_TABLE: return rt_handle_at(pinned, values, place.offset, RT_SLOT_PINNED_TABLE);
+        case RT_SLOT_PINNED_FUNCTION: return rt_handle_at(pinned, values, place.offset, RT_SLOT_PINNED_FUNCTION);
     }
     rt_error("not a slot kind: %u", (unsigned)place.kind);
 }
@@ -1572,6 +1587,15 @@ static void slot_store(rt_table* t, rt_value* values, slot_place place, rt_value
             return;
         case RT_SLOT_FUNCTION:
             handle_store(t, values, (slot_place){RT_SLOT_FUNCTION, 0, place.offset}, value, hand);
+            return;
+        case RT_SLOT_PINNED_STRING:
+            handle_store(t, values, (slot_place){RT_SLOT_PINNED_STRING, 0, place.offset}, value, hand);
+            return;
+        case RT_SLOT_PINNED_TABLE:
+            handle_store(t, values, (slot_place){RT_SLOT_PINNED_TABLE, 0, place.offset}, value, hand);
+            return;
+        case RT_SLOT_PINNED_FUNCTION:
+            handle_store(t, values, (slot_place){RT_SLOT_PINNED_FUNCTION, 0, place.offset}, value, hand);
             return;
     }
     // the slot keeps no reference, so one given goes back
@@ -3025,7 +3049,10 @@ static inline __attribute__((always_inline)) rt_value all_element(rt_table* tabl
         case RT_SLOT_STRING:
         case RT_SLOT_TABLE:
         case RT_SLOT_COUNTED_TABLE:
-        case RT_SLOT_FUNCTION: {
+        case RT_SLOT_FUNCTION:
+        case RT_SLOT_PINNED_STRING:
+        case RT_SLOT_PINNED_TABLE:
+        case RT_SLOT_PINNED_FUNCTION: {
             uint16_t handle = ((const uint16_t*)parts->arr)[i - 1];
             return handle ? rt_handle_value(pinned, kind, handle - 1u) : RT_NIL_V;
         }
@@ -3094,6 +3121,9 @@ rt_value rt_all_next_borrowed_handle(rt_value t, int32_t* cursor, rt_slot_kind k
         case RT_SLOT_TABLE: return all_next_borrowed_of(t, cursor, RT_SLOT_TABLE);
         case RT_SLOT_COUNTED_TABLE: return all_next_borrowed_of(t, cursor, RT_SLOT_COUNTED_TABLE);
         case RT_SLOT_FUNCTION: return all_next_borrowed_of(t, cursor, RT_SLOT_FUNCTION);
+        case RT_SLOT_PINNED_STRING: return all_next_borrowed_of(t, cursor, RT_SLOT_PINNED_STRING);
+        case RT_SLOT_PINNED_TABLE: return all_next_borrowed_of(t, cursor, RT_SLOT_PINNED_TABLE);
+        case RT_SLOT_PINNED_FUNCTION: return all_next_borrowed_of(t, cursor, RT_SLOT_PINNED_FUNCTION);
         case RT_SLOT_BOXED:
         case RT_SLOT_MAYBE_NUMBER:
         case RT_SLOT_NUMBER:
@@ -3116,11 +3146,16 @@ rt_value rt_all_next_truth(rt_value t, int32_t* cursor, rt_value* last) {
 }
 
 rt_value rt_all_next_handle(rt_value t, int32_t* cursor, rt_value* last, rt_slot_kind kind) {
+    // as handle_value tests it
+    if (kind == RT_SLOT_COUNTED_TABLE) return all_next_of(t, cursor, last, RT_SLOT_COUNTED_TABLE);
     switch (kind) {
         case RT_SLOT_STRING: return all_next_of(t, cursor, last, RT_SLOT_STRING);
         case RT_SLOT_TABLE: return all_next_of(t, cursor, last, RT_SLOT_TABLE);
         case RT_SLOT_COUNTED_TABLE: return all_next_of(t, cursor, last, RT_SLOT_COUNTED_TABLE);
         case RT_SLOT_FUNCTION: return all_next_of(t, cursor, last, RT_SLOT_FUNCTION);
+        case RT_SLOT_PINNED_STRING: return all_next_of(t, cursor, last, RT_SLOT_PINNED_STRING);
+        case RT_SLOT_PINNED_TABLE: return all_next_of(t, cursor, last, RT_SLOT_PINNED_TABLE);
+        case RT_SLOT_PINNED_FUNCTION: return all_next_of(t, cursor, last, RT_SLOT_PINNED_FUNCTION);
         case RT_SLOT_BOXED:
         case RT_SLOT_MAYBE_NUMBER:
         case RT_SLOT_NUMBER:
@@ -3151,6 +3186,9 @@ bool rt_array_values(rt_value tv, int16_t first, int16_t last, rt_value* out) {
         case RT_SLOT_TABLE: handles_from(parts, RT_SLOT_TABLE, first, last, out); break;
         case RT_SLOT_COUNTED_TABLE: handles_from(parts, RT_SLOT_COUNTED_TABLE, first, last, out); break;
         case RT_SLOT_FUNCTION: handles_from(parts, RT_SLOT_FUNCTION, first, last, out); break;
+        case RT_SLOT_PINNED_STRING: handles_from(parts, RT_SLOT_PINNED_STRING, first, last, out); break;
+        case RT_SLOT_PINNED_TABLE: handles_from(parts, RT_SLOT_PINNED_TABLE, first, last, out); break;
+        case RT_SLOT_PINNED_FUNCTION: handles_from(parts, RT_SLOT_PINNED_FUNCTION, first, last, out); break;
         case RT_SLOT_TRUTH:
             for (int16_t i = first; i <= last; i++) out[i - first] = element_load(RT_SLOT_TRUTH, parts, i - 1);
             break;

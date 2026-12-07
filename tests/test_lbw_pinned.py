@@ -1,6 +1,8 @@
 """Pinned strings, closures and tables, which a value's tag tells apart from counted ones: every value of an object has
 the one tag, however the value was made, so equality, table keys and typed slots see one object."""
 import re
+
+import pytest
 from pathlib import Path
 
 from lbw.compile import compile_source
@@ -302,3 +304,60 @@ def test_an_array_that_may_hold_a_pinned_table_keeps_values(tmp_path, run_cart):
     assert pinned_tables(generated) == 1
     assert "RT_SLOT_COUNTED_TABLE, " not in generated
     assert run_lua(source, tmp_path, run_cart) == ["true", "false"]
+
+
+PINNED_FIELDS = """
+cls={}
+function greet() return "hi" end
+function wave() return "yo" end
+function make(i)
+    return {name="a", fn=greet, class=cls, n=i}
+end
+function main()
+    local p=make(flr(rnd(1))+1)
+    p.name="b"
+    p.fn=wave
+    p.class=cls
+    local names, fns, classes={"x","y","z"}, {greet,wave}, {cls,cls}
+    add(names, p.name)
+    printh(p.name..p.fn()..tostr(p.class==cls)..p.n)
+    printh(names[4]..#names..fns[2]()..tostr(classes[2]==cls))
+    return 0
+end
+"""
+
+
+# a field or an array that only ever holds constant strings, closures without upvalues or pinned tables is kept as
+# a kind that never counts: a write is a plain store, with no reference to take or release and no release bit to
+# mark, and the table's references leave it out
+def test_slots_and_elements_of_pinned_objects_store_without_counting(tmp_path, run_cart):
+    generated = compile_source(EVALUATOR, PINNED_FIELDS, test_hooks=True)
+    assert pinned_tables(generated) == 1
+    main = function_body(generated, "main")
+    for kind in ("STRING", "FUNCTION", "TABLE"):
+        assert f"RT_SLOT_PINNED_{kind}" in generated, kind
+    assert main.count("rt_put_handle(") == 3 and "rt_put(" not in main, main
+    # the layout of make's table: four slots, of which none is a reference
+    assert re.search(r"static const rt_layout LAYOUT\d+ = \{\d+, \d+, 4, 0, ", generated)
+    assert "rt_table_new_typed(0, 0, RT_SLOT_PINNED_STRING)" not in generated
+    for kind in ("STRING", "FUNCTION", "TABLE"):
+        assert re.search(rf"rt_array_begin\(\d, RT_SLOT_PINNED_{kind},", generated), kind
+    writes = [line for line in main.splitlines() if "rt_put_handle(" in line]
+    assert not any(REFCOUNTING.findall(line) or "rt_mark" in line for line in writes), writes
+    assert run_lua(PINNED_FIELDS, tmp_path, run_cart) == ["byotrue1", "b4yotrue"]
+
+
+# freeing a table reads none of an array part whose elements never count: this one's buffer is missing, which a
+# read of its elements would find
+@pytest.mark.parametrize("kind", ["NUMBER", "TRUTH", "PINNED_STRING", "PINNED_TABLE", "PINNED_FUNCTION"])
+def test_an_array_of_what_never_counts_is_not_read_when_its_table_is_freed(tmp_path, runtime, kind):
+    run_probe(tmp_path, runtime, r"""
+    strings(1);
+    const rt_layout* layouts[] = {NULL};
+    rt_register_tables(&view, layouts, 1, 0);
+    rt_value t = rt_table_new_typed(0, 0, RT_SLOT_KIND);
+    assert(tab(t)->parts.arr == NULL);
+    tab(t)->parts.arr_len = 3;
+    rt_decref(t);
+    assert(rt_debug_tables_used() == 0);
+    """.replace("KIND", kind))

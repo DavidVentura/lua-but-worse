@@ -5,7 +5,7 @@ from conftest import EVALUATOR, ROOT
 from lbw.compile import compile_source
 
 from lbw.lattice import FALSE, FUN, NIL, NONE, NUM, STR, TAB, THREAD, TRUE
-from lbw.slots import Counts, Held, Repr, SlotKind, arrange, arrangements, element_kind, runtime_header, \
+from lbw.slots import Counts, Held, Repr, SlotKind, arrange, arrangements, element_kind, read_as, runtime_header, \
     slot_kind
 
 # values that count references as their tags say, as most a slot holds do
@@ -55,14 +55,33 @@ def test_an_array_keeps_numbers_unboxed_only_when_none_can_be_nil(kinds, expecte
     assert element_kind(Held(kinds, Counts.UNCOUNTED)) == expected
 
 
-@pytest.mark.parametrize('counts, expected', [
-    (Counts.COUNTED, SlotKind.COUNTED_TABLE),
-    (EITHER, SlotKind.BOXED),
-    (Counts.UNCOUNTED, SlotKind.BOXED),
+@pytest.mark.parametrize('counts, element, slot', [
+    (Counts.COUNTED, SlotKind.COUNTED_TABLE, SlotKind.TABLE),
+    (EITHER, SlotKind.BOXED, SlotKind.TABLE),
+    (Counts.UNCOUNTED, SlotKind.PINNED_TABLE, SlotKind.PINNED_TABLE),
 ])
-def test_an_array_keeps_tables_as_handles_only_when_every_one_is_counted(counts, expected):
-    assert element_kind(Held(TAB | NIL, counts)) == expected
-    assert slot_kind(Held(TAB | NIL, counts)) == SlotKind.TABLE
+def test_an_array_keeps_tables_as_handles_only_when_every_one_counts_alike(counts, element, slot):
+    assert element_kind(Held(TAB | NIL, counts)) == element
+    assert slot_kind(Held(TAB | NIL, counts)) == slot
+
+
+@pytest.mark.parametrize('kinds, expected', [
+    (STR | NIL, SlotKind.PINNED_STRING),
+    (FUN, SlotKind.PINNED_FUNCTION),
+    (TAB, SlotKind.PINNED_TABLE),
+])
+def test_what_holds_only_pinned_objects_is_kept_as_a_kind_that_never_counts(kinds, expected):
+    assert slot_kind(Held(kinds, Counts.UNCOUNTED)) == expected
+    assert element_kind(Held(kinds, Counts.UNCOUNTED)) == expected
+    assert not expected.facts.is_reference
+
+
+def test_slots_of_one_type_of_handle_are_read_alike_whatever_they_count():
+    assert read_as({SlotKind.STRING, SlotKind.PINNED_STRING}) == SlotKind.STRING
+    assert read_as({SlotKind.PINNED_TABLE, SlotKind.TABLE}) == SlotKind.TABLE
+    assert read_as({SlotKind.PINNED_FUNCTION}) == SlotKind.PINNED_FUNCTION
+    assert read_as({SlotKind.PINNED_STRING, SlotKind.PINNED_FUNCTION}) is None
+    assert read_as({SlotKind.NUMBER, SlotKind.MAYBE_NUMBER}) is None
 
 
 def test_slots_are_sorted_by_kind_keeping_the_order_of_keys_of_one_kind():
@@ -128,8 +147,9 @@ def test_a_table_only_compiled_code_reaches_keeps_each_kind_unboxed(tmp_path, ru
     end
     '''
     generated = compile_source(EVALUATOR, source, test_hooks=True)
+    # greet has no upvalues, so its one closure is pinned and fn's handle needn't be tested
     for access in ("rt_number_at(", "rt_maybe_number_at(", "rt_put_maybe_number(", "rt_put_maybe_bits(",
-                   "rt_string_at(", "rt_function_at(", "rt_put(", "rt_truth_at(",
+                   "rt_string_at(", "rt_pinned_function_at(", "rt_put(", "rt_truth_at(",
                    "rt_put_truth("):
         assert access in generated, access
     # the constructor's values are all proven of their slots' kinds, so none goes through a checked conversion

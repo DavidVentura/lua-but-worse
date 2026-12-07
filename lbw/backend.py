@@ -24,7 +24,7 @@ from .table_writes import METATABLE_KEYS, Keys
 from .calls import Invocation, passed
 from .controlflow import executable
 from .valueflow import kind as value_kind
-from .slots import Handle, Placement, Repr as SlotRepr, SlotKind
+from .slots import Handle, Holds, Placement, Repr as SlotRepr, SlotKind
 from . import access
 from .fieldcode import CRead, Form, Guard
 from .tabledata import Dictionary, Item, Positional, Run, Shaped, StringConstant, TableData, TableRef, encode
@@ -1836,6 +1836,12 @@ class FunctionEmitter:
                 proof, c = self.proof(SlotKind.TRUTH, value)
                 stored = c if proof == Proof.PRESENT else "0" if proof == Proof.ABSENT else f"rt_shape_truth({self.value_c(value)})"
                 self.emit(f"rt_put_truth({slot.values}, {offset}, {stored});")
+            # a handle of a kind that never counts has no reference to take or release, so no call into the runtime
+            case kind if kind.facts.repr == SlotRepr.HANDLE and kind.facts.holds == Holds.NEVER_COUNTED:
+                proof, c = self.proof(kind, value)
+                stored = c if proof == Proof.PRESENT else "0" if proof == Proof.ABSENT \
+                    else f"rt_shape_handle({self.value_c(value)}, {kind.c})"
+                self.emit(f"rt_put_handle({slot.values}, {offset}, {stored});")
             case _:
                 if self.cart.kind_checks == KindChecks.CHECKED:
                     self.emit(f"(void){slot.values};")
@@ -1859,8 +1865,9 @@ class FunctionEmitter:
                 return Proof.PRESENT, f"(uint8_t)({self.value_c(value)}.b + 1)"
             # a table built in a frame's storage never reaches a handle slot (codegen.frame_built), so a table
             # here is the heap's and its handle is its index; the slot's kind holds what its values can be, so
-            # one of them counts references as the kind says
-            case _ if kind.facts.handle is not None and only(t, kind.facts.handle.bit):
+            # one of them counts references as the kind says, which a checking build has the runtime verify
+            case _ if kind.facts.handle is not None and only(t, kind.facts.handle.bit) \
+                    and (kind.facts.holds == Holds.TAG_SAYS or self.cart.kind_checks != KindChecks.CHECKED):
                 return Proof.PRESENT, f"(uint16_t)({self.value_c(value)}.idx + 1)"
         return Proof.UNPROVEN, self.value_c(value)
 
