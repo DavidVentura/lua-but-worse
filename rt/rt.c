@@ -6,6 +6,7 @@
 #include "builtins.h"
 
 #include <stdarg.h>
+#include <setjmp.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -326,6 +327,24 @@ __attribute__((weak)) _Noreturn void rt_error(const char* fmt, ...) {
     abort();
 }
 
+static rt_unwind* unwind_head;
+
+rt_unwind** rt_unwind_head(void) {
+    return &unwind_head;
+}
+
+// values a runtime function holds across a call into the cart, released if an error ends the call
+typedef struct {
+    rt_unwind base;
+    rt_value* values;
+    uint16_t n;
+} held_values;
+
+static void held_values_release(rt_unwind* unwind) {
+    held_values* held = (held_values*)unwind;
+    for (uint16_t i = 0; i < held->n; i++) rt_release(&held->values[i]);
+}
+
 // weak: the compiler's runtime gives up on working out a call at compile time that shows an object's address,
 // which differs when the cart runs
 __attribute__((weak)) void rt_address_shown(void) {
@@ -639,7 +658,8 @@ static rt_table_storage* table_storage(rt_table* t) {
 // when it started and rewinds to that when it returns, so they take nothing from the heap or the table handles.
 // Each is released before its frame returns, which the compiler proved, so a rewind gives back only the memory.
 // Its chunks stay once taken for the frames after, so it holds the most any chain of frames used until the cart
-// ends; an error ends the cart, which rt_reset rewinds all of.
+// ends; an error ends the cart, which rt_reset rewinds all of, or a coroutine, whose coresume rewinds it to where it
+// was when the coroutine resumed.
 #define ARENA_CHUNK 4096
 typedef struct {
     uint8_t* data;
@@ -1890,10 +1910,8 @@ rt_value rt_all_next(rt_value t, int32_t* cursor, rt_value* last) {
     if (key_eq(cur, *last)) {
         i++;
     } else {
-        rt_incref(cur);
-        bool equal = rt_eq(cur, *last);
-        rt_decref(cur);
-        if (equal) i++;
+        // __eq's call holds both while it runs, so an error in it leaves nothing held here
+        if (rt_eq(cur, *last)) i++;
     }
     table = tab(t);
     uint16_t len = table->parts.arr_len;
@@ -1909,7 +1927,7 @@ rt_value rt_all_next(rt_value t, int32_t* cursor, rt_value* last) {
 }
 
 void rt_rawset(rt_value tv, rt_value key, rt_value value) {
-    if (key.tag == RT_NIL) rt_error("table index is nil");
+    if (key.tag == RT_NIL) rt_raise("table index is nil");
     rt_table* t = tab(tv);
     uint16_t field = shape_find(table_layout(t), key);
     if (field != UINT16_MAX) {
@@ -1969,7 +1987,7 @@ static inline __attribute__((always_inline)) uint32_t next_position(rt_table* t,
     if (e != NULL) return parts->arr_len + nfields + (uint32_t)(e - parts->hash) + 1;
     // clearing the array's tail during a traversal shrinks it; continue with the hash part
     if (ak) return ak <= parts->arr_len ? ak : parts->arr_len;
-    rt_error("invalid key to 'next'");
+    rt_raise("invalid key to 'next'");
 }
 
 // the first entry at or after *pos, borrowed, leaving *pos just past it; false when there is none
@@ -2043,7 +2061,7 @@ bool rt_next(rt_value tv, rt_value key, rt_value* out_key, rt_value* out_value) 
             // clearing the array's tail during a traversal shrinks it; continue with the hash part
             pos = ak <= parts->arr_len ? ak : parts->arr_len;
         } else {
-            rt_error("invalid key to 'next'");
+            rt_raise("invalid key to 'next'");
         }
     }
     for (; pos < parts->arr_len; pos++) {
@@ -2137,9 +2155,9 @@ void rt_table_setlist(rt_value tv, uint16_t first, const rt_value* values, uint1
 }
 
 void rt_setmetatable(rt_value tv, rt_value meta) {
-    if (!rt_is_table(tv)) rt_error("setmetatable on a %s value", rt_typename(tv));
+    if (!rt_is_table(tv)) rt_raise("setmetatable on a %s value", rt_typename(tv));
     if (meta.tag & RT_LOCAL) rt_error("local table used as a metatable");
-    if (rt_type_of(meta) != RT_TYPE_TAB && meta.tag != RT_NIL) rt_error("metatable must be a table or nil");
+    if (rt_type_of(meta) != RT_TYPE_TAB && meta.tag != RT_NIL) rt_raise("metatable must be a table or nil");
     rt_table* t = tab(tv);
     rt_value old = t->meta ? rt_handle_value(pinned, RT_SLOT_TABLE, t->meta - 1u) : RT_NIL_V;
     rt_meta_put(t, meta);
@@ -2184,6 +2202,9 @@ typedef struct {
     // what yield hands to coresume, or coresume to the resumed yield
     rt_value* transfer;
     uint16_t ntransfer;
+    // while it runs, where its coresume catches an error; then the error's message, which that coresume returns
+    struct co_catch* catching;
+    rt_value error;
 } rt_co;
 
 static void coroutine_free(uint16_t idx);
@@ -2386,6 +2407,12 @@ void rt_expand_end(rt_value* values, rt_value* inline_buf, uint16_t fixed, uint1
     rt_scratch_free(values, inline_buf);
 }
 
+void rt_expand_drop(rt_value* values, uint16_t fixed, uint16_t count) {
+    for (uint16_t i = fixed; i < count; i++) rt_release(&values[i]);
+    // rt_scratch took the heap only for what its inline buffer of fixed + RT_EXPAND_INLINE values couldn't hold
+    if (count > fixed + RT_EXPAND_INLINE) free(values);
+}
+
 void rt_return(rt_value* out, uint8_t nout, const rt_value* values, uint16_t n) {
     // nearly every call wants exactly one result
     if (nout == 1) {
@@ -2417,18 +2444,33 @@ static bool co_pending_resumable;
 
 static void call_mm(rt_value* out, uint8_t nout, rt_value handler, const rt_value* args, uint16_t nargs);
 
+// an array from rt_scratch a runtime function holds across a call into the cart, whose values it borrows
+typedef struct {
+    rt_unwind base;
+    rt_value* values;
+    rt_value* inline_buf;
+} held_scratch;
+
+static void held_scratch_release(rt_unwind* unwind) {
+    held_scratch* held = (held_scratch*)unwind;
+    rt_scratch_free(held->values, held->inline_buf);
+}
+
 // a call of what isn't a function, kept out of rt_call: the room its arguments take with the value in front would
 // otherwise be in the frame of every call between the cart's functions, a recursive one's at every level
 static __attribute__((noinline)) void call_through_metamethod(rt_value* out, uint8_t nout, rt_value f,
                                                               const rt_value* args, uint16_t nargs) {
     rt_value handler = metamethod(f, NAME_CALL);
-    if (handler.tag == RT_NIL) rt_error("attempt to call a %s value", rt_typename(f));
+    if (handler.tag == RT_NIL) rt_raise("attempt to call a %s value", rt_typename(f));
     rt_value inline_buf[RT_EXPAND_INLINE + 1];
-    rt_value* with_self = rt_scratch(inline_buf, RT_EXPAND_INLINE + 1, (uint32_t)nargs + 1);
-    with_self[0] = f;
-    if (nargs) memcpy(with_self + 1, args, nargs * sizeof(rt_value));
-    call_mm(out, nout, handler, with_self, nargs + 1);
-    rt_scratch_free(with_self, inline_buf);
+    held_scratch held = {.values = rt_scratch(inline_buf, RT_EXPAND_INLINE + 1, (uint32_t)nargs + 1),
+                         .inline_buf = inline_buf};
+    held.values[0] = f;
+    if (nargs) memcpy(held.values + 1, args, nargs * sizeof(rt_value));
+    rt_unwind_push(&unwind_head, &held.base, held_scratch_release);
+    call_mm(out, nout, handler, held.values, nargs + 1);
+    rt_unwind_pop(&unwind_head, &held.base);
+    held_scratch_release(&held.base);
 }
 
 void rt_call(rt_value* out, uint8_t nout, rt_value f, const rt_value* args, uint16_t nargs) {
@@ -2445,9 +2487,12 @@ void rt_call(rt_value* out, uint8_t nout, rt_value f, const rt_value* args, uint
 static void call_owned_method(rt_value* out, uint8_t nout, rt_value method, rt_value name, const rt_value* args,
                               uint16_t nargs) {
     if (method.tag == RT_NIL) {
-        rt_error("attempt to call method '%.*s' (a nil value)", rt_str_len(name), rt_str_data(name));
+        rt_raise("attempt to call method '%.*s' (a nil value)", rt_str_len(name), rt_str_data(name));
     }
+    held_values held = {.values = &method, .n = 1};
+    rt_unwind_push(&unwind_head, &held.base, held_values_release);
     rt_call(out, nout, method, args, nargs);
+    rt_unwind_pop(&unwind_head, &held.base);
     rt_release(&method);
 }
 
@@ -2469,6 +2514,10 @@ void rt_call_method(rt_value* out, uint8_t nout, rt_value method, uint16_t name,
 
 static rt_co* co_current;
 
+void rt_check_outside_coroutines(const char* where) {
+    if (co_current != NULL) rt_error("%s: runs in a coroutine, which the compiler proved it never does", where);
+}
+
 static void co_set_transfer(rt_co* co, const rt_value* values, uint16_t n) {
     for (uint16_t i = 0; i < co->ntransfer; i++) rt_release(&co->transfer[i]);
     free(co->transfer);
@@ -2485,18 +2534,69 @@ static void frame_free(rt_frame* f) {
     free(f);
 }
 
-static void coroutine_free(uint16_t idx) {
-    rt_co* co = coroutines.items[idx];
-    arena_free(&coroutines, idx);
-    // dropped while suspended: its frames still own their values
+// what its frames own, for a coroutine dropped while suspended in them or ended by an error in them
+static void co_drop_frames(rt_co* co) {
     for (uint16_t i = co->depth; i > 0; i--) {
         co->frames[i - 1]->release(co->frames[i - 1]);
         frame_free(co->frames[i - 1]);
     }
+    co->depth = 0;
+}
+
+static void coroutine_free(uint16_t idx) {
+    rt_co* co = coroutines.items[idx];
+    arena_free(&coroutines, idx);
+    co_drop_frames(co);
     free(co->frames);
     co_set_transfer(co, NULL, 0);
     rt_decref(co->body);
     free(co);
+}
+
+// where a coroutine's coresume goes back to when an error ends the coroutine
+typedef struct co_catch {
+    jmp_buf at;
+    // the chain's head and the arena's top when it resumed: what is past them is the coroutine's
+    rt_unwind* chain;
+    rt_arena arena;
+} co_catch;
+
+// An error ended the running coroutine: what the frames it leaves own is released while they are still there,
+// then its coresume takes over.
+static _Noreturn void co_fail(rt_value message) {
+    rt_co* co = co_current;
+    co_catch* catching = co->catching;
+    while (unwind_head != catching->chain) {
+        rt_unwind* unwind = unwind_head;
+        unwind_head = unwind->below;
+        unwind->release(unwind);
+    }
+    co_drop_frames(co);
+    co->resuming = false;
+    co->suspending = false;
+    co_pending_resumable = false;
+#if defined(RT_CHECK_LOCAL_LIFETIMES) || defined(__SANITIZE_ADDRESS__)
+    rt_arena_rewound(catching->arena);
+#endif
+    *frame_arena = catching->arena;
+    co->error = message;
+    longjmp(catching->at, 1);
+}
+
+_Noreturn void rt_raise(const char* fmt, ...) {
+    va_list ap, measure;
+    va_start(ap, fmt);
+    va_copy(measure, ap);
+    int length = vsnprintf(NULL, 0, fmt, measure);
+    va_end(measure);
+    char* text = xmalloc((size_t)length + 1);
+    vsnprintf(text, (size_t)length + 1, fmt, ap);
+    va_end(ap);
+    if (co_current == NULL) rt_error("%s", text);
+    if (length > UINT16_MAX) rt_error("an error message of %d bytes", length);
+    rt_value message = rt_str_new((const uint8_t*)text, (uint16_t)length);
+    free(text);
+    co_fail(message);
 }
 
 void* rt_frame_enter(size_t size, rt_fn fn, rt_closure* self, void (*release)(rt_frame*)) {
@@ -2563,9 +2663,12 @@ bool rt_rmethod_call(rt_value* out, uint8_t nout, rt_value name, const rt_value*
     rt_value method = RT_NIL_V;
     rt_index(&method, args[0], name);
     if (method.tag == RT_NIL) {
-        rt_error("attempt to call method '%.*s' (a nil value)", rt_str_len(name), rt_str_data(name));
+        rt_raise("attempt to call method '%.*s' (a nil value)", rt_str_len(name), rt_str_data(name));
     }
+    held_values held = {.values = &method, .n = 1};
+    rt_unwind_push(&unwind_head, &held.base, held_values_release);
     bool suspended = rt_rcall(out, nout, method, args, nargs);
+    rt_unwind_pop(&unwind_head, &held.base);
     rt_release(&method);
     return suspended;
 }
@@ -2611,7 +2714,7 @@ rt_tail* rt_tail_method(rt_value name, const rt_value* args, uint16_t nargs) {
     rt_value method = RT_NIL_V;
     rt_index(&method, args[0], name);
     if (method.tag == RT_NIL) {
-        rt_error("attempt to call method '%.*s' (a nil value)", rt_str_len(name), rt_str_data(name));
+        rt_raise("attempt to call method '%.*s' (a nil value)", rt_str_len(name), rt_str_data(name));
     }
     rt_tail* tail = rt_tail_value(method, args, nargs);
     rt_release(&method);
@@ -2623,21 +2726,34 @@ rt_tail* rt_tail_static(rt_fn fn, rt_closure* self, const rt_value* args, uint16
     return tail_hold(held, fn, self, args, nargs);
 }
 
+typedef struct {
+    rt_unwind base;
+    rt_tail* tail;
+} held_tail;
+
+static void held_tail_release(rt_unwind* unwind) {
+    rt_tail* tail = ((held_tail*)unwind)->tail;
+    for (uint16_t i = 0; i < tail->nargs; i++) rt_release(&tail->args[i]);
+    rt_release(&tail->held);
+    free(tail);
+}
+
 void rt_tail_call(rt_value* out, uint8_t nout, void* frame, rt_tail* tail) {
     rt_frame* f = frame;
     // the callee is entered as the caller was, so it may suspend where the caller could have
     bool may_suspend = f->may_suspend;
     f->release(f);
     rt_frame_leave(f);
+    held_tail held = {.tail = tail};
+    rt_unwind_push(&unwind_head, &held.base, held_tail_release);
     if (tail->fn == NULL) {
         rt_call(out, nout, tail->held, tail->args, tail->nargs);
     } else {
         co_pending_resumable = may_suspend;
         tail->fn(tail->self, out, nout, tail->args, tail->nargs);
     }
-    for (uint16_t i = 0; i < tail->nargs; i++) rt_release(&tail->args[i]);
-    rt_release(&tail->held);
-    free(tail);
+    rt_unwind_pop(&unwind_head, &held.base);
+    held_tail_release(&held.base);
 }
 
 bool rt_yield_point(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
@@ -2663,7 +2779,7 @@ bool rt_yield_point(rt_value* out, uint8_t nout, const rt_value* args, uint16_t 
 
 void rt_bi_cocreate(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
     rt_value body = rt_arg(args, nargs, 0);
-    if (!rt_is_fun(body)) rt_error("bad argument #1 to 'cocreate' (function expected, got %s)", rt_typename(body));
+    if (!rt_is_fun(body)) rt_raise("bad argument #1 to 'cocreate' (function expected, got %s)", rt_typename(body));
     rt_co* co = xcalloc(1, sizeof(rt_co));
     co->body = body;
     rt_incref(body);
@@ -2674,45 +2790,36 @@ void rt_bi_cocreate(rt_value* out, uint8_t nout, const rt_value* args, uint16_t 
     rt_decref(v);
 }
 
-void rt_bi_coresume(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
-    rt_value cov = rt_arg(args, nargs, 0);
-    if (cov.tag != RT_THREAD) rt_error("bad argument #1 to 'coresume' (coroutine expected, got %s)", rt_typename(cov));
-    rt_co* co = coroutines.items[cov.idx];
-    if (co->status != CO_SUSPENDED) {
-        rt_value failed[2] = {RT_FALSE_V, RT_NIL_V};
-        const char* msg = co->status == CO_DEAD ? "cannot resume dead coroutine" : "cannot resume non-suspended coroutine";
-        failed[1] = rt_str_new((const uint8_t*)msg, strlen(msg));
-        rt_return(out, nout, failed, 2);
-        rt_decref(failed[1]);
-        return;
-    }
-    // the coroutine stays alive while it runs, whatever its body does with the last other reference
-    rt_incref(cov);
-    rt_co* outer = co_current;
-    if (outer != NULL) outer->status = CO_NORMAL;
-    co_current = co;
-    co->status = CO_RUNNING;
-    co_set_transfer(co, nargs > 1 ? args + 1 : NULL, nargs > 1 ? nargs - 1 : 0);
+static void held_array_release(rt_unwind* unwind) {
+    held_values* held = (held_values*)unwind;
+    rt_values_drop(held->values, held->n);
+}
 
-    rt_value results[RT_EXPAND_INLINE + 1];
-    uint16_t count;
-    if (!co->started) {
-        co->started = true;
-        // the first resume passes its values as the body's arguments
-        rt_value* call_args = co->transfer;
-        uint16_t ncall = co->ntransfer;
-        co->transfer = NULL;
-        co->ntransfer = 0;
-        co_pending_resumable = true;
-        rt_closure* c = rt_closure_get(co->body);
-        c->fn(c, NULL, RT_MULTRET, call_args, ncall);
-        for (uint16_t i = 0; i < ncall; i++) rt_release(&call_args[i]);
-        free(call_args);
-    } else {
+// starts the coroutine, or goes back into it where it suspended, until it suspends again or its body returns
+static void co_run(rt_co* co) {
+    if (co->started) {
         co->resuming = true;
         co->resume_depth = 0;
         co_resume_callee(NULL, RT_MULTRET);
+        return;
     }
+    co->started = true;
+    // the first resume passes its values as the body's arguments
+    held_values arguments = {.values = co->transfer, .n = co->ntransfer};
+    co->transfer = NULL;
+    co->ntransfer = 0;
+    rt_unwind_push(&unwind_head, &arguments.base, held_array_release);
+    co_pending_resumable = true;
+    rt_closure* c = rt_closure_get(co->body);
+    c->fn(c, NULL, RT_MULTRET, arguments.values, arguments.n);
+    rt_unwind_pop(&unwind_head, &arguments.base);
+    held_array_release(&arguments.base);
+}
+
+// what coresume gives back once the coroutine suspended or its body returned
+static void co_returned(rt_co* co, rt_value* out, uint8_t nout) {
+    rt_value results[RT_EXPAND_INLINE + 1];
+    uint16_t count;
     rt_value* values;
     if (co->suspending) {
         co->suspending = false;
@@ -2727,13 +2834,62 @@ void rt_bi_coresume(rt_value* out, uint8_t nout, const rt_value* args, uint16_t 
         rt_return(out, nout, values, count);
         rt_scratch_free(values, results);
         co_set_transfer(co, NULL, 0);
+        return;
+    }
+    co->status = CO_DEAD;
+    values = rt_expand_results(results, 1, &count);
+    values[0] = RT_TRUE_V;
+    rt_return(out, nout, values, count);
+    rt_expand_end(values, results, 1, count);
+}
+
+// Whether co_run came back without an error ending the coroutine. The C library's setjmp, whose longjmp knows to
+// spill the ESP32's register windows, in a function of its own, as one that calls setjmp keeps nothing in registers
+// across it, which in coresume would slow every resume.
+static __attribute__((noinline)) bool co_run_caught(rt_co* co, co_catch* catching) {
+    if (setjmp(catching->at) != 0) return false;
+    co_run(co);
+    return true;
+}
+
+static void co_return_failure(rt_value* out, uint8_t nout, rt_value owned_message) {
+    rt_value failed[2] = {RT_FALSE_V, owned_message};
+    rt_return(out, nout, failed, 2);
+    rt_decref(owned_message);
+}
+
+void rt_bi_coresume(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
+    rt_value cov = rt_arg(args, nargs, 0);
+    if (cov.tag != RT_THREAD) rt_raise("bad argument #1 to 'coresume' (coroutine expected, got %s)", rt_typename(cov));
+    rt_co* co = coroutines.items[cov.idx];
+    if (co->status != CO_SUSPENDED) {
+        const char* msg = co->status == CO_DEAD ? "cannot resume dead coroutine" : "cannot resume non-suspended coroutine";
+        co_return_failure(out, nout, rt_str_new((const uint8_t*)msg, strlen(msg)));
+        return;
+    }
+    // the coroutine stays alive while it runs, whatever its body does with the last other reference
+    rt_incref(cov);
+    rt_co* outer = co_current;
+    if (outer != NULL) outer->status = CO_NORMAL;
+    co_current = co;
+    co->status = CO_RUNNING;
+    co_set_transfer(co, nargs > 1 ? args + 1 : NULL, nargs > 1 ? nargs - 1 : 0);
+    // fields set one by one, as an initializer would clear the jmp_buf too
+    co_catch catching;
+    catching.chain = unwind_head;
+    catching.arena = *frame_arena;
+    co->catching = &catching;
+    if (co_run_caught(co, &catching)) {
+        if (unwind_head != catching.chain) rt_error("a frame left its coroutine without letting go of its unwind record");
+        co_returned(co, out, nout);
     } else {
         co->status = CO_DEAD;
-        values = rt_expand_results(results, 1, &count);
-        values[0] = RT_TRUE_V;
-        rt_return(out, nout, values, count);
-        rt_expand_end(values, results, 1, count);
+        co_set_transfer(co, NULL, 0);
+        rt_value message = co->error;
+        co->error = RT_NIL_V;
+        co_return_failure(out, nout, message);
     }
+    co->catching = NULL;
     co_current = outer;
     if (outer != NULL) outer->status = CO_RUNNING;
     rt_decref(cov);
@@ -2741,7 +2897,7 @@ void rt_bi_coresume(rt_value* out, uint8_t nout, const rt_value* args, uint16_t 
 
 void rt_bi_costatus(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
     rt_value cov = rt_arg(args, nargs, 0);
-    if (cov.tag != RT_THREAD) rt_error("bad argument #1 to 'costatus' (coroutine expected, got %s)", rt_typename(cov));
+    if (cov.tag != RT_THREAD) rt_raise("bad argument #1 to 'costatus' (coroutine expected, got %s)", rt_typename(cov));
     _Static_assert(NAME_SUSPENDED + CO_RUNNING == NAME_RUNNING && NAME_SUSPENDED + CO_NORMAL == NAME_NORMAL
                    && NAME_SUSPENDED + CO_DEAD == NAME_DEAD, "a coroutine's status picks its name");
     rt_value s = name_value(NAME_SUSPENDED + ((rt_co*)coroutines.items[cov.idx])->status);
@@ -2760,12 +2916,27 @@ void rt_bi_yield(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nar
 
 // Calls a metamethod's handler. Compiled code may pass borrowed values, and user code in the handler could free
 // them, or the handler itself by dropping its metatable, mid-call; they're held until it returns.
+typedef struct {
+    rt_unwind base;
+    rt_value handler;
+    const rt_value* args;
+    uint16_t nargs;
+} held_call;
+
+static void held_call_release(rt_unwind* unwind) {
+    held_call* held = (held_call*)unwind;
+    for (uint16_t i = 0; i < held->nargs; i++) rt_decref(held->args[i]);
+    rt_decref(held->handler);
+}
+
 static void call_mm(rt_value* out, uint8_t nout, rt_value handler, const rt_value* args, uint16_t nargs) {
     rt_incref(handler);
     for (uint16_t i = 0; i < nargs; i++) rt_incref(args[i]);
+    held_call held = {.handler = handler, .args = args, .nargs = nargs};
+    rt_unwind_push(&unwind_head, &held.base, held_call_release);
     rt_call(out, nout, handler, args, nargs);
-    for (uint16_t i = 0; i < nargs; i++) rt_decref(args[i]);
-    rt_decref(handler);
+    rt_unwind_pop(&unwind_head, &held.base);
+    held_call_release(&held.base);
 }
 
 static void call_binary_mm(rt_value* out, rt_value handler, rt_value a, rt_value b) {
@@ -2815,7 +2986,7 @@ rt_value rt_get(rt_value obj, rt_value key) {
             string_index(slot, obj, key);
             return *slot;
         }
-        if (!rt_is_table(obj)) rt_error("attempt to index a %s value", rt_typename(obj));
+        if (!rt_is_table(obj)) rt_raise("attempt to index a %s value", rt_typename(obj));
         rt_value raw = rawget_borrowed(tab(obj), key);
         if (raw.tag != RT_NIL) return raw;
         rt_value handler = metamethod(obj, NAME_INDEX);
@@ -2828,7 +2999,7 @@ rt_value rt_get(rt_value obj, rt_value key) {
         }
         obj = handler;
     }
-    rt_error("loop in gettable");
+    rt_raise("loop in gettable");
 }
 
 // What t holds of key, where a row says its layout keeps it, in its hash part for a layout the row knows lacks it,
@@ -2880,7 +3051,7 @@ rt_value rt_inherit(rt_value t, const rt_inherit_rows* rows) {
         if (found.tag != RT_NIL) return found;
         t = handler;
     }
-    rt_error("loop in gettable");
+    rt_raise("loop in gettable");
 }
 
 // the array element a number key names, nil if there's none there
@@ -3137,10 +3308,8 @@ static inline __attribute__((always_inline)) rt_value all_next_of(rt_value t, in
     if (key_eq(cur, *last)) {
         i++;
     } else {
-        rt_incref(cur);
-        bool equal = rt_eq(cur, *last);
-        rt_decref(cur);
-        if (equal) i++;
+        // __eq's call holds both while it runs, so an error in it leaves nothing held here
+        if (rt_eq(cur, *last)) i++;
     }
     // __eq can run anything, the table's kind changing included
     table = typed_table(t, kind);
@@ -3301,13 +3470,13 @@ void rt_index(rt_value* out, rt_value obj, rt_value key) {
             string_index(out, obj, key);
             return;
         }
-        rt_error("attempt to index a %s value", rt_typename(obj));
+        rt_raise("attempt to index a %s value", rt_typename(obj));
     }
-    rt_error("loop in gettable");
+    rt_raise("loop in gettable");
 }
 
 _Noreturn void rt_index_fail(rt_value t) {
-    rt_error("attempt to index a %s value", rt_typename(t));
+    rt_raise("attempt to index a %s value", rt_typename(t));
 }
 
 // a checking build's compiled access verifies the compiler's proof here: a wrong one would read another table's memory
@@ -3375,7 +3544,7 @@ void rt_put_owned(rt_value obj, uint32_t place, uint16_t key, rt_value owned) {
 void rt_setindex(rt_value obj, rt_value key, rt_value value) {
     // bounded, so a metatable cycle errors instead of overflowing the stack
     for (uint8_t depth = 0; depth < 100; depth++) {
-        if (!rt_is_table(obj)) rt_error("attempt to index a %s value", rt_typename(obj));
+        if (!rt_is_table(obj)) rt_raise("attempt to index a %s value", rt_typename(obj));
         rt_value handler = metamethod(obj, NAME_NEWINDEX);
         if (handler.tag == RT_NIL || rawget_borrowed(tab(obj), key).tag != RT_NIL) {
             rt_rawset(obj, key, value);
@@ -3388,23 +3557,23 @@ void rt_setindex(rt_value obj, rt_value key, rt_value value) {
         }
         obj = handler;
     }
-    rt_error("loop in settable");
+    rt_raise("loop in settable");
 }
 
 _Noreturn void rt_arith_fail(uint32_t tag) {
-    rt_error("attempt to perform arithmetic on a %s value", rt_typename((rt_value){.tag = tag}));
+    rt_raise("attempt to perform arithmetic on a %s value", rt_typename((rt_value){.tag = tag}));
 }
 
 fix32_t rt_tonumber_arith_slow(rt_value v) {
     fix32_t n;
     if (coerce_number(v, &n)) return n;
-    rt_error("attempt to perform arithmetic on a %s value", rt_typename(v));
+    rt_raise("attempt to perform arithmetic on a %s value", rt_typename(v));
 }
 
 fix32_t rt_for_number_slow(rt_value v, const char* what) {
     fix32_t n;
     if (coerce_number(v, &n)) return n;
-    rt_error("'for' %s must be a number", what);
+    rt_raise("'for' %s must be a number", what);
 }
 
 static fix32_t number_arith(char op, fix32_t a, fix32_t b) {
@@ -3478,7 +3647,7 @@ void rt_len(rt_value* out, rt_value a) {
         rt_move(out, RT_INT(rt_rawlen(a)));
         return;
     }
-    rt_error("attempt to get length of a %s value", rt_typename(a));
+    rt_raise("attempt to get length of a %s value", rt_typename(a));
 }
 
 bool rt_iteration_mm(rt_value* out, uint8_t nout, rt_value t, rt_iteration kind) {
@@ -3613,11 +3782,13 @@ void rt_concat(rt_value* out, const rt_value* parts, uint8_t n) {
             i = 1;
             if (i >= n) break;
         }
+        held_values held = {.values = &acc, .n = 1};
+        rt_unwind_push(&unwind_head, &held.base, held_values_release);
         for (; i < n; i++) {
             if (!rt_is_table(acc) && !rt_is_table(parts[i]) && !rt_is_fun(acc)) {
                 // lua names the left operand unless that one is text
                 rt_value named = rt_is_str(acc) || acc.tag == RT_NUM ? parts[i] : acc;
-                if (!rt_is_str(named) && named.tag != RT_NUM) rt_error("attempt to concatenate a %s value", rt_typename(named));
+                if (!rt_is_str(named) && named.tag != RT_NUM) rt_raise("attempt to concatenate a %s value", rt_typename(named));
                 rt_value pair[2] = {acc, parts[i]};
                 rt_value joined = RT_NIL_V;
                 rt_concat(&joined, pair, 2);
@@ -3627,12 +3798,13 @@ void rt_concat(rt_value* out, const rt_value* parts, uint8_t n) {
             rt_value handler = metamethod(acc, NAME_CONCAT);
             if (handler.tag == RT_NIL) handler = metamethod(parts[i], NAME_CONCAT);
             if (handler.tag == RT_NIL) {
-                rt_error("attempt to concatenate a %s value", rt_typename(rt_is_table(acc) ? acc : parts[i]));
+                rt_raise("attempt to concatenate a %s value", rt_typename(rt_is_table(acc) ? acc : parts[i]));
             }
             rt_value result = RT_NIL_V;
             call_binary_mm(&result, handler, acc, parts[i]);
             rt_move(&acc, result);
         }
+        rt_unwind_pop(&unwind_head, &held.base);
         rt_move(out, acc);
         return;
     }
@@ -3697,7 +3869,7 @@ static int str_compare(rt_value a, rt_value b) {
 static bool compare_mm(rt_value a, rt_value b, runtime_name name) {
     rt_value handler = metamethod(a, name);
     if (handler.tag == RT_NIL) handler = metamethod(b, name);
-    if (handler.tag == RT_NIL) rt_error("attempt to compare %s with %s", rt_typename(a), rt_typename(b));
+    if (handler.tag == RT_NIL) rt_raise("attempt to compare %s with %s", rt_typename(a), rt_typename(b));
     rt_value result = RT_NIL_V;
     call_binary_mm(&result, handler, a, b);
     bool r = rt_truthy(result);
@@ -3895,6 +4067,11 @@ uint16_t rt_debug_strings_used(void) {
     return string_slots.live == 0 ? 0 : string_slots.live - RT_CHAR_STRS - names_added;
 }
 
+uint32_t rt_debug_objects_used(void) {
+    return (uint32_t)rt_debug_tables_used() + rt_debug_strings_used() + rt_debug_closures_used() + boxes.slots.live
+           + coroutines.slots.live;
+}
+
 uint16_t rt_debug_closures_used(void) {
     uint16_t n = 0;
     for (uint16_t i = 0; i < closures.slots.cap; i++) {
@@ -4073,4 +4250,5 @@ void rt_reset(void) {
     borrow_next = 0;
     co_current = NULL;
     co_pending_resumable = false;
+    unwind_head = NULL;
 }

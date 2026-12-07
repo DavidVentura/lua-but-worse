@@ -453,6 +453,7 @@ class CartGen:
                                                     if isinstance(op, ir.Call)}
                                               for fid, scan in self.effects.scans.items()}, flow)
         self.coroutine_bodies = flow.coroutine_bodies()
+        self.in_coroutines = flow.coroutine_functions()
         self.type_summaries = replace(self.type_summaries, functions=records)
         self.table_writes = TableWrites(self.lowered_functions, self.effects, flow)
         if not self.uses_env:
@@ -917,6 +918,8 @@ class CartGen:
         out.append(f"static uint16_t K[{max(len(consts), 1)}];")
         out.append(f"static rt_value G[{max(len(self.globals), 1)}];")
         out.append("static rt_arena ARENA;")
+        if self.in_coroutines:
+            out.append("static rt_unwind** UNWIND;")
         if self.uses_env:
             # the global _ENV as a table, and the globals only ever named through it
             out.append("static rt_value ENV, ENV_REST;")
@@ -1122,7 +1125,8 @@ class CartGen:
             "    rt_register_closures(CLOSURES_END);",
             f"    rt_register_tables(&TV, LAYOUTS, sizeof(LAYOUTS) / sizeof(LAYOUTS[0]), {len(self.pinned)});",
             "    rt_register_arena(&ARENA);",
-        ] + (["    env_init();"] if self.uses_env else []) + seeding + [
+        ] + (["    UNWIND = rt_unwind_head();"] if self.in_coroutines else []) \
+            + (["    env_init();"] if self.uses_env else []) + seeding + [
             "    cart_main(NULL, NULL, 0, NULL, 0);",
             "}",
             "",

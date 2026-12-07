@@ -22,7 +22,7 @@ bool rt_parse_number(const uint8_t* s, uint16_t len, fix32_t* result);
     X(sub) X(chr) X(ord) X(split) X(cocreate) X(coresume) X(costatus) X(yield) \
     X(flr) X(ceil) X(abs) X(sgn) X(min) X(max) X(mid) X(sqrt) X(sin) X(cos) X(atan2) X(srand) X(rnd) \
     X(band) X(bor) X(bxor) X(bnot) X(shl) X(shr) X(lshr) X(rotl) X(rotr) \
-    X(__internal_debug_tables_used) X(__internal_debug_str_used) X(__internal_debug_assert_eq)
+    X(__internal_debug_tables_used) X(__internal_debug_str_used) X(__internal_debug_objects_used) X(__internal_debug_assert_eq)
 
 #define RT_DECLARE_BUILTIN(name) void rt_bi_##name(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs);
 RT_BUILTINS(RT_DECLARE_BUILTIN)

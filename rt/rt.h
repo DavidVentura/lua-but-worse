@@ -220,7 +220,32 @@ void rt_box_incref(rt_box* box);
 void rt_box_decref(rt_box* box);
 
 // ---- errors ----
+// A fault of the runtime, the engine or the compiler's proofs: it stops the cart wherever it happens.
 _Noreturn void rt_error(const char* fmt, ...);
+// An error of the cart's own code, as pico-8's Lua raises one. Inside a coroutine it ends the coroutine, whose
+// coresume gives false and the message, and the cart carries on; anywhere else it stops the cart as rt_error does.
+_Noreturn void rt_raise(const char* fmt, ...);
+
+// What a C frame between a coroutine's coresume and an error in it owns, kept on a chain from the innermost frame
+// out: the error releases it all before it leaves those frames for the coresume. A resumable function's heap frame
+// is its coroutine's already, so only frames that can't suspend keep a record here.
+typedef struct rt_unwind {
+    struct rt_unwind* below;
+    void (*release)(struct rt_unwind* unwind);
+} rt_unwind;
+// the chain's head, whose address a cart keeps, so the functions of it that can run in a coroutine keep their
+// records without calling the runtime
+rt_unwind** rt_unwind_head(void);
+static inline void rt_unwind_push(rt_unwind** head, rt_unwind* unwind, void (*release)(rt_unwind*)) {
+    unwind->below = *head;
+    unwind->release = release;
+    *head = unwind;
+}
+static inline void rt_unwind_pop(rt_unwind** head, rt_unwind* unwind) {
+    *head = unwind->below;
+}
+// a function the compiler proved never runs in a coroutine, so keeps no record: a checking build tests it
+void rt_check_outside_coroutines(const char* where);
 const char* rt_typename(rt_value v);
 // the same name as a pinned string, which type() gives
 rt_value rt_type_name(rt_value v);
@@ -588,6 +613,8 @@ rt_value* rt_expand_values(rt_value* inline_buf, uint16_t fixed, const rt_value*
 rt_value* rt_values_keep(const rt_value* values, uint16_t n);
 void rt_values_drop(rt_value* values, uint16_t n);
 void rt_expand_end(rt_value* values, rt_value* inline_buf, uint16_t fixed, uint16_t count);
+// the same for a frame an error leaves, which knows the array but not its inline buffer
+void rt_expand_drop(rt_value* values, uint16_t fixed, uint16_t count);
 
 // t[first..last] if all of it lives in t's array part as values, else NULL; borrowed, valid until t changes
 const rt_value* rt_array_span(rt_value t, int16_t first, int16_t last);
@@ -1061,6 +1088,8 @@ void rt_debug_pool(void);
 void rt_debug_heap_use(void);
 uint16_t rt_debug_strings_used(void);
 uint16_t rt_debug_closures_used(void);
+// every live table, string, closure, box and coroutine the cart made
+uint32_t rt_debug_objects_used(void);
 uint16_t rt_debug_max_refcount(void);
 void rt_print_value(rt_value v);   // printh's format, with a trailing newline
 // a value other than a string as pico-8's tostr and printh write it: [nil], [table], [function], [thread], or the
@@ -1199,8 +1228,8 @@ static inline int32_t rt_std_bnot(rt_value a) {
     X(rt_return) X(rt_index) X(rt_get) X(rt_setindex) X(rt_arith) X(rt_unm_slow) X(rt_len) X(rt_concat) X(rt_builder_set) X(rt_builder_append) X(rt_builder_byte) X(rt_builder_string) X(rt_builder_clear) X(rt_builder_free) X(rt_eq) X(rt_lt) \
     X(rt_le) X(rt_tonumber_arith_slow) X(rt_arith_fail) X(rt_for_number_slow) X(rt_bitop) X(rt_bnot) X(rt_tostring) X(rt_peek_op) \
     X(rt_arg_int_slow) X(rt_arg_opt_int_slow) X(rt_arg_opt_bool) \
-    X(rt_npow) X(rt_expand_results) X(rt_expand_values) X(rt_expand_end) X(rt_values_keep) X(rt_values_drop) X(rt_frame_enter) X(rt_frame_leave) \
-    X(rt_rcall) X(rt_rmethod_call) X(rt_rcall_static) X(rt_yield_point) X(rt_tail_value) X(rt_tail_method) X(rt_tail_static) X(rt_tail_call) \
+    X(rt_npow) X(rt_expand_results) X(rt_expand_values) X(rt_expand_end) X(rt_expand_drop) X(rt_values_keep) X(rt_values_drop) X(rt_frame_enter) X(rt_frame_leave) \
+    X(rt_rcall) X(rt_rmethod_call) X(rt_rcall_static) X(rt_yield_point) X(rt_unwind_head) X(rt_check_outside_coroutines) X(rt_tail_value) X(rt_tail_method) X(rt_tail_static) X(rt_tail_call) \
     X(rt_all_check) X(rt_pairs_check) X(rt_ipairs_check) X(rt_next_check) X(rt_inext_check) X(rt_all_next) X(rt_all_next_borrowed) X(rt_all_next_string) X(rt_all_length) X(rt_std_all) \
     X(rt_std_add) X(rt_std_insert) X(rt_std_add_args) X(rt_rnd_limit) X(rt_std_rnd_number) X(rt_std_rnd) \
     X(rt_std_pack) X(rt_std_sub) X(rt_std_chr) X(rt_std_ord) X(rt_std_tonum) X(rt_tonum_joined) X(rt_std_setmetatable) X(rt_std_getmetatable) X(rt_std_rawget) X(rt_std_rawset) X(rt_std_rawequal) X(rt_std_rawlen) \

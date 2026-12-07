@@ -205,6 +205,9 @@ class FunctionEmitter:
         self.first_metatables = first_metatables(self.function)
         self.res = cart.res
         self.resumable = info.index in cart.resumable
+        # A frame that can't suspend but may run in a coroutine keeps what it owns in a record on the runtime's
+        # unwind chain, which an error ending the coroutine releases; a resumable one's heap frame is the coroutine's.
+        self.unwinding = not self.resumable and info.index in cart.in_coroutines
         self.c_locals = CLocals("F" if self.resumable else None)
         self.result_storage = "table_storage" if function.result_storage is not None else None
         self.body = body
@@ -230,6 +233,10 @@ class FunctionEmitter:
         self.free_slots: list[int] = []
         self.boxes: list[str] = []
         self.builders: list[str] = []
+        # the array, count and fixed prefix of each expansion an error can leave live, which releasing the frame
+        # reads: NULL whenever nothing is expanded there
+        self.expansions: list[tuple[str, str, int]] = []
+        self.expansion_buffers: dict[str, str] = {}
         self.local_tables: set[ir.FrameStorage] = set()
         # where the frame's storage starts, from which each of its tables in frame storage is at a fixed offset
         self.frame_base: Optional[str] = None
@@ -276,7 +283,11 @@ class FunctionEmitter:
 
     @property
     def owned(self) -> str:
-        return self.c_locals.reference("r")
+        return self.owned_name("r")
+
+    def owned_name(self, name: str) -> str:
+        """What the frame owns by this name: a field of its unwind record when it keeps one."""
+        return f"H.{name}" if self.unwinding else self.c_locals.reference(name)
 
     def declare(self, type: CType, name: str, value: Optional[str] = None):
         if self.resumable:
@@ -1371,7 +1382,7 @@ class FunctionEmitter:
             self.declare(CType.VALUES, kept, f"rt_values_keep({values}, {kept_count})")
 
     def new_box(self) -> str:
-        box = self.c_locals.reference(f"b{len(self.boxes)}")
+        box = self.owned_name(f"b{len(self.boxes)}")
         self.boxes.append(box)
         return box
 
@@ -1422,7 +1433,7 @@ class FunctionEmitter:
         elif kind == "box":
             name = self.new_box()
         elif kind == "builder":
-            name = self.c_locals.reference(f"sb{len(self.builders)}")
+            name = self.owned_name(f"sb{len(self.builders)}")
             self.builders.append(name)
         elif kind == "element":
             name = ""
@@ -2660,26 +2671,52 @@ class FunctionEmitter:
             return f"RT_BOOL_V({item.c})"
         return item.c
 
+    def expansion(self, fixed: int, extent: str) -> tuple[str, str, str]:
+        """An expansion's array, count and inline buffer. Where an error can leave the frame while the expansion
+        owns its values, the array and count outlive their statement as what releasing the frame reads."""
+        if self.unwinding:
+            self.label_ids += 1
+            array, count = self.owned_name(f"L{self.label_ids}_x"), self.owned_name(f"L{self.label_ids}_n")
+            inline = self.new_label("in")
+        elif self.resumable:
+            array, count = self.new_label("x", persistent=True), self.new_label("n", persistent=True)
+            inline = self.new_label("in")
+        else:
+            array, count = self.new_label("x"), self.new_label("n")
+            inline = self.c_locals.derived(array, "_in")
+        if self.unwinding or self.resumable:
+            self.expansions.append((array, count, fixed))
+        self.array(inline, extent)
+        self.expansion_buffers[array] = inline
+        return array, count, inline
+
+    def declare_expansion(self, type: CType, name: str, value: Optional[str] = None):
+        if not self.unwinding:
+            self.declare(type, name, value)
+            return
+        if value is not None:
+            self.emit(f"{name} = {value};")
+
     def expand(self, bundle: ir.Value, call_emit):
         """Every result of a call or the varargs, into an array that also has room for the consumer's prefix."""
         fixed = self.bundles[bundle].fixed
-        array, count = self.new_label("x"), self.new_label("n")
-        inline = self.c_locals.derived(array, "_in")
-        self.array(inline, f"{fixed} + RT_EXPAND_INLINE")
-        self.declare(CType.COUNT, count)
+        array, count, inline = self.expansion(fixed, f"{fixed} + RT_EXPAND_INLINE")
+        self.declare_expansion(CType.COUNT, count)
         source = self.definitions_of(bundle)
         if isinstance(source, ir.Variadic):
             values, size = self.varargs()
-            self.declare(CType.VALUES, array, f"rt_expand_values({inline}, {fixed}, {values}, {size}, &{count})")
+            self.declare_expansion(CType.VALUES, array, f"rt_expand_values({inline}, {fixed}, {values}, {size}, &{count})")
         else:
             call_emit("NULL", "RT_MULTRET")
             # take the results out of the shared buffer before anything else can overwrite it
-            self.declare(CType.VALUES, array, f"rt_expand_results({inline}, {fixed}, &{count})")
+            self.declare_expansion(CType.VALUES, array, f"rt_expand_results({inline}, {fixed}, &{count})")
         self.expanded[bundle] = (array, count, fixed)
 
     def end_expansion(self, bundle: ir.Value):
         array, count, fixed = self.expanded[bundle]
-        self.emit(f"rt_expand_end({array}, {self.c_locals.derived(array, '_in')}, {fixed}, {count});")
+        self.emit(f"rt_expand_end({array}, {self.expansion_buffers[array]}, {fixed}, {count});")
+        if self.unwinding or self.resumable:
+            self.emit(f"{array} = NULL;")
 
     def prepare_tail(self, arguments: ir.Arguments):
         tail = arguments.tail
@@ -2953,16 +2990,14 @@ class FunctionEmitter:
     def expand_optional(self, bundle: ir.Value, item: Emitted):
         """The results of a call that gives one value or none, which its nil stands for, expanded as expand does."""
         fixed = self.bundles[bundle].fixed
-        array, count = self.new_label("x"), self.new_label("n")
-        inline = self.c_locals.derived(array, "_in")
-        self.array(inline, f"{fixed} + 1")
+        array, count, inline = self.expansion(fixed, f"{fixed} + 1")
         self.emit(f"{inline}[{fixed}] = {self.value_of(item)};")
         # the expansion owns it now, and rt_expand_end releases it
         if item.owned is not None:
             self.emit(f"{self.slot_ref(item.owned)} = RT_NIL_V;")
             item.owned = None
-        self.declare(CType.COUNT, count, f"{fixed} + ({inline}[{fixed}].tag != RT_NIL)")
-        self.declare(CType.VALUES, array, inline)
+        self.declare_expansion(CType.COUNT, count, f"{fixed} + ({inline}[{fixed}].tag != RT_NIL)")
+        self.declare_expansion(CType.VALUES, array, inline)
         self.expanded[bundle] = (array, count, fixed)
 
     def result_slot_item(self) -> Emitted:
@@ -3517,6 +3552,9 @@ class FunctionEmitter:
         arena = self.new_label("arena") if self.takes_arena or self.local_tables and not leaf else None
         if arena is not None:
             self.emit(f"rt_frame_rewind(&ARENA, {arena});")
+        keeps_record = self.unwinding and self.owns_anything()
+        if keeps_record:
+            self.emit("rt_unwind_pop(UNWIND, &H.base);")
         epilogue = self.lines
         body = lines + epilogue
         header = [closure_signature(self.c_name) + " {"]
@@ -3526,9 +3564,18 @@ class FunctionEmitter:
             header[0] = f"// {node.name} (line {node.line})\n" + header[0]
         if self.resumable:
             return self.resumable_function(header, body)
-        prologue = [f"    rt_value {self.owned}[{max(self.nslots, 1)}] = {{0}};"]
-        prologue += [f"    rt_box* {box} = NULL;" for box in self.boxes]
-        prologue += [f"    rt_builder {builder} = {{0}};" for builder in self.builders]
+        record = []
+        if self.unwinding:
+            record, held = self.unwind_record(keeps_record)
+            prologue = [f"    {held} H = {{0}};"]
+            if keeps_record:
+                prologue.append(f"    rt_unwind_push(UNWIND, &H.base, {held}_release);")
+        else:
+            prologue = [f"    rt_value {self.owned}[{max(self.nslots, 1)}] = {{0}};"]
+            prologue += [f"    rt_box* {box} = NULL;" for box in self.boxes]
+            prologue += [f"    rt_builder {builder} = {{0}};" for builder in self.builders]
+            if self.cart.kind_checks == KindChecks.CHECKED and self.owns_anything():
+                prologue.append(f"    rt_check_outside_coroutines({self.where()});")
         prologue += ["    " + line for line in self.hoisted]
         if self.local_tables:
             size = storage_bytes(self.function.frame_storage)
@@ -3547,7 +3594,7 @@ class FunctionEmitter:
             prologue.append("    (void)self;" if entry.captures else "")
             ending = "    return;" if entry.result == ReturnKind.NONE else "    return result;"
             if self.specialized:
-                return header + prologue + body + [ending, "}", ""]
+                return record + header + prologue + body + [ending, "}", ""]
             # a call through a value has nowhere of its own to put the result
             wrapped = ["NULL"] if entry.storage else []
             wrapped += ["self"] if entry.captures else []
@@ -3576,9 +3623,40 @@ class FunctionEmitter:
                 if entry.result == ReturnKind.VALUE:
                     wrapper.append("    rt_decref(result);")
             wrapper.append("}")
-            return header + prologue + body + [ending, "}", ""] + wrapper
+            return record + header + prologue + body + [ending, "}", ""] + wrapper
         prologue += ["    (void)self; (void)out; (void)nout; (void)args; (void)nargs;"]
-        return header + prologue + body + ["    return;", "}"]
+        return record + header + prologue + body + ["    return;", "}"]
+
+    def owns_anything(self) -> bool:
+        return self.nslots > 0 or bool(self.boxes or self.builders or self.expansions)
+
+    def released_fields(self, frame: str) -> list[str]:
+        """Releasing what a frame owns past its slots, read through frame: its boxes, builders and expansions."""
+        lines = [f"if ({frame}{name}) rt_box_decref({frame}{name});" for name in map(self.field_name, self.boxes)]
+        lines += [f"rt_builder_free(&{frame}{self.field_name(builder)});" for builder in self.builders]
+        lines += [f"if ({frame}{self.field_name(array)}) rt_expand_drop({frame}{self.field_name(array)}, {fixed}, "
+                  f"{frame}{self.field_name(count)});" for array, count, fixed in self.expansions]
+        return lines
+
+    def field_name(self, reference: str) -> str:
+        return reference.removeprefix("H.") if self.unwinding else self.c_locals.raw(reference)
+
+    def unwind_record(self, keeps_record: bool) -> tuple[list[str], str]:
+        """The record a frame keeps on the unwind chain, and its release, for a frame that may run in a coroutine."""
+        held = f"{self.c_name}_{self.native_entry.result.value[1]}_held" if self.native_entry else f"{self.c_name}_held"
+        fields = [CDeclaration(CType.VALUE, "r", str(max(self.nslots, 1)))]
+        fields += [CDeclaration(CType.BOX, self.field_name(box)) for box in self.boxes]
+        fields += [CDeclaration(CType.BUILDER, self.field_name(builder)) for builder in self.builders]
+        for array, count, _ in self.expansions:
+            fields += [CDeclaration(CType.VALUES, self.field_name(array)), CDeclaration(CType.COUNT, self.field_name(count))]
+        out = ["typedef struct {", "    rt_unwind base;"] + [f"    {item.render()};" for item in fields] + [f"}} {held};", ""]
+        if keeps_record:
+            out += [f"static void {held}_release(rt_unwind* unwind) {{",
+                    f"    {held}* H = ({held}*)unwind;",
+                    f"    for (uint16_t i = 0; i < {max(self.nslots, 1)}; i++) rt_release(&H->r[i]);"]
+            out += ["    " + line for line in self.released_fields("H->")]
+            out += ["}", ""]
+        return out, held
 
     def resumable_function(self, header: list[str], body: list[str]) -> list[str]:
         """The function with every C local moved into a heap frame, so it can return at a suspension point and
@@ -3593,8 +3671,7 @@ class FunctionEmitter:
         out += [f"static void {self.c_name}_release(rt_frame* frame) {{",
                 f"    {frame}* F = ({frame}*)frame;",
                 f"    for (uint16_t i = 0; i < {max(self.nslots, 1)}; i++) rt_release(&F->r[i]);"]
-        out += [f"    if ({box}) rt_box_decref({box});" for box in self.boxes]
-        out += [f"    rt_builder_free(&{builder});" for builder in self.builders]
+        out += ["    " + line for line in self.released_fields("F->")]
         if self.kept_varargs is not None:
             out.append(f"    rt_values_drop({self.kept_varargs[0]}, {self.kept_varargs[1]});")
         out += ["}", ""]

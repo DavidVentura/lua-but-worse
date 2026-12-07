@@ -623,16 +623,21 @@ def test_invalid_table_write_does_not_continue():
     assert flow.global_("reached") == frozenset()
 
 
-def test_coresume_waits_for_yield_or_normal_coroutine_return():
+# an error ending the coroutine comes back from coresume, as pico-8's does, but what follows a yield only runs once
+# the coroutine can suspend there
+def test_coresume_continues_after_an_error_ends_its_coroutine_and_a_yield_waits_for_it_to_suspend():
     flow, _ = solved('''
-    function forever() forever() end
+    function fails() local t={} t[nil]=1 end
+    function waits() fails() yield() resumed=1 end
     function main()
-      local co=cocreate(forever)
+      local co=cocreate(waits)
+      coresume(co)
       coresume(co)
       reached=1
     end
     ''')
-    assert flow.global_("reached") == frozenset()
+    assert flow.global_("reached") == {Primitive.NUMBER}
+    assert flow.global_("resumed") == frozenset()
 
 
 def test_false_assert_does_not_continue():

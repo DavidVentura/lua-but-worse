@@ -94,6 +94,9 @@ BUILTINS = {
     "__internal_debug_str_used": Builtin(results=ResultCount(1), type=NUM, retains=Retains.NOTHING, reads=False,
                                          writes=False, array_writes=False, allocates=False, external=True,
                                          suspends=False, calls=Calls.NEVER, numeric=None),
+    "__internal_debug_objects_used": Builtin(results=ResultCount(1), type=NUM, retains=Retains.NOTHING, reads=False,
+                                             writes=False, array_writes=False, allocates=False, external=True,
+                                             suspends=False, calls=Calls.NEVER, numeric=None),
 
     # an __eq handler count calls is handed the elements and the value searched for, and can keep them
     "count": Builtin(results=ResultCount(1), type=NUM, retains=Retains.EVERYTHING, reads=True, writes=False,

@@ -587,6 +587,11 @@ class ValueFlow:
         (walk,) = found
         return walk.kind
 
+    def coroutine_functions(self) -> frozenset[int]:
+        """FunctionInfo.index of the functions that may run while a coroutine does: its body, and what it calls by
+        any means, a metamethod or a builtin calling back included."""
+        return frozenset(context.function for context in self.contexts if self._get(("coroutines", context)))
+
     def coroutine_bodies(self) -> frozenset[int]:
         """FunctionInfo.index of the functions a reached cocreate can be given."""
         return frozenset(v.function for (site,) in self.keys("body") for v in self._get(("body", site)) if isinstance(v, Fn))
@@ -3184,6 +3189,10 @@ class _Solver:
                 nil_after(1)
             case "coresume":
                 resumed = self.shifted(key, args, 1)
+                # an error ending the coroutine comes back from coresume too, so the call always continues; the
+                # coroutine's yields continue only once it can suspend or finish
+                self.add(normal, {Primitive.TRUE})
+                suspended = self.node(("suspended or finished", result))
 
                 def coroutines(new):
                     for c in new:
@@ -3191,9 +3200,9 @@ class _Solver:
                             continue
                         finished = ("finished", c.site, key)
                         self.invoke_each(("start", c.site) + key, self.node(("body", c.site)), resumed, finished)
-                        self.edge(self.node(("normal", finished)), normal)
-                        self.edge(self.node(("yield control", c.site)), normal)
-                        self.watch(normal, lambda _new, site=c.site:
+                        self.edge(self.node(("normal", finished)), suspended)
+                        self.edge(self.node(("yield control", c.site)), suspended)
+                        self.watch(suspended, lambda _new, site=c.site:
                                    self.add(self.node(("resume control", site)), {Primitive.TRUE}))
                         for j in range(REST + 1):
                             self.edge(resumed[j], self.pos(("resumed", c.site), j))

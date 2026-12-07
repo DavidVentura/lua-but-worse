@@ -1,0 +1,31 @@
+true|2|
+suspended|
+false|attempt to perform arithmetic on a nil value|
+dead|
+false|cannot resume dead coroutine|
+dead|
+true|5|
+false|attempt to perform arithmetic on a nil value|
+dead|
+false|attempt to call a nil value|
+false|attempt to index a nil value|
+false|attempt to compare number with string|
+false|attempt to concatenate a table value|
+false|attempt to get length of a nil value|
+false|assertion failed!|
+false|custom|
+false|42|
+false|bad argument #0 to 'assert' (string expected, got table)|
+true|1|2|3|
+false|attempt to perform arithmetic on a nil value|
+false|attempt to concatenate a table value|
+false|attempt to get length of a nil value|
+false|attempt to call a nil value|
+inner sees|normal|
+o1|true|5|
+o2|false|attempt to perform arithmetic on a nil value|
+o3|dead|
+true|7|
+suspended|dead|
+false|attempt to concatenate a table value|
+dead|

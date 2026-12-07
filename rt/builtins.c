@@ -19,7 +19,7 @@ static void ret1_owned(rt_value* out, uint8_t nout, rt_value owned) {
 
 static rt_value arg_table(const rt_value* args, uint16_t nargs, uint8_t i, const char* fname) {
     rt_value t = rt_arg(args, nargs, i);
-    if (!rt_is_table(t)) rt_error("bad argument #%u to '%s' (table expected, got %s)", i + 1, fname, rt_typename(t));
+    if (!rt_is_table(t)) rt_raise("bad argument #%u to '%s' (table expected, got %s)", i + 1, fname, rt_typename(t));
     return t;
 }
 
@@ -27,6 +27,26 @@ static rt_value get(rt_value t, int16_t i) {
     rt_value v = RT_NIL_V;
     rt_rawget(&v, t, RT_INT(i));
     return v;   // owned
+}
+
+typedef struct {
+    rt_unwind base;
+    rt_value element;
+} held_element;
+
+static void held_element_release(rt_unwind* unwind) {
+    rt_release(&((held_element*)unwind)->element);
+}
+
+// whether an owned element that is a table equals the table v, whose __eq runs the cart's code, an error in which
+// releases the element for the caller
+static __attribute__((noinline)) bool owned_table_equals(rt_value owned, rt_value v) {
+    held_element held = {.element = owned};
+    rt_unwind** head = rt_unwind_head();
+    rt_unwind_push(head, &held.base, held_element_release);
+    bool equal = rt_eq(owned, v);
+    rt_unwind_pop(head, &held.base);
+    return equal;
 }
 
 // ---- output and conversion ----
@@ -230,13 +250,19 @@ void rt_bi_type(rt_value* out, uint8_t nout, const rt_value* args, uint16_t narg
     ret1(out, nout, rt_type_name(rt_arg(args, nargs, 0)));
 }
 
+// pico-8's message is the one given, a number as its text, without a prefix of its own
 void rt_bi_assert(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
-    if (!rt_truthy(rt_arg(args, nargs, 0))) {
-        rt_value msg = rt_arg(args, nargs, 1);
-        if (rt_is_str(msg)) rt_error("assertion failed: %.*s", rt_str_len(msg), rt_str_data(msg));
-        rt_error("assertion failed!");
+    if (rt_truthy(rt_arg(args, nargs, 0))) {
+        rt_return(out, nout, args, nargs);
+        return;
     }
-    rt_return(out, nout, args, nargs);
+    rt_value msg = rt_arg(args, nargs, 1);
+    if (msg.tag == RT_NIL) rt_raise("assertion failed!");
+    if (rt_is_str(msg)) rt_raise("%.*s", rt_str_len(msg), rt_str_data(msg));
+    if (msg.tag != RT_NUM) rt_raise("bad argument #0 to 'assert' (string expected, got %s)", rt_typename(msg));
+    char text[32];
+    rt_tostr_text(msg, text);
+    rt_raise("%s", text);
 }
 
 // ---- tables ----
@@ -256,7 +282,7 @@ rt_value rt_std_insert(rt_value t, rt_value v, rt_value position) {
     t = arg_table(&t, 1, 0, "add");
     uint16_t len = rt_rawlen(t);
     int16_t at = rt_num_value(position, __ZERO).i;
-    if (at < 1 || at > len + 1) rt_error("position out of bounds");
+    if (at < 1 || at > len + 1) rt_raise("position out of bounds");
     for (int16_t i = len; i >= at; i--) {
         rt_value moved = get(t, i);
         rt_rawset(t, RT_INT(i + 1), moved);
@@ -290,7 +316,7 @@ void rt_bi_del(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs
     uint16_t len = rt_rawlen(t);
     for (uint16_t i = 1; i <= len; i++) {
         rt_value e = get(t, i);
-        bool found = rt_eq(e, v);
+        bool found = rt_is_table(e) && rt_is_table(v) ? owned_table_equals(e, v) : rt_eq(e, v);
         if (!found) {
             rt_decref(e);
             continue;
@@ -325,7 +351,7 @@ void rt_bi_count(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nar
     int16_t n = 0;
     for (uint16_t i = 1; i <= len; i++) {
         rt_value e = get(t, i);
-        n += rt_eq(e, args[1]);
+        n += rt_is_table(e) && rt_is_table(args[1]) ? owned_table_equals(e, args[1]) : rt_eq(e, args[1]);
         rt_decref(e);
     }
     ret1(out, nout, RT_INT(n));
@@ -364,6 +390,21 @@ void rt_inext_check(rt_value t) {
     arg_table(&t, 1, 0, "inext");
 }
 
+// what foreach holds while its callback runs, released if an error ends the callback
+typedef struct {
+    rt_unwind base;
+    rt_value walked;
+    rt_value callback;
+    rt_value last;
+} held_walk;
+
+static void held_walk_release(rt_unwind* unwind) {
+    held_walk* held = (held_walk*)unwind;
+    rt_release(&held->last);
+    rt_decref(held->callback);
+    rt_decref(held->walked);
+}
+
 void rt_bi_foreach(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
     rt_value t = rt_arg(args, nargs, 0);
     rt_value f = rt_arg(args, nargs, 1);
@@ -376,16 +417,17 @@ void rt_bi_foreach(rt_value* out, uint8_t nout, const rt_value* args, uint16_t n
     // keep the table and callback alive even if the callback drops the last other reference
     rt_incref(t);
     rt_incref(f);
+    held_walk held = {.walked = t, .callback = f, .last = RT_NIL_V};
+    rt_unwind** head = rt_unwind_head();
+    rt_unwind_push(head, &held.base, held_walk_release);
     int16_t i = 1;
-    rt_value last = RT_NIL_V;
     while (true) {
-        rt_value v = all_step(t, &i, &last);
+        rt_value v = all_step(t, &i, &held.last);
         if (v.tag == RT_NIL) break;
         rt_call(NULL, 0, f, &v, 1);
     }
-    rt_release(&last);
-    rt_decref(f);
-    rt_decref(t);
+    rt_unwind_pop(head, &held.base);
+    held_walk_release(&held.base);
     rt_return(out, nout, NULL, 0);
 }
 
@@ -532,10 +574,10 @@ void rt_bi_select(rt_value* out, uint8_t nout, const rt_value* args, uint16_t na
         return;
     }
     // select is lua's own, which refuses what isn't a number where the console's functions read it as 0
-    if (n.tag != RT_NUM && !rt_is_str(n)) rt_error("bad argument #1 to 'select' (number expected, got %s)", rt_typename(n));
+    if (n.tag != RT_NUM && !rt_is_str(n)) rt_raise("bad argument #1 to 'select' (number expected, got %s)", rt_typename(n));
     int16_t i = rt_arg_int(args, nargs, 0);
     if (i < 0) i = nargs + i;
-    if (i < 1) rt_error("bad argument #1 to 'select' (index out of range)");
+    if (i < 1) rt_raise("bad argument #1 to 'select' (index out of range)");
     if (i >= nargs) {
         rt_return(out, nout, NULL, 0);
         return;
@@ -887,6 +929,10 @@ void rt_bi___internal_debug_tables_used(rt_value* out, uint8_t nout, const rt_va
 
 void rt_bi___internal_debug_str_used(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
     ret1(out, nout, RT_INT(rt_debug_strings_used()));
+}
+
+void rt_bi___internal_debug_objects_used(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
+    ret1(out, nout, RT_INT((int16_t)rt_debug_objects_used()));
 }
 
 void rt_bi___internal_debug_assert_eq(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
