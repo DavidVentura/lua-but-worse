@@ -785,6 +785,14 @@ static void view_publish(void) {
     *cart_view = (rt_tables_view){table_shape, (rt_table* const*)tables.items, pinned};
 }
 
+static rt_value env_table;
+void rt_register_env(rt_value env) {
+    env_table = env;
+}
+bool rt_is_env(rt_value t) {
+    return t.tag == RT_TAB && env_table.tag == RT_TAB && t.idx == env_table.idx;
+}
+
 void rt_register_tables(rt_tables_view* view, const rt_layout* const* layouts, uint16_t n) {
     cart_view = view;
     cart_layouts = layouts;
@@ -3738,6 +3746,7 @@ void rt_reset(void) {
     table_refs = table_shape = NULL;
     table_hot_cap = 0;
     cart_view = NULL;
+    env_table = RT_NIL_V;
     cart_layouts = NULL;
     cart_layout_count = 0;
     for (uint16_t i = 0; i < table_chunk_count; i++) free(table_chunks[i]);

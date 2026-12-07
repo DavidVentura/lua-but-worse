@@ -1020,6 +1020,7 @@ class CartGen:
             "    rt_release(&f);",
             "    rt_setmetatable(ENV, meta);",
             "    rt_release(&meta);",
+            "    rt_register_env(ENV);",
             "}",
             "",
         ]

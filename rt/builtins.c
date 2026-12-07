@@ -565,6 +565,10 @@ void rt_bi_getmetatable(rt_value* out, uint8_t nout, const rt_value* args, uint1
 
 rt_value rt_std_rawget(rt_value t, rt_value key) {
     rt_value v = RT_NIL_V;
+    if (rt_is_env(t)) {
+        rt_init(&v, rt_get(t, key));
+        return v;
+    }
     rt_rawget(&v, arg_table(&t, 1, 0, "rawget"), key);
     return v;
 }
@@ -574,7 +578,11 @@ void rt_bi_rawget(rt_value* out, uint8_t nout, const rt_value* args, uint16_t na
 }
 
 rt_value rt_std_rawset(rt_value t, rt_value key, rt_value value) {
-    rt_rawset(arg_table(&t, 1, 0, "rawset"), key, value);
+    if (rt_is_env(t)) {
+        rt_setindex(t, key, value);
+    } else {
+        rt_rawset(arg_table(&t, 1, 0, "rawset"), key, value);
+    }
     rt_incref(t);
     return t;
 }
