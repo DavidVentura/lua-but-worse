@@ -5,6 +5,8 @@ from typing import TYPE_CHECKING, Optional
 from .results import ResultCount
 
 if TYPE_CHECKING:
+    from .builtin_facts import Builtin
+    from .codegen import DirectCall
     from .effect_facts import Effects
     from .valueflow import ValueFlow
 
@@ -119,13 +121,13 @@ class TypeSummaries:
     # what writes with a computed key that could be a string can put in any field
     any_field: int = NONE
     # the metamethods the cart can define; without them operators can't run its code
-    metamethods: frozenset = frozenset()
+    metamethods: frozenset[str] = frozenset()
     # constructor site -> its keys in slot order, for constructors of only constant string keys
     shape_keys: dict[int, tuple[bytes, ...]] = field(default_factory=dict)
     # builtin name -> the engine functions its calls can reach directly, from the API headers (codegen.DirectCall)
-    direct: dict[str, tuple] = field(default_factory=dict)
+    direct: dict[str, tuple["DirectCall", ...]] = field(default_factory=dict)
     # builtin name -> what calling it does and gives (builtin_facts.Builtin), engine APIs' as their headers say
-    facts: dict[str, object] = field(default_factory=dict)
+    facts: dict[str, "Builtin"] = field(default_factory=dict)
     # constructor site -> what its tables hold at keys other than constant strings: their elements
     elements: dict[int, Contents] = field(default_factory=dict)
     # whether some metatable's __index is a function, which then runs for a field a table lacks

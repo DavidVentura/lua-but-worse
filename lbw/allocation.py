@@ -11,7 +11,7 @@ class FrameBudget:
     value_bytes: int = 8
     overhead_bytes: int = 32
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         assert self.limit >= 0 and self.value_bytes > 0 and self.overhead_bytes > 0
 
 

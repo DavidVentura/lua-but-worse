@@ -103,7 +103,7 @@ class Locals:
         self.regions[reference] = region
         return reference
 
-    def begin_statement(self):
+    def begin_statement(self) -> None:
         if self.frame is None:
             return
         siblings = self.active[-1].children if self.active else self.scratch
@@ -112,7 +112,7 @@ class Locals:
         siblings.append(region)
         self.active.append(region)
 
-    def end_statement(self):
+    def end_statement(self) -> None:
         if self.frame is not None:
             self.active.pop()
 

@@ -7,7 +7,7 @@ times it runs, to presize the tables its body grows (presize.py). What stays by 
 the body may change under it, which ir.IteratorKind and the backend's step functions hold.
 """
 from dataclasses import dataclass
-from typing import Optional
+from typing import Callable, Optional
 
 from . import ir
 
@@ -33,9 +33,11 @@ class Domain:
     exit: Optional[int]
 
 
-def _body(blocks: dict[int, ir.Block], header: ir.Block, entered) -> tuple[tuple[ir.Block, ...], Optional[int]]:
+def _body(blocks: dict[int, ir.Block], header: ir.Block, entered: Callable[[ir.Block], bool]) \
+        -> tuple[tuple[ir.Block, ...], Optional[int]]:
     # pruning leaves a jump when the loop never exits or never runs its body, and nothing when no step returns;
     # the body is told apart by its first operations taking the step's values
+    exit: Optional[int]
     match header.end:
         case ir.Branch(_, yes, no, _):
             seen, pending, exit = {header.index, no}, [yes], no

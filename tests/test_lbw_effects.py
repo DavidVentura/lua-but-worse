@@ -258,13 +258,13 @@ def test_a_chain_of_calls_takes_in_each_callee_once_it_settled(monkeypatch):
     # every round, as many rounds as the chain is long
     from lbw import effects
     instantiated = 0
-    instantiate = effects._FunctionEffects.instantiate
+    instantiate = effects.FunctionEffects.instantiate
 
     def counted(self, effect, arguments):
         nonlocal instantiated
         instantiated += 1
         return instantiate(self, effect, arguments)
-    monkeypatch.setattr(effects._FunctionEffects, "instantiate", counted)
+    monkeypatch.setattr(effects.FunctionEffects, "instantiate", counted)
     depth = 60
     chain = "\n".join(f"function f{i}(t) t.x{i} = {i} f{i + 1}(t) end" for i in range(depth))
     found, _, _ = summaries(f"""

@@ -6,7 +6,7 @@ from typing import Optional
 class ResultCount:
     value: Optional[int]
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if isinstance(self.value, int) and (isinstance(self.value, bool) or self.value < 0):
             raise ValueError("result count must be nonnegative")
         if self.value is not None and not isinstance(self.value, int):

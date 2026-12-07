@@ -21,7 +21,7 @@ class Fix32:
     """A PICO-8 16.16 fixed point number, stored as its signed 32-bit representation."""
     bits: int
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         assert -(1 << 31) <= self.bits < (1 << 31), f"{self.bits} does not fit in 32 bits"
 
     @staticmethod

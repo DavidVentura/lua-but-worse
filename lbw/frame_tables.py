@@ -6,12 +6,15 @@ a buffer its parts took from the pool, a metatable) has to know when its last re
 One that can hold nothing of the kind needs no count at all, and its releases are tag tests that do nothing.
 """
 from enum import Enum
-from typing import Callable, Mapping, Optional
+from typing import TYPE_CHECKING, Callable, Mapping, Optional
 
 from . import ir
 from .resolve import LocalRef, UpvalueRef
 from .table_writes import Keys, TableWrites, Writes, overlaps
 from .valueflow import AbstractValue, Primitive, Str, ValueFlow
+
+if TYPE_CHECKING:
+    from .effects import FunctionEffects
 
 
 class FrameTable(Enum):
@@ -52,7 +55,7 @@ def takes_arena(function: ir.Function) -> bool:
                for block in function.blocks for op in block.operations)
 
 
-def calling_into_arena(emitted: dict[int, list[ir.Function]], scans: dict) -> frozenset[int]:
+def calling_into_arena(emitted: dict[int, list[ir.Function]], scans: Mapping[int, "FunctionEffects"]) -> frozenset[int]:
     """The functions some call of which can take from the frame arena: a call of a function that takes from it or
     calls into it, or of code the flow can't name, as a builtin calling back or a metamethod can be."""
     callees: dict[int, set[int]] = {}

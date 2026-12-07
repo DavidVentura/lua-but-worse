@@ -119,7 +119,9 @@ def tokens(source: str) -> list[Token]:
 
 
 def arguments(items: list[Token]) -> tuple[Argument, ...]:
-    fields, current, depth = [], [], 0
+    fields: list[Argument] = []
+    current: list[Token] = []
+    depth = 0
     for token in items:
         if token.text == "," and depth == 0:
             if not current:

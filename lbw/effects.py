@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class EffectSummaries:
-    scans: dict[int, "_FunctionEffects"] = field(default_factory=dict)
+    scans: dict[int, "FunctionEffects"] = field(default_factory=dict)
 
     def call(self, function: int, op: Invocation, records: dict[int, FunctionRecord]) -> Effects:
         return self.scans[function].call_effect(op, records)
@@ -35,7 +35,7 @@ def _reached(origin: TableOrigin) -> TableOrigin:
     return origin
 
 
-class _FunctionEffects:
+class FunctionEffects:
     def __init__(self, function: ir.Function, analysis: FunctionFacts, summaries):
         self.flow = analysis
         self.origins: dict[ir.Value, Origins] = {}
@@ -199,7 +199,7 @@ class _FunctionEffects:
 
 def infer_effects(lowered: dict[int, ir.Function], analyses: FunctionAnalyses) -> tuple[dict[int, FunctionRecord], EffectSummaries]:
     types = analyses.summaries
-    scans = {fid: _FunctionEffects(function, analyses.body(fid), types)
+    scans = {fid: FunctionEffects(function, analyses.body(fid), types)
              for fid, function in lowered.items()}
     callers: dict[int, list[tuple[int, Invocation]]] = defaultdict(list)
     for fid, scan in scans.items():
