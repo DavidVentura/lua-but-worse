@@ -96,7 +96,8 @@ def written_after_building(writes: TableWrites) -> Optional[dict[int, Keys]]:
     return Writes.joined(found).sites()
 
 
-def whole_call(definitions: Callable[[ir.Value], object], kinds: Mapping[object, str], value: ir.Value) -> bool:
+def whole_call(definitions: Callable[[ir.Value], Optional[ir.Operation]], kind_of: Callable[[LocalRef], Optional[str]],
+               value: ir.Value) -> bool:
     """Whether the value is one the frame doesn't own and that something else keeps alive for the whole call: a
     parameter the backend borrows from the caller, or an upvalue never assigned, which the closure holds."""
     op = definitions(value)
@@ -106,7 +107,7 @@ def whole_call(definitions: Callable[[ir.Value], object], kinds: Mapping[object,
         return False
     match op.binding:
         case LocalRef():
-            return kinds.get(op.binding) == "param"
+            return kind_of(op.binding) == "param"
         case UpvalueRef(var):
             return not var.reassigned
     return False
