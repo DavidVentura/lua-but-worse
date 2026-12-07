@@ -606,14 +606,20 @@ static inline int32_t rt_place_number(const rt_tables_view* view, rt_value t, ui
 static inline void rt_place_set_number(const rt_tables_view* view, rt_value t, uint32_t place, int32_t bits) {
     RT_SLOT(rt_values_of(view, t), int32_t, RT_PLACE_OFFSET(place)) = bits;
 }
-// t's metatable, nil for none
-static inline rt_value rt_meta_of(const rt_tables_view* view, rt_value t) {
-    uint16_t meta = (t.tag == RT_LOCAL_TAB ? &t.local->header : view->items[t.idx])->meta;
-    return meta ? (rt_value){.tag = RT_TAB, .idx = meta - 1u} : RT_NIL_V;
-}
-// a read's value, or when it is nil what the compiler's lookup through t's metatables finds
-static inline rt_value rt_or_inherit(rt_value value, rt_value (*inherit)(rt_value), rt_value t) {
-    return value.tag != RT_NIL ? value : inherit(t);
+// What rt_inherit reads a key through: the rows of where the key is in each __index table's layout and where __index
+// is in each metatable's, one in flash for each key, so a read passes one pointer
+typedef struct {
+    const uint32_t* key_row;
+    const uint32_t* index_row;
+    uint16_t key;
+    uint16_t key_n;
+    uint16_t index_n;
+} rt_inherit_rows;
+// t[key] where t itself lacks key, found through its metatables' __index tables
+rt_value rt_inherit(rt_value t, const rt_inherit_rows* rows);
+// a read's value, or when it is nil what rt_inherit finds
+static inline rt_value rt_or_inherit(rt_value value, rt_value t, const rt_inherit_rows* rows) {
+    return value.tag != RT_NIL ? value : rt_inherit(t, rows);
 }
 // a read's value, or when it is nil what a full lookup finds, as a metatable may give more
 static inline rt_value rt_or_get(rt_value value, rt_value t, uint16_t key) {
@@ -958,7 +964,7 @@ static inline int32_t rt_std_bnot(rt_value a) {
 
 // Bumped whenever what carts and the firmware pass between them changes without changing the names below (a
 // value's layout, how it's passed): carts built for another number would load and then misbehave.
-#define RT_ABI 12
+#define RT_ABI 13
 
 // Every out-of-line symbol compiled carts may reference: the ELF loader resolves carts against this list,
 // so a function added above but missing here fails to load instead of linking against garbage.
@@ -967,7 +973,7 @@ static inline int32_t rt_std_bnot(rt_value a) {
     X(rt_incref_obj) X(rt_decref_obj) X(rt_box_new) X(rt_box_incref) X(rt_box_decref) X(rt_error) X(rt_typename) X(rt_check_kind) X(rt_check_empty) \
     X(rt_register_cart_strs) X(rt_register_closures) X(rt_str_new) X(rt_str_data) X(rt_str_len) \
     X(rt_arena_now) X(rt_arena_rewind) X(rt_arena_take) X(rt_arena_storage) \
-    X(rt_table_new) X(rt_table_new_typed) X(rt_tables_from_data) X(rt_shape_begin) X(rt_array_begin) X(rt_values_from_nums) X(rt_values_from_strs) X(rt_array_trim) X(rt_get_num) X(rt_set_num) X(rt_get_element_boxed) X(rt_get_element_number) X(rt_get_element_handle) X(rt_get_element_truth) X(rt_set_element_boxed) X(rt_set_element_number) X(rt_set_element_handle) X(rt_set_element_truth) X(rt_append_boxed) X(rt_append_number) X(rt_append_handle) X(rt_append_truth) X(rt_append_boxed_owned) X(rt_append_handle_owned) X(rt_all_next_borrowed_boxed) X(rt_all_next_borrowed_number) X(rt_all_next_borrowed_handle) X(rt_all_next_borrowed_truth) X(rt_all_next_boxed) X(rt_all_next_number) X(rt_all_next_handle) X(rt_all_next_truth) X(rt_array_values) X(rt_array_remove) X(rt_reserve_appends) X(rt_reserve_elements) X(rt_shape_refs) X(rt_shape_given) X(rt_checked_values) X(rt_checked_place) X(rt_put) X(rt_put_owned) X(rt_register_tables) X(rt_index_fail) X(rt_call_method) X(rt_rawget) X(rt_rawset) X(rt_rawlen) X(rt_next) X(rt_pairs_next) X(rt_pairs_next_borrowed) X(rt_ipairs_next) X(rt_ipairs_next_borrowed) X(rt_setmetatable) X(rt_getmetatable) \
+    X(rt_table_new) X(rt_table_new_typed) X(rt_tables_from_data) X(rt_shape_begin) X(rt_array_begin) X(rt_values_from_nums) X(rt_values_from_strs) X(rt_array_trim) X(rt_get_num) X(rt_set_num) X(rt_get_element_boxed) X(rt_get_element_number) X(rt_get_element_handle) X(rt_get_element_truth) X(rt_set_element_boxed) X(rt_set_element_number) X(rt_set_element_handle) X(rt_set_element_truth) X(rt_append_boxed) X(rt_append_number) X(rt_append_handle) X(rt_append_truth) X(rt_append_boxed_owned) X(rt_append_handle_owned) X(rt_all_next_borrowed_boxed) X(rt_all_next_borrowed_number) X(rt_all_next_borrowed_handle) X(rt_all_next_borrowed_truth) X(rt_all_next_boxed) X(rt_all_next_number) X(rt_all_next_handle) X(rt_all_next_truth) X(rt_array_values) X(rt_array_remove) X(rt_reserve_appends) X(rt_reserve_elements) X(rt_shape_refs) X(rt_shape_given) X(rt_checked_values) X(rt_checked_place) X(rt_inherit) X(rt_put) X(rt_put_owned) X(rt_register_tables) X(rt_index_fail) X(rt_call_method) X(rt_rawget) X(rt_rawset) X(rt_rawlen) X(rt_next) X(rt_pairs_next) X(rt_pairs_next_borrowed) X(rt_ipairs_next) X(rt_ipairs_next_borrowed) X(rt_setmetatable) X(rt_getmetatable) \
     X(rt_table_setlist) X(rt_closure_new) X(rt_closure_get) X(rt_closure_static) X(rt_call) X(rt_method_call) \
     X(rt_return) X(rt_index) X(rt_get) X(rt_setindex) X(rt_arith) X(rt_unm_slow) X(rt_len) X(rt_concat) X(rt_builder_set) X(rt_builder_append) X(rt_builder_byte) X(rt_builder_string) X(rt_builder_clear) X(rt_builder_free) X(rt_eq) X(rt_lt) \
     X(rt_le) X(rt_tonumber_arith_slow) X(rt_arith_fail) X(rt_for_number_slow) X(rt_bitop) X(rt_bnot) X(rt_tostring) X(rt_peek_op) \

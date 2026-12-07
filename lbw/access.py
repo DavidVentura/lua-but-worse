@@ -19,8 +19,6 @@ from .layout import MAX_KEYS
 
 # slots a constructor may gain from sharing the keys of the others one access reaches with it
 MERGED_SLOTS = 4
-# __index tables a read follows before it leaves the rest to the runtime
-INHERITED_DEPTH = 4
 
 
 @dataclass(frozen=True)
@@ -53,7 +51,9 @@ class Absence(Enum):
 @dataclass(frozen=True)
 class Inherit:
     """A read that, where the table has nothing, asks its metatable's __index table, as metatables reads __index
-    from each metatable and then inherited reads the key from what it gives."""
+    from each metatable and then inherited reads the key from what it gives. The runtime walks the whole chain through
+    one row of where each metatable keeps __index and one of where each __index table keeps the key, so every level's
+    sites go in those rows."""
     metatables: 'Read'
     inherited: 'Read'
 
@@ -107,8 +107,9 @@ def placement(sites: frozenset[int], key: bytes, tables: Tables) -> Optional[Pla
 
 
 def read(sites: frozenset[int], key: bytes, tables: Tables, mode: IndexMode = IndexMode.LUA,
-         depth: int = 0) -> Optional[Read]:
-    """A read of key from tables of these sites; a raw one asks no metatable."""
+         followed: frozenset[frozenset[int]] = frozenset()) -> Optional[Read]:
+    """A read of key from tables of these sites; a raw one asks no metatable. followed holds the sites of the tables
+    the read already went through on its way up __index tables."""
     found = placement(sites, key, tables)
     if found is None:
         return None
@@ -116,15 +117,16 @@ def read(sites: frozenset[int], key: bytes, tables: Tables, mode: IndexMode = In
         return Read(key, found, Absence.LOOKUP, sites)
     if mode == IndexMode.RAW:
         return Read(key, found, Absence.NIL, sites)
-    return Read(key, found, absence(sites, key, tables, depth), sites)
+    return Read(key, found, absence(sites, key, tables, followed | {sites}), sites)
 
 
-def absence(sites: frozenset[int], key: bytes, tables: Tables, depth: int) -> Absence | Inherit:
+def absence(sites: frozenset[int], key: bytes, tables: Tables, followed: frozenset[frozenset[int]]) -> Absence | Inherit:
     """What a read finds where its table has nothing, its own other keys aside."""
     handlers = tables.handlers(sites, b"__index")
     if handlers is not None and not handlers:
         return Absence.NIL
-    if handlers is None or depth >= INHERITED_DEPTH:
+    # __index tables that lead back to tables the read came through loop, which the runtime's lookup reports
+    if handlers is None or handlers in followed:
         return Absence.LOOKUP
     metatables = frozenset().union(*(tables.metatables(site) or frozenset() for site in sites))
     if any(tables.metatables(site) is None for site in sites):
@@ -134,7 +136,7 @@ def absence(sites: frozenset[int], key: bytes, tables: Tables, depth: int) -> Ab
     if found is None or isinstance(found.placement, Missing) or found.absent != Absence.NIL:
         return Absence.LOOKUP
     # __index tables of no layout, such as the globals', take the runtime's lookup from there
-    inherited = read(handlers, key, tables, IndexMode.LUA, depth + 1) or Read(key, Missing(), Absence.LOOKUP, handlers)
+    inherited = read(handlers, key, tables, IndexMode.LUA, followed) or Read(key, Missing(), Absence.LOOKUP, handlers)
     if inherited == Read(key, Missing(), Absence.NIL, handlers):
         return Absence.NIL
     return Inherit(found, inherited)

@@ -1,5 +1,5 @@
 """The C of the named accesses lbw/access.py plans: inline slot reads through the cart's view of the tables, rows
-of where a key is in each layout, and functions reading through the metatables' __index tables.
+of where a key is in each layout, and the runtime's walk up the metatables' __index tables through those rows.
 """
 from dataclasses import dataclass
 from enum import Enum, auto
@@ -78,8 +78,8 @@ class FieldCode:
         self.layout, self.keys, self.const_str, self.framed, self.checks = layout, keys, const_str, framed, checks
         # by key, where it is in each layout number some row access expects
         self.rows: dict[bytes, dict[int, Optional[str]]] = {}
-        self.inherits: dict[Inherit, str] = {}
-        self.functions: list[str] = []
+        # the keys reads find through __index tables, each with its rt_inherit_rows
+        self.inherited: set[bytes] = set()
 
     def kept(self, site: int, key: bytes) -> tuple[int, Layout, Optional[int]]:
         """The layout number of a site's tables, their layout, and the slot of key in it."""
@@ -157,30 +157,21 @@ class FieldCode:
             case Absence.LOOKUP:
                 return f"rt_or_get({code}, {o}, {key})" if code is not None else f"rt_get({o}, RT_CONST_STR({key}))"
             case Inherit():
-                inherit = self.inherit(absent)
-                return f"rt_or_inherit({code}, {inherit}, {o})" if code is not None else f"{inherit}({o})"
+                rows = self.inherit(absent)
+                return f"rt_or_inherit({code}, {o}, {rows})" if code is not None else f"rt_inherit({o}, {rows})"
         raise AssertionError(absent)
 
     def inherit(self, inherit: Inherit) -> str:
-        """The function reading what a table's metatable's __index table holds."""
-        name = self.inherits.get(inherit)
-        if name is not None:
-            return name
-        name = self.inherits[inherit] = f"INHERIT{len(self.inherits)}"
-        handler = self.read("m", inherit.metatables, Guard.NONE)
-        found = self.read("h", inherit.inherited, Guard.NONE)
-        assert handler.form == Form.VALUE
-        value = f"RT_NUM_BITS({found.code})" if found.form == Form.NUMBER else found.code
-        self.functions += [
-            f"static rt_value {name}(rt_value t) {{",
-            "    rt_value m = rt_meta_of(&TV, t);",
-            "    if (m.tag == RT_NIL) return RT_NIL_V;",
-            f"    rt_value h = {handler.code};",
-            "    if (h.tag == RT_NIL) return RT_NIL_V;",
-            f"    return {value};",
-            "}",
-        ]
-        return name
+        """rt_inherit's rows for a read's key, which take where the key is in each __index table along its chain and
+        where __index is in each of their metatables."""
+        key = inherit.inherited.key
+        level: Absence | Inherit = inherit
+        while isinstance(level, Inherit):
+            self.row(level.metatables.key, tuple(sorted(level.metatables.sites)))
+            self.row(key, tuple(sorted(level.inherited.sites)))
+            level = level.inherited.absent
+        self.inherited.add(key)
+        return f"&INHERIT{self.const_str(key)}"
 
     def slot(self, o: str, sites: frozenset[int], key: bytes, placement: Exact | Rows, guard: Guard) -> Slot:
         match placement:
@@ -197,9 +188,13 @@ class FieldCode:
         raise AssertionError(placement)
 
     def declarations(self) -> list[str]:
-        """The rows and functions the accesses use, and the view they read the tables through."""
+        """The rows the accesses use, and the view they read the tables through."""
         out = ["static rt_tables_view TV;"]
         for key, entries in sorted(self.rows.items(), key=lambda item: self.const_str(item[0])):
             places = [entries.get(i, "0") or "RT_PLACE_ABSENT" for i in range(max(entries) + 1)]
             out.append(f"static const uint32_t ROW{self.const_str(key)}[{len(places)}] = {{{', '.join(places)}}};")
-        return out + self.functions
+        for key in sorted(self.inherited, key=self.const_str):
+            row, index = f"ROW{self.const_str(key)}", f"ROW{self.const_str(b'__index')}"
+            out.append(f"static const rt_inherit_rows INHERIT{self.const_str(key)} = {{{row}, {index}, "
+                       f"{self.const_str(key)}, sizeof({row}) / sizeof({row}[0]), sizeof({index}) / sizeof({index}[0])}};")
+        return out

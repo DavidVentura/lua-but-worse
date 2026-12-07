@@ -81,7 +81,7 @@ def test_absent_keys_and_nil_slots_follow_index_tables(tmp_path, run_cart, kind_
     generated = compile_source(EVALUATOR, source, test_hooks=True)
     main = function_body(generated, "main")
     # o:go() reaches base.go or what replaces it, told apart by the closure the method read gives
-    assert "INHERIT" in main and "rt_call_method(" not in main and "rt_method_call(" not in main
+    assert re.search(r"rt_(or_)?inherit\(", main) and "rt_call_method(" not in main and "rt_method_call(" not in main
     assert re.search(r"idx == CL_f\d+_(base_go|anon)\)", main)
     check(source, tmp_path, run_cart, kind_checks, ['6 3 k [nil]', '10 5', '-1', '[nil]'])
 
@@ -119,7 +119,7 @@ def test_environment_tables_read_the_globals_through_their_metatable(tmp_path, r
     end
     '''
     main = function_body(compile_source(EVALUATOR, source, test_hooks=True), "main")
-    assert "INHERIT" in main
+    assert re.search(r"rt_(or_)?inherit\(", main)
     check(source, tmp_path, run_cart, kind_checks, ['12 3 [nil]'])
 
 
@@ -222,3 +222,30 @@ def test_a_row_reads_tables_of_no_layout_as_lacking_the_key(tmp_path, run_cart, 
     assert run.returncode == 0, run.stdout + run.stderr
     lines = run.stdout.splitlines()
     assert lines[0].startswith("1 [table") and lines[1:] == ['0 [nil] [nil]', '4 [nil] 3', '[nil]']
+
+
+@MODES
+def test_reads_walk_index_tables_past_any_depth(tmp_path, run_cart, kind_checks):
+    source = '''
+    function class(parent)
+        local c={}
+        c.__index=c
+        if parent then setmetatable(c,parent) end
+        return c
+    end
+    function main()
+        local c1=class()
+        function c1:name() return "c1 "..self.v end
+        c1.deep=1
+        local c2=class(c1) local c3=class(c2) local c4=class(c3) local c5=class(c4) local c6=class(c5)
+        c3.mid=3
+        local o=setmetatable({v=7},c6)
+        printh(o:name().." "..o.deep.." "..o.mid.." "..tostr(o.none))
+        c5.deep=5
+        printh(o.deep)
+        return 0
+    end
+    '''
+    main = function_body(compile_source(EVALUATOR, source, test_hooks=True), "main")
+    assert re.search(r"rt_(or_)?inherit\(.*, &INHERIT\d+\)", main)
+    check(source, tmp_path, run_cart, kind_checks, ['c1 7 1 3 [nil]', '5'])

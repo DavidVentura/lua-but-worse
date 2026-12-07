@@ -2551,6 +2551,58 @@ rt_value rt_get(rt_value obj, rt_value key) {
     rt_error("loop in gettable");
 }
 
+// What t holds of key, where a row says its layout keeps it, in its hash part for a layout the row knows lacks it,
+// and through its layout's index for a layout the row doesn't know, such as one past those the compiler expected
+static __attribute__((noinline)) rt_value row_rawget_elsewhere(rt_table* t, uint32_t place, rt_value key) {
+    if (place == 0) {
+        uint16_t field = shape_find(table_layout(t), key);
+        if (field != UINT16_MAX) return slot_load(table_values(t), place_of(table_layout(t), field));
+    }
+    rt_entry* e = hash_find(t, key);
+    return e ? e->value : RT_NIL_V;
+}
+// the slot the row names, inline as every level of a walk reads two
+static inline __attribute__((always_inline)) rt_value row_rawget(rt_table* t, const uint32_t* row, uint16_t n,
+                                                                 rt_value key) {
+    uint32_t place = t->layout < n ? row[t->layout] : 0;
+    if (!RT_PLACE_PRESENT(place)) return row_rawget_elsewhere(t, place, key);
+    rt_slot_kind kind = RT_PLACE_KIND(place);
+    uint16_t offset = RT_PLACE_OFFSET(place);
+    // a row gives a boxed slot's offset in bytes, a layout's places its index
+    return slot_load(table_values(t), (slot_place){kind, RT_PLACE_BIT(place),
+                                                   kind == RT_SLOT_BOXED ? offset / sizeof(rt_value) : offset});
+}
+
+// t[key] for a t whose __index is handler, other than a table, apart from the walk so that it keeps no frame
+static __attribute__((noinline)) rt_value index_handler(rt_value handler, rt_value t, rt_value key) {
+    if (rt_is_fun(handler)) {
+        rt_value* slot = &borrow_ring[borrow_next];
+        borrow_next = (borrow_next + 1) % BORROW_RING;
+        call_binary_mm(slot, handler, t, key);
+        return *slot;
+    }
+    // a string's own indexing, or the error for indexing anything else
+    return rt_get(handler, key);
+}
+
+// rt_get's walk up the __index tables from a table that lacks the key, reading each metatable's __index and each
+// __index table's key where the rows say their layouts keep them
+rt_value rt_inherit(rt_value t, const rt_inherit_rows* rows) {
+    rt_value index = name_value(NAME_INDEX);
+    rt_value key = RT_CONST_STR(rows->key);
+    for (uint8_t depth = 0; depth < 100; depth++) {
+        uint16_t meta = tab(t)->meta;
+        if (meta == 0) return RT_NIL_V;
+        rt_value handler = row_rawget(tables.items[meta - 1], rows->index_row, rows->index_n, index);
+        if (handler.tag == RT_NIL) return RT_NIL_V;
+        if (handler.tag != RT_TAB) return index_handler(handler, t, key);
+        rt_value found = row_rawget(tab(handler), rows->key_row, rows->key_n, key);
+        if (found.tag != RT_NIL) return found;
+        t = handler;
+    }
+    rt_error("loop in gettable");
+}
+
 // the element a number key names, if it is an integer within the array part
 static inline bool element_index(const rt_table_parts* parts, int32_t key, uint16_t* index) {
     uint32_t k = (uint32_t)key >> 16;

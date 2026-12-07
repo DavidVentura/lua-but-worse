@@ -95,3 +95,23 @@ def test_constructors_an_access_reaches_merge_while_each_gains_few_keys():
     assert MERGED_SLOTS == 4
     # a constructor of no keys is an array, which joins nothing
     assert merged_keys([frozenset({1, 4})], keys) == {}
+
+
+def test_index_tables_are_followed_however_deep_and_a_loop_back_leaves_the_rest_to_the_runtime():
+    # each class's tables have the next class's tables as metatables, whose __index is the class itself
+    classes = range(10, 18)
+    keys = {site: (b"__index", b"m") if site == 17 else (b"__index",) for site in classes} | {1: (b"x",)}
+    metatables = {1: frozenset({10})} | {site: frozenset({site + 1}) for site in classes if site != 17}
+    handlers = {(1, b"__index"): frozenset({10})} | \
+        {(site, b"__index"): frozenset({site + 1}) for site in classes if site != 17}
+    found = read(frozenset({1}), b"m", tables(keys, metatables=metatables, handlers=handlers))
+    depth = 0
+    level = found.absent
+    while isinstance(level, Inherit):
+        depth += 1
+        level = level.inherited.absent
+    assert depth == 8 and level == Absence.NIL
+    looped = tables({1: (b"x",), 5: (b"__index",)}, metatables={1: frozenset({5}), 5: frozenset({5})},
+                    handlers={(1, b"__index"): frozenset({5}), (5, b"__index"): frozenset({5})})
+    assert read(frozenset({1}), b"m", looped).absent == Inherit(
+        Read(b"__index", Exact(5), Absence.NIL, frozenset({5})), Read(b"m", Missing(), Absence.LOOKUP, frozenset({5})))
