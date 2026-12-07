@@ -130,6 +130,15 @@ class ExplicitRoot:
 
 AbstractValue = Primitive | Str | Table | Fn | Native | Iterator | Coroutine
 
+
+class EveryGlobal(Enum):
+    """What an operation that can read the global table by any key reads of the globals."""
+    EVERY = "every global"
+
+
+# the globals an operation can read through the global table, held as a value
+GlobalReads = frozenset[str] | EveryGlobal
+
 GLOBALS = 0
 NIL_VALUE = frozenset({Primitive.NIL})
 NUMBER = frozenset({Primitive.NUMBER})
@@ -1340,6 +1349,86 @@ class _Solver:
             self.each_table(self.metatable(site), lambda m: (self.edge(self.field(m, name), node),
                                                              self.edge(self.strings(m), node)))
         return node
+
+    def table_global_reads(self) -> Callable[[int, ir.Operation], GlobalReads]:
+        """What each operation of a function reads of the globals through the global table held as a value: a
+        read of it, or of a table whose chain of __index tables reaches it, reads the global its key names, and
+        any other use but holding it, storing it or passing it to the cart's own functions can read them all."""
+        contexts: dict[int, list[Context]] = defaultdict(list)
+        for key in self.done:
+            if key[0] == "function":
+                contexts[key[1].function].append(key[1])
+        reaching: dict[int, bool] = {}
+        # the start order tracks the globals the cart assigns, which are all its keys can name
+        names = {p8scii.encode(name): name for name in self.res.assigned_globals}
+
+        def held(key: tuple) -> frozenset:
+            node = self.ids.get(key)
+            return self.held(node) if node is not None else frozenset()
+
+        def chain_reaches(site: int) -> bool:
+            found = reaching.get(site)
+            if found is not None:
+                return found
+            seen, pending = {site}, [site]
+            while pending:
+                current = pending.pop()
+                if current == GLOBALS:
+                    reaching[site] = True
+                    return True
+                for meta in held(("meta", current)):
+                    if not isinstance(meta, Table):
+                        continue
+                    for handler in held(("field", meta.site, b"__index")) | held(("strings", meta.site)):
+                        if isinstance(handler, Table) and handler.site not in seen:
+                            seen.add(handler.site)
+                            pending.append(handler.site)
+            reaching[site] = False
+            return False
+
+        def keyed(fid: int, key: ir.Value) -> GlobalReads:
+            constant = self.functions[fid].constants.get(key)
+            if isinstance(constant, bytes):
+                return frozenset({names[constant]}) if constant in names else frozenset()
+            keys = held(("v", fid, key))
+            if all(isinstance(k, Str) for k in keys):
+                return frozenset(names[k.value] for k in keys if k.value in names)
+            return EveryGlobal.EVERY
+
+        def indexed(fid: int, owner: ir.Value, key: Callable[[], GlobalReads], mode: ir.IndexMode) -> GlobalReads:
+            sites = [value.site for value in held(("v", fid, owner)) if isinstance(value, Table)]
+            if any(site == GLOBALS or mode == ir.IndexMode.LUA and chain_reaches(site) for site in sites):
+                return key()
+            return frozenset()
+
+        def passed(fid: int, call: ir.Call) -> bool:
+            return any(Table(GLOBALS) in held(((("args", context, call.result)), j))
+                       for context in contexts[fid] for j in range(REST + 1))
+
+        def reads(fid: int, op: ir.Operation) -> GlobalReads:
+            match op:
+                case ir.LoadIndex(_, owner, key, mode):
+                    return indexed(fid, owner, lambda: keyed(fid, key), mode)
+                case ir.Call(result, target, arguments, _):
+                    found: GlobalReads = frozenset()
+                    if isinstance(target, ir.Method):
+                        method = frozenset({names[target.name]}) if target.name in names else frozenset()
+                        found = indexed(fid, arguments.prefix[0], lambda: method, ir.IndexMode.LUA)
+                    if isinstance(target, ir.Direct):
+                        return found
+                    callees = self.callees.get((fid, result), set()) if not isinstance(target, ir.Builtin) else set()
+                    if all(isinstance(callee, Fn) for callee in callees) and not isinstance(target, ir.Builtin) \
+                            or not passed(fid, op):
+                        return found
+                    return EveryGlobal.EVERY
+                case ir.Load() | ir.Store() | ir.Alias() | ir.Phi() | ir.Pick() | ir.Closure() | ir.StoreIndex() \
+                        | ir.SetMetatable() | ir.Append() | ir.AppendResults() | ir.Retain() | ir.Line() \
+                        | ir.Constant() | ir.Allocate():
+                    return frozenset()
+            if any(Table(GLOBALS) in held(("v", fid, value)) for value in ir.operands(op)):
+                return EveryGlobal.EVERY
+            return frozenset()
+        return reads
 
     # ---- reading and writing tables ----
 
@@ -2896,7 +2985,8 @@ def _infos(res: Resolution) -> dict[int, FunctionInfo]:
 
 def _initialized(res: Resolution, functions: dict[int, ir.Function], facts: dict[str, Builtin],
                  init: Optional[FunctionInfo], callees: dict[tuple[int, ir.Value], set[AbstractValue]],
-                 handled: dict[tuple[int, ir.Value | int], set[AbstractValue]]) -> set[str]:
+                 handled: dict[tuple[int, ir.Value | int], set[AbstractValue]],
+                 global_reads: Callable[[int, ir.Operation], GlobalReads]) -> set[str]:
     """The globals that hold what they were assigned by the time anything but the main chunk reads them."""
     from .types import _StartOrder
     # without setmetatable no operator or index can run the cart's code, so only calls can
@@ -2906,7 +2996,7 @@ def _initialized(res: Resolution, functions: dict[int, ir.Function], facts: dict
         for function in functions.values() for block in function.blocks for op in block.operations)
     summaries = TypeSummaries(fields=None if metatables else {}, metamethods=frozenset(METAMETHODS) if metatables else frozenset(),
                               facts=facts)
-    order = _StartOrder(functions, summaries, set(res.assigned_globals), callees, handled)
+    order = _StartOrder(functions, summaries, set(res.assigned_globals), callees, handled, global_reads)
     return order.initialized(id(res.main), id(init) if init is not None else None)
 
 
@@ -2964,7 +3054,8 @@ def solve(res: Resolution, functions: dict[int, ir.Function], is_builtin: Callab
     # order followed, which shows that global assigned before that read: no such read exists
     while True:
         solver.run()
-        initialized = _initialized(res, functions, facts, init, solver.callees, solver.handled)
+        initialized = _initialized(res, functions, facts, init, solver.callees, solver.handled,
+                                   solver.table_global_reads())
         if initialized == solver.initialized:
             break
         if not initialized <= solver.initialized:

@@ -13,7 +13,7 @@ of calls into Lua code.
 """
 from dataclasses import replace
 from types import MappingProxyType
-from typing import Iterable, Optional
+from typing import Callable, Iterable, Optional
 
 from . import ast, ir
 from .resolve import FunctionInfo, GlobalRef, Resolution
@@ -22,7 +22,7 @@ from .invocation import Invocations
 from .lattice import ANY, TypeSummaries, ANY_SHAPE, Body
 from .flow_facts import FunctionFacts, operation_key, project_body
 from .layout import MAX_KEYS
-from .valueflow import Fn, Iterator, Native
+from .valueflow import EveryGlobal, Fn, GlobalReads, Iterator, Native
 
 
 class FunctionAnalyses:
@@ -72,9 +72,11 @@ class FunctionAnalyses:
 # only keeps its callback for the pause menu, which can't open before _init.
 class _StartOrder:
     def __init__(self, functions: dict[int, ir.Function], summaries: TypeSummaries, tracked: set[str],
-                 callees: dict[tuple[int, ir.Value], set], handled: dict[tuple[int, ir.Value | int], set]):
+                 callees: dict[tuple[int, ir.Value], set], handled: dict[tuple[int, ir.Value | int], set],
+                 global_reads: Callable[[int, ir.Operation], GlobalReads]):
         self.functions, self.summaries, self.tracked, self.callees = functions, summaries, tracked, callees
-        self.handled = handled
+        self.handled, self.global_reads = handled, global_reads
+        self.table_reads: dict[tuple[int, int], frozenset[str]] = {}
         self.invocations = {fid: Invocations(summaries, lambda _: ANY, lambda _: ANY_SHAPE,
                                             {value: op for block in function.blocks for op in block.operations
                                              for value in ir.results(op)}, function.constants)
@@ -115,13 +117,20 @@ class _StartOrder:
                            for callee in self.callees.get((fid, op.result), ()))
             if isinstance(op.target, ir.Builtin):
                 return self.runs_builtin_code(op.target.name)
-        if isinstance(op, ir.Load) and isinstance(op.binding, GlobalRef) and op.binding.name == '_ENV':
-            return True
         if isinstance(op, (ir.Compute, ir.LoadIndex, ir.StoreIndex)):
             # an operator or index runs the metamethods the solve found it ran, as a call runs what it reached
             return any(isinstance(handler, Native) and self.runs_builtin_code(handler.name)
                        for handler in self.handled.get((fid, operation_key(op)), ()))
         return self.invocations[fid].runs_code(op)
+
+    def through_table(self, fid, op) -> frozenset[str]:
+        """The globals op reads through the global table held as a value."""
+        key = (fid, id(op))
+        found = self.table_reads.get(key)
+        if found is None:
+            reads = self.global_reads(fid, op)
+            found = self.table_reads[key] = frozenset(self.tracked) if reads is EveryGlobal.EVERY else reads
+        return found
 
     def called(self, fid, op) -> list[int]:
         if isinstance(op, (ir.Compute, ir.LoadIndex, ir.StoreIndex)):
@@ -145,6 +154,7 @@ class _StartOrder:
                 for op in block.operations:
                     if self.unknown(fid, op):
                         reads |= self.tracked
+                    reads |= self.through_table(fid, op)
                     if isinstance(op, ir.Load) and isinstance(op.binding, GlobalRef):
                         reads.add(op.binding.name)
                     calls.update(self.called(fid, op))
@@ -225,6 +235,7 @@ class _StartOrder:
                 for op in block.operations:
                     if self.unknown(fid, op):
                         self.read |= self.tracked - done
+                    self.read |= self.through_table(fid, op) - done
                     if isinstance(op, ir.Load) and isinstance(op.binding, GlobalRef) and op.binding.name not in done:
                         self.read.add(op.binding.name)
                     if isinstance(op, ir.Store) and isinstance(op.binding, GlobalRef):
