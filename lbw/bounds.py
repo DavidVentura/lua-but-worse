@@ -132,8 +132,8 @@ def access_bounds(function: ir.Function) -> Bounds:
     stores: dict[Var, list[ir.Value]] = {}
     for block in function.blocks:
         for op in block.operations:
-            if isinstance(op, ir.Store) and _steady(op.binding) is not None:
-                stores.setdefault(op.binding.var, []).append(op.value)
+            if isinstance(op, ir.Store) and (var := _steady(op.binding)) is not None:
+                stores.setdefault(var, []).append(op.value)
     # each loop's key, which the body stores in its variable
     keyed = {domain.key: domain for domain in domains(function) if domain.key is not None}
     found: dict[ir.Value, Optional[Bound]] = {}
@@ -156,11 +156,16 @@ def access_bounds(function: ir.Function) -> Bounds:
              if isinstance(op, ir.IterationPick) and op.index == 0}
     for block in function.blocks:
         for op in block.operations:
-            if not isinstance(op, ir.IterationStart) or picks.get(steps.get(op.result)) is None:
+            if not isinstance(op, ir.IterationStart):
+                continue
+            step = steps.get(op.result)
+            pick = picks.get(step) if step is not None else None
+            if pick is None:
                 continue
             for kind, table in ((ir.IteratorKind.IPAIRS, op.argument), (ir.IteratorKind.INEXT, op.invariant)):
-                if table is not None and local(table) is not None:
-                    walked[picks[steps[op.result]]] = ((op.loop, kind), local(table))
+                walked_local = local(table) if table is not None else None
+                if walked_local is not None:
+                    walked[pick] = ((op.loop, kind), walked_local)
                     break
 
     def loop(domain: Domain) -> Optional[Bound]:
@@ -172,7 +177,7 @@ def access_bounds(function: ir.Function) -> Bounds:
             case ir.Visit.SEQUENCE:
                 # ipairs stops at the first missing element, so at most at #t, the end of a table with no holes,
                 # which is all a read the bound holds for can find its element in
-                table = local(domain.source)
+                table = local(domain.source) if domain.source is not None else None
                 return Bound(Edge(1), Edge(0, table)) if table is not None else None
         # pairs gives any key, and all() gives none
         return None
@@ -221,24 +226,26 @@ def access_bounds(function: ir.Function) -> Bounds:
     def compute(value: ir.Value) -> Optional[Bound]:
         op = definitions.get(value)
         match op:
-            case ir.Constant(_, bits) if _integer(bits) is not None:
-                return Bound(Edge(_integer(bits)), Edge(_integer(bits)))
-            case ir.Load() if local(value) is not None:
-                sources = stores.get(local(value), [])
-                ranges = [stored(v) for v in sources]
-                if not ranges or None in ranges:
+            case ir.Constant(_, bits) if (integer := _integer(bits)) is not None:
+                return Bound(Edge(integer), Edge(integer))
+            case ir.Load() if (loaded := local(value)) is not None:
+                sources = stores.get(loaded, [])
+                stored_ranges = [stored(v) for v in sources]
+                ranges = [r for r in stored_ranges if r is not None]
+                if not ranges or len(ranges) != len(stored_ranges):
                     return None
                 needs[value] = needed(*sources)
                 if len(ranges) == 1:
                     return ranges[0]
                 low, high = ranges[0].low, ranges[0].high
                 for r in ranges[1:]:
-                    low, high = _join(low, r.low, True), _join(high, r.high, False)
-                    if low is None or high is None:
+                    joined_low, joined_high = _join(low, r.low, True), _join(high, r.high, False)
+                    if joined_low is None or joined_high is None:
                         return None
+                    low, high = joined_low, joined_high
                 return Bound(low, high)
-            case ir.Compute(_, ir.Operator.LENGTH, (table,)) if local(table) is not None:
-                return Bound(Edge(0, local(table)), Edge(0, local(table)))
+            case ir.Compute(_, ir.Operator.LENGTH, (table,)) if (measured := local(table)) is not None:
+                return Bound(Edge(0, measured), Edge(0, measured))
             case ir.Compute(_, ir.Operator.ADD, (a, b)):
                 ra, rb = range_of(a), range_of(b)
                 if ra is None or rb is None:
