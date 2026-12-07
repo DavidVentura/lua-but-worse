@@ -977,6 +977,8 @@ class _Solver:
         self.table_calls: dict[int, list[_TableCall]] = {}
         self.callable_sites: set[int] = set()
         self.chain_followers: dict[tuple[int, bytes], _ChainFollowers] = {}
+        # by access writing number keys, the value it writes (stored)
+        self.number_writes: dict[tuple, int] = {}
         # (FunctionInfo.index, the call's result) -> what the call reached, in any context
         self.callees: dict[tuple[int, ir.Value], set[AbstractValue]] = defaultdict(set)
         # (FunctionInfo.index, operation_key) -> the metamethods an operator or index ran, in any context
@@ -2373,7 +2375,7 @@ class _Solver:
         if _layout_key(k) == OTHER_KEYS:
             self.add(self.table_keys(site), {k})
         if k == Primitive.NUMBER:
-            self.edge(value, self.stored(key, site, mode))
+            self.stored(key, site, mode, value)
             return
         self.edge(value, self.site_stored(site, _layout_key(k), mode))
 
@@ -2413,12 +2415,18 @@ class _Solver:
                 self.edge(node, self.others(site))
         return node
 
-    def stored(self, key: tuple, site: int, mode: ir.IndexMode) -> int:
+    def stored(self, key: tuple, site: int, mode: ir.IndexMode, value: int) -> int:
         """What writes with number keys at this access store, following __newindex chains: whether they change the
-        length of the tables they reach depends on the access (resize_unless_within)."""
+        length of the tables they reach depends on the access (resize_unless_within). Whichever table along the
+        chains the access reaches, it stores its one value: each takes it from value rather than from the table
+        before it, so the access holds one edge for each table it reaches rather than one for each link of the
+        chains between them."""
         node = self.node(("stored", key, site, mode))
+        self.edge(value, node)
         if not self.once(("stored", key, site, mode)):
             return node
+        if self.number_writes.setdefault(key, value) != value:
+            raise AssertionError(f"an access writing number keys stores more than one value: {key}")
         self.edge(node, self.elements(site))
         self.add(self.table_keys(site), NUMBER)
         if key not in self.end_stores:
@@ -2429,10 +2437,10 @@ class _Solver:
             # #t+1 is past the end of t, not of the table its __newindex takes the write to
             self.metamethod(("newindex", site, Primitive.NUMBER), site, b"__newindex", lambda handler: (
                 self.add(self.scattered(handler.site), {Primitive.TRUE}),
-                self.edge(node, self.stored(key, handler.site, mode))) if isinstance(handler, Table) else None)
+                self.stored(key, handler.site, mode, value)) if isinstance(handler, Table) else None)
             self.add(self.node(("written keys", key)), NUMBER)
             self.watch(self.handlers(site, b"__newindex"), lambda new: self.newindex_call(
-                key, site, self.node(("written keys", key)), node) if any(_functions(f) for f in new) else None)
+                key, site, self.node(("written keys", key)), value) if any(_functions(f) for f in new) else None)
         return node
 
     def each_table(self, node: int, react: Callable[[int], None]):

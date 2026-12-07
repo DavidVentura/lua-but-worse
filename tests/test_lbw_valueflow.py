@@ -1173,3 +1173,22 @@ def test_the_handlers_of_every_metatable_a_site_can_have_answer_its_operators():
     for name in "rq":
         held = flow.variable(variable(infos, "main", name))
         assert Primitive.NUMBER in held and {Primitive.STRING, Str(b"s")} & held, held
+
+
+def test_a_number_key_write_stores_its_value_along_every_chain_of_newindex_tables_and_functions():
+    flow, infos = solved('''
+    a={}
+    got=nil
+    b=setmetatable({},{__newindex=a})
+    c=setmetatable({},{__newindex=b})
+    d=setmetatable({},{__newindex=function(t,k,v) got=v end})
+    e=setmetatable({},{__newindex=d})
+    function main()
+      local t=rnd(1)<0.5 and c or e
+      t[1]="s"
+      local x,y=a[1],got
+      return x,y
+    end
+    ''')
+    for name in "xy":
+        assert {Primitive.STRING, Str(b"s")} & flow.variable(variable(infos, "main", name)), name
