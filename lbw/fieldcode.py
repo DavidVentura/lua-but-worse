@@ -67,6 +67,18 @@ class Chain:
         return f"({{ rt_value own = {value}; own.tag != RT_NIL ? own : {found}; }})"
 
 
+class HeldTables(Enum):
+    """What a slot of tables can hold: a handle in the pinned range is a pinned table, which a slot proven to hold
+    counted ones only needn't test for."""
+    COUNTED = auto()
+    PINNABLE = auto()
+
+    def reader(self, checks: KindChecks) -> str:
+        if self == HeldTables.PINNABLE:
+            return "rt_table_at(&TV, "
+        return "rt_checked_counted_table_at(&TV, " if checks == KindChecks.CHECKED else "rt_counted_table_at("
+
+
 class Form(Enum):
     # int32_t fixed-point bits
     NUMBER = auto()
@@ -94,7 +106,8 @@ class Slot:
     bit: int = 0
 
 
-def exact_read(values: str, layout: Layout, slot: int, constant: Constant = written) -> CRead:
+def exact_read(values: str, layout: Layout, slot: int, tables: str, constant: Constant = written) -> CRead:
+    """The read of a slot, `tables` the start of the call of the reader of a slot of tables (HeldTables.reader)."""
     place = layout.place(slot)
     offset = constant(Param.OFFSET, str(place.offset))
     match place.kind:
@@ -108,7 +121,7 @@ def exact_read(values: str, layout: Layout, slot: int, constant: Constant = writ
         case SlotKind.TRUTH:
             return CRead(Form.VALUE, f"rt_truth_at({values}, {offset})")
         case SlotKind.TABLE:
-            return CRead(Form.VALUE, f"rt_table_at({values}, {offset})")
+            return CRead(Form.VALUE, f"{tables}{values}, {offset})")
         case SlotKind.STRING:
             return CRead(Form.VALUE, f"rt_string_at(&TV, {values}, {offset})")
         case SlotKind.FUNCTION:
@@ -125,8 +138,10 @@ def place_c(layout: Layout, slot: int) -> str:
 class FieldCode:
     def __init__(self, layout: Callable[[tuple[bytes, ...]], tuple[int, Layout]], keys: Mapping[int, tuple[bytes, ...]],
                  const_str: Callable[[bytes], int], framed: frozenset[int], checks: KindChecks,
-                 global_index: Callable[[bytes], int]):
+                 global_index: Callable[[bytes], int], tables: Callable[[frozenset[int], bytes], HeldTables]):
         self.layout, self.keys, self.const_str, self.framed, self.checks = layout, keys, const_str, framed, checks
+        # what the slot of a key can hold in the tables of some sites
+        self.tables = tables
         # the index in G of the cart's global of a name, for reads that go on to the global table
         self.global_index = global_index
         # by key, where it is in each layout number some row access expects
@@ -188,7 +203,8 @@ class FieldCode:
                 assert slot is not None
                 values = f"rt_checked_values({o}, {constant(Param.LAYOUT, f'&LAYOUT{n}')})" \
                     if self.checks == KindChecks.CHECKED else self.values_c(o, read.sites, inner)
-                found = exact_read(values, layout, slot, constant)
+                tables = self.tables(read.sites, read.key).reader(self.checks)
+                found = exact_read(values, layout, slot, tables, constant)
             case Rows(members):
                 row, kinds, complete = self.row(read.key, members)
                 place = self.place_of(o, row, inner, constant)

@@ -64,7 +64,7 @@ def test_a_layout_table_iterates_its_array_then_its_slots_then_its_hash_while_ke
     static rt_layout layout;
     layout = boxed_layout(2, keys, index, 4);
     const rt_layout* layouts[] = {NULL, &layout};
-    rt_register_tables(&view, layouts, 2);
+    rt_register_tables(&view, layouts, 2, 0);
     rt_value t = shaped(&layout, NULL, RT_INT(5));
     rt_rawset(t, RT_CONST_STR(RT_CHAR_STRS + 3), RT_INT(30));
     rt_rawset(t, RT_INT(2), RT_INT(2));
@@ -95,7 +95,7 @@ def test_release_bits_cover_the_layouts_references_and_then_the_hash_slots(tmp_p
     static rt_layout layout;
     layout = boxed_layout(SLOTS, keys, index, 64);
     const rt_layout* layouts[] = {NULL, &layout};
-    rt_register_tables(&view, layouts, 2);
+    rt_register_tables(&view, layouts, 2, 0);
     rt_value child = rt_table_new(0, 0);
     rt_value t = shaped(&layout, NULL, child);
     for (uint16_t i = 0; i < HASHED; i++) rt_rawset(t, RT_INT(1000 + i), child);
@@ -111,7 +111,7 @@ def test_a_local_array_moves_to_the_pool_when_it_outgrows_its_storage(tmp_path, 
     run_probe(tmp_path, runtime, r'''
     strings(1);
     const rt_layout* layouts[] = {NULL};
-    rt_register_tables(&view, layouts, 1);
+    rt_register_tables(&view, layouts, 1, 0);
     rt_value child = rt_table_new(0, 0);
     rt_arena_mark mark = rt_arena_now();
     rt_table_storage* storage = rt_arena_storage(2);

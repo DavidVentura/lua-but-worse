@@ -21,7 +21,7 @@ static rt_value shaped(const rt_layout* layout, const rt_value* values, const ui
     static rt_tables_view view;
     static const rt_layout* layouts[2];
     layouts[1] = layout;
-    rt_register_tables(&view, layouts, 2);
+    rt_register_tables(&view, layouts, 2, 0);
     rt_value table = RT_NIL_V;
     rt_value* fields = rt_shape_begin(layout, storage, &table);
     for (uint16_t i = 0; i < layout->n; i++) fields[i] = values[i];

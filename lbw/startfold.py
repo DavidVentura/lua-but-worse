@@ -84,23 +84,27 @@ def starts_straight(start: Start) -> bool:
 
 
 def init_runs_once(start: Start) -> bool:
+    return engine_runs_init_once(start.chunk, start.res, start.defined["_init"])
+
+
+def engine_runs_init_once(chunk: ast.Block, res: Resolution, init: FunctionInfo) -> bool:
     """Whether only the engine calls _init: once, after the main chunk."""
-    definition = start.defined["_init"].node
-    for node in ast.nodes(start.chunk):
+    definition = init.node
+    for node in ast.nodes(chunk):
         if not isinstance(node, ast.Name):
             continue
-        binding = start.res.binding(node)
+        binding = res.binding(node)
         # through _ENV the cart may reach _init by a name it builds
         if isinstance(binding, EnvRef) or binding == GlobalRef("_ENV"):
             return False
-        if binding == GlobalRef("_init") and not defines(start, node, definition):
+        if binding == GlobalRef("_init") and not defines(chunk, node, definition):
             return False
     return True
 
 
-def defines(start: Start, name: ast.Name, function) -> bool:
+def defines(chunk: ast.Block, name: ast.Name, function) -> bool:
     return any(isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and stmt.targets[0] is name
-               and stmt.values[0] is function for stmt in start.chunk.stmts)
+               and stmt.values[0] is function for stmt in chunk.stmts)
 
 
 def constant_assignment(start: Start, stmt) -> bool:

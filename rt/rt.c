@@ -32,7 +32,7 @@ static arena tables;
 static arena closures;
 static arena coroutines;
 static arena boxes;
-// the pinned objects of each handle space, fixed when the cart registers its strings and functions
+// the pinned objects of each handle space, fixed when the cart registers its strings, functions and tables
 static rt_pinned pinned;
 
 // for what nearly every object access touches: on the ESP32 PSRAM backs most of the heap, and each touch of it
@@ -354,7 +354,7 @@ const char* rt_typename(rt_value v) {
     return name_text[type_names[rt_type_of(v)]];
 }
 
-// a string or closure is pinned or not by its handle, which every value of it must agree with
+// a string, closure or table is pinned or not by its handle, which every value of it must agree with
 static void check_pinned(rt_value v, rt_slot_kind kind, const char* where) {
     if (v.tag == rt_handle_value(pinned, kind, v.idx).tag) return;
     rt_error("%s: a %s of handle %u whose tag says it is %s", where, rt_typename(v), v.idx, v.tag & RT_COUNTED ? "counted" : "pinned");
@@ -367,6 +367,10 @@ void rt_check_kind(rt_value v, uint8_t kinds, const char* where) {
         case RT_BOOL: kind = v.b ? RT_KIND_TRUE : RT_KIND_FALSE; break;
         case RT_NUM: kind = RT_KIND_NUM; break;
         case RT_TAB:
+        case RT_TAB_PINNED:
+            check_pinned(v, RT_SLOT_TABLE, where);
+            kind = RT_KIND_TAB;
+            break;
         case RT_LOCAL_TAB: kind = RT_KIND_TAB; break;
         case RT_THREAD: kind = RT_KIND_THREAD; break;
         case RT_STR_PINNED:
@@ -790,14 +794,7 @@ void rt_register_env(rt_value env) {
     env_table = env;
 }
 bool rt_is_env(rt_value t) {
-    return t.tag == RT_TAB && env_table.tag == RT_TAB && t.idx == env_table.idx;
-}
-
-void rt_register_tables(rt_tables_view* view, const rt_layout* const* layouts, uint16_t n) {
-    cart_view = view;
-    cart_layouts = layouts;
-    cart_layout_count = n;
-    view_publish();
+    return rt_type_of(t) == RT_TYPE_TAB && rt_type_of(env_table) == RT_TYPE_TAB && t.idx == env_table.idx;
 }
 
 static const rt_layout* layout_numbered(uint32_t id) {
@@ -805,13 +802,24 @@ static const rt_layout* layout_numbered(uint32_t id) {
     return cart_layouts[id];
 }
 
-static void table_hot_grow(void) {
+// on table_new's path for every table: with rt_register_tables calling it too, gcc would call it out of line
+static inline __attribute__((always_inline)) void table_hot_grow(void) {
     if (table_hot_cap >= tables.slots.cap) return;
     table_refs = hot_realloc(table_refs, tables.slots.cap * sizeof(uint16_t));
     table_shape = hot_realloc(table_shape, tables.slots.cap * sizeof(uint16_t));
     if (table_refs == NULL || table_shape == NULL) rt_error("out of memory for tables");
     table_hot_cap = tables.slots.cap;
     // tables.items grew with them
+    view_publish();
+}
+
+void rt_register_tables(rt_tables_view* view, const rt_layout* const* layouts, uint16_t n, uint16_t pinned_tables) {
+    arena_reserve(&tables, pinned_tables);
+    table_hot_grow();
+    pinned.tabs = pinned_tables;
+    cart_view = view;
+    cart_layouts = layouts;
+    cart_layout_count = n;
     view_publish();
 }
 
@@ -822,7 +830,8 @@ static void table_hot_grow(void) {
 static rt_table** table_chunks;
 static uint16_t table_chunk_count;
 
-static rt_table* table_slot(uint16_t idx) {
+// on table_new's path for every table: with rt_pin_table calling it too, gcc would call it out of line
+static inline __attribute__((always_inline)) rt_table* table_slot(uint16_t idx) {
     uint16_t chunk = idx / TABLE_CHUNK;
     if (chunk >= table_chunk_count) {
         table_chunks = realloc(table_chunks, (chunk + 1) * sizeof(rt_table*));
@@ -856,6 +865,11 @@ static inline void mark_release(uint32_t* slots, uint16_t slot, rt_value key, rt
 static rt_value table_new(uint16_t narr, uint16_t nhash, uint16_t inline_bytes, rt_slot_kind elements);
 
 
+// an array part's handle as a value: one of an array of tables is counted (rt_element_handle)
+static inline rt_value element_handle_value(rt_slot_kind elements, uint16_t idx) {
+    return elements == RT_SLOT_TABLE ? (rt_value){.tag = RT_TAB, .idx = idx} : rt_handle_value(pinned, elements, idx);
+}
+
 // an array part's element as a value, a handle borrowed
 static rt_value element_load(uint8_t elements, const rt_table_parts* parts, uint16_t i) {
     // the generic paths serve what the compiler couldn't type, mostly boxed arrays, so those skip the dispatch
@@ -866,6 +880,10 @@ static rt_value element_load(uint8_t elements, const rt_table_parts* parts, uint
         case RT_SLOT_TRUTH: {
             uint8_t truth = ((const uint8_t*)parts->arr)[i];
             return truth ? (rt_value){.tag = RT_BOOL, .b = truth - 1u} : RT_NIL_V;
+        }
+        case RT_SLOT_TABLE: {
+            uint16_t handle = ((const uint16_t*)parts->arr)[i];
+            return handle ? (rt_value){.tag = RT_TAB, .idx = handle - 1u} : RT_NIL_V;
         }
         default: {
             uint16_t handle = ((const uint16_t*)parts->arr)[i];
@@ -891,7 +909,7 @@ static void element_init(uint8_t elements, rt_table_parts* parts, uint16_t i, rt
             ((uint8_t*)parts->arr)[i] = rt_shape_truth(value);
             return;
         default:
-            ((uint16_t*)parts->arr)[i] = rt_shape_handle(value, elements);
+            ((uint16_t*)parts->arr)[i] = rt_element_handle(value, elements);
             rt_incref(value);
             return;
     }
@@ -1123,7 +1141,7 @@ static uint16_t data_handle(const uint8_t** at, uint8_t kind, const rt_value* re
     uint32_t data = data_count(at);
     if (!data || kind == RT_SLOT_STRING) return (uint16_t)data;
     rt_value value = refs[data - 1];
-    if (kind != RT_SLOT_TABLE || value.tag != RT_TAB) rt_error("a %s value in a field kept for tables", rt_typename(value));
+    if (kind != RT_SLOT_TABLE || rt_type_of(value) != RT_TYPE_TAB) rt_error("a %s value in a field kept for tables", rt_typename(value));
     rt_incref(value);
     return (uint16_t)(value.idx + 1u);
 }
@@ -1144,8 +1162,12 @@ static void data_elements(const uint8_t** at, uint8_t elements, void* arr, uint1
             case RT_SLOT_TRUTH:
                 ((uint8_t*)arr)[i] = *(*at)++;
                 break;
-            default:
-                ((uint16_t*)arr)[i] = data_handle(at, elements, refs);
+            default: {
+                uint16_t handle = data_handle(at, elements, refs);
+                if (elements == RT_SLOT_TABLE && handle && handle - 1u < pinned.tabs)
+                    rt_error("a pinned table in an array kept for counted tables");
+                ((uint16_t*)arr)[i] = handle;
+            }
         }
     }
 }
@@ -1292,8 +1314,24 @@ static void table_destroy(rt_table* t) {
     if (layout) refs_free(t, layout, refs);
     if (t->flags & RT_TABLE_LOCAL) table_storage(t)->table = RT_NIL_V;
     parts_free(t, refs);
-    if (t->meta) rt_decref((rt_value){.tag = RT_TAB, .idx = t->meta - 1u});
+    if (t->meta) rt_decref(rt_handle_value(pinned, RT_SLOT_TABLE, t->meta - 1u));
     if (table_owns_block(t)) pool_release(t, sizeof(rt_table) + layout->bytes);
+}
+
+void rt_pin_table(rt_value* table, uint16_t handle) {
+    rt_value t = *table;
+    if (handle >= pinned.tabs) rt_error("table handle %u was not reserved for a pinned table", handle);
+    if (tables.items[handle] != NULL) rt_error("the pinned table of handle %u was built twice", handle);
+    if (t.tag != RT_TAB || table_refs[t.idx] != 1) rt_error("a table was pinned while something else held it");
+    rt_table* from = tables.items[t.idx];
+    // a table of no layout has its struct in the chunk slot of its handle, which goes to the next table given it
+    rt_table* to = table_owns_block(from) ? from : table_slot(handle);
+    if (to != from) *to = *from;
+    tables.items[handle] = to;
+    table_shape[handle] = table_shape[t.idx];
+    arena_free(&tables, t.idx);
+    table_shape[t.idx] = 0;
+    *table = (rt_value){.tag = RT_TAB_PINNED, .idx = handle};
 }
 
 static void table_free(uint16_t idx) {
@@ -1866,18 +1904,18 @@ void rt_table_setlist(rt_value tv, uint16_t first, const rt_value* values, uint1
 void rt_setmetatable(rt_value tv, rt_value meta) {
     if (!rt_is_table(tv)) rt_error("setmetatable on a %s value", rt_typename(tv));
     if (meta.tag == RT_LOCAL_TAB) rt_error("local table used as a metatable");
-    if (meta.tag != RT_TAB && meta.tag != RT_NIL) rt_error("metatable must be a table or nil");
+    if (rt_type_of(meta) != RT_TYPE_TAB && meta.tag != RT_NIL) rt_error("metatable must be a table or nil");
     rt_table* t = tab(tv);
-    rt_value old = t->meta ? (rt_value){.tag = RT_TAB, .idx = t->meta - 1u} : RT_NIL_V;
+    rt_value old = t->meta ? rt_handle_value(pinned, RT_SLOT_TABLE, t->meta - 1u) : RT_NIL_V;
     rt_incref(meta);
-    t->meta = meta.tag == RT_TAB ? meta.idx + 1 : 0;
+    t->meta = meta.tag == RT_NIL ? 0 : meta.idx + 1;
     rt_decref(old);
 }
 
 rt_value rt_getmetatable(rt_value tv) {
     if (!rt_is_table(tv)) return RT_NIL_V;
     rt_table* t = tab(tv);
-    return t->meta ? (rt_value){.tag = RT_TAB, .idx = t->meta - 1u} : RT_NIL_V;
+    return t->meta ? rt_handle_value(pinned, RT_SLOT_TABLE, t->meta - 1u) : RT_NIL_V;
 }
 
 rt_value rt_type_name(rt_value v) {
@@ -2603,7 +2641,7 @@ rt_value rt_inherit(rt_value t, const rt_inherit_rows* rows) {
         if (meta == 0) return RT_NIL_V;
         rt_value handler = row_rawget(tables.items[meta - 1], rows->index_row, rows->index_n, index);
         if (handler.tag == RT_NIL) return RT_NIL_V;
-        if (handler.tag != RT_TAB) return index_handler(handler, t, key);
+        if (rt_type_of(handler) != RT_TYPE_TAB) return index_handler(handler, t, key);
         rt_value found = row_rawget(tab(handler), rows->key_row, rows->key_n, key);
         if (found.tag != RT_NIL) return found;
         t = handler;
@@ -2682,7 +2720,7 @@ rt_value rt_get_element_handle(rt_value obj, int32_t key, rt_slot_kind kind) {
         uint16_t i;
         if (element_index(parts, key, &i)) {
             uint16_t handle = ((const uint16_t*)parts->arr)[i];
-            if (handle) return rt_handle_value(pinned, kind, handle - 1u);
+            if (handle) return element_handle_value(kind, handle - 1u);
         }
     }
     return rt_get(obj, RT_NUM_BITS(key));
@@ -2727,7 +2765,7 @@ static inline __attribute__((always_inline)) bool append_element(rt_table* t, rt
             ((uint8_t*)parts->arr)[i] = rt_shape_truth(value);
             break;
         default:
-            ((uint16_t*)parts->arr)[i] = rt_shape_handle(value, kind);
+            ((uint16_t*)parts->arr)[i] = rt_element_handle(value, kind);
             if (hand == VALUE_LENT) rt_incref(value);
             break;
     }
@@ -2779,8 +2817,8 @@ void rt_set_element_handle(rt_value obj, int32_t key, rt_slot_kind kind, rt_valu
         uint16_t i;
         if (element_index(parts, key, &i) && ((uint16_t*)parts->arr)[i]) {
             uint16_t* slot = &((uint16_t*)parts->arr)[i];
-            rt_value old = rt_handle_value(pinned, kind, *slot - 1u);
-            *slot = rt_shape_handle(value, kind);
+            rt_value old = element_handle_value(kind, *slot - 1u);
+            *slot = rt_element_handle(value, kind);
             rt_incref(value);
             rt_decref(old);
             return;
@@ -2863,7 +2901,7 @@ static inline __attribute__((always_inline)) rt_value all_element(rt_table* tabl
         }
         default: {
             uint16_t handle = ((const uint16_t*)parts->arr)[i - 1];
-            return handle ? rt_handle_value(pinned, kind, handle - 1u) : RT_NIL_V;
+            return handle ? element_handle_value(kind, handle - 1u) : RT_NIL_V;
         }
     }
 }
@@ -3040,7 +3078,7 @@ rt_value rt_checked_meta(rt_value obj) {
     if (!rt_is_table(obj)) rt_error("metatable of a %s value", rt_typename(obj));
     uint16_t meta = tab(obj)->meta;
     if (meta == 0) rt_error("a table the compiler proved has a metatable has none");
-    return (rt_value){.tag = RT_TAB, .idx = meta - 1u};
+    return rt_handle_value(pinned, RT_SLOT_TABLE, meta - 1u);
 }
 
 uint32_t rt_checked_place(rt_value obj, const uint32_t* row, uint16_t n) {
@@ -3627,7 +3665,7 @@ uint16_t rt_debug_max_refcount(void) {
     for (uint16_t i = 0; i < string_slots.cap; i++) {
         if (i >= pinned.strs && (string_slots.used[i / 32] & (1u << (i % 32))) && strs[i].refs > max) max = strs[i].refs;
     }
-    for (uint16_t i = 0; i < tables.slots.cap; i++) {
+    for (uint16_t i = pinned.tabs; i < tables.slots.cap; i++) {
         if (!(tables.slots.used[i / 32] & (1u << (i % 32)))) continue;
         if (table_refs[i] > max) max = table_refs[i];
     }
@@ -3720,6 +3758,8 @@ static void arena_clear(arena* a, void (*release)(void* item)) {
 
 static void release_table(void* item) {
     rt_table* t = item;
+    // a pinned table's handle is kept from the start, and its constructor may not have run
+    if (t == NULL) return;
     const rt_table_parts* parts = &t->parts;
     // straight to the heap: the pools are emptied too
     free(parts->arr);

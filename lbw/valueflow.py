@@ -231,14 +231,11 @@ class Narrowing:
         return Narrowing(self.mask & other.mask, self.tests + other.tests)
 
 
-def _loop_free_allocations(function: ir.Function) -> list[ir.Allocate]:
-    """The constructors of a function that no path leads back to once they have run."""
+def loop_free_blocks(function: ir.Function) -> frozenset[int]:
+    """The blocks of a function that no path leads back to once they have run."""
     blocks = {block.index: block for block in function.blocks}
-    found = []
+    found = set()
     for block in function.blocks:
-        allocations = [op for op in block.operations if isinstance(op, ir.Allocate)]
-        if not allocations:
-            continue
         seen, pending = set(), list(ir.successors(block.end))
         while pending:
             index = pending.pop()
@@ -246,8 +243,15 @@ def _loop_free_allocations(function: ir.Function) -> list[ir.Allocate]:
                 seen.add(index)
                 pending.extend(ir.successors(blocks[index].end))
         if block.index not in seen:
-            found.extend(allocations)
-    return found
+            found.add(block.index)
+    return frozenset(found)
+
+
+def loop_free_allocations(function: ir.Function) -> list[ir.Allocate]:
+    """The constructors of a function that no path leads back to once they have run."""
+    loop_free = loop_free_blocks(function)
+    return [op for block in function.blocks if block.index in loop_free for op in block.operations
+            if isinstance(op, ir.Allocate)]
 
 
 def primitives(t: int) -> frozenset:
@@ -3029,7 +3033,7 @@ def solve(res: Resolution, functions: dict[int, ir.Function], is_builtin: Callab
     solver = _Solver(res, functions, infos, is_builtin, direct, facts, set(res.assigned_globals))
     built = Counter(op.source.expression for function in functions.values() for block in function.blocks
                     for op in block.operations if isinstance(op, ir.Allocate))
-    solver.single_sites = {op.source.expression for op in _loop_free_allocations(functions[res.main.index])
+    solver.single_sites = {op.source.expression for op in loop_free_allocations(functions[res.main.index])
                            if built[op.source.expression] == 1}
     nothing = solver.values_bundle(("engine",), [])
     solver.invoke(("main",), Fn(res.main.index), nothing, ("main result",), through_value=False)

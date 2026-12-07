@@ -328,7 +328,8 @@ class FunctionEmitter:
         for value in self.definitions:
             types = self.flow.get(value)
             candidates = frozenset(v for v in flow.value(self.function.index, value) if value_kind(v) & types)
-            self.ownership[value] = classify(types, lifetime_of(candidates, self.cart.captured_functions, self.cart.framed))
+            lifetime = lifetime_of(candidates, self.cart.captured_functions, self.cart.framed, self.cart.pinned)
+            self.ownership[value] = classify(types, lifetime)
         # the statement each operation belongs to, counted from its block's start; its end shares the last one
         self.segments = {}
         for block in self.function.blocks:
@@ -1145,7 +1146,7 @@ class FunctionEmitter:
         t = self.flow.var_types.get(id(binding.var), ANY)
         flow = self.cart.type_summaries.flow
         candidates = frozenset(v for v in flow.variable(binding.var) if value_kind(v) & t)
-        return classify(t, lifetime_of(candidates, self.cart.captured_functions, self.cart.framed))
+        return classify(t, lifetime_of(candidates, self.cart.captured_functions, self.cart.framed, self.cart.pinned))
 
     def block_liveness(self, block: ir.Block, uses_at: list[set]) -> Iterator[tuple[set, set]]:
         """What is live after each operation, and before it, in order."""
@@ -1515,8 +1516,10 @@ class FunctionEmitter:
                     self.construct(result)
                 elif (elements := self.cart.elements_of(op.source.expression)) == SlotKind.BOXED:
                     self.define_owned(result, f"rt_table_new({array}, {hash})")
+                    self.pin(result)
                 else:
                     self.define_owned(result, f"rt_table_new_typed({array}, {hash}, RT_SLOT_{elements.name})")
+                    self.pin(result)
             case ir.LoadIndex(result, owner, key, mode):
                 self.load_index(result, owner, key, mode)
             case ir.StoreIndex(owner, key, value, mode):
@@ -1865,9 +1868,11 @@ class FunctionEmitter:
                 return Proof.PRESENT, f"(uint16_t)({self.value_c(value)}.idx + 1)"
         return Proof.UNPROVEN, self.value_c(value)
 
-    def store_unboxed(self, values_c: str, place: Placement, value: ir.Value) -> Proof:
+    def store_unboxed(self, values_c: str, place: Placement, value: ir.Value,
+                      handle_of: str = "rt_shape_handle") -> Proof:
         """Writes a value into an unboxed slot or element, nil as 0, but for a maybe-number's presence bit, which
-        the caller sets with the others in its word before."""
+        the caller sets with the others in its word before; handle_of converts a value not proven of the slot's kind
+        to a handle."""
         slot = f"RT_SLOT({values_c}, {UNBOXED_TYPES[place.kind]}, {place.offset})"
         if place.kind == SlotKind.NUMBER:
             self.emit(f"{slot} = {self.stored_number(value)};")
@@ -1885,7 +1890,7 @@ class FunctionEmitter:
             case Proof.UNPROVEN, SlotKind.TRUTH:
                 self.emit(f"{slot} = rt_shape_truth({c});")
             case Proof.UNPROVEN, handle:
-                self.emit(f"{slot} = rt_shape_handle({c}, {HANDLE_SLOTS[handle]});")
+                self.emit(f"{slot} = {handle_of}({c}, {HANDLE_SLOTS[handle]});")
         return proof
 
     def stored_number(self, value: ir.Value) -> str:
@@ -1964,6 +1969,11 @@ class FunctionEmitter:
             self.values[run.tables[i].result] = Emitted(Repr.VALUE, self.slot_ref(first + j), owned=first + j)
         outputs_c = f"&{self.slot_ref(first)}" if outputs else "NULL"
         self.emit(f"rt_tables_from_data({data}, {storages_c}, {inputs_c}, {outputs_c});")
+        for table in run.tables:
+            if table.result in self.uses:
+                self.pin(table.result)
+            else:
+                assert table.source.expression not in self.cart.pinned, "a pinned table nothing reads after its run"
 
     def construct(self, result: ir.Value):
         from .codegen import CodegenError
@@ -2032,6 +2042,13 @@ class FunctionEmitter:
             self.emit(f"rt_shape_given({target}, {given_refs}, {len(given)});")
         self.give_up_all(given.values())
         self.values[result] = Emitted(Repr.VALUE, target, owned=slot)
+        self.pin(result)
+
+    def pin(self, table: ir.Value):
+        """Moves a table just built to its pinned handle, when its site is pinned (pinning.py)."""
+        handle = self.cart.pinned.get(self.definitions_of(table).source.expression)
+        if handle is not None:
+            self.emit(f"rt_pin_table(&{self.values[table].c}, {handle});")
 
     def given_values(self, values: list[ir.Value], counted: list[int]) -> dict[int, Taken]:
         """Of the values a table is built with, by position, those whose references it can take over: each a slot
@@ -2094,7 +2111,7 @@ class FunctionEmitter:
                 return
         size = {"int32_t": 4, "uint16_t": 2, "uint8_t": 1}[UNBOXED_TYPES[kind]]
         for i, value in enumerate(values):
-            self.store_unboxed(elements, Placement(kind, str(size * i), 0), value)
+            self.store_unboxed(elements, Placement(kind, str(size * i), 0), value, "rt_element_handle")
 
     def construct_array(self, result: ir.Value, allocate: ir.Allocate, values: list[ir.Value], checked: list[int]):
         storage = self.storage_target(allocate.storage) or "NULL"
@@ -2119,6 +2136,7 @@ class FunctionEmitter:
         if last == NONE or last & NIL:
             self.emit(f"rt_array_trim({target});")
         self.values[result] = Emitted(Repr.VALUE, target, owned=slot)
+        self.pin(result)
 
     def res_function(self, function: int) -> FunctionInfo:
         return self.cart.function_infos[function]

@@ -1,8 +1,13 @@
-"""Pinned strings and closures, which a value's tag tells apart from counted ones: every value of an object has the
-one tag, however the value was made, so equality, table keys and typed slots see one object."""
+"""Pinned strings, closures and tables, which a value's tag tells apart from counted ones: every value of an object has
+the one tag, however the value was made, so equality, table keys and typed slots see one object."""
+import re
 from pathlib import Path
 
+from lbw.compile import compile_source
+from conftest import EVALUATOR
+from test_lbw_ownership import function_body
 from test_lbw_runtime_limits import run_c
+from test_lbw_table_parts import run_probe
 
 
 def run_lua(source: str, tmp_path: Path, run_cart) -> list[str]:
@@ -122,3 +127,178 @@ def test_checked_kinds_catch_a_tag_its_handle_disagrees_with(tmp_path, runtime):
     assert run.returncode != 0
     handle = run.stdout.splitlines()[0].split()[1]
     assert run.stdout == f"counted {handle}\nruntime error: forged: a string of handle {handle} whose tag says it is pinned\n"
+
+
+# what a cart calls to count references or to release a value that may hold one
+REFCOUNTING = re.compile(r"\brt_(?:incref|decref|incref_obj|decref_obj|store|store_ref|init|init_ref|release"
+                         r"|release_ref)\(")
+
+CLASS = """
+cls={}
+cls.__index=cls
+function cls.get(o) return o.n end
+function pass(a,b) return b end
+function hold()
+    local c=cls
+    local d=pass(c,c)
+    local o=setmetatable({n=3},d)
+    return d,o:get(),getmetatable(o)
+end
+"""
+
+
+def pinned_tables(generated: str) -> int:
+    return int(re.search(r"rt_register_tables\(&TV, LAYOUTS, [^,]+, (\d+)\);", generated).group(1))
+
+
+# a table the main chunk builds into a global nothing else is ever assigned lives as long as the cart: reading it,
+# passing it, returning it and giving it as a metatable count nothing
+def test_a_pinned_global_tables_reads_and_passes_count_no_references(tmp_path, run_cart):
+    source = CLASS + """
+    function main()
+        local d,n,m=hold()
+        printh(d==cls)
+        printh(n)
+        printh(m==cls)
+        return 0
+    end
+    """
+    generated = compile_source(EVALUATOR, source, test_hooks=True)
+    assert pinned_tables(generated) == 1 and "rt_pin_table(" in generated
+    hold = function_body(generated, "hold")
+    assert "rt_setmetatable" in hold
+    assert not REFCOUNTING.findall(hold.split("rt_setmetatable")[0]), hold
+    assert run_lua(source, tmp_path, run_cart) == ["true", "3", "true"]
+
+
+# a global given another table later, set to nil, or given a table a function builds on each call doesn't keep the
+# one table for good, so its table stays counted; a table freed once nothing holds it shows it was
+def test_a_table_that_is_replaced_or_may_be_freed_stays_counted(tmp_path, run_cart):
+    replaced = CLASS + """
+    function main()
+        local d=hold()
+        printh(d==cls)
+        cls={}
+        return 0
+    end
+    """
+    generated = compile_source(EVALUATOR, replaced, test_hooks=True)
+    assert pinned_tables(generated) == 0
+    assert REFCOUNTING.findall(function_body(generated, "hold"))
+    assert run_lua(replaced, tmp_path, run_cart) == ["true"]
+    freed = """
+    cache={1,2,3}
+    function make() return {} end
+    made=make()
+    function main()
+        local before=__internal_debug_tables_used()
+        cache=nil
+        made=nil
+        printh(before-__internal_debug_tables_used())
+        return 0
+    end
+    """
+    generated = compile_source(EVALUATOR, freed, test_hooks=True)
+    assert pinned_tables(generated) == 0
+    assert run_lua(freed, tmp_path, run_cart) == ["2"]
+
+
+# a table built in a function the main chunk calls once is as pinned as one the main chunk builds, and one built
+# by a function called twice isn't (rnd keeps the compiler from building those tables itself)
+def test_a_function_called_once_from_the_start_builds_pinned_tables(tmp_path, run_cart):
+    source = """
+    function setup() kept={x=1} end
+    function twice() return {x=2+flr(rnd(0))} end
+    setup()
+    first=twice()
+    second=twice()
+    function main()
+        printh(kept.x+first.x+second.x)
+        return 0
+    end
+    """
+    generated = compile_source(EVALUATOR, source, test_hooks=True)
+    assert pinned_tables(generated) == 1
+    assert run_lua(source, tmp_path, run_cart) == ["5"]
+
+
+# a pinned table's handle is below the reserved count, which every reader of a handle alone gives its pinned tag:
+# a typed slot, an array of tables and a metatable; counting it does nothing, so it is never freed
+def test_a_pinned_tables_handle_reads_back_pinned_and_is_never_freed(tmp_path, runtime):
+    run_probe(tmp_path, runtime, r"""
+    strings(1);
+    const rt_layout* layouts[] = {NULL};
+    // the second handle's constructor never runs, which resetting allows
+    rt_register_tables(&view, layouts, 1, 2);
+    rt_value kept = rt_table_new(0, 0);
+    rt_rawset(kept, RT_INT(1), RT_INT(7));
+    uint16_t made = kept.idx;
+    assert(made >= 2);
+    rt_pin_table(&kept, 0);
+    assert(kept.tag == RT_TAB_PINNED && kept.idx == 0 && tables.items[made] == NULL);
+    assert(rt_get_num(kept, 1 << 16).num.i == 7 && rt_rawlen(kept) == 1);
+    for (int i = 0; i < 3; i++) {
+        rt_decref(kept);
+        rt_decref_obj(kept);
+    }
+    rt_check_kind(kept, RT_KIND_TAB, "kept");
+    rt_value counted = rt_table_new(0, 0);
+    uint16_t slots[2] = {(uint16_t)(kept.idx + 1), (uint16_t)(counted.idx + 1)};
+    assert(rt_table_at(&view, (rt_value*)slots, 0).word == kept.word);
+    assert(rt_table_at(&view, (rt_value*)slots, 2).word == counted.word);
+    assert(rt_counted_table_at((rt_value*)slots, 2).word == counted.word);
+    rt_setmetatable(counted, kept);
+    assert(rt_getmetatable(counted).word == kept.word && rt_meta_of(&view, counted).word == kept.word);
+    rt_decref(counted);
+    assert(rt_debug_tables_used() == 2 && tables.items[0] != NULL && rt_rawlen(kept) == 1);
+    // a pinned table counts no references, which a leak check mustn't read
+    assert(rt_debug_max_refcount() == 0);
+    rt_reset();
+    """)
+
+
+# pinning moves a table to its handle, which only a table nothing else holds yet can do
+def test_pinning_a_table_something_else_holds_stops_the_cart(tmp_path, runtime):
+    run = run_c("""
+    rt_tables_view view;
+    rt_register_tables(&view, (const rt_layout* const[]){NULL}, 1, 1);
+    rt_value t = rt_table_new(0, 0);
+    rt_value held = rt_table_new(0, 0);
+    rt_rawset(held, RT_INT(1), t);
+    rt_pin_table(&t, 0);
+    """, tmp_path, runtime)
+    assert run.returncode != 0
+    assert run.stdout == "runtime error: a table was pinned while something else held it\n"
+
+
+# the runtime reads an array of tables' handles as counted ones, so lbw keeps an array that may hold a pinned table as
+# values, and one that gets one anyway was proven wrong
+def test_a_pinned_table_in_an_array_kept_for_tables_stops_the_cart(tmp_path, runtime):
+    run = run_c("""
+    rt_tables_view view;
+    rt_register_tables(&view, (const rt_layout* const[]){NULL}, 1, 1);
+    rt_value kept = rt_table_new(0, 0);
+    rt_pin_table(&kept, 0);
+    rt_value list = RT_NIL_V;
+    rt_array_begin(0, RT_SLOT_TABLE, NULL, &list);
+    rt_set_element_handle(list, 1 << 16, RT_SLOT_TABLE, kept);
+    """, tmp_path, runtime)
+    assert run.returncode != 0
+    assert run.stdout == "runtime error: a pinned table in an array kept for counted tables\n"
+
+
+# an array that may hold a pinned table keeps its elements as values, which read it back pinned
+def test_an_array_that_may_hold_a_pinned_table_keeps_values(tmp_path, run_cart):
+    source = """
+    k={}
+    local l={k,{}}
+    function main()
+        printh(l[1]==k)
+        printh(l[2]==k)
+        return 0
+    end
+    """
+    generated = compile_source(EVALUATOR, source, test_hooks=True)
+    assert pinned_tables(generated) == 1
+    assert "RT_SLOT_TABLE, " not in generated
+    assert run_lua(source, tmp_path, run_cart) == ["true", "false"]

@@ -23,7 +23,8 @@ from .evaluate import Evaluator, Folded
 from .folding import Folder
 from .cartfold import CartFolder, Effects, Folding, definitions, foldable_builtin, foldable_functions, \
     invariant_candidates, invariant_values, pure_functions, recorded_console, start_functions
-from .startfold import Start, StartFold, start_folds, start_reached, start_seeds
+from .startfold import Start, StartFold, engine_runs_init_once, start_folds, start_reached, start_seeds
+from .pinning import pinned_sites
 from .c import KindChecks, closure_signature
 from .api import Identifier, Invocation, Number, ParseError, flags, identifier, natural, read_macro
 from .lattice import ANY, BOOL, NIL, NONE, NUM, SCALAR, STR, TAB, Body, only, operator_metamethods
@@ -39,7 +40,7 @@ from . import valueflow
 from .backend import FunctionEmitter
 from .layout import CHAR_STRS, layout
 from .access import Fixed, Metatables, Tables, merged_keys, read as planned_read
-from .fieldcode import FieldCode
+from .fieldcode import FieldCode, HeldTables
 from .slots import Layout, SlotKind, arrangements, element_kind
 from .resumable import resumable_functions
 from .results import ResultCount, VARYING
@@ -387,6 +388,7 @@ class CartGen:
         self.constructor_refs: dict[tuple[int, ...], int] = {}
         self.functions_out: list[list[str]] = []
         defined = self.defined_once()
+        self.init = defined.get("_init")
         self.known_globals = self.find_known_globals(defined)
         # the global _ENV is a table only for carts that name it
         self.uses_env = any(isinstance(b, GlobalRef) and b.name == "_ENV" for b in res.bindings.values())
@@ -788,6 +790,11 @@ class CartGen:
     def global_safe(name: str) -> str:
         return "".join(c if c.isalnum() or c == "_" else f"_{ord(c):x}" for c in name)
 
+    def slot_tables(self, sites: frozenset[int], key: bytes) -> HeldTables:
+        held = (self.flow.field(site, key) | self.flow.string_writes(site) for site in sites)
+        return HeldTables.PINNABLE if any(isinstance(value, valueflow.Table) and value.site in self.pinned
+                                      for values in held for value in values) else HeldTables.COUNTED
+
     def function_bodies(self) -> list[tuple[FunctionInfo, ast.Block]]:
         bodies = []
         pending = [self.res.main]
@@ -831,16 +838,26 @@ class CartGen:
         # a table built in a frame's storage is a pointer, which a table handle can't hold
         framed = frame_built(((info.index, function) for info, function, _ in emitted), self.direct_calls)
         self.framed = framed
+        # the evaluator calls a folding cart's functions as it folds them, rather than the engine calling _init once
+        once = [self.res.main.index] + ([self.init.index] if self.init is not None and self.hosted is None
+                                        and engine_runs_init_once(self.chunk, self.res, self.init) else [])
+        pinned = pinned_sites(self.lowered_functions, once, self.flow, framed)
+        self.pinned = {site: handle for handle, site in enumerate(pinned)}
         shape_keys = self.type_summaries.shape_keys
         boxed = frozenset((site, name) for site, keys in shape_keys.items() if site in self.frame_holders for name in keys
                           if any(isinstance(value, valueflow.Table) and value.site in framed
                                  for value in self.flow.field(site, name) | self.flow.string_writes(site)))
         elements = valueflow.element_contents(self.flow)
-        boxed_elements = frozenset(site for site in elements if site in self.frame_holders
-                                   if any(isinstance(value, valueflow.Table) and value.site in framed
+        # an array of tables holds counted ones only, so the runtime's loops over one read a handle without testing
+        # it: an array that may hold a pinned table keeps it as a value
+        boxed_elements = frozenset(site for site in elements
+                                   if any(isinstance(value, valueflow.Table)
+                                          and (value.site in framed and site in self.frame_holders
+                                               or value.site in self.pinned)
                                           for value in self.flow.elements(site)))
         self.arranged = arrangements(shape_keys, self.slot_contents, boxed, elements, boxed_elements)
-        self.fields = FieldCode(self.layout, shape_keys, self.const_str, framed, self.kind_checks, self.global_of)
+        self.fields = FieldCode(self.layout, shape_keys, self.const_str, framed, self.kind_checks, self.global_of,
+                                self.slot_tables)
         # only the tables compiled constructors build keep elements unboxed: the runtime builds its own boxed
         built = {op.source.expression for _, function, _ in emitted for block in function.blocks
                  for op in block.operations if isinstance(op, ir.Allocate)}
@@ -1060,7 +1077,7 @@ class CartGen:
             "    memset(G, 0, sizeof(G));",
             f"    rt_register_cart_strs(K_BYTES, K_OFFSETS, {nconsts}, K);",
             "    rt_register_closures(CLOSURES_END);",
-            "    rt_register_tables(&TV, LAYOUTS, sizeof(LAYOUTS) / sizeof(LAYOUTS[0]));",
+            f"    rt_register_tables(&TV, LAYOUTS, sizeof(LAYOUTS) / sizeof(LAYOUTS[0]), {len(self.pinned)});",
         ] + (["    env_init();"] if self.uses_env else []) + seeding + [
             "    cart_main(NULL, NULL, 0, NULL, 0);",
             "}",

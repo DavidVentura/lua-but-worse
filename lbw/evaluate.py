@@ -42,11 +42,11 @@ class _Tag(IntEnum):
     NIL = 0
     BOOL = 1
     NUM = 2
-    LOCAL_TAB = 3
+    THREAD = 3
     STR = 4
     TAB = 5
     FUN = 6
-    THREAD = 7
+    LOCAL_TAB = 7
 
 
 _TYPE_MASK = 7
