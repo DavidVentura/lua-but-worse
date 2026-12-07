@@ -595,12 +595,6 @@ void rt_bi_setmetatable(rt_value* out, uint8_t nout, const rt_value* args, uint1
     ret1_owned(out, nout, rt_std_setmetatable(rt_arg(args, nargs, 0), rt_arg(args, nargs, 1)));
 }
 
-rt_value rt_std_getmetatable(rt_value t) {
-    rt_value meta = rt_getmetatable(t);
-    rt_incref(meta);
-    return meta;
-}
-
 void rt_bi_getmetatable(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
     ret1_owned(out, nout, rt_std_getmetatable(rt_arg(args, nargs, 0)));
 }

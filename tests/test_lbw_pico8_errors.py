@@ -11,6 +11,7 @@ import pytest
     ("local t = true for i = t, 2 do end", "'for' initial value must be a number"),
     ('local s = "x" for i = 1, s do end', "'for' limit must be a number"),
     ("local t = {} for i = 1, 2, t do end", "'for' step must be a number"),
+    ("local t = setmetatable({}, {__metatable = false}) setmetatable(t, nil)", "cannot change a protected metatable"),
     ("local t = {5} add(t, 1, 3)", "position out of bounds"),
     ('local t = {5} add(t, 1, "x")', "position out of bounds"),
     ("local t = true return select(t, 1)", "bad argument #1 to 'select' (number expected, got boolean)"),

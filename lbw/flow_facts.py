@@ -101,6 +101,9 @@ class FunctionFacts(FlowQueries):
     # tables shorter than the key, and the element writes, by id, that replace one
     found_elements: frozenset[ir.Value] = frozenset()
     kept_elements: frozenset[int] = frozenset()
+    # the getmetatable calls, by result, whose argument's metatables never hold __metatable, so they give the
+    # metatable itself
+    unprotected: frozenset[ir.Value] = frozenset()
 
     def numeric_vars(self):
         """ids of the locals that only ever hold numbers."""
@@ -194,6 +197,11 @@ def project_body(function: ir.Function, summaries: TypeSummaries, body: Body) ->
                                and within(op.owner, op.result, bounds.reads.get(op.result)))
     kept_elements = frozenset(id(op) for op in operations if isinstance(op, ir.StoreIndex)
                               and within(op.owner, id(op), bounds.writes.get(id(op))))
+    unprotected = frozenset(op.result for op in operations if isinstance(op, ir.Call)
+                            and isinstance(op.target, ir.Builtin) and op.target.name == "getmetatable"
+                            and op.arguments.prefix and not any(
+                                isinstance(v, Table) and flow.protected(v.site)
+                                for v in flow.body_value(function.index, body, op.arguments.prefix[0])))
     immutable = lambda values: MappingProxyType(dict(values))
     expression_types = {source: values.get(value, NONE) for source, value in function.expressions.items()}
     read_types = {source: values.get(value, NONE) for source, value in function.expressions.items()
@@ -201,4 +209,5 @@ def project_body(function: ir.Function, summaries: TypeSummaries, body: Body) ->
     return FunctionFacts(function, immutable(values), immutable(shapes), immutable(var_types), boxed,
                          immutable(initial), immutable(function.constants), immutable(counts), immutable(bundles),
                          MappingProxyType(summaries.direct), MappingProxyType(summaries.shape_keys), operations, immutable(facts),
-                         immutable(expression_types), immutable(read_types), found_elements, kept_elements)
+                         immutable(expression_types), immutable(read_types), found_elements, kept_elements,
+                         unprotected)

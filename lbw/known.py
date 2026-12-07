@@ -17,6 +17,7 @@ from typing import Optional
 
 from . import ir
 from .builtin_facts import Builtin, Calls
+from .construction import first_metatables
 from .lattice import NUM, STR, TAB, Body, Shapes
 from .resolve import LocalRef
 from .table_facts import Access, TableFacts
@@ -135,7 +136,7 @@ def settle(function: ir.Function, flow: ValueFlow, body: Body, facts: Mapping[st
             operations.append(ir.Constant(results[0], known))
             made += 1
         blocks.append(replace(block, operations=tuple(operations)))
-    unobserved = _Unobserved(blocks, quiet, constants)
+    unobserved = _Unobserved(blocks, quiet, constants, first_metatables(replace(function, blocks=tuple(blocks))))
     blocks = [replace(block, operations=tuple(op for op in block.operations if id(op) in unobserved.live))
               for block in blocks]
     results = {value for block in blocks for op in block.operations for value in ir.results(op)}
@@ -162,8 +163,9 @@ class _Unobserved:
     returning it or keying by it. A local nothing reads is stored to by nothing, which can leave a table only it held
     unobserved; a result local starts as nil, so a local held is one every store gives the table or nil."""
 
-    def __init__(self, blocks: list[ir.Block], quiet: _Quiet, constants: Mapping[ir.Value, object]):
-        self.quiet, self.constants = quiet, constants
+    def __init__(self, blocks: list[ir.Block], quiet: _Quiet, constants: Mapping[ir.Value, object],
+                 first: frozenset[int]):
+        self.quiet, self.constants, self.first = quiet, constants, first
         operations = [op for block in blocks for op in block.operations]
         self.definitions = {value: op for op in operations for value in ir.results(op)}
         self.stores: dict[LocalRef, list[ir.Store]] = {}
@@ -260,19 +262,14 @@ class _Unobserved:
                 metatables = self.quiet.values(metatable)
                 if not metatables or not all(isinstance(value, Table) or value == Primitive.NIL for value in metatables):
                     return None
-                # pico-8 refuses to replace a protected metatable, and runs a metatable's __gc once the table goes
-                flow = self.quiet.flow
-                if any(self.sets(meta.site, b"__metatable") for meta in flow.metatable(self.site(table))
-                       if isinstance(meta, Table)):
-                    return None
-                if any(self.sets(meta.site, b"__gc") for meta in metatables if isinstance(meta, Table)):
+                # pico-8 refuses to replace a protected metatable; it never runs a __gc, so the one a table is given
+                # is only a field
+                if id(op) in self.first:
+                    return table
+                if self.quiet.flow.protected(self.site(table)):
                     return None
                 return table
         return None
-
-    def sets(self, site: int, name: bytes) -> bool:
-        flow = self.quiet.flow
-        return bool(flow.field(site, name) - {Primitive.NIL}) or bool(flow.string_writes(site))
 
     def site(self, table: ir.Value) -> int:
         allocate = self.definitions[table]

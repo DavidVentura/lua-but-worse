@@ -647,6 +647,13 @@ class ValueFlow:
     def string_writes(self, site: int) -> frozenset:
         return self._get(("strings", site))
 
+    def protected(self, site: int) -> bool:
+        """Whether a metatable that site's tables can have may hold __metatable, which getmetatable gives in its
+        place and which keeps setmetatable from replacing it."""
+        return any(isinstance(meta, Table) and bool((self.field(meta.site, b"__metatable")
+                                                     | self.string_writes(meta.site)) - NIL_VALUE)
+                   for meta in self.metatable(site))
+
     def other_writes(self, site: int) -> frozenset:
         """What writes with a key that is neither a number nor a string put in site's tables."""
         return self._get(("others", site))
@@ -1545,6 +1552,33 @@ class _Solver:
     def metamethod(self, key: tuple, site: int, name: bytes, react: Callable[[AbstractValue], None]):
         """Calls react with each value that a metatable of site's tables holds under name."""
         self.watch(self.handlers(site, name), lambda new: [react(f) for f in new])
+
+    def shown(self, site: int) -> int:
+        """What getmetatable gives for site's tables once they have a metatable or nil: a metatable holding
+        __metatable gives that instead of itself."""
+        node = self.node(("shown", site))
+        if not self.once(("shown", site)):
+            return node
+
+        def metatables(new):
+            self.add(node, {value for value in new if not isinstance(value, Table)})
+            for meta in new:
+                if isinstance(meta, Table):
+                    self.show(meta.site, node)
+        self.watch(self.metatable(site), metatables)
+        return node
+
+    def show(self, meta: int, node: int):
+        protection, strings = self.field(meta, b"__metatable"), self.strings(meta)
+        self.edge_without(protection, node, NIL_VALUE)
+        self.edge_without(strings, node, NIL_VALUE)
+        itself = {Table(meta)}
+        if b"__metatable" not in self.constructed.get(meta, ()):
+            self.add(node, itself)
+            return
+        # a constructor's field is there until a write takes it away, by its name or by a key the flow can't name
+        self.watch(protection, lambda new: self.add(node, itself) if Primitive.NIL in new else None)
+        self.watch(strings, lambda new: self.add(node, itself))
 
     def handlers(self, site: int, name: bytes) -> int:
         """Every value site's metatables hold under name, gathered once for all who look it up."""
@@ -2804,7 +2838,7 @@ class _Solver:
             for value in new:
                 if isinstance(value, Table) and value.site not in watched:
                     watched.add(value.site)
-                    self.watch(self.metatable(value.site), tables)
+                    self.watch(self.shown(value.site), tables)
                     self.watch(self.handlers(value.site, b"__eq"), refilter)
             refilter(new)
         self.watch(source, tables)
@@ -2815,7 +2849,7 @@ class _Solver:
         """Whether getmetatable(value) == what test compares with can come out as the branch has it. Until both
         sides hold something, nothing does, and each value they gain can only let more through."""
         if isinstance(value, Table):
-            metatables = self.held(self.metatable(value.site))
+            metatables = self.held(self.shown(value.site))
             if value.site not in self.metatabled:
                 metatables = metatables | NIL_VALUE
         else:
@@ -2824,11 +2858,12 @@ class _Solver:
         if any(isinstance(t, Table) and self.bits_held(self.handlers(t.site, b"__eq")) for t in metatables | compared):
             # an __eq can make tables equal or not whatever they are
             return bool(metatables) and bool(compared)
-        if test.equal:
-            return bool(metatables & compared)
-        # a value is surely the one it's compared with only when it's nil or the one table of its site
-        return any(m != c or not (m == Primitive.NIL or isinstance(m, Table) and m.site in self.single_sites)
-                   for m in metatables for c in compared)
+        if not metatables or not compared:
+            return False
+        # a value is surely the one it's compared with only when it is one Lua value, such as nil or the one table of
+        # its site; a __metatable can be a string computed as the one compared with
+        outcomes = raw_equality(metatables, compared, self.single_sites)
+        return (Primitive.TRUE if test.equal else Primitive.FALSE) in outcomes
 
     def function_layout(self, lowered: ir.Function):
         """Each value's operation and block, and each block's predecessors, made once for every context of the
@@ -3164,7 +3199,7 @@ class _Solver:
                     if any(not isinstance(value, Table) or value.site not in self.metatabled for value in new):
                         self.add(out[0], NIL_VALUE)
                 self.watch(args[0], unset)
-                self.each_table(args[0], lambda s: self.edge(self.metatable(s), out[0]))
+                self.each_table(args[0], lambda s: self.edge(self.shown(s), out[0]))
                 gives(NIL_VALUE, 1)
             case "rawget":
                 self.read(key, args[0], args[1], out[0], ir.IndexMode.RAW)

@@ -356,7 +356,7 @@ typedef enum {
     NAME_NIL, NAME_BOOLEAN, NAME_NUMBER, NAME_STRING, NAME_TABLE, NAME_FUNCTION, NAME_THREAD,
     NAME_SUSPENDED, NAME_RUNNING, NAME_NORMAL, NAME_DEAD,
     NAME_INDEX, NAME_NEWINDEX, NAME_CALL, NAME_ADD, NAME_SUB, NAME_MUL, NAME_DIV, NAME_IDIV, NAME_MOD, NAME_POW,
-    NAME_UNM, NAME_LEN, NAME_CONCAT, NAME_EQ, NAME_LT, NAME_LE, NAME_PAIRS, NAME_IPAIRS,
+    NAME_UNM, NAME_LEN, NAME_CONCAT, NAME_EQ, NAME_LT, NAME_LE, NAME_PAIRS, NAME_IPAIRS, NAME_METATABLE,
     NAME_EMPTY, NAME_TRUE, NAME_FALSE, NAME_NIL_TEXT, NAME_TABLE_TEXT, NAME_FUNCTION_TEXT, NAME_THREAD_TEXT,
     NAMES
 } runtime_name;
@@ -364,7 +364,7 @@ static const char* const name_text[NAMES] = {
     "nil", "boolean", "number", "string", "table", "function", "thread",
     "suspended", "running", "normal", "dead",
     "__index", "__newindex", "__call", "__add", "__sub", "__mul", "__div", "__idiv", "__mod", "__pow",
-    "__unm", "__len", "__concat", "__eq", "__lt", "__le", "__pairs", "__ipairs",
+    "__unm", "__len", "__concat", "__eq", "__lt", "__le", "__pairs", "__ipairs", "__metatable",
     "", "true", "false", "[nil]", "[table]", "[function]", "[thread]",
 };
 // the runtime's name for each type, which type() gives
@@ -2154,12 +2154,19 @@ void rt_table_setlist(rt_value tv, uint16_t first, const rt_value* values, uint1
     }
 }
 
+// what getmetatable gives in place of a metatable holding __metatable, which also keeps setmetatable from replacing it
+static rt_value protection(rt_value meta) {
+    if (meta.tag == RT_NIL) return RT_NIL_V;
+    return rawget_borrowed(tab(meta), name_value(NAME_METATABLE));
+}
+
 void rt_setmetatable(rt_value tv, rt_value meta) {
     if (!rt_is_table(tv)) rt_raise("setmetatable on a %s value", rt_typename(tv));
     if (meta.tag & RT_LOCAL) rt_error("local table used as a metatable");
     if (rt_type_of(meta) != RT_TYPE_TAB && meta.tag != RT_NIL) rt_raise("metatable must be a table or nil");
     rt_table* t = tab(tv);
     rt_value old = t->meta ? rt_handle_value(pinned, RT_SLOT_TABLE, t->meta - 1u) : RT_NIL_V;
+    if (protection(old).tag != RT_NIL) rt_raise("cannot change a protected metatable");
     rt_meta_put(t, meta);
     rt_decref(old);
 }
@@ -2168,6 +2175,20 @@ rt_value rt_getmetatable(rt_value tv) {
     if (!rt_is_table(tv)) return RT_NIL_V;
     rt_table* t = tab(tv);
     return t->meta ? rt_handle_value(pinned, RT_SLOT_TABLE, t->meta - 1u) : RT_NIL_V;
+}
+
+rt_value rt_raw_getmetatable(rt_value t) {
+    rt_value meta = rt_getmetatable(t);
+    rt_incref(meta);
+    return meta;
+}
+
+rt_value rt_std_getmetatable(rt_value t) {
+    rt_value meta = rt_getmetatable(t);
+    rt_value shown = protection(meta);
+    if (shown.tag == RT_NIL) shown = meta;
+    rt_incref(shown);
+    return shown;
 }
 
 rt_value rt_type_name(rt_value v) {

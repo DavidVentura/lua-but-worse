@@ -30,7 +30,7 @@ end
 
 def test_a_metatable_test_known_false_makes_no_call_and_keeps_no_dead_branch(tmp_path, run_cart):
     scale = function_body(compile_source(EVALUATOR, SCALE, test_hooks=True), "scale")
-    assert "rt_std_getmetatable" not in scale and "rt_eq" not in scale, scale
+    assert "getmetatable" not in scale and "rt_eq" not in scale, scale
     assert "rt_bi_printh" not in scale, scale
     run = run_cart(SCALE, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
@@ -65,7 +65,8 @@ def test_an_operation_with_a_side_effect_stays_where_its_value_is_known(tmp_path
 def test_a_value_known_in_some_contexts_only_is_left_to_the_run(tmp_path, run_cart):
     source = SCALE.replace("local a=scale(vec(1,2),3)", "printh(scale(vec(1,2),vec(3,4)))\n    local a=scale(vec(1,2),3)")
     scale = function_body(compile_source(EVALUATOR, source, test_hooks=True), "scale")
-    assert "rt_std_getmetatable" in scale, scale
+    # no metatable of the cart holds __metatable, so getmetatable gives the metatable
+    assert "rt_raw_getmetatable" in scale, scale
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ["dot", "11", "3 6"]

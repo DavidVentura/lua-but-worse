@@ -3160,6 +3160,8 @@ class FunctionEmitter:
                 if native is None:
                     return None
                 symbol, entry = native.symbol, native.entry
+                if name == "getmetatable" and op.result in self.flow.unprotected:
+                    symbol = "rt_raw_getmetatable"
             case _:
                 return None
         tail = arguments.tail
