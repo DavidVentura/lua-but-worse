@@ -1068,3 +1068,22 @@ def test_a_call_made_in_every_context_of_its_caller_hands_its_callee_the_argumen
                and param in valueflow._targets(targets, solver.find)]
     assert len(sources) == 1
     assert sites(flow.parameter(function(infos, "inner"), 0)) == sites(flow.parameter(function(infos, "outer"), 0))
+
+
+def test_a_bounded_read_gathers_what_the_tables_it_reads_ask_rather_than_a_node_for_each():
+    flow, infos = solved('''
+    mt={__index=function(t,k) return "fallback" end}
+    function make(i) local t={} t[i]=i return setmetatable(t,mt) end
+    function main()
+      local ts={make(3),{1,2},{3,4},{5,6}}
+      local s=""
+      for t in all(ts) do
+        for i=1,#t do local v=t[i] s..=tostr(v) end
+      end
+      return s
+    end
+    ''')
+    read = flow.variable(variable(infos, "main", "v"))
+    # make's table misses the elements below 3, which its __index answers
+    assert Str(b"fallback") in read and Primitive.NUMBER in read, read
+    assert not [key for key in flow.bits if key[0] == "lookup" and isinstance(key[1], tuple)]

@@ -1911,7 +1911,7 @@ class _Solver:
         self.add(self.node(("normal access", key)), {Primitive.TRUE})
         k = _layout_key(k)
         if k == Primitive.NUMBER and key in self.bounded:
-            self.edge(self.lookup(key, site, k, mode), result)
+            self.bounded_read(key, site, k, result, mode)
             return
         self.edge(self.site_lookup(site, k, mode), result)
 
@@ -2122,24 +2122,28 @@ class _Solver:
                 self.edge(self.others(site), node)
                 self.add(node, NIL_VALUE)
 
-    def lookup(self, key: tuple, site: int, k: AbstractValue, mode: ir.IndexMode) -> int:
-        """What a bounded read of an element from site's tables gives at this access, following __index chains."""
-        node = self.node(("lookup", key, site, k, mode))
-        if not self.once(("lookup", key, site, k, mode)):
-            return node
+    def bounded_read(self, key: tuple, site: int, k: AbstractValue, result: int, mode: ir.IndexMode):
+        """What a bounded read of an element from site's tables gives at this access, following __index chains, into
+        result. What the access's __index calls give comes in once any table it reads asks a function, and the
+        functions along the chains of all of them are gathered for the access: an access reading many tables would
+        otherwise keep a node and its watchers for each, holding what every one of them can find."""
         bound = self.bounded[key].range()
-        self.edge(self.bounded_lookup(bound, site, k, mode), node)
+        self.edge(self.bounded_lookup(bound, site, k, mode), result)
         if mode != ir.IndexMode.LUA:
-            return node
+            return
         read_keys = self.node(("read keys", key))
         self.add(read_keys, {k})
-        # the access calls the __index functions along the chain, though only a miss of every table up to one
-        # gives what it gives; only once a function is there: most tables have none, and would build the call for
-        # nothing
-        self.each_table(self.chain_functions(site, b"__index"), lambda c: self.index_call(key, c, read_keys))
-        results = self.node(("index results", key))
-        self.watch(self.asking_functions(bound, site), lambda _new: self.edge(results, node))
-        return node
+        functions = self.node(("bounded chain functions", key))
+        asked = self.node(("bounded asking functions", key))
+        if self.once(("bounded read", key)):
+            # the access calls the __index functions along the chains, though only a miss of every table up to one
+            # gives what it gives; only once a function is there: most tables have none, and would build the call
+            # for nothing
+            self.each_table(functions, lambda c: self.index_call(key, c, read_keys))
+            results = self.node(("index results", key))
+            self.watch(asked, lambda _new: self.edge(results, result))
+        self.edge(self.chain_functions(site, b"__index"), functions)
+        self.edge(self.asking_functions(bound, site), asked)
 
     def asking_functions(self, bound: Range, site: int) -> int:
         """The tables a read of an element bound holds for asks __index of (asking) whose __index can be a
