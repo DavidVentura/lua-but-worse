@@ -8,6 +8,8 @@ Every token records whether a line break precedes it: shorthand `if (c) stmt` / 
 """
 from dataclasses import dataclass
 from enum import Enum, auto
+from typing import Literal, Optional, Union
+
 from . import p8scii
 
 
@@ -56,11 +58,22 @@ LUA_ESCAPES = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13, "\\":
 
 
 @dataclass(frozen=True)
-class Token:
-    kind: Kind
-    value: object        # str for names/keywords/ops, bytes for strings, str source text for numbers
+class TextToken:
+    kind: Literal[Kind.NAME, Kind.NUMBER, Kind.KEYWORD, Kind.OP, Kind.EOF]
+    value: str           # source text for numbers, empty at the end of the file
     line: int
     newline_before: bool
+
+
+@dataclass(frozen=True)
+class StringToken:
+    value: bytes
+    line: int
+    newline_before: bool
+    kind: Literal[Kind.STRING] = Kind.STRING
+
+
+Token = Union[TextToken, StringToken]
 
 
 class LexError(Exception):
@@ -89,11 +102,11 @@ class Lexer:
         self.line = 1
 
     def tokens(self) -> list[Token]:
-        out = []
+        out: list[Token] = []
         while True:
             newline = self._skip_space_and_comments()
             if self.pos >= len(self.src):
-                out.append(Token(Kind.EOF, None, self.line, True))
+                out.append(TextToken(Kind.EOF, "", self.line, True))
                 return out
             out.append(self._token(newline or not out))
 
@@ -124,11 +137,11 @@ class Lexer:
                 break
         return newline
 
-    def _skip_line(self):
+    def _skip_line(self) -> None:
         while self.pos < len(self.src) and self.src[self.pos] != "\n":
             self.pos += 1
 
-    def _long_bracket_level(self):
+    def _long_bracket_level(self) -> Optional[int]:
         """Level of a long bracket opening at pos ([[, [=[, ...), or None if there is none."""
         if self._peek() != "[":
             return None
@@ -170,25 +183,25 @@ class Lexer:
                 p8scii.encode(word)
             except ValueError as err:
                 raise LexError(f"name has a character pico-8 can't represent: {err}", line)
-            return Token(Kind.KEYWORD if word in KEYWORDS else Kind.NAME, word, line, newline_before)
+            return TextToken(Kind.KEYWORD if word in KEYWORDS else Kind.NAME, word, line, newline_before)
 
         if _is_digit(c) or (c == "." and _is_digit(self._peek(1))):
-            return Token(Kind.NUMBER, self._number(), line, newline_before)
+            return TextToken(Kind.NUMBER, self._number(), line, newline_before)
 
         if c in "\"'":
-            return Token(Kind.STRING, self._string(c), line, newline_before)
+            return StringToken(self._string(c), line, newline_before)
 
         level = self._long_bracket_level()
         if level is not None:
             try:
-                return Token(Kind.STRING, p8scii.encode(self._long_bracket(level)), line, newline_before)
+                return StringToken(p8scii.encode(self._long_bracket(level)), line, newline_before)
             except ValueError as err:
                 raise LexError(f"string has a character pico-8 can't represent: {err}", line)
 
         for op in OPERATORS:
             if self.src.startswith(op, self.pos):
                 self.pos += len(op)
-                return Token(Kind.OP, op, line, newline_before)
+                return TextToken(Kind.OP, op, line, newline_before)
 
         raise LexError(f"unexpected character {c!r}", line)
 

@@ -105,6 +105,9 @@ class Paren(Node):
 Expr = Union[Nil, Bool, Number, String, Vararg, Name, Index, Call, MethodCall, Function, Table, BinOp, UnOp, Paren]
 
 
+Target = Union[Name, Index]
+
+
 # ---- statements ----
 
 @dataclass(frozen=True)
@@ -122,13 +125,13 @@ class LocalFunction(Node):
 
 @dataclass(frozen=True)
 class Assign(Node):
-    targets: tuple[Expr, ...]   # Name or Index
+    targets: tuple["Target", ...]
     values: tuple[Expr, ...]
 
 
 @dataclass(frozen=True)
 class CompoundAssign(Node):
-    target: Expr                # Name or Index
+    target: "Target"
     op: str                     # the binary operator, e.g. "+" for +=
     value: Expr
 
@@ -207,12 +210,15 @@ class Block:
     stmts: tuple[Stmt, ...]
 
 
-def _walk(node, enters: Callable[["Node"], bool]) -> Iterator["Node"]:
+Syntax = Union[Node, Block, TableField]
+
+
+def _walk(node: object, enters: Callable[[Syntax], bool]) -> Iterator[Syntax]:
     if isinstance(node, (list, tuple)):
         for item in node:
             yield from _walk(item, enters)
         return
-    if not hasattr(node, "__dataclass_fields__"):
+    if not isinstance(node, (Node, Block, TableField)):
         return
     yield node
     if not enters(node):
@@ -221,10 +227,10 @@ def _walk(node, enters: Callable[["Node"], bool]) -> Iterator["Node"]:
         yield from _walk(getattr(node, name), enters)
 
 
-def nodes(root) -> Iterator["Node"]:
+def nodes(root: Union[Syntax, tuple[Stmt, ...]]) -> Iterator[Syntax]:
     return _walk(root, lambda node: True)
 
 
-def own_nodes(root) -> Iterator["Node"]:
+def own_nodes(root: Union[Syntax, tuple[Stmt, ...]]) -> Iterator[Syntax]:
     """The nodes of a function's own body: a nested function is yielded, but its body has its own."""
     return _walk(root, lambda node: not isinstance(node, Function))
