@@ -2107,8 +2107,9 @@ class FunctionEmitter:
                 self.emit(f"memcpy({elements}, {data}, sizeof({data}));")
                 return
             if kind.facts.handle == Handle.STR:
-                # a handle is its string's index plus one
-                data = self.cart.static_data("uint16_t", tuple(str(self.cart.const_str(c) + 1) for c in constants))
+                # a handle is its string's index plus one, and nil's is 0
+                data = self.cart.static_data("uint16_t", tuple("0" if c is None else str(self.cart.const_str(c) + 1)
+                                                               for c in constants))
                 self.emit(f"memcpy({elements}, {data}, sizeof({data}));")
                 return
         for i, value in enumerate(values):

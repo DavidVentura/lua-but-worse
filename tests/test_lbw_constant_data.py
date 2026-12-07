@@ -63,6 +63,15 @@ def test_constructors_of_constant_strings_copy_their_handles_from_data(tmp_path,
     assert run.stdout.splitlines() == ["4abcd"]
 
 
+def test_constructors_of_constant_strings_and_nils_copy_nil_as_handle_0(tmp_path, run_cart):
+    src = 'function main() local t = {"ab", "c", nil, "d", "e"} printh(#t .. t[1] .. tostr(t[3]) .. t[5]) return 0 end'
+    generated = compile_source(EVALUATOR, src, test_hooks=True)
+    assert re.search(r"static const uint16_t D\d+\[5\] = \{\d+, \d+, 0, \d+, \d+\};", generated)
+    run = run_cart(src, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ["5ab[nil]e"]
+
+
 def test_a_few_constants_are_stored_one_by_one():
     generated = compile_source(EVALUATOR, 'function main() local t = {1, "a", 3} return #t end', test_hooks=True)
     assert "static const rt_value D" not in generated and "memcpy(" not in generated
