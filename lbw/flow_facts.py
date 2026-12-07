@@ -3,6 +3,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Mapping, Optional
 
 from . import ast, ir
+from .bounds import Bound, access_bounds
 from .lattice import NIL, NONE, NUM, SCALAR, Body, Contents, Shapes, NO_SHAPES, TypeSummaries, constant_type, only
 from .results import ResultCount
 from .resolve import Binding, LocalRef, Resolution
@@ -96,6 +97,10 @@ class FunctionFacts(FlowQueries):
     operation_facts: Mapping[ir.Value | int, OperationFacts]
     expression_types: Mapping[int, int]
     read_types: Mapping[int, int]
+    # the element reads, by result, that find an element in every table they can read, as nothing makes their
+    # tables shorter than the key, and the element writes, by id, that replace one
+    found_elements: frozenset[ir.Value] = frozenset()
+    kept_elements: frozenset[int] = frozenset()
 
     def numeric_vars(self):
         """ids of the locals that only ever hold numbers."""
@@ -175,6 +180,20 @@ def project_body(function: ir.Function, summaries: TypeSummaries, body: Body) ->
             sites = Shapes(frozenset(v.site for v in flow.value(function.index, op.owner) if isinstance(v, Table)))
             sites_access = invocations.tables.indexing(sites, op.mode, key, Access.WRITE)
         facts[operation_key(op)] = OperationFacts(invocations.runs_code(op), lookup, custom, local_access, sites_access)
+    bounds = access_bounds(function)
+
+    def within(owner: ir.Value, at: ir.Value | int, bound: Optional[Bound]) -> bool:
+        sites = shapes.get(owner, NO_SHAPES)
+        if bound is None or not sites.sites or sites.unknown:
+            return False
+        # a bound a generic for's key gives holds only where the loop is the builtin's it needs (_Solver.take_bound)
+        if any(flow.walk(function.index, loop) != kind for loop, kind in bounds.conditions.get(at, ())):
+            return False
+        return all(flow.within(site, bound.range()) for site in sites.sites)
+    found_elements = frozenset(op.result for op in operations if isinstance(op, ir.LoadIndex)
+                               and within(op.owner, op.result, bounds.reads.get(op.result)))
+    kept_elements = frozenset(id(op) for op in operations if isinstance(op, ir.StoreIndex)
+                              and within(op.owner, id(op), bounds.writes.get(id(op))))
     immutable = lambda values: MappingProxyType(dict(values))
     expression_types = {source: values.get(value, NONE) for source, value in function.expressions.items()}
     read_types = {source: values.get(value, NONE) for source, value in function.expressions.items()
@@ -182,4 +201,4 @@ def project_body(function: ir.Function, summaries: TypeSummaries, body: Body) ->
     return FunctionFacts(function, immutable(values), immutable(shapes), immutable(var_types), boxed,
                          immutable(initial), immutable(function.constants), immutable(counts), immutable(bundles),
                          MappingProxyType(summaries.direct), MappingProxyType(summaries.shape_keys), operations, immutable(facts),
-                         immutable(expression_types), immutable(read_types))
+                         immutable(expression_types), immutable(read_types), found_elements, kept_elements)

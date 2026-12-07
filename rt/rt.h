@@ -507,14 +507,8 @@ void rt_shape_given(rt_value t, const uint8_t* given_slots, uint8_t ngiven);
 rt_value rt_get_num(rt_value obj, int32_t key);
 // value borrowed; obj[key] = value for a key the compiler proved is a number
 void rt_set_num(rt_value obj, int32_t key, rt_value value);
-// rt_get_num for a table whose array part the compiler proved keeps values, numbers, handles of `kind` or truths, checked
-// at run time; an element that isn't there asks everything rt_get_num would
-rt_value rt_get_element_boxed(rt_value obj, int32_t key);
-rt_value rt_get_element_number(rt_value obj, int32_t key);
-rt_value rt_get_element_handle(rt_value obj, int32_t key, rt_slot_kind kind);
-rt_value rt_get_element_truth(rt_value obj, int32_t key);
-// rt_set_num for a table whose array part the compiler proved keeps that kind, checked; a write that isn't over a
-// present element does everything rt_set_num would
+// rt_set_num for a table whose array part the compiler proved keeps that kind, which a checking cart verifies before
+// (rt_check_elements); a write that isn't over a present element does everything rt_set_num would
 void rt_set_element_boxed(rt_value obj, int32_t key, rt_value value);
 void rt_set_element_number(rt_value obj, int32_t key, int32_t bits);
 void rt_set_element_handle(rt_value obj, int32_t key, rt_slot_kind kind, rt_value value);
@@ -669,6 +663,78 @@ static inline rt_value* rt_heap_values(const rt_tables_view* view, rt_value t) {
 static inline uint16_t rt_table_layout(const rt_tables_view* view, rt_value t) {
     if (!rt_is_table(t)) rt_index_fail(t);
     return rt_layout_of(view, t);
+}
+// ---- compiled element accesses ----
+// The struct of what the compiler proved is a table. These and rt_element_index are a load or two each, which gcc
+// at -Os otherwise calls out of line in every cart
+static inline __attribute__((always_inline)) rt_table* rt_table_of(const rt_tables_view* view, rt_value t) {
+    return t.tag & RT_LOCAL ? &t.local->header : view->items[t.idx];
+}
+// rt_table_of for tables the compiler proved are never built in a frame's storage
+static inline __attribute__((always_inline)) rt_table* rt_heap_table_of(const rt_tables_view* view, rt_value t) {
+    return view->items[t.idx];
+}
+// the struct of what the compiler proved is a table or nil, which indexing errors for
+static inline __attribute__((always_inline)) rt_table* rt_indexed_table(const rt_tables_view* view, rt_value t) {
+    if (!rt_is_table(t)) rt_index_fail(t);
+    return rt_table_of(view, t);
+}
+static inline __attribute__((always_inline)) rt_table* rt_heap_indexed_table(const rt_tables_view* view,
+                                                                           rt_value t) {
+    if (!rt_is_table(t)) rt_index_fail(t);
+    return view->items[t.idx];
+}
+// A checking cart's table for an element access, verified to be a table whose array part keeps `kind`, indexing what
+// isn't one erroring as it would; and for a read the compiler proved finds an element at key, that it does
+rt_table* rt_checked_elements(rt_value t, rt_slot_kind kind);
+rt_table* rt_checked_element(rt_value t, int32_t key, rt_slot_kind kind);
+// what a checking cart verifies before it calls rt_set_element_* with a table
+void rt_check_elements(rt_value t, rt_slot_kind kind);
+// an element of a table's array part as its kind keeps it, at an index within the part
+#define RT_ELEMENT(table, type, i) (((type*)(table)->parts.arr)[i])
+// the element a number key names, if it is an integer within the array part
+static inline __attribute__((always_inline)) bool rt_element_index(const rt_table_parts* parts, int32_t key,
+                                                                   uint16_t* index) {
+    uint32_t k = (uint32_t)key >> 16;
+    if ((key & 0xFFFF) != 0 || key <= 0 || k > parts->arr_len) return false;
+    *index = (uint16_t)(k - 1u);
+    return true;
+}
+// elements the compiler proved are there, which an array of truths or handles keeps as nonzero
+static inline rt_value rt_truth_element(const rt_table* t, uint16_t i) {
+    return (rt_value){.tag = RT_BOOL, .b = RT_ELEMENT(t, const uint8_t, i) - 1u};
+}
+static inline __attribute__((always_inline)) rt_value rt_handle_element(const rt_tables_view* view, const rt_table* t,
+                                                                        uint16_t i, rt_slot_kind kind) {
+    return rt_handle_value(view->pinned, kind, RT_ELEMENT(t, const uint16_t, i) - 1u);
+}
+// t[key] for a table whose array part keeps an element kind: the element where the key names one, and otherwise
+// everything rt_get asks, __index among it
+static inline rt_value rt_number_element_or_get(const rt_table* t, rt_value tv, int32_t key) {
+    uint16_t i;
+    if (rt_element_index(&t->parts, key, &i)) return RT_NUM_BITS(RT_ELEMENT(t, const int32_t, i));
+    return rt_get(tv, RT_NUM_BITS(key));
+}
+static inline rt_value rt_boxed_element_or_get(const rt_table* t, rt_value tv, int32_t key) {
+    uint16_t i;
+    if (rt_element_index(&t->parts, key, &i) && RT_ELEMENT(t, const rt_value, i).tag != RT_NIL) {
+        return RT_ELEMENT(t, const rt_value, i);
+    }
+    return rt_get(tv, RT_NUM_BITS(key));
+}
+static inline rt_value rt_truth_element_or_get(const rt_table* t, rt_value tv, int32_t key) {
+    uint16_t i;
+    if (rt_element_index(&t->parts, key, &i) && RT_ELEMENT(t, const uint8_t, i)) return rt_truth_element(t, i);
+    return rt_get(tv, RT_NUM_BITS(key));
+}
+static inline __attribute__((always_inline)) rt_value rt_handle_element_or_get(const rt_tables_view* view,
+                                                                               const rt_table* t, rt_value tv,
+                                                                               int32_t key, rt_slot_kind kind) {
+    uint16_t i;
+    if (rt_element_index(&t->parts, key, &i) && RT_ELEMENT(t, const uint16_t, i)) {
+        return rt_handle_element(view, t, i, kind);
+    }
+    return rt_get(tv, RT_NUM_BITS(key));
 }
 static inline rt_value rt_maybe_number_at(const rt_value* values, uint16_t offset, uint8_t bit) {
     if (!(RT_PRESENCE(values, offset, bit) >> (bit % 32u) & 1u)) return RT_NIL_V;
@@ -1113,7 +1179,7 @@ static inline int32_t rt_std_bnot(rt_value a) {
 
 // Bumped whenever what carts and the firmware pass between them changes without changing the names below (a
 // value's layout, how it's passed): carts built for another number would load and then misbehave.
-#define RT_ABI 17
+#define RT_ABI 18
 
 // Every out-of-line symbol compiled carts may reference: the ELF loader resolves carts against this list,
 // so a function added above but missing here fails to load instead of linking against garbage.
@@ -1122,7 +1188,7 @@ static inline int32_t rt_std_bnot(rt_value a) {
     X(rt_incref_obj) X(rt_decref_obj) X(rt_box_new) X(rt_box_incref) X(rt_box_decref) X(rt_error) X(rt_typename) X(rt_check_kind) X(rt_check_empty) \
     X(rt_register_cart_strs) X(rt_register_closures) X(rt_str_new) X(rt_str_data) X(rt_str_len) \
     X(rt_register_arena) X(rt_arena_next) X(rt_arena_rewound) X(rt_arena_check_free) \
-    X(rt_table_new) X(rt_table_new_typed) X(rt_tables_from_data) X(rt_shape_begin) X(rt_array_begin) X(rt_shape_new) X(rt_array_new) X(rt_values_from_nums) X(rt_values_from_strs) X(rt_array_trim) X(rt_get_num) X(rt_set_num) X(rt_get_element_boxed) X(rt_get_element_number) X(rt_get_element_handle) X(rt_get_element_truth) X(rt_set_element_boxed) X(rt_set_element_number) X(rt_set_element_handle) X(rt_set_element_truth) X(rt_append_boxed) X(rt_append_number) X(rt_append_handle) X(rt_append_truth) X(rt_append_boxed_owned) X(rt_append_handle_owned) X(rt_all_next_borrowed_boxed) X(rt_all_next_borrowed_number) X(rt_all_next_borrowed_handle) X(rt_all_next_borrowed_truth) X(rt_all_next_boxed) X(rt_all_next_number) X(rt_all_next_handle) X(rt_all_next_truth) X(rt_array_values) X(rt_array_remove) X(rt_reserve_appends) X(rt_reserve_elements) X(rt_shape_refs) X(rt_shape_given) X(rt_checked_values) X(rt_checked_place) X(rt_checked_meta) X(rt_inherit) X(rt_put) X(rt_put_owned) X(rt_register_tables) X(rt_pin_table) X(rt_register_env) X(rt_index_fail) X(rt_call_method) X(rt_rawget) X(rt_rawset) X(rt_rawlen) X(rt_next) X(rt_pairs_next) X(rt_pairs_next_borrowed) X(rt_ipairs_next) X(rt_ipairs_next_borrowed) X(rt_setmetatable) X(rt_getmetatable) \
+    X(rt_table_new) X(rt_table_new_typed) X(rt_tables_from_data) X(rt_shape_begin) X(rt_array_begin) X(rt_shape_new) X(rt_array_new) X(rt_values_from_nums) X(rt_values_from_strs) X(rt_array_trim) X(rt_get_num) X(rt_set_num) X(rt_checked_elements) X(rt_checked_element) X(rt_check_elements) X(rt_set_element_boxed) X(rt_set_element_number) X(rt_set_element_handle) X(rt_set_element_truth) X(rt_append_boxed) X(rt_append_number) X(rt_append_handle) X(rt_append_truth) X(rt_append_boxed_owned) X(rt_append_handle_owned) X(rt_all_next_borrowed_boxed) X(rt_all_next_borrowed_number) X(rt_all_next_borrowed_handle) X(rt_all_next_borrowed_truth) X(rt_all_next_boxed) X(rt_all_next_number) X(rt_all_next_handle) X(rt_all_next_truth) X(rt_array_values) X(rt_array_remove) X(rt_reserve_appends) X(rt_reserve_elements) X(rt_shape_refs) X(rt_shape_given) X(rt_checked_values) X(rt_checked_place) X(rt_checked_meta) X(rt_inherit) X(rt_put) X(rt_put_owned) X(rt_register_tables) X(rt_pin_table) X(rt_register_env) X(rt_index_fail) X(rt_call_method) X(rt_rawget) X(rt_rawset) X(rt_rawlen) X(rt_next) X(rt_pairs_next) X(rt_pairs_next_borrowed) X(rt_ipairs_next) X(rt_ipairs_next_borrowed) X(rt_setmetatable) X(rt_getmetatable) \
     X(rt_table_setlist) X(rt_closure_new) X(rt_closure_get) X(rt_closure_static) X(rt_call) X(rt_method_call) \
     X(rt_return) X(rt_index) X(rt_get) X(rt_setindex) X(rt_arith) X(rt_unm_slow) X(rt_len) X(rt_concat) X(rt_builder_set) X(rt_builder_append) X(rt_builder_byte) X(rt_builder_string) X(rt_builder_clear) X(rt_builder_free) X(rt_eq) X(rt_lt) \
     X(rt_le) X(rt_tonumber_arith_slow) X(rt_arith_fail) X(rt_for_number_slow) X(rt_bitop) X(rt_bnot) X(rt_tostring) X(rt_peek_op) \

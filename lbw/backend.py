@@ -27,7 +27,7 @@ from .controlflow import executable
 from .valueflow import kind as value_kind
 from .slots import Handle, Holds, Placement, Repr as SlotRepr, SlotKind
 from . import access
-from .fieldcode import CRead, Form, Guard
+from .fieldcode import CRead, ElementKey, Form, Guard, Reach
 from .tabledata import Dictionary, Item, Positional, Run, Shaped, StringConstant, TableData, TableRef, encode
 
 if TYPE_CHECKING:
@@ -1542,7 +1542,7 @@ class FunctionEmitter:
                     # rawset itself: it checks its arguments like the builtin, and hands back the table
                     self.emit(f"rt_decref(rt_std_rawset({self.value_c(owner)}, {self.value_c(key)}, {self.value_c(value)}));")
                 else:
-                    self.set_index(owner, key, value)
+                    self.set_index(owner, key, value, Reach.WITHIN if id(op) in self.flow.kept_elements else Reach.TESTED)
             case ir.Compute():
                 self.compute(op)
             case ir.ReadMemory(result, address, width):
@@ -1749,22 +1749,25 @@ class FunctionEmitter:
             repr = Repr.NUMBER if named.form == Form.NUMBER else Repr.VALUE
             self.define(result, repr, CExpression(named.code), Validity.MUTABLE, source)
             return
-        if self.is_num(key):
-            match self.indexed_elements(owner):
-                case None:
-                    read = f"rt_get_num({o}, {self.number_c(key)})"
-                case SlotKind.BOXED:
-                    read = f"rt_get_element_boxed({o}, {self.number_c(key)})"
-                case SlotKind.NUMBER:
-                    read = f"rt_get_element_number({o}, {self.number_c(key)})"
-                case SlotKind.TRUTH:
-                    read = f"rt_get_element_truth({o}, {self.number_c(key)})"
-                case handle:
-                    assert handle.facts.repr == SlotRepr.HANDLE, handle
-                    read = f"rt_get_element_handle({o}, {self.number_c(key)}, {handle.c})"
-        else:
-            read = f"rt_get({o}, {k})"
-        self.define(result, Repr.VALUE, CExpression(read), Validity.MUTABLE, source)
+        if not self.is_num(key):
+            self.define(result, Repr.VALUE, CExpression(f"rt_get({o}, {k})"), Validity.MUTABLE, source)
+            return
+        kind = self.indexed_elements(owner)
+        if kind is None:
+            self.define(result, Repr.VALUE, CExpression(f"rt_get_num({o}, {self.number_c(key)})"), Validity.MUTABLE,
+                        source)
+            return
+        reach = Reach.WITHIN if result in self.flow.found_elements else Reach.TESTED
+        read = self.cart.fields.element_read(o, self.flow.shape(owner).sites, kind, self.guard(owner), reach,
+                                             self.element_key(key))
+        repr = Repr.NUMBER if read.form == Form.NUMBER else Repr.VALUE
+        self.define(result, repr, CExpression(read.code), Validity.MUTABLE, source)
+
+    def element_key(self, key: ir.Value) -> ElementKey:
+        constant = self.flow.constants.get(key)
+        integer = constant >> 16 if type(constant) is int and constant & 0xFFFF == 0 and 0 < constant < 1 << 31 \
+            else None
+        return ElementKey(self.number_c(key), integer)
 
     def elements(self, owner: ir.Value) -> Optional[SlotKind]:
         """What the array parts of the tables owner can be keep their elements as, if every one keeps the same kind;
@@ -1782,12 +1785,17 @@ class FunctionEmitter:
         kinds = {self.cart.elements_of(site) for site in shapes.sites}
         return kinds.pop() if len(kinds) == 1 else None
 
-    def set_index(self, owner: ir.Value, key: ir.Value, value: ir.Value):
+    def set_index(self, owner: ir.Value, key: ir.Value, value: ir.Value, reach: Reach):
         if self.named_write(owner, key, value):
             return
         if self.is_num(key):
             o, k = self.value_c(owner), self.number_c(key)
-            match self.indexed_elements(owner):
+            kind = self.indexed_elements(owner)
+            if kind is not None and reach == Reach.WITHIN and self.element_write(owner, key, value, kind):
+                return
+            if kind is not None and self.cart.kind_checks == KindChecks.CHECKED:
+                self.emit(f"rt_check_elements({o}, {kind.c});")
+            match kind:
                 case None:
                     self.emit(f"rt_set_num({o}, {k}, {self.value_c(value)});")
                 case SlotKind.BOXED:
@@ -1801,6 +1809,34 @@ class FunctionEmitter:
                     self.emit(f"rt_set_element_handle({o}, {k}, {handle.c}, {self.value_c(value)});")
         else:
             self.emit(f"rt_setindex({self.value_c(owner)}, {self.value_c(key)}, {self.value_c(value)});")
+
+    def element_write(self, owner: ir.Value, key: ir.Value, value: ir.Value, kind: SlotKind) -> bool:
+        """Writes over an element proven there, where the kind keeps what it replaces without a reference or as a
+        value: the store itself, as nothing asks __newindex of a present key."""
+        guard = self.guard(owner)
+        if guard == Guard.LOOKUP:
+            return False
+        table = self.cart.fields.element_table(self.value_c(owner), self.flow.shape(owner).sites, kind, guard,
+                                               Reach.WITHIN, self.element_key(key))
+        index = self.element_key(key).index()
+        element = f"RT_ELEMENT({table}, {kind.facts.repr.c_type}, {index})"
+        match kind:
+            # a number array releases nothing, and a number is never nil
+            case SlotKind.NUMBER:
+                self.emit(f"{element} = {self.stored_number(value)};")
+            case SlotKind.BOXED:
+                self.store_slot(element, value)
+            case SlotKind.TRUTH:
+                proof, c = self.proof(SlotKind.TRUTH, value)
+                assert proof != Proof.ABSENT, "a nil written over an element proven there"
+                self.emit(f"{element} = {c if proof == Proof.PRESENT else f'rt_shape_truth({c})'};")
+            case handle if handle.facts.repr == SlotRepr.HANDLE and handle.facts.holds == Holds.NEVER_COUNTED:
+                proof, c = self.proof(handle, value)
+                assert proof != Proof.ABSENT, "a nil written over an element proven there"
+                self.emit(f"{element} = {c if proof == Proof.PRESENT else f'rt_shape_handle({c}, {handle.c})'};")
+            case _:
+                return False
+        return True
 
     def named_write(self, owner: ir.Value, key: ir.Value, value: ir.Value) -> bool:
         """Writes by a constant string key into slots, when the tables are all known and each has a slot for it."""

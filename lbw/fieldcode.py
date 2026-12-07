@@ -19,6 +19,27 @@ class Guard(Enum):
     LOOKUP = auto()
 
 
+class Reach(Enum):
+    """Whether an element access is proven to find an element in every table it reaches."""
+    # the key is within each one's array part, which holds no nil there
+    WITHIN = auto()
+    # it can miss one, which the access tests for and then takes the generic lookup
+    TESTED = auto()
+
+
+@dataclass(frozen=True)
+class ElementKey:
+    """A number key of an element access: the C of its fix32 bits, and its integer when it is a constant one."""
+    bits: str
+    constant: Optional[int]
+
+    def index(self) -> str:
+        """The C of the index into the array part, for a key proven within it."""
+        if self.constant is not None:
+            return str(self.constant - 1)
+        return f"(uint16_t)(((uint32_t){self.bits} >> 16) - 1u)"
+
+
 class Param(Enum):
     """The C type of a constant a chain function takes as a parameter."""
     OFFSET = "uint16_t"
@@ -252,6 +273,50 @@ class FieldCode:
             case Global() | Through():
                 return CRead(Form.VALUE, self.chain(absent).call(code, o, constant))
         raise AssertionError(absent)
+
+    def element_table(self, o: str, sites: frozenset[int], kind: SlotKind, guard: Guard, reach: Reach,
+                      key: ElementKey) -> str:
+        """The C of the struct of the table an element access of a kind reaches, guard NONE or ERROR; a checking
+        build verifies the kind, and for a read proven to find its element, that it does."""
+        assert guard != Guard.LOOKUP
+        if self.checks == KindChecks.CHECKED:
+            if reach == Reach.WITHIN:
+                return f"rt_checked_element({o}, {key.bits}, {kind.c})"
+            return f"rt_checked_elements({o}, {kind.c})"
+        heap = not any(site in self.framed for site in sites)
+        if guard == Guard.ERROR:
+            return f"rt_heap_indexed_table(&TV, {o})" if heap else f"rt_indexed_table(&TV, {o})"
+        return f"rt_heap_table_of(&TV, {o})" if heap else f"rt_table_of(&TV, {o})"
+
+    def element_read(self, o: str, sites: frozenset[int], kind: SlotKind, guard: Guard, reach: Reach,
+                     key: ElementKey) -> CRead:
+        """The C of a read by a number key of tables whose array parts all keep elements of one kind: a load where
+        it is proven to find one, else a test of the key against the array part before it, which a miss or a nil
+        takes to the generic lookup; what isn't a table goes there too where guard LOOKUP lets the owner be one."""
+        table = self.element_table(o, sites, kind, Guard.NONE if guard == Guard.LOOKUP else guard, reach, key)
+        if reach == Reach.WITHIN:
+            index = key.index()
+            match kind:
+                case SlotKind.NUMBER:
+                    found = CRead(Form.NUMBER, f"RT_ELEMENT({table}, int32_t, {index})")
+                case SlotKind.BOXED:
+                    found = CRead(Form.VALUE, f"RT_ELEMENT({table}, rt_value, {index})")
+                case SlotKind.TRUTH:
+                    found = CRead(Form.VALUE, f"rt_truth_element({table}, {index})")
+                case handle:
+                    assert handle.facts.repr == Repr.HANDLE, handle
+                    found = CRead(Form.VALUE, f"rt_handle_element(&TV, {table}, {index}, {handle.c})")
+        else:
+            match kind:
+                case SlotKind.NUMBER | SlotKind.BOXED | SlotKind.TRUTH:
+                    found = CRead(Form.VALUE, f"rt_{kind.name.lower()}_element_or_get({table}, {o}, {key.bits})")
+                case handle:
+                    assert handle.facts.repr == Repr.HANDLE, handle
+                    found = CRead(Form.VALUE, f"rt_handle_element_or_get(&TV, {table}, {o}, {key.bits}, {handle.c})")
+        if guard != Guard.LOOKUP:
+            return found
+        code = f"RT_NUM_BITS({found.code})" if found.form == Form.NUMBER else found.code
+        return CRead(Form.VALUE, f"(rt_is_table({o}) ? {code} : rt_get({o}, RT_NUM_BITS({key.bits})))")
 
     def chain(self, absent: Through | Global) -> Chain:
         """The function that gives a read's value, or when it is nil what it finds through its tables' metatables,

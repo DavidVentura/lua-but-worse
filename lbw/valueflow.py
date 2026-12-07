@@ -62,6 +62,26 @@ class Length:
 
 
 @dataclass(frozen=True)
+class ArrayFacts:
+    """What decides whether a read of an element finds one in every table of a site, as the solve finds it and as the
+    backend asks of the solved flow."""
+    # nothing writes number keys to its tables after they're built, nor does a builtin change their elements
+    fixed: bool
+    # their metatables can give a __len
+    measured: bool
+    # an element can be nil
+    holes: bool
+    lengths: frozenset[Length]
+
+    def within(self, bound: Range) -> bool:
+        """Whether a read the bound holds for finds an element: the tables have no holes and are built at lengths
+        the bound is within, which nothing changes."""
+        if not self.fixed or self.measured or self.holes:
+            return False
+        return all(bound.within(length.n) for length in self.lengths)
+
+
+@dataclass(frozen=True)
 class Fn:
     """The closures of one of the cart's functions, by FunctionInfo.index."""
     function: int
@@ -413,6 +433,8 @@ class ValueFlow:
     bundles: frozenset[tuple[Context, ir.Value]]
     # sites whose tables have a metatable from when anything but the code building them can see them
     metatabled: frozenset[int] = frozenset()
+    # sites whose tables are built at a known length with no holes, unless an element can be nil
+    dense_sites: frozenset[int] = frozenset()
 
     def __post_init__(self):
         self.decoded: dict[tuple, frozenset] = {}
@@ -639,6 +661,13 @@ class ValueFlow:
 
     def global_(self, name: str) -> frozenset:
         return self.field(GLOBALS, p8scii.encode(name))
+
+    def within(self, site: int, bound: Range) -> bool:
+        """Whether a read the bound holds for finds an element in every table of site (_Solver.within)."""
+        if site not in self.dense_sites:
+            return False
+        return ArrayFacts(not self.resized(site), bool(self.site_handlers(site, "__len")),
+                          Primitive.NIL in self.elements(site), self._get(("lengths", site))).within(bound)
 
 
 @dataclass(frozen=True)
@@ -1934,11 +1963,11 @@ class _Solver:
         """Whether a read the bound holds for finds an element in every table of site: one built at a known length
         with no holes, as no element can be nil, which nothing writes number keys to or gives a __len, at every
         length it can have."""
-        if site not in self.dense_sites or self.bits_held(self.resized(site)) or self.bits_held(self.handlers(site, b"__len")):
+        if site not in self.dense_sites:
             return False
-        if self.bits_held(self.elements(site)) & self.bits(NIL_VALUE):
-            return False
-        return all(bound.within(length.n) for length in self.held(self.node(("lengths", site))))
+        return ArrayFacts(not self.bits_held(self.resized(site)), bool(self.bits_held(self.handlers(site, b"__len"))),
+                          bool(self.bits_held(self.elements(site)) & self.bits(NIL_VALUE)),
+                          self.held(self.node(("lengths", site)))).within(bound)
 
     def missing(self, bound: Range, site: int) -> int:
         """Whether a read the bound holds for can miss an element of site's tables, as soon as within() no longer
@@ -3427,7 +3456,8 @@ def _finish(solver: _Solver) -> ValueFlow:
                      frozenset(solver.invoked), CartNames(frozenset(solver.cart_names), solver.cart_names_unknown),
                      frozenset(key[1] for key in solver.done if key[0] == "function"),
                      frozenset((key[1], key[2], key[3]) for key in solver.done if key[0] == "taken edge"),
-                     frozenset(solver.points), solver.counts, frozenset(solver.bundles), _metatabled(solver))
+                     frozenset(solver.points), solver.counts, frozenset(solver.bundles), _metatabled(solver),
+                     frozenset(solver.dense_sites))
     # the reactions close over the solver, so it would wait for a collection, which compile_cart pauses, to free all
     # it built: without them it goes as soon as it's done
     solver.watchers = solver.count_watchers = None

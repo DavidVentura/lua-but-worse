@@ -212,7 +212,7 @@ def test_arrays_keep_their_elements_unboxed_through_every_generic_path(tmp_path,
     generated = compile_source(EVALUATOR, source, test_hooks=True)
     for kind in ("NUMBER", "STRING", "COUNTED_TABLE", "TRUTH"):
         assert f"rt_table_new_typed(0, 0, RT_SLOT_{kind})" in generated, kind
-    assert "rt_get_element_number(" in generated
+    assert "RT_ELEMENT(rt_heap_table_of(&TV, " in generated
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['2 6 8 10 12 96 97 98 99 9 1', 'n2', 'n3', 'n4', 'n5', '1923456', '35 5',
@@ -233,8 +233,8 @@ def test_an_element_read_is_typed_when_every_table_it_can_read_keeps_one_kind(tm
     end
     '''
     generated = compile_source(EVALUATOR, source, test_hooks=True)
-    for read in ("rt_get_element_boxed(", "rt_get_element_handle(", "rt_get_element_number(", "rt_get_element_truth(",
-                 "rt_get_num("):
+    for read in ("rt_boxed_element_or_get(", "rt_handle_element_or_get(", "rt_number_element_or_get(",
+                 "rt_truth_element_or_get(", "rt_get_num("):
         assert read in generated, read
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr

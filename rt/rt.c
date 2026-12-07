@@ -2873,19 +2873,11 @@ rt_value rt_inherit(rt_value t, const rt_inherit_rows* rows) {
     rt_error("loop in gettable");
 }
 
-// the element a number key names, if it is an integer within the array part
-static inline bool element_index(const rt_table_parts* parts, int32_t key, uint16_t* index) {
-    uint32_t k = (uint32_t)key >> 16;
-    if ((key & 0xFFFF) != 0 || key <= 0 || k > parts->arr_len) return false;
-    *index = k - 1;
-    return true;
-}
-
 // the array element a number key names, nil if there's none there
 static rt_value present_element(const rt_table* t, int32_t key) {
     const rt_table_parts* parts = &t->parts;
     uint16_t i;
-    if (!element_index(parts, key, &i)) return RT_NIL_V;
+    if (!rt_element_index(parts, key, &i)) return RT_NIL_V;
     return element_load(t->elements, parts, i);
 }
 
@@ -2903,7 +2895,7 @@ rt_value rt_get_num(rt_value obj, int32_t key) {
         uint16_t i;
         // a present element is found before any metatable would be asked; the reads the compiler couldn't type are
         // mostly of boxed or number arrays, so those two are read here and only the other kinds call out
-        if (element_index(parts, key, &i)) {
+        if (rt_element_index(parts, key, &i)) {
             if (t->elements == RT_SLOT_NUMBER) return RT_NUM_BITS(((const int32_t*)parts->arr)[i]);
             if (t->elements != RT_SLOT_BOXED) return element_or_get(obj, key, i);
             rt_value element = ((const rt_value*)parts->arr)[i];
@@ -2913,62 +2905,27 @@ rt_value rt_get_num(rt_value obj, int32_t key) {
     return rt_get(obj, RT_NUM_BITS(key));
 }
 
-// the table an element read the compiler typed reads, checked: a wrong proof would read the elements as another kind
-
-
-static rt_table* typed_table(rt_value obj, rt_slot_kind elements);
-
-// the table an element read the compiler typed reads, checked: a wrong proof would read the elements as another kind
-static const rt_table_parts* typed_parts(rt_value obj, rt_slot_kind elements) {
-    return &typed_table(obj, elements)->parts;
+rt_table* rt_checked_elements(rt_value t, rt_slot_kind kind) {
+    if (!rt_is_table(t)) rt_index_fail(t);
+    rt_table* table = tab(t);
+    if (table->elements != kind) rt_error("element access to an array of another kind");
+    return table;
 }
 
-rt_value rt_get_element_boxed(rt_value obj, int32_t key) {
-    if (rt_is_table(obj)) {
-        const rt_table_parts* parts = typed_parts(obj, RT_SLOT_BOXED);
-        uint16_t i;
-        if (element_index(parts, key, &i)) {
-            rt_value element = ((const rt_value*)parts->arr)[i];
-            if (element.tag != RT_NIL) return element;
-        }
+rt_table* rt_checked_element(rt_value t, int32_t key, rt_slot_kind kind) {
+    rt_table* table = rt_checked_elements(t, kind);
+    uint16_t i;
+    if (!rt_element_index(&table->parts, key, &i) || element_load(kind, &table->parts, i).tag == RT_NIL) {
+        rt_error("no element at a key the compiler proved has one");
     }
-    return rt_get(obj, RT_NUM_BITS(key));
+    return table;
 }
 
-rt_value rt_get_element_number(rt_value obj, int32_t key) {
-    if (rt_is_table(obj)) {
-        const rt_table_parts* parts = typed_parts(obj, RT_SLOT_NUMBER);
-        uint16_t i;
-        // a number array holds no nil, so an element within it is present
-        if (element_index(parts, key, &i)) return RT_NUM_BITS(((const int32_t*)parts->arr)[i]);
-    }
-    return rt_get(obj, RT_NUM_BITS(key));
+void rt_check_elements(rt_value t, rt_slot_kind kind) {
+    if (rt_is_table(t)) (void)rt_checked_elements(t, kind);
 }
 
-rt_value rt_get_element_handle(rt_value obj, int32_t key, rt_slot_kind kind) {
-    if (rt_is_table(obj)) {
-        const rt_table_parts* parts = typed_parts(obj, kind);
-        uint16_t i;
-        if (element_index(parts, key, &i)) {
-            uint16_t handle = ((const uint16_t*)parts->arr)[i];
-            if (handle) return handle_value(kind, handle - 1u);
-        }
-    }
-    return rt_get(obj, RT_NUM_BITS(key));
-}
-
-rt_value rt_get_element_truth(rt_value obj, int32_t key) {
-    if (rt_is_table(obj)) {
-        const rt_table_parts* parts = typed_parts(obj, RT_SLOT_TRUTH);
-        uint16_t i;
-        if (element_index(parts, key, &i)) {
-            uint8_t truth = ((const uint8_t*)parts->arr)[i];
-            if (truth) return (rt_value){.tag = RT_BOOL, .b = truth - 1u};
-        }
-    }
-    return rt_get(obj, RT_NUM_BITS(key));
-}
-
+// the table an access the compiler typed reads, checked: a wrong proof would read the elements as another kind
 static rt_table* typed_table(rt_value obj, rt_slot_kind elements) {
     rt_table* t = tab(obj);
     if (t->elements != elements) rt_error("element access to an array of another kind");
@@ -3013,10 +2970,10 @@ static inline bool appends_at(const rt_table* t, int32_t key) {
 
 void rt_set_element_boxed(rt_value obj, int32_t key, rt_value value) {
     if (rt_is_table(obj) && value.tag != RT_NIL) {
-        rt_table* t = typed_table(obj, RT_SLOT_BOXED);
+        rt_table* t = tab(obj);
         rt_table_parts* parts = &t->parts;
         uint16_t i;
-        if (element_index(parts, key, &i) && ((rt_value*)parts->arr)[i].tag != RT_NIL) {
+        if (rt_element_index(parts, key, &i) && ((rt_value*)parts->arr)[i].tag != RT_NIL) {
             rt_value old = ((rt_value*)parts->arr)[i];
             rt_incref(value);
             ((rt_value*)parts->arr)[i] = value;
@@ -3030,11 +2987,11 @@ void rt_set_element_boxed(rt_value obj, int32_t key, rt_value value) {
 
 void rt_set_element_number(rt_value obj, int32_t key, int32_t bits) {
     if (rt_is_table(obj)) {
-        rt_table* t = typed_table(obj, RT_SLOT_NUMBER);
+        rt_table* t = tab(obj);
         rt_table_parts* parts = &t->parts;
         uint16_t i;
         // a number array holds no nil, so every element within it is present
-        if (element_index(parts, key, &i)) {
+        if (rt_element_index(parts, key, &i)) {
             ((int32_t*)parts->arr)[i] = bits;
             return;
         }
@@ -3045,10 +3002,10 @@ void rt_set_element_number(rt_value obj, int32_t key, int32_t bits) {
 
 void rt_set_element_handle(rt_value obj, int32_t key, rt_slot_kind kind, rt_value value) {
     if (rt_is_table(obj) && value.tag != RT_NIL) {
-        rt_table* t = typed_table(obj, kind);
+        rt_table* t = tab(obj);
         rt_table_parts* parts = &t->parts;
         uint16_t i;
-        if (element_index(parts, key, &i) && ((uint16_t*)parts->arr)[i]) {
+        if (rt_element_index(parts, key, &i) && ((uint16_t*)parts->arr)[i]) {
             uint16_t* slot = &((uint16_t*)parts->arr)[i];
             rt_value old = handle_value(kind, *slot - 1u);
             *slot = value_handle(value, kind);
@@ -3063,10 +3020,10 @@ void rt_set_element_handle(rt_value obj, int32_t key, rt_slot_kind kind, rt_valu
 
 void rt_set_element_truth(rt_value obj, int32_t key, rt_value value) {
     if (rt_is_table(obj) && value.tag != RT_NIL) {
-        rt_table* t = typed_table(obj, RT_SLOT_TRUTH);
+        rt_table* t = tab(obj);
         rt_table_parts* parts = &t->parts;
         uint16_t i;
-        if (element_index(parts, key, &i) && ((uint8_t*)parts->arr)[i]) {
+        if (rt_element_index(parts, key, &i) && ((uint8_t*)parts->arr)[i]) {
             ((uint8_t*)parts->arr)[i] = rt_shape_truth(value);
             return;
         }
