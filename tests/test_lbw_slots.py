@@ -97,7 +97,8 @@ def test_a_table_only_compiled_code_reaches_keeps_each_kind_unboxed(tmp_path, ru
     '''
     generated = compile_source(EVALUATOR, source, test_hooks=True)
     for access in ("rt_number_at(", "rt_maybe_number_at(", "rt_put_maybe_number(", "rt_put_maybe_bits(",
-                   "rt_handle_at(", "rt_put(", "rt_truth_at(", "rt_put_truth("):
+                   "rt_string_at(", "rt_function_at(", "rt_put(", "rt_truth_at(",
+                   "rt_put_truth("):
         assert access in generated, access
     # the constructor's values are all proven of their slots' kinds, so none goes through a checked conversion
     assert re.search(r"= \(uint16_t\)\(", generated) and "rt_shape_handle(" not in generated

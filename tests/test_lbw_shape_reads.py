@@ -15,7 +15,7 @@ def function_body(generated: str, name: str) -> str:
 
 
 def shaped_reads(body: str) -> int:
-    return len(re.findall(r"\b(?:rt_value_at|rt_number_at|rt_maybe_number_at|rt_truth_at|rt_handle_at|rt_place_get|rt_place_get_as|rt_place_number)\(", body))
+    return len(re.findall(r"\b(?:rt_value_at|rt_number_at|rt_maybe_number_at|rt_truth_at|rt_string_at|rt_table_at|rt_function_at|rt_place_get|rt_place_get_as|rt_place_number)\(", body))
 
 
 def shaped_writes(body: str) -> int:

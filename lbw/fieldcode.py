@@ -57,7 +57,13 @@ def exact_read(values: str, layout: Layout, slot: int) -> CRead:
             return CRead(Form.VALUE, f"rt_maybe_number_at({values}, {place.offset}, {place.bit % 32})")
         case SlotKind.TRUTH:
             return CRead(Form.VALUE, f"rt_truth_at({values}, {place.offset})")
-    return CRead(Form.VALUE, f"rt_handle_at(&TV, {values}, {place.offset}, RT_SLOT_{place.kind.name})")
+        case SlotKind.TABLE:
+            return CRead(Form.VALUE, f"rt_table_at({values}, {place.offset})")
+        case SlotKind.STRING:
+            return CRead(Form.VALUE, f"rt_string_at(&TV, {values}, {place.offset})")
+        case SlotKind.FUNCTION:
+            return CRead(Form.VALUE, f"rt_function_at(&TV, {values}, {place.offset})")
+    raise AssertionError(f"no reader for a slot of kind {place.kind}")
 
 
 def place_c(layout: Layout, slot: int) -> str:

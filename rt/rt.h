@@ -550,9 +550,18 @@ static inline rt_value rt_maybe_number_at(const rt_value* values, uint16_t offse
     if (!(RT_PRESENCE(values, offset, bit) >> (bit % 32u) & 1u)) return RT_NIL_V;
     return RT_NUM_BITS(RT_SLOT(values, int32_t, offset));
 }
-static inline rt_value rt_handle_at(const rt_tables_view* view, const rt_value* values, uint16_t offset, rt_slot_kind kind) {
+// one reader per handle kind, as a reader taking the kind keeps a branch on it wherever it isn't inlined
+static inline rt_value rt_string_at(const rt_tables_view* view, const rt_value* values, uint16_t offset) {
     uint16_t handle = RT_SLOT(values, uint16_t, offset);
-    return handle ? rt_handle_value(view->pinned, kind, handle - 1u) : RT_NIL_V;
+    return handle ? rt_handle_value(view->pinned, RT_SLOT_STRING, handle - 1u) : RT_NIL_V;
+}
+static inline rt_value rt_table_at(const rt_value* values, uint16_t offset) {
+    uint16_t handle = RT_SLOT(values, uint16_t, offset);
+    return handle ? (rt_value){.tag = RT_TAB, .idx = handle - 1u} : RT_NIL_V;
+}
+static inline rt_value rt_function_at(const rt_tables_view* view, const rt_value* values, uint16_t offset) {
+    uint16_t handle = RT_SLOT(values, uint16_t, offset);
+    return handle ? rt_handle_value(view->pinned, RT_SLOT_FUNCTION, handle - 1u) : RT_NIL_V;
 }
 static inline rt_value rt_truth_at(const rt_value* values, uint16_t offset) {
     uint8_t truth = RT_SLOT(values, uint8_t, offset);
@@ -566,7 +575,9 @@ static inline rt_value rt_load(const rt_tables_view* view, const rt_value* value
         case RT_SLOT_MAYBE_NUMBER: return rt_maybe_number_at(values, offset, RT_PLACE_BIT(place));
         case RT_SLOT_NUMBER: return RT_NUM_BITS(RT_SLOT(values, int32_t, offset));
         case RT_SLOT_TRUTH: return rt_truth_at(values, offset);
-        default: return rt_handle_at(view, values, offset, RT_PLACE_KIND(place));
+        case RT_SLOT_STRING: return rt_string_at(view, values, offset);
+        case RT_SLOT_TABLE: return rt_table_at(values, offset);
+        default: return rt_function_at(view, values, offset);
     }
 }
 // what a row's place holds in t, nil where t's layout lacks the key
