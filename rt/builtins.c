@@ -592,7 +592,7 @@ void rt_bi_rawset(rt_value* out, uint8_t nout, const rt_value* args, uint16_t na
 }
 
 rt_value rt_std_rawequal(rt_value a, rt_value b) {
-    return RT_BOOL_V(a.tag == b.tag && (a.tag == RT_LOCAL_TAB ? a.local == b.local : a.idx == b.idx));
+    return RT_BOOL_V(a.tag == b.tag && (a.tag & RT_LOCAL ? a.local == b.local : a.idx == b.idx));
 }
 
 void rt_bi_rawequal(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {

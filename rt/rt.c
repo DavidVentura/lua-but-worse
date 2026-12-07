@@ -350,7 +350,7 @@ static const char* const name_text[NAMES] = {
 };
 // the runtime's name for each type, which type() gives
 static const uint8_t type_names[RT_TYPE_MASK + 1] = {
-    [RT_TYPE_NIL] = NAME_NIL, [RT_TYPE_BOOL] = NAME_BOOLEAN, [RT_TYPE_NUM] = NAME_NUMBER, [RT_TYPE_LOCAL_TAB] = NAME_TABLE,
+    [RT_TYPE_NIL] = NAME_NIL, [RT_TYPE_BOOL] = NAME_BOOLEAN, [RT_TYPE_NUM] = NAME_NUMBER,
     [RT_TYPE_STR] = NAME_STRING, [RT_TYPE_TAB] = NAME_TABLE, [RT_TYPE_FUN] = NAME_FUNCTION, [RT_TYPE_THREAD] = NAME_THREAD,
 };
 
@@ -772,7 +772,7 @@ static rt_value* table_values(rt_table* t) {
 }
 
 static rt_table* tab(rt_value t) {
-    return t.tag == RT_LOCAL_TAB ? &t.local->header : tables.items[t.idx];
+    return t.tag & RT_LOCAL ? &t.local->header : tables.items[t.idx];
 }
 
 // What refcounting and field access touch on every table, by handle and apart from the structs: these arrays
@@ -793,7 +793,9 @@ void rt_register_env(rt_value env) {
     env_table = env;
 }
 bool rt_is_env(rt_value t) {
-    return rt_type_of(t) == RT_TYPE_TAB && rt_type_of(env_table) == RT_TYPE_TAB && t.idx == env_table.idx;
+    // a table in a frame's storage has no handle to compare, and is never the environment
+    return rt_type_of(t) == RT_TYPE_TAB && !(t.tag & RT_LOCAL) && rt_type_of(env_table) == RT_TYPE_TAB
+           && t.idx == env_table.idx;
 }
 
 static const rt_layout* layout_numbered(uint32_t id) {
@@ -1458,7 +1460,7 @@ static void table_free(uint16_t idx) {
 // The slot comes from the product's top bits, which every bit of the key reaches; the low bits of a product only
 // see the key's low bits, and a whole number's low half is all zeros.
 static uint16_t hash_home(rt_value k, uint16_t cap) {
-    uint32_t bits = k.tag == RT_LOCAL_TAB ? (uint32_t)(uintptr_t)k.local : k.idx;
+    uint32_t bits = k.tag & RT_LOCAL ? (uint32_t)(uintptr_t)k.local : k.idx;
     // a number's integer part is its high half: swapped to the low half, consecutive integers spread as
     // consecutive handles do
     if (k.tag == RT_NUM) bits = bits >> 16 | bits << 16;
@@ -1469,7 +1471,7 @@ static uint16_t hash_home(rt_value k, uint16_t cap) {
 }
 
 static bool key_eq(rt_value a, rt_value b) {
-    return a.tag == b.tag && (a.tag == RT_LOCAL_TAB ? a.local == b.local : a.idx == b.idx);
+    return a.tag == b.tag && (a.tag & RT_LOCAL ? a.local == b.local : a.idx == b.idx);
 }
 
 static uint16_t shape_find(const rt_layout* shape, rt_value key) {
@@ -2041,7 +2043,7 @@ void rt_table_setlist(rt_value tv, uint16_t first, const rt_value* values, uint1
 
 void rt_setmetatable(rt_value tv, rt_value meta) {
     if (!rt_is_table(tv)) rt_error("setmetatable on a %s value", rt_typename(tv));
-    if (meta.tag == RT_LOCAL_TAB) rt_error("local table used as a metatable");
+    if (meta.tag & RT_LOCAL) rt_error("local table used as a metatable");
     if (rt_type_of(meta) != RT_TYPE_TAB && meta.tag != RT_NIL) rt_error("metatable must be a table or nil");
     rt_table* t = tab(tv);
     rt_value old = t->meta ? rt_handle_value(pinned, RT_SLOT_TABLE, t->meta - 1u) : RT_NIL_V;
@@ -3676,13 +3678,9 @@ void rt_tostring(rt_value* out, rt_value v) {
         case RT_TYPE_BOOL:
             rt_move(out, name_value(v.b ? NAME_TRUE : NAME_FALSE));
             return;
-        case RT_TYPE_LOCAL_TAB:
-            rt_address_shown();
-            snprintf(buf, sizeof(buf), "table: 0x%08x", (unsigned)(uintptr_t)v.local);
-            break;
         case RT_TYPE_TAB:
             rt_address_shown();
-            snprintf(buf, sizeof(buf), "table: 0x%08x", (unsigned)v.idx);
+            snprintf(buf, sizeof(buf), "table: 0x%08x", v.tag & RT_LOCAL ? (unsigned)(uintptr_t)v.local : (unsigned)v.idx);
             break;
         case RT_TYPE_FUN:
             rt_address_shown();
@@ -3913,7 +3911,6 @@ void rt_tostr_text(rt_value v, char* buf) {
         case RT_TYPE_NUM: print_fix32(v.num, buf); return;
         case RT_TYPE_NIL: strcpy(buf, "[nil]"); return;
         case RT_TYPE_BOOL: strcpy(buf, v.b ? "true" : "false"); return;
-        case RT_TYPE_LOCAL_TAB:
         case RT_TYPE_TAB: strcpy(buf, "[table]"); return;
         case RT_TYPE_FUN: strcpy(buf, "[function]"); return;
         case RT_TYPE_THREAD: strcpy(buf, "[thread]"); return;

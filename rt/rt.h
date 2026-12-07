@@ -14,17 +14,19 @@ typedef enum {
     RT_TYPE_NIL = 0,
     RT_TYPE_BOOL,
     RT_TYPE_NUM,
-    RT_TYPE_LOCAL_TAB,
+    RT_TYPE_THREAD,
     RT_TYPE_STR,
     RT_TYPE_TAB,
     RT_TYPE_FUN,
-    RT_TYPE_THREAD,
 } rt_type;
 #define RT_TYPE_MASK 7u
 // Set in the tag of a value whose object counts its references. An object is pinned or counted from when it is made
 // (see rt_pinned), so its values all have the one tag, and testing this bit is all it takes to skip counting both a
 // scalar and a pinned object, without a call or a load.
 #define RT_COUNTED 8u
+// Set in the tag of a table built in a frame's storage, whose payload is then that storage rather than a handle: a
+// table is a table by its type alone, and only what reaches into one looks at this bit.
+#define RT_LOCAL 16u
 // A table in frame storage dies with its frame, or when its storage is next built in, as the compiler proved
 // nothing keeps it past either; so it counts no references. A build checking that proof counts them too, and stops
 // the cart when one is still referenced at its end.
@@ -37,7 +39,7 @@ typedef enum {
     RT_NIL = RT_TYPE_NIL,     // zeroed memory is nil
     RT_BOOL = RT_TYPE_BOOL,
     RT_NUM = RT_TYPE_NUM,
-    RT_LOCAL_TAB = RT_TYPE_LOCAL_TAB | RT_LOCAL_COUNTED,
+    RT_LOCAL_TAB = RT_TYPE_TAB | RT_LOCAL | RT_LOCAL_COUNTED,
     RT_STR_PINNED = RT_TYPE_STR,
     RT_FUN_PINNED = RT_TYPE_FUN,
     RT_TAB_PINNED = RT_TYPE_TAB,
@@ -67,12 +69,10 @@ _Static_assert(sizeof(rt_value) == 2 * sizeof(uintptr_t), "rt_value must stay tw
 static inline rt_type rt_type_of(rt_value v) {
     return (rt_type)(v.tag & RT_TYPE_MASK);
 }
-// a table's tag is one of three, tested at once as bits of a word: as two tests of its type and of the local tag,
-// it grew past what gcc inlines at -Os, and as a mask of the type's bits, gcc's xtensa ball/bnall branches it
-// compiles to stopped a cart on the board
-#define RT_TABLE_TAGS (1u << RT_TAB | 1u << RT_TAB_PINNED | 1u << RT_LOCAL_TAB)
+// a table of any kind is one type, tested by an equality of the type's bits rather than a mask of them, whose
+// xtensa ball/bnall branches stopped a cart on the board
 static inline bool rt_is_table(rt_value v) {
-    return RT_TABLE_TAGS >> v.tag & 1u;
+    return rt_type_of(v) == RT_TYPE_TAB;
 }
 static inline bool rt_is_str(rt_value v) {
     return rt_type_of(v) == RT_TYPE_STR;
@@ -299,7 +299,6 @@ static inline __attribute__((always_inline)) uint16_t rt_pinned_count(rt_pinned 
         case RT_TYPE_BOOL:
         case RT_TYPE_NUM:
         case RT_TYPE_THREAD:
-        case RT_TYPE_LOCAL_TAB:
             break;
     }
     rt_error("no pinned handles of type %u", (unsigned)type);
@@ -400,8 +399,8 @@ void rt_tables_from_data(const uint8_t* data, rt_table_storage* const* storages,
 // keep means the compiler's proof was wrong
 static inline uint16_t rt_shape_handle(rt_value value, rt_slot_kind kind) {
     if (value.tag == RT_NIL) return 0;
-    // a table built in a frame's storage has no handle, and its type isn't RT_TYPE_TAB
-    if (rt_type_of(value) != rt_kind_type(kind)) {
+    // a table built in a frame's storage has no handle
+    if ((value.tag & (RT_TYPE_MASK | RT_LOCAL)) != rt_kind_type(kind)) {
         rt_error("a %s value in a field kept for another kind", rt_typename(value));
     }
     switch (rt_kind_holds(kind)) {
@@ -586,10 +585,10 @@ void rt_put(rt_value t, uint32_t place, uint16_t key, rt_value value);
 // the same for a value the caller no longer reads, whose reference the table takes over
 void rt_put_owned(rt_value t, uint32_t place, uint16_t key, rt_value owned);
 static inline rt_value* rt_values_of(const rt_tables_view* view, rt_value t) {
-    return t.tag == RT_LOCAL_TAB ? (rt_value*)(t.local + 1) : (rt_value*)(view->items[t.idx] + 1);
+    return t.tag & RT_LOCAL ? (rt_value*)(t.local + 1) : (rt_value*)(view->items[t.idx] + 1);
 }
 static inline uint16_t rt_layout_of(const rt_tables_view* view, rt_value t) {
-    return t.tag == RT_LOCAL_TAB ? t.local->header.layout : view->shape[t.idx];
+    return t.tag & RT_LOCAL ? t.local->header.layout : view->shape[t.idx];
 }
 _Noreturn void rt_index_fail(rt_value t);
 // the values of what the compiler proved is a table or nil, which indexing errors for
@@ -715,7 +714,7 @@ static inline rt_value rt_or_inherit(rt_value value, rt_value t, const rt_inheri
     return value.tag != RT_NIL ? value : rt_inherit(t, rows);
 }
 static inline uint16_t rt_meta_handle(const rt_tables_view* view, rt_value t) {
-    return t.tag == RT_LOCAL_TAB ? t.local->header.meta : view->items[t.idx]->meta;
+    return t.tag & RT_LOCAL ? t.local->header.meta : view->items[t.idx]->meta;
 }
 static inline bool rt_has_meta(const rt_tables_view* view, rt_value t) {
     return rt_meta_handle(view, t) != 0;

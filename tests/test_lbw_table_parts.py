@@ -140,3 +140,30 @@ def test_a_local_array_moves_to_the_pool_when_it_outgrows_its_storage(tmp_path, 
     rt_decref(child);
     assert(rt_debug_tables_used() == 0);
     '''.replace("ABANDONED", str(int(abandoned))))
+
+
+def test_a_table_in_frame_storage_is_a_table_by_its_type_and_reaches_its_storage_by_its_local_bit(tmp_path, runtime):
+    out = run_probe(tmp_path, runtime, r'''
+    void rt_bi_type(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs);
+    strings(1);
+    const rt_layout* layouts[] = {NULL};
+    rt_register_tables(&view, layouts, 1, 0);
+    rt_arena_mark mark = rt_arena_now();
+    rt_table_storage* storage = rt_arena_storage(2);
+    rt_value local = RT_NIL_V;
+    rt_value* elements = rt_array_begin(2, RT_SLOT_BOXED, storage, &local);
+    elements[0] = RT_INT(1);
+    elements[1] = RT_INT(2);
+    rt_value heap = rt_table_new(0, 0);
+    assert(rt_type_of(local) == RT_TYPE_TAB && rt_is_table(local) && (local.tag & RT_LOCAL) && local.local == storage);
+    assert(rt_type_of(heap) == RT_TYPE_TAB && rt_is_table(heap) && !(heap.tag & RT_LOCAL));
+    rt_value name = RT_NIL_V;
+    rt_bi_type(&name, 1, &local, 1);
+    rt_print_value(name);
+    rt_release(&name);
+    printf("%s %d\n", rt_typename(local), rt_rawlen(local));
+    rt_decref(local);
+    rt_decref(heap);
+    rt_arena_rewind(mark);
+    ''')
+    assert out.split() == ["table", "table", "2"]
