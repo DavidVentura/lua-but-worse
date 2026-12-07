@@ -2168,9 +2168,9 @@ class FunctionEmitter:
         data = self.cart.static_data("rt_value", tuple(self.value_c(value) for value in values))
         self.emit(f"memcpy({fields}, {data}, sizeof({data}));")
 
-    def write_elements(self, elements: str, kind: SlotKind, values: list[ir.Value]):
+    def write_elements(self, elements: str, kind: SlotKind, values: list[ir.Value], converted: dict[int, str]):
         """Writes a positional constructor's values as an array part of an unboxed kind keeps them, constants all
-        copied from the cart's data."""
+        copied from the cart's data, and those in converted as the C there gives them."""
         constants = [self.flow.constants[value] for value in values if value in self.flow.constants]
         if len(values) >= CONSTANT_DATA_LEAST and len(constants) == len(values):
             if kind == SlotKind.NUMBER:
@@ -2184,6 +2184,9 @@ class FunctionEmitter:
                 self.emit(f"memcpy({elements}, {data}, sizeof({data}));")
                 return
         for i, value in enumerate(values):
+            if i in converted:
+                self.emit(f"RT_SLOT({elements}, {kind.facts.repr.c_type}, {kind.facts.repr.size * i}) = {converted[i]};")
+                continue
             self.store_unboxed(elements, Placement(kind, str(kind.facts.repr.size * i), 0), value)
 
     def construct_array(self, result: ir.Value, allocate: ir.Allocate, values: list[ir.Value], checked: list[int]):
@@ -2193,6 +2196,17 @@ class FunctionEmitter:
         self.expect_empty(target)
         elements = self.new_label("f")
         kind = self.cart.elements_of(allocate.source.expression)
+        # rt_array_begin's length covers every element, which hold what the memory held before until written: an
+        # error converting a handle among them would leave the table to be freed over handles never written and
+        # without the references taken after them, so those conversions come first
+        converted: dict[int, str] = {}
+        if kind.facts.repr == SlotRepr.HANDLE and kind.facts.is_reference:
+            for i, value in enumerate(values):
+                proof, c = self.proof(kind, value)
+                if proof != Proof.UNPROVEN:
+                    continue
+                converted[i] = self.new_label("h")
+                self.declare(CType.HANDLE, converted[i], f"rt_shape_handle({c}, {kind.c})")
         if storage is None:
             begin = f"rt_array_new({len(values)}, {kind.c}, &{target})"
         else:
@@ -2205,7 +2219,7 @@ class FunctionEmitter:
                 self.emit(f"rt_incref({elements}[{i}]);")
         else:
             self.declare(CType.ELEMENTS, elements, begin)
-            self.write_elements(elements, kind, values)
+            self.write_elements(elements, kind, values, converted)
             if kind.facts.is_reference:
                 for i in checked:
                     self.emit(f"rt_incref({self.value_c(values[i])});")

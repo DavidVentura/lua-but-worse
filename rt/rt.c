@@ -803,7 +803,7 @@ static rt_table_parts* table_heap_parts(rt_table* t) {
     rt_table_parts* parts = &t->parts;
     if (!(t->flags & RT_TABLE_STORAGE_ARRAY)) return parts;
     size_t size = element_size(t->elements);
-    void* arr = pool_alloc(parts->arr_cap * size);
+    void* arr = pool_take(parts->arr_cap * size);
     memcpy(arr, parts->arr, parts->arr_len * size);
     parts->arr = arr;
     parts->arr_cap = pool_size(parts->arr_cap * size) / size;
@@ -1110,20 +1110,27 @@ rt_value* rt_shape_begin(const rt_layout* layout, rt_table_storage* storage, rt_
     return fields;
 }
 
-void* rt_array_begin(uint16_t n, rt_slot_kind elements, rt_table_storage* storage, rt_frame_table kind, rt_value* table) {
+// rt_array_begin's table, its array part with room for n elements and none in it yet
+static rt_table_parts* array_begin(uint16_t n, rt_slot_kind elements, rt_table_storage* storage, rt_frame_table kind,
+                                   rt_value* table) {
     if (storage == NULL) {
         *table = table_new(n, 0, 0, elements);
-        rt_table_parts* parts = &tab(*table)->parts;
-        parts->arr_len = n;
-        return parts->arr;
+        return &tab(*table)->parts;
     }
     *table = storage_begin(storage, kind, RT_TABLE_STORAGE_ARRAY);
     rt_table* t = &storage->header;
     t->elements = elements;
     t->parts.arr = storage_fields(storage);
     t->parts.arr_cap = n;
-    t->parts.arr_len = n;
-    return storage_fields(storage);
+    return &t->parts;
+}
+
+// the cart works out every element before it begins the table, converting first those whose conversion could fail
+// where freeing the table reads them, so the length covers them from the start
+void* rt_array_begin(uint16_t n, rt_slot_kind elements, rt_table_storage* storage, rt_frame_table kind, rt_value* table) {
+    rt_table_parts* parts = array_begin(n, elements, storage, kind, table);
+    parts->arr_len = n;
+    return parts->arr;
 }
 
 rt_value* rt_shape_new(const rt_layout* layout, rt_value* table) {
@@ -1182,9 +1189,11 @@ static rt_value table_new(uint16_t narr, uint16_t nhash, uint16_t inline_bytes, 
     table_refs[idx] = 1;
     table_shape[idx] = 0;
     rt_table_parts* parts = &t->parts;
+    // nothing reads an array part past its length, and what grows the length writes the elements it covers, so
+    // the buffer is left as the pool had it
     if (narr) {
         size_t size = element_size(elements);
-        parts->arr = pool_alloc(narr * size);
+        parts->arr = pool_take(narr * size);
         parts->arr_cap = pool_size(narr * size) / size;
     }
     if (nhash) {
@@ -1364,8 +1373,10 @@ void rt_tables_from_data(const uint8_t* data, rt_table_storage* const* storages,
             case DATA_POSITIONAL: {
                 uint16_t n = (uint16_t)data_count(&at);
                 rt_table_storage* storage = first & DATA_IN_STORAGE ? storages[data_count(&at)] : NULL;
-                void* arr = rt_array_begin(n, elements, storage, RT_FRAME_COUNTED, &tv);
-                data_elements(&at, elements, arr, n, refs);
+                // data that can't be read stops it partway, so the length covers the elements once they are written
+                rt_table_parts* parts = array_begin(n, elements, storage, RT_FRAME_COUNTED, &tv);
+                data_elements(&at, elements, parts->arr, n, refs);
+                parts->arr_len = n;
                 break;
             }
             case DATA_DICTIONARY: {
@@ -1759,8 +1770,8 @@ static void array_reserve(rt_table* t, uint16_t n) {
     while (cap < n) cap *= 2;
     if (cap > 0xFFFF) rt_error("table array too large");
     size_t size = element_size(t->elements);
-    void* grown = pool_alloc(cap * size);
-    if (parts->arr_cap) memcpy(grown, parts->arr, parts->arr_cap * size);
+    void* grown = pool_take(cap * size);
+    if (parts->arr_len) memcpy(grown, parts->arr, parts->arr_len * size);
     pool_release(parts->arr, parts->arr_cap * size);
     parts->arr = grown;
     parts->arr_cap = pool_size(cap * size) / size;
@@ -1778,8 +1789,8 @@ static void array_room(rt_table* t, uint32_t n) {
     if (cap < 4) cap = 4;
     if (cap > 0xFFFF) cap = 0xFFFF;
     size_t size = element_size(t->elements);
-    void* grown = pool_alloc(cap * size);
-    if (parts->arr_cap) memcpy(grown, parts->arr, parts->arr_cap * size);
+    void* grown = pool_take(cap * size);
+    if (parts->arr_len) memcpy(grown, parts->arr, parts->arr_len * size);
     pool_release(parts->arr, parts->arr_cap * size);
     parts->arr = grown;
     parts->arr_cap = pool_size(cap * size) / size;

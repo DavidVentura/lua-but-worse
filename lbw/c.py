@@ -38,6 +38,8 @@ class Type(Enum):
     NUMBER = "int32_t"
     COUNTER = "int64_t"
     COUNT = "uint16_t"
+    # a handle as an unboxed slot or element keeps it
+    HANDLE = "uint16_t"
     BOOLEAN = "bool"
     CLOSURE = "rt_closure*"
     BOX = "rt_box*"
