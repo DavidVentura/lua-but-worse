@@ -162,7 +162,7 @@ def test_a_table_a_dispatched_call_builds_takes_the_callers_storage(tmp_path, ru
     end
     '''
     main = function_body(compile_source(EVALUATOR, source, test_hooks=True), "main")
-    assert re.search(r"f\d+_vec_plus_value\(L\d+_table, ", main)
+    assert re.search(r"f\d+_vec_plus_value\(\(rt_table_storage\*\)\(L\d+_frame \+ [^,]+\), ", main)
     check(source, tmp_path, run_cart, kind_checks, ['18'])
 
 

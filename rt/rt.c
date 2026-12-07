@@ -644,8 +644,8 @@ typedef struct {
 } arena_chunk;
 static arena_chunk* arena_chunks;
 static uint16_t arena_chunk_count, arena_chunk_cap;
-static uint16_t arena_current;
-static uint32_t arena_used;
+// the running cart's (rt_register_arena)
+static rt_arena* frame_arena;
 #ifdef RT_CHECK_LOCAL_LIFETIMES
 static rt_table_storage** live_tables;
 static uint16_t live_count, live_cap;
@@ -655,44 +655,26 @@ static uint16_t live_count, live_cap;
 static rt_table_storage** grown_tables;
 static uint16_t grown_count, grown_cap;
 
-rt_arena_mark rt_arena_now(void) {
-    return (rt_arena_mark){.chunk = arena_current, .used = arena_used};
+void rt_register_arena(rt_arena* cart_arena) {
+    frame_arena = cart_arena;
+    *frame_arena = (rt_arena){0};
 }
 
 static rt_value* storage_fields(rt_table_storage* storage) {
     return storage->values;
 }
 
-#ifdef RT_CHECK_LOCAL_LIFETIMES
-// whether storage is in what a rewind to mark gives back
-static bool arena_after(rt_arena_mark mark, const rt_table_storage* storage) {
-    const uint8_t* at = (const uint8_t*)storage;
-    for (uint16_t i = mark.chunk; i < arena_chunk_count && i <= arena_current; i++) {
-        const uint8_t* from = arena_chunks[i].data + (i == mark.chunk ? mark.used : 0);
-        if (at >= from && at < arena_chunks[i].data + arena_chunks[i].size) return true;
+// the chunk whose free run ends at end, or none for an arena not yet in one
+static int32_t arena_chunk_ending(const uint8_t* end) {
+    for (uint16_t i = 0; i < arena_chunk_count; i++) {
+        if (arena_chunks[i].data + arena_chunks[i].size == end) return i;
     }
-    return false;
-}
-#endif
-
-void rt_arena_rewind(rt_arena_mark mark) {
-#ifdef RT_CHECK_LOCAL_LIFETIMES
-    for (uint16_t i = 0; i < live_count; i++) {
-        if (arena_after(mark, live_tables[i])) rt_error("a table in frame storage outlived its frame");
-    }
-#endif
-    for (uint16_t i = mark.chunk; i < arena_chunk_count && i <= arena_current; i++) {
-        uint32_t from = i == mark.chunk ? mark.used : 0;
-        POOL_POISON(arena_chunks[i].data + from, arena_chunks[i].size - from);
-    }
-    arena_current = mark.chunk;
-    arena_used = mark.used;
+    return -1;
 }
 
-// the chunk after the current one, big enough for a block of size bytes: the chunks past the current one hold
-// nothing, so one too small is replaced
-static void arena_next(uint32_t size) {
-    uint16_t next = arena_chunk_count ? arena_current + 1 : 0;
+// The frames past the arena's chunk hold nothing, so the next one too small for a frame is replaced
+uint8_t* rt_arena_next(uint32_t bytes) {
+    uint16_t next = (uint16_t)(arena_chunk_ending(frame_arena->end) + 1);
     if (next == arena_chunk_count) {
         if (arena_chunk_count == arena_chunk_cap) {
             arena_chunk_cap = arena_chunk_cap ? arena_chunk_cap * 2 : 8;
@@ -702,29 +684,45 @@ static void arena_next(uint32_t size) {
         arena_chunks[arena_chunk_count++] = (arena_chunk){0};
     }
     arena_chunk* chunk = &arena_chunks[next];
-    if (chunk->size < size) {
+    if (chunk->size < bytes) {
         free(chunk->data);
-        chunk->size = size > ARENA_CHUNK ? size : ARENA_CHUNK;
+        chunk->size = bytes > ARENA_CHUNK ? bytes : ARENA_CHUNK;
         chunk->data = xmalloc(chunk->size);
         POOL_POISON(chunk->data, chunk->size);
     }
-    arena_current = next;
-    arena_used = 0;
+    frame_arena->top = chunk->data + bytes;
+    frame_arena->end = chunk->data + chunk->size;
+    return chunk->data;
 }
 
-void* rt_arena_take(uint32_t bytes) {
-    uint32_t size = (bytes + 7u) & ~7u;
-    if (arena_chunk_count == 0 || arena_used + size > arena_chunks[arena_current].size) arena_next(size);
-    uint8_t* p = arena_chunks[arena_current].data + arena_used;
-    arena_used += size;
-    POOL_UNPOISON(p, size);
-    return p;
+void rt_arena_check_free(const uint8_t* taken, uint32_t bytes) {
+#ifdef RT_CHECK_LOCAL_LIFETIMES
+    for (uint16_t i = 0; i < live_count; i++) {
+        const uint8_t* at = (const uint8_t*)live_tables[i];
+        if (at >= taken && at < taken + bytes) rt_error("a table in frame storage outlived its frame");
+    }
+#else
+    (void)taken;
+    (void)bytes;
+#endif
 }
 
-rt_table_storage* rt_arena_storage(uint16_t capacity) {
-    rt_table_storage* storage = rt_arena_take(sizeof(rt_table_storage) + capacity * sizeof(rt_value));
-    storage->refs = 0;
-    return storage;
+void rt_arena_rewound(rt_arena mark) {
+    // from the chunk the mark is in to the one the arena is in, what the frames since took
+    int32_t first = arena_chunk_ending(mark.end), last = arena_chunk_ending(frame_arena->end);
+    if (first < 0) first = 0;
+    for (int32_t i = first; i <= last; i++) {
+        uint8_t* from = i == first && mark.top ? mark.top : arena_chunks[i].data;
+#ifdef RT_CHECK_LOCAL_LIFETIMES
+        uint8_t* to = arena_chunks[i].data + arena_chunks[i].size;
+        for (uint16_t j = 0; j < live_count; j++) {
+            if ((uint8_t*)live_tables[j] >= from && (uint8_t*)live_tables[j] < to) {
+                rt_error("a table in frame storage outlived its frame");
+            }
+        }
+#endif
+        POOL_POISON(from, arena_chunks[i].data + arena_chunks[i].size - from);
+    }
 }
 
 static void arena_reset(void) {
@@ -735,8 +733,8 @@ static void arena_reset(void) {
     free(arena_chunks);
     arena_chunks = NULL;
     arena_chunk_count = arena_chunk_cap = 0;
-    arena_current = 0;
-    arena_used = 0;
+    if (frame_arena) *frame_arena = (rt_arena){0};
+    frame_arena = NULL;
 #ifdef RT_CHECK_LOCAL_LIFETIMES
     free(live_tables);
     live_tables = NULL;
@@ -773,7 +771,10 @@ static void storage_shrunk(rt_table_storage* storage) {
 // there
 static rt_value storage_begin(rt_table_storage* storage, rt_frame_table kind, uint8_t flags) {
 #ifdef RT_CHECK_LOCAL_LIFETIMES
-    if (storage->refs) rt_error("a table in frame storage outlived its storage");
+    // by the live set rather than the count, as a cart built without checking lifetimes doesn't zero what it takes
+    if (storage->live < live_count && live_tables[storage->live] == storage) {
+        rt_error("a table in frame storage outlived its storage");
+    }
     if (live_count == live_cap) {
         live_cap = live_cap ? live_cap * 2 : 8;
         live_tables = realloc(live_tables, live_cap * sizeof(*live_tables));

@@ -4,7 +4,7 @@
 from collections import Counter
 from dataclasses import dataclass
 from enum import Enum, auto
-from typing import TYPE_CHECKING, Iterator, Optional
+from typing import TYPE_CHECKING, Iterable, Iterator, Optional
 
 from . import ir
 from .c import Declaration as CDeclaration, KindChecks, Locals as CLocals, Type as CType, argument_or_nil, arguments_from, \
@@ -39,6 +39,11 @@ class Repr(Enum):
     SCALAR = auto()     # an rt_value that never holds a reference
     VALUE = auto()      # an rt_value that may hold one
 
+
+
+def storage_bytes(storages: Iterable[ir.FrameStorage]) -> str:
+    """The bytes the storage for these tables takes, a constant C works out as it knows the struct's size."""
+    return " + ".join(f"RT_STORAGE_BYTES({storage.fields})" for storage in storages) or "0"
 
 
 class Proof(Enum):
@@ -218,7 +223,9 @@ class FunctionEmitter:
         self.free_slots: list[int] = []
         self.boxes: list[str] = []
         self.builders: list[str] = []
-        self.local_tables: dict[ir.FrameStorage, str] = {}
+        self.local_tables: set[ir.FrameStorage] = set()
+        # where the frame's storage starts, from which each of its tables in frame storage is at a fixed offset
+        self.frame_base: Optional[str] = None
         # whether anything takes storage from the arena as it's built, which the frame gives back when it returns
         self.takes_arena = False
         self.resume_points = 0
@@ -2154,12 +2161,14 @@ class FunctionEmitter:
                 return self.result_storage
             case ir.FrameStorage():
                 assert target in self.function.frame_storage
-                if target not in self.local_tables:
-                    self.local_tables[target] = self.new_label("table")
-                return self.local_tables[target]
+                if self.frame_base is None:
+                    self.frame_base = self.new_label("frame")
+                below = self.function.frame_storage[:self.function.frame_storage.index(target)]
+                self.local_tables.add(target)
+                return f"(rt_table_storage*)({self.frame_base} + {storage_bytes(below)})"
             case ir.ArenaStorage(fields):
                 self.takes_arena = True
-                return f"rt_arena_storage({fields})"
+                return f"(rt_table_storage*)rt_arena_take(&ARENA, RT_STORAGE_BYTES({fields}))"
         raise AssertionError(target)
 
     def compute(self, op: ir.Compute):
@@ -3393,9 +3402,12 @@ class FunctionEmitter:
             self.emit(f"rt_builder_free(&{builder});")
         assert set(self.local_tables) == set(self.function.frame_storage)
         assert not (self.resumable and (self.local_tables or self.takes_arena)), "a frame that can suspend keeps no storage"
-        arena = self.new_label("arena") if self.local_tables or self.takes_arena else None
+        # a frame whose tables die before anything it calls can take from the arena uses the room at its top
+        # without taking it, so it has nothing to give back
+        leaf = not self.takes_arena and self.info.index not in self.cart.calling_into_arena
+        arena = self.new_label("arena") if self.takes_arena or self.local_tables and not leaf else None
         if arena is not None:
-            self.emit(f"rt_arena_rewind({arena});")
+            self.emit(f"rt_frame_rewind(&ARENA, {arena});")
         epilogue = self.lines
         body = lines + epilogue
         header = [closure_signature(self.c_name) + " {"]
@@ -3409,10 +3421,14 @@ class FunctionEmitter:
         prologue += [f"    rt_box* {box} = NULL;" for box in self.boxes]
         prologue += [f"    rt_builder {builder} = {{0}};" for builder in self.builders]
         prologue += ["    " + line for line in self.hoisted]
-        if arena is not None:
-            prologue.append(f"    rt_arena_mark {arena} = rt_arena_now();")
-        for target, name in self.local_tables.items():
-            prologue.append(f"    rt_table_storage* {name} = rt_arena_storage({target.fields});")
+        if self.local_tables:
+            size = storage_bytes(self.function.frame_storage)
+            taken = f"rt_frame_take(&ARENA, &{arena}, {size})" if arena is not None else f"rt_arena_room(&ARENA, {size})"
+            if arena is not None:
+                prologue.append(f"    rt_arena {arena};")
+            prologue.append(f"    uint8_t* {self.frame_base} = {taken};")
+        elif arena is not None:
+            prologue.append(f"    rt_arena {arena} = ARENA;")
         if self.native_entry:
             entry = self.native_entry
             if entry.result == ReturnKind.NUMBER:

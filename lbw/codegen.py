@@ -42,7 +42,7 @@ from .layout import CHAR_STRS, layout
 from .access import Fixed, Metatables, Tables, merged_keys, read as planned_read
 from .fieldcode import FieldCode, HeldTables
 from .ownership import counts
-from .frame_tables import FrameTable, frame_table
+from .frame_tables import FrameTable, calling_into_arena, frame_table
 from .slots import Counts, Held, Layout, SlotKind, arrangements, element_kind
 from .resumable import resumable_functions
 from .results import ResultCount, VARYING
@@ -857,6 +857,10 @@ class CartGen:
                                         and engine_runs_init_once(self.chunk, self.res, self.init) else [])
         pinned = pinned_sites(self.lowered_functions, once, self.flow, framed)
         self.pinned = {site: handle for handle, site in enumerate(pinned)}
+        plans: dict[int, list[ir.Function]] = {}
+        for info, function, _ in emitted:
+            plans.setdefault(info.index, []).append(function)
+        self.calling_into_arena = calling_into_arena(plans, self.effects.scans)
         shape_keys = self.type_summaries.shape_keys
         boxed = frozenset((site, name) for site, keys in shape_keys.items() if site in self.frame_holders for name in keys
                           if any(isinstance(value, valueflow.Table) and value.site in framed
@@ -887,6 +891,7 @@ class CartGen:
         consts = sorted(self.consts.items(), key=lambda kv: kv[1])
         out.append(f"static uint16_t K[{max(len(consts), 1)}];")
         out.append(f"static rt_value G[{max(len(self.globals), 1)}];")
+        out.append("static rt_arena ARENA;")
         if self.uses_env:
             # the global _ENV as a table, and the globals only ever named through it
             out.append("static rt_value ENV, ENV_REST;")
@@ -1091,6 +1096,7 @@ class CartGen:
             f"    rt_register_cart_strs(K_BYTES, K_OFFSETS, {nconsts}, K);",
             "    rt_register_closures(CLOSURES_END);",
             f"    rt_register_tables(&TV, LAYOUTS, sizeof(LAYOUTS) / sizeof(LAYOUTS[0]), {len(self.pinned)});",
+            "    rt_register_arena(&ARENA);",
         ] + (["    env_init();"] if self.uses_env else []) + seeding + [
             "    cart_main(NULL, NULL, 0, NULL, 0);",
             "}",

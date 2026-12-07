@@ -577,7 +577,7 @@ def test_the_tables_metamethods_build_take_storage_from_the_operators_frame(tmp_
     generated = compile_source(EVALUATOR, source, test_hooks=True)
     shift = re.search(r"static \w+ f\d+_shift_value\([^;]*?\{\n.*?\n}\n", generated, re.S).group()
     # a * 2 and -b die in shift, and what their sum builds is shift's own result
-    assert len(re.findall(r"f\d+_anon_value\(L\d+_table, ", shift)) == 2
+    assert len(re.findall(r"f\d+_anon_value\(\(rt_table_storage\*\)\(L\d+_frame \+ [^,]+\), ", shift)) == 2
     assert re.search(r"f\d+_anon_value\(table_storage, ", shift)
     assert "_value(NULL" not in shift
     run = run_cart(source, tmp_path)

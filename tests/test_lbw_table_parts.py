@@ -10,6 +10,12 @@ PRELUDE = r'''
 #include "rt.c"
 uint8_t rt_peek(uint16_t addr) { (void)addr; return 0; }
 static rt_tables_view view;
+static rt_arena ARENA;
+// storage in the frame arena, which the runtime forgets on a reset
+static rt_table_storage* frame_storage(uint16_t n) {
+    if (frame_arena == NULL) rt_register_arena(&ARENA);
+    return (rt_table_storage*)rt_arena_take(&ARENA, RT_STORAGE_BYTES(n));
+}
 // a layout of n boxed slots keyed by the cart's strings 0..n-1
 static rt_layout boxed_layout(uint8_t n, uint16_t* keys, uint8_t* index, uint16_t cap) {
     for (uint8_t i = 0; i < n; i++) keys[i] = RT_CHAR_STRS + i;
@@ -114,8 +120,9 @@ def test_a_local_array_moves_to_the_pool_when_it_outgrows_its_storage(tmp_path, 
     const rt_layout* layouts[] = {NULL};
     rt_register_tables(&view, layouts, 1, 0);
     rt_value child = rt_table_new(0, 0);
-    rt_arena_mark mark = rt_arena_now();
-    rt_table_storage* storage = rt_arena_storage(2);
+    if (frame_arena == NULL) rt_register_arena(&ARENA);
+    rt_arena mark = ARENA;
+    rt_table_storage* storage = frame_storage(2);
     rt_value t = RT_NIL_V;
     rt_value* elements = rt_array_begin(2, RT_SLOT_BOXED, storage, RT_FRAME_COUNTED, &t);
     elements[0] = RT_INT(7);
@@ -136,7 +143,7 @@ def test_a_local_array_moves_to_the_pool_when_it_outgrows_its_storage(tmp_path, 
     }
     rt_decref(t);
     assert(storage->refs == 0 && table_refs[child.idx] == 1);
-    rt_arena_rewind(mark);
+    rt_frame_rewind(&ARENA, mark);
     rt_decref(child);
     assert(rt_debug_tables_used() == 0);
     '''.replace("ABANDONED", str(int(abandoned))))
@@ -148,8 +155,9 @@ def test_a_table_in_frame_storage_is_a_table_by_its_type_and_reaches_its_storage
     strings(1);
     const rt_layout* layouts[] = {NULL};
     rt_register_tables(&view, layouts, 1, 0);
-    rt_arena_mark mark = rt_arena_now();
-    rt_table_storage* storage = rt_arena_storage(2);
+    if (frame_arena == NULL) rt_register_arena(&ARENA);
+    rt_arena mark = ARENA;
+    rt_table_storage* storage = frame_storage(2);
     rt_value local = RT_NIL_V;
     rt_value* elements = rt_array_begin(2, RT_SLOT_BOXED, storage, RT_FRAME_PLAIN, &local);
     elements[0] = RT_INT(1);
@@ -164,7 +172,7 @@ def test_a_table_in_frame_storage_is_a_table_by_its_type_and_reaches_its_storage
     printf("%s %d\n", rt_typename(local), rt_rawlen(local));
     rt_decref(local);
     rt_decref(heap);
-    rt_arena_rewind(mark);
+    rt_frame_rewind(&ARENA, mark);
     ''')
     assert out.split() == ["table", "table", "2"]
 
@@ -188,15 +196,14 @@ UNRELEASED = r'''
     layout = boxed_layout(1, keys, index, 4);
     const rt_layout* layouts[] = {NULL, &layout};
     rt_register_tables(&view, layouts, 2, 0);
-    rt_arena_mark mark = rt_arena_now();
-    rt_table_storage* storage = rt_arena_storage(1);
+    if (frame_arena == NULL) rt_register_arena(&ARENA);
+    rt_arena mark = ARENA;
+    rt_table_storage* storage = frame_storage(1);
     rt_value t = shaped(&layout, storage, RT_INT(1));
-    rt_arena_mark taken = rt_arena_now();
-    assert(taken.used > mark.used || taken.chunk != mark.chunk);
+    assert(ARENA.top != mark.top);
     (void)t;
-    rt_arena_rewind(mark);
-    rt_arena_mark back = rt_arena_now();
-    assert(back.chunk == mark.chunk && back.used == mark.used);
+    rt_frame_rewind(&ARENA, mark);
+    assert(ARENA.top == mark.top && ARENA.end == mark.end);
     printf("rewound\n");
 '''
 
@@ -216,14 +223,15 @@ def test_a_checked_build_stops_at_a_plain_frame_table_holding_something_to_relea
     strings(1);
     const rt_layout* layouts[] = {NULL};
     rt_register_tables(&view, layouts, 1, 0);
-    rt_arena_mark mark = rt_arena_now();
+    if (frame_arena == NULL) rt_register_arena(&ARENA);
+    rt_arena mark = ARENA;
     rt_value t = RT_NIL_V;
-    rt_value* elements = rt_array_begin(1, RT_SLOT_BOXED, rt_arena_storage(1), RT_FRAME_PLAIN, &t);
+    rt_value* elements = rt_array_begin(1, RT_SLOT_BOXED, frame_storage(1), RT_FRAME_PLAIN, &t);
     elements[0] = RT_INT(1);
     rt_value child = rt_table_new(0, 0);
     rt_rawset(t, RT_INT(1), child);
     rt_decref(child);
     rt_decref(t);
-    rt_arena_rewind(mark);
+    rt_frame_rewind(&ARENA, mark);
     ''', True)
     assert run.returncode != 0 and "proven to hold nothing to release holds a counted element" in run.stdout + run.stderr

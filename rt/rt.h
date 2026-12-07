@@ -378,16 +378,63 @@ struct rt_table_storage {
 // dies (a reference it counted, a buffer from the pool or a metatable), so it needn't know when that is and counts
 // no references; or something, so it counts them and releases what it holds with its last one
 typedef enum { RT_FRAME_PLAIN, RT_FRAME_COUNTED } rt_frame_table;
-// Where the frame arena reached, which a frame rewinds it to when it returns, giving back what it took after
+// The bytes of storage for a table of up to n fields, which keep the next storage after them aligned for its values
+#define RT_STORAGE_BYTES(n) ((uint32_t)(sizeof(rt_table_storage) + (n) * sizeof(rt_value)))
+// The free run of the frame arena's chunk the frames are in, a stack the tables in frame storage live on off the C
+// stack. The cart keeps it, so taking from it and giving back compile to a few instructions in the cart, and
+// registers it with the runtime, which moves it to another chunk when a frame needs more than this one has. A frame
+// notes it when it starts, and sets it back to that when it returns.
 typedef struct {
-    uint16_t chunk;
-    uint32_t used;
-} rt_arena_mark;
-rt_arena_mark rt_arena_now(void);
-void rt_arena_rewind(rt_arena_mark mark);
-void* rt_arena_take(uint32_t bytes);
-// storage for a table of up to capacity fields, in the frame arena
-rt_table_storage* rt_arena_storage(uint16_t capacity);
+    uint8_t* top;
+    uint8_t* end;
+} rt_arena;
+void rt_register_arena(rt_arena* arena);
+// bytes from the start of the next chunk with room for them, which the arena moves on to
+uint8_t* rt_arena_next(uint32_t bytes);
+// what a rewind to mark gives back is checked for tables left in it when checking lifetimes, and made unusable in
+// a sanitized build
+void rt_arena_rewound(rt_arena mark);
+// a frame that uses the room at the arena's top gives nothing back, so the next frame there finds what it left alive
+// when checking lifetimes
+void rt_arena_check_free(const uint8_t* taken, uint32_t bytes);
+#if defined(__SANITIZE_ADDRESS__)
+#include <sanitizer/asan_interface.h>
+#endif
+// bytes from the arena
+static inline uint8_t* rt_arena_take(rt_arena* arena, uint32_t bytes) {
+    uint8_t* taken = arena->top;
+    if ((uint32_t)(arena->end - taken) < bytes) {
+        taken = rt_arena_next(bytes);
+    } else {
+        arena->top = taken + bytes;
+    }
+#if defined(__SANITIZE_ADDRESS__)
+    ASAN_UNPOISON_MEMORY_REGION(taken, bytes);
+#endif
+#ifdef RT_CHECK_LOCAL_LIFETIMES
+    rt_arena_check_free(taken, bytes);
+#endif
+    return taken;
+}
+// a frame's storage for its tables, bytes taken from the arena, which mark notes the arena from before
+static inline uint8_t* rt_frame_take(rt_arena* arena, rt_arena* mark, uint32_t bytes) {
+    *mark = *arena;
+    return rt_arena_take(arena, bytes);
+}
+// the arena as a frame found it, giving back what the frame took
+static inline void rt_frame_rewind(rt_arena* arena, rt_arena mark) {
+#if defined(RT_CHECK_LOCAL_LIFETIMES) || defined(__SANITIZE_ADDRESS__)
+    rt_arena_rewound(mark);
+#endif
+    *arena = mark;
+}
+// Storage for a frame whose tables all die before it calls anything that takes from the arena: the room at the
+// arena's top, which the frame uses without taking it, so it neither notes nor rewinds the arena
+static inline uint8_t* rt_arena_room(rt_arena* arena, uint32_t bytes) {
+    uint8_t* room = rt_arena_take(arena, bytes);
+    arena->top = room;
+    return room;
+}
 // A table of this layout, in storage or else on the heap, stored owned into *table (which holds nothing): the
 // cart then writes every one of the returned fields before anything reads the table, without references
 rt_value* rt_shape_begin(const rt_layout* layout, rt_table_storage* storage, rt_frame_table kind, rt_value* table);
@@ -1070,7 +1117,7 @@ static inline int32_t rt_std_bnot(rt_value a) {
 #define RT_EXPORTS(X) \
     X(rt_incref_obj) X(rt_decref_obj) X(rt_box_new) X(rt_box_incref) X(rt_box_decref) X(rt_error) X(rt_typename) X(rt_check_kind) X(rt_check_empty) \
     X(rt_register_cart_strs) X(rt_register_closures) X(rt_str_new) X(rt_str_data) X(rt_str_len) \
-    X(rt_arena_now) X(rt_arena_rewind) X(rt_arena_take) X(rt_arena_storage) \
+    X(rt_register_arena) X(rt_arena_next) X(rt_arena_rewound) X(rt_arena_check_free) \
     X(rt_table_new) X(rt_table_new_typed) X(rt_tables_from_data) X(rt_shape_begin) X(rt_array_begin) X(rt_values_from_nums) X(rt_values_from_strs) X(rt_array_trim) X(rt_get_num) X(rt_set_num) X(rt_get_element_boxed) X(rt_get_element_number) X(rt_get_element_handle) X(rt_get_element_truth) X(rt_set_element_boxed) X(rt_set_element_number) X(rt_set_element_handle) X(rt_set_element_truth) X(rt_append_boxed) X(rt_append_number) X(rt_append_handle) X(rt_append_truth) X(rt_append_boxed_owned) X(rt_append_handle_owned) X(rt_all_next_borrowed_boxed) X(rt_all_next_borrowed_number) X(rt_all_next_borrowed_handle) X(rt_all_next_borrowed_truth) X(rt_all_next_boxed) X(rt_all_next_number) X(rt_all_next_handle) X(rt_all_next_truth) X(rt_array_values) X(rt_array_remove) X(rt_reserve_appends) X(rt_reserve_elements) X(rt_shape_refs) X(rt_shape_given) X(rt_checked_values) X(rt_checked_place) X(rt_checked_meta) X(rt_inherit) X(rt_put) X(rt_put_owned) X(rt_register_tables) X(rt_pin_table) X(rt_register_env) X(rt_index_fail) X(rt_call_method) X(rt_rawget) X(rt_rawset) X(rt_rawlen) X(rt_next) X(rt_pairs_next) X(rt_pairs_next_borrowed) X(rt_ipairs_next) X(rt_ipairs_next_borrowed) X(rt_setmetatable) X(rt_getmetatable) \
     X(rt_table_setlist) X(rt_closure_new) X(rt_closure_get) X(rt_closure_static) X(rt_call) X(rt_method_call) \
     X(rt_return) X(rt_index) X(rt_get) X(rt_setindex) X(rt_arith) X(rt_unm_slow) X(rt_len) X(rt_concat) X(rt_builder_set) X(rt_builder_append) X(rt_builder_byte) X(rt_builder_string) X(rt_builder_clear) X(rt_builder_free) X(rt_eq) X(rt_lt) \

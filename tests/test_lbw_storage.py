@@ -1,3 +1,4 @@
+import re
 import pytest
 
 from lbw import ir
@@ -388,9 +389,10 @@ def test_runtime_reset_after_local_storage_frame_unwinds(tmp_path, runtime):
     static const rt_layout shape={.cap=4,.id=1,.n=1,.refs=1,.elements=RT_SLOT_BOXED,.counts={[RT_SLOT_BOXED]=1},.bytes=sizeof(rt_value),.handles=sizeof(rt_value),.keys=keys,.index=index_slots};
     static const rt_layout* const layouts[]={NULL,&shape};
     static rt_tables_view view;
+    static rt_arena arena;
     uint8_t rt_peek(uint16_t addr) { return 0; }
     static void create_and_unwind(void) {
-        rt_table_storage* storage=rt_arena_storage(1);
+        rt_table_storage* storage=(rt_table_storage*)rt_arena_take(&arena,RT_STORAGE_BYTES(1));
         rt_value child=rt_table_new(0,0);
         rt_value table=shaped(&shape,&child,checked,1,storage);
         rt_decref(child);
@@ -403,17 +405,19 @@ def test_runtime_reset_after_local_storage_frame_unwinds(tmp_path, runtime):
         uint16_t ids[1];
         rt_register_cart_strs("xx",strings_offsets,1,ids);
         rt_register_tables(&view,layouts,2,0);
+        rt_register_arena(&arena);
         if (!setjmp(jump)) create_and_unwind();
         rt_reset();
         assert(rt_debug_tables_used()==0);
         rt_register_cart_strs("xx",strings_offsets,1,ids);
         rt_register_tables(&view,layouts,2,0);
-        rt_arena_mark mark=rt_arena_now();
+        rt_register_arena(&arena);
+        rt_arena mark=arena;
         rt_value child=rt_table_new(0,0);
-        rt_value table=shaped(&shape,&child,checked,1,rt_arena_storage(1));
+        rt_value table=shaped(&shape,&child,checked,1,(rt_table_storage*)rt_arena_take(&arena,RT_STORAGE_BYTES(1)));
         rt_decref(child);
         rt_decref(table);
-        rt_arena_rewind(mark);
+        rt_frame_rewind(&arena,mark);
         assert(rt_debug_tables_used()==0);
         rt_reset();
         return 0;
@@ -856,3 +860,71 @@ def test_a_frame_table_counts_references_only_where_it_can_hold_something_to_rel
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['27']
+
+
+def function_body(generated: str, name: str) -> str:
+    start = re.search(r"\nstatic \w+ f\d+_" + name + r"_\w+\([^;]*\{\n", generated)
+    assert start, name
+    return generated[start.start():generated.index("\n}\n", start.end())]
+
+
+def test_frame_tables_sit_at_fixed_places_off_one_block_the_frame_takes_and_gives_back(tmp_path, run_cart):
+    source = '''
+    function twice(n)
+        local p={x=n,y=n}
+        return p.x+p.y
+    end
+    function sum(n)
+        local total=0
+        for i=1,n do
+            local a={x=i,y=i*2}
+            local b={x=i*3,y=twice(a.x)}
+            total+=a.x+a.y+b.x+b.y
+        end
+        local c={x=total,y=1}
+        printh(c.x)
+        return c.y
+    end
+    function main()
+        printh(sum(2+flr(rnd(1))))
+        return 0
+    end
+    '''
+    generated = compile_source(EVALUATOR, source, test_hooks=True)
+    body = function_body(generated, "sum")
+    taken = re.findall(r"uint8_t\* (L\d+_frame) = rt_frame_take\(&ARENA, &(L\d+_arena), ([^;]+)\);", body)
+    assert len(taken) == 1, body
+    frame, arena, size = taken[0]
+    offsets = re.findall(r"rt_shape_begin\(&LAYOUT\d+, \(rt_table_storage\*\)\(" + frame + r" \+ ([^)]*\)?)\)", body)
+    assert len(offsets) == 3 and offsets[0] != offsets[1], offsets
+    assert size.count("RT_STORAGE_BYTES") == len(set(offsets))
+    assert "rt_arena_take" not in body
+    assert body.count(f"rt_frame_rewind(&ARENA, {arena});") == 1
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['24', '1']
+
+
+def test_a_frame_whose_tables_die_before_it_calls_into_the_arena_uses_the_room_at_its_top(tmp_path, run_cart):
+    source = '''
+    function leaf(n)
+        local p={x=n,y=n+1}
+        return p.x*p.y
+    end
+    function caller(n)
+        local q={x=n,y=2}
+        local r=leaf(q.x)+q.y
+        return r
+    end
+    function main()
+        printh(caller(3+flr(rnd(1))))
+        return 0
+    end
+    '''
+    generated = compile_source(EVALUATOR, source, test_hooks=True)
+    leaf, caller = function_body(generated, "leaf"), function_body(generated, "caller")
+    assert "rt_arena_room(&ARENA, RT_STORAGE_BYTES(2))" in leaf and "rt_frame" not in leaf, leaf
+    assert "rt_frame_take(&ARENA" in caller and "rt_frame_rewind(&ARENA" in caller, caller
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['14']

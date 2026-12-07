@@ -15,6 +15,12 @@ from conftest import EVALUATOR
 
 # a shaped table built the way compiled carts build one
 SHAPED = '''
+static rt_arena ARENA;
+// storage in the frame arena, which the runtime forgets on a reset
+static rt_table_storage* frame_storage(uint16_t n) {
+    if (frame_arena == NULL) rt_register_arena(&ARENA);
+    return (rt_table_storage*)rt_arena_take(&ARENA, RT_STORAGE_BYTES(n));
+}
 static rt_value shaped(const rt_layout* layout, const rt_value* values, const uint8_t* checked, uint8_t nchecked,
                        rt_table_storage* storage) {
     // the runtime finds a table's layout by its id, among those the cart registered
@@ -132,7 +138,7 @@ static int probe_shaped_tables(int local) {
     uint16_t ids[3];
     rt_register_cart_strs("k0k1extra",strings_offsets,3,ids);
     rt_value initial[]={RT_INT(7),RT_INT(8)};
-    rt_table_storage* storage=rt_arena_storage(2);
+    rt_table_storage* storage=frame_storage(2);
     rt_value table=shaped(&layout,initial,NULL,0,local ? storage : NULL);
     assert(tab(table)->parts.arr==NULL && tab(table)->parts.hash==NULL);
     rt_rawset(table,RT_CONST_STR(RT_CHAR_STRS+2),RT_NIL_V);
@@ -175,7 +181,7 @@ static int probe_shaped_release(int local) {
     rt_register_cart_strs("k0k1pinned",strings_offsets,3,ids);
     for (unsigned mode=0;mode<3;mode++) {
         rt_value initial[]={RT_INT(7),RT_CONST_STR(RT_CHAR_STRS+2)};
-        rt_table_storage* storage=rt_arena_storage(2);
+        rt_table_storage* storage=frame_storage(2);
         const uint8_t checked[]={1};
         rt_value table=shaped(&layout,initial,checked,1,local ? storage : NULL);
         assert(tab(table)->release==0 && tab(table)->parts.arr==NULL && tab(table)->parts.hash==NULL);
@@ -224,7 +230,7 @@ static int probe_local_values(int variant) {
     uint16_t ids[2];
     rt_register_cart_strs("k0k1",strings_offsets,2,ids);
     rt_value initial[]={RT_INT(7),RT_INT(8)};
-    rt_table_storage* storage=rt_arena_storage(2);
+    rt_table_storage* storage=frame_storage(2);
     for (unsigned i=0;i<40000;i++) {
         rt_value table=shaped(&layout,initial,NULL,0,storage);
         assert(table.tag==RT_LOCAL_TAB && table.local==storage);
@@ -254,7 +260,7 @@ def test_local_table_values_pass_through_generic_calls_without_handles(probes, d
 ABANDONED_SIDECARS = '''
 static void abandoned_sidecars_frame(const rt_layout* layout) {
     rt_value initial[]={RT_INT(7),RT_INT(8)};
-    rt_table_storage* storage=rt_arena_storage(2);
+    rt_table_storage* storage=frame_storage(2);
     rt_value table=shaped(layout,initial,NULL,0,storage);
     rt_value child=rt_table_new(0,0);
     rt_rawset(table,RT_INT(1),child);
@@ -286,7 +292,7 @@ def test_reset_reclaims_local_sidecars_after_their_frame_is_abandoned(probes):
 
 LOCAL_ARRAYS = '''
 static void local_arrays_frame(rt_value child, unsigned grow) {
-    rt_table_storage* storage=rt_arena_storage(2);
+    rt_table_storage* storage=frame_storage(2);
     rt_value table=RT_NIL_V;
     rt_value* slots=rt_array_begin(2,RT_SLOT_BOXED,storage,RT_FRAME_COUNTED,&table);
     slots[0]=RT_INT(7);
