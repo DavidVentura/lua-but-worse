@@ -1664,10 +1664,19 @@ class _Solver:
         # what each table along the chain holds itself, rather than what reading it gives: when every table's
         # __index can be every other table, the chains are one cycle, which each value would go around. A table
         # missing k gives nil only where the chain can end at it: past it, the read goes on to its __index table.
-        self.chain_tables(site, b"__index", lambda c: (self.edge_without(self.site_slots(c, k), node, NIL_VALUE),
-                                                       self.missing_ends(c, k, node),
+        self.chain_tables(site, b"__index", lambda c: (self.edge(self.chain_member(c, k), node),
                                                        self.site_lookup(c, k, mode)),
                           lambda: self.edge(self.merged_lookup(k, mode), node))
+        return node
+
+    def chain_member(self, site: int, k: AbstractValue) -> int:
+        """What a read of k going along a chain of __index tables finds at site's tables: what they hold but nil, and
+        nil where the chain can end at them. It's the same whichever read's chain they are on, and a cart whose
+        every table's __index can be every other has as many reads on each table's chain as it has tables."""
+        node = self.node(("chain member", site, k))
+        if self.once(("chain member", site, k)):
+            self.edge_without(self.site_slots(site, k), node, NIL_VALUE)
+            self.missing_ends(site, k, node)
         return node
 
     def missing_ends(self, site: int, k: AbstractValue, node: int):

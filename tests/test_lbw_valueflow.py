@@ -940,3 +940,21 @@ def test_an_edge_without_nil_passes_values_on_without_decoding_them(monkeypatch)
     assert not decoded
     assert solver.held(target) == texts
 
+
+def test_tables_on_many_chains_are_followed_once_for_all_of_them(monkeypatch):
+    # what a read finds at each table along an __index chain is the same for every read whose chain it is on: when
+    # every table's __index can be every other, each table is on as many chains as there are tables
+    solvers = []
+    init = valueflow._Solver.__init__
+
+    def capture(self, *arguments):
+        solvers.append(self)
+        init(self, *arguments)
+    monkeypatch.setattr(valueflow._Solver, "__init__", capture)
+    levels, objects = 6, 40
+    chain = ["local c0 = {} c0.__index = c0"] + [
+        f"local c{i} = setmetatable({{}}, c{i - 1}) c{i}.__index = c{i}" for i in range(1, levels)]
+    reads = [f"local o{i} = setmetatable({{}}, c{levels - 1}) printh(o{i}.x)" for i in range(objects)]
+    solved("function main()\n" + "\n".join(chain + reads) + "\nend")
+    followed = [key for key in solvers[-1].done if isinstance(key, tuple) and key[0] == "missed"]
+    assert len(followed) <= objects + levels
