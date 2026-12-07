@@ -43,15 +43,19 @@ class Parser:
     def __init__(self, tokens: list[Token]):
         self.tokens = tokens
         self.pos = 0
+        # where the tokens end for now: the '?' print shorthand's arguments end at the end of their line
+        self.limit = len(tokens) - 1
+        self.end = tokens[-1]
 
     # ---- token helpers ----
 
     @property
     def tok(self) -> Token:
-        return self.tokens[self.pos]
+        return self.tokens[self.pos] if self.pos < self.limit else self.end
 
     def peek(self, offset: int = 1) -> Token:
-        return self.tokens[min(self.pos + offset, len(self.tokens) - 1)]
+        at = self.pos + offset
+        return self.tokens[at] if at < self.limit else self.end
 
     def advance(self) -> Token:
         t = self.tok
@@ -177,10 +181,19 @@ class Parser:
 
     def print_shorthand(self) -> ast.Call:
         # pico-8 rewrites `?` to `print(` and closes it at the end of the line, so the shorthand is also an
-        # expression, `w = ?s, 0, -100` takes print's result, and nothing may follow its arguments on the line
+        # expression, `w = ?s, 0, -100` takes print's result, nothing may follow its arguments on the line, and an
+        # expression it is in goes on after them on the next line: `x = ?s` then `-3` on the next is print(s) - 3
         line = self.advance().line
-        args = tuple(self.expr_list())
-        if not (self.tok.newline_before or self.tok.kind == Kind.EOF):
+        line_end = next(i for i in range(self.pos, len(self.tokens))
+                        if self.tokens[i].newline_before or self.tokens[i].kind == Kind.EOF)
+        outer = self.limit, self.end
+        self.limit, self.end = min(line_end, self.limit), Token(Kind.EOF, None, self.tokens[line_end].line, True)
+        try:
+            args = tuple(self.expr_list())
+            stopped = self.pos
+        finally:
+            self.limit, self.end = outer
+        if stopped < line_end:
             raise ParseError(f"unexpected {self._describe(self.tok)} after the '?' print shorthand's arguments",
                              self.tok.line)
         return ast.Call(line, ast.Name(line, "print"), args)

@@ -131,6 +131,10 @@ def test_shorthand_if_needs_parens():
     ("local w = ?\"hi\", 0, -100", "(local w (call print 'hi' 0 (-u 100)))"),
     ("w = 1 + ?\"hi\", 0, -100 -- the shorthand's arguments run to the end of the line",
      "(= w : (+ 1 (call print 'hi' 0 (-u 100))))"),
+    # and an expression the shorthand is in goes on after them on the next line, as pico-8 0.2.7 runs it
+    ("x = ?\"ab\"\n-3", "(= x : (- (call print 'ab') 3))"),
+    ("f(?\"abc\"\n-3, 7, 8)", "(call f (- (call print 'abc') 3) 7 8)"),
+    ("y = ??\"q\"", "(= y : (call print (call print 'q')))"),
     ("x += 1", "(+= x 1)"),
     ("t.n ..= \"s\"", "(..= (idx t 'n') 's')"),
     ("a, b = b, a", "(= a b : b a)"),
