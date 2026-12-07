@@ -2234,9 +2234,9 @@ class FunctionEmitter:
                 return
         for i, value in enumerate(values):
             if i in converted:
-                self.emit(f"RT_SLOT({elements}, {kind.facts.repr.c_type}, {kind.facts.repr.size * i}) = {converted[i]};")
+                self.emit(f"RT_SLOT({elements}, {kind.facts.repr.c_type}, {kind.facts.repr.unboxed_size * i}) = {converted[i]};")
                 continue
-            self.store_unboxed(elements, Placement(kept, str(kind.facts.repr.size * i), 0), value)
+            self.store_unboxed(elements, Placement(kept, str(kind.facts.repr.unboxed_size * i), 0), value)
 
     def construct_array(self, result: ir.Value, allocate: ir.Allocate, values: list[ir.Value], checked: list[int]):
         storage = self.storage_target(allocate.storage)

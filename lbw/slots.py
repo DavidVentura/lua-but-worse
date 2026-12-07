@@ -7,7 +7,7 @@ from collections import Counter
 from dataclasses import dataclass, replace
 from enum import Enum, Flag, auto
 from functools import reduce
-from typing import Optional, Union
+from typing import Callable, Optional, Sequence, Union
 
 from .lattice import BOOL, FUN, NIL, NUM, STR, TAB
 
@@ -26,6 +26,11 @@ class Repr(Enum):
     def __init__(self, c_type: str, size: Optional[int]):
         self.c_type = c_type
         self.size = size
+
+    @property
+    def unboxed_size(self) -> int:
+        assert self.size is not None, f"{self.name} has no size the compiler knows"
+        return self.size
 
 
 class Handle(Enum):
@@ -175,8 +180,9 @@ def join(a: Elements, b: Elements) -> Elements:
                 Counting.MAYBE)
 
 
-def joined(kept: list[Elements]) -> Elements:
-    return reduce(join, kept, Bound.EMPTY)
+def joined(kept: Sequence[Elements]) -> Elements:
+    empty: Elements = Bound.EMPTY
+    return reduce(join, kept, empty)
 
 
 def written_as(kept: list[Kept]) -> Optional[Kept]:
@@ -295,7 +301,7 @@ class Layout:
             if earlier == kind:
                 return start
             if earlier.facts.repr != Repr.BOXED:
-                start += earlier.facts.repr.size * self.count(earlier)
+                start += earlier.facts.repr.unboxed_size * self.count(earlier)
         assert kind is None, kind
         return start
 
@@ -332,7 +338,7 @@ class Layout:
             # and bit alone (rt.h RT_PRESENCE)
             extra = (nth // 32) * 33 * 4 + 4 + (nth % 32) * 4
         else:
-            extra = self.unboxed_from(kind) + kind.facts.repr.size * nth
+            extra = self.unboxed_from(kind) + kind.facts.repr.unboxed_size * nth
         return Placement(kept, self.offset_c(extra), nth)
 
 
@@ -392,7 +398,7 @@ def runtime_header() -> str:
         assert all(Kept(kind, counting).holds == kind.facts.holds for kind in kinds), counting
         return "rt_kind_holds(kind)"
 
-    def fact(name: str, result: str, value) -> list[str]:
+    def fact(name: str, result: str, value: Callable[[SlotKind], object]) -> list[str]:
         # forced, so that a kind passed as a constant always folds to its fact
         return ([f"static inline __attribute__((always_inline)) {result} {name}(rt_slot_kind kind) {{",
                  "    switch (kind) {"]
