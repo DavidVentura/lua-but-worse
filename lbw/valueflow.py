@@ -25,7 +25,7 @@ from .results import ResultCount, VARYING
 from .lattice import ARITHMETIC, BITWISE, BOOL, COMPARISON, FALSE, FUN, METAMETHODS, NIL, NONE, \
     NUM, STR, TAB, THREAD, TRUE, Body, Contents, FunctionRecord, Parameters, Shapes, TypeSummaries, operator_metamethods
 from .bounds import Bound, Range, access_bounds
-from .construction import construction
+from .construction import construction, metatable_givers
 from .resolve import EnvRef, FunctionInfo, GlobalRef, LocalRef, Resolution, UpvalueRef, Var
 from .lexer import GLYPH_GLOBALS, GLYPH_KEYS
 
@@ -3088,6 +3088,34 @@ def _targets(targets: None | int | set[int], find: Callable[[int], int]) -> Iter
     return (find(target) for target in targets)
 
 
+def _metatabled(solver: _Solver) -> frozenset[int]:
+    """The sites whose tables have a metatable from when anything else can see them, now that the solve found what
+    each call reaches: the solve itself could only count the tables given one where they were built, while those
+    handed straight to a function that gives them one (`envtable{x=1}`, `Player:new{x=1}`) are too."""
+    functions = {fid: function for fid, function in solver.functions.items() if isinstance(fid, int)}
+
+    def callees(fid: int, call: ir.Call) -> Optional[frozenset[int]]:
+        match call.target:
+            case ir.Direct(callee):
+                return frozenset({callee})
+            case ir.Builtin():
+                return None
+        reached = solver.callees.get((fid, call.result), set())
+        if not reached or not all(isinstance(callee, Fn) for callee in reached):
+            return None
+        return frozenset(callee.function for callee in reached)
+    givers = metatable_givers(functions, callees)
+
+    def given(function: ir.Function) -> Callable[[ir.Call], frozenset[int]]:
+        def gives(call: ir.Call) -> frozenset[int]:
+            reached = callees(function.index, call)
+            if not reached:
+                return frozenset()
+            return frozenset.intersection(*(givers.get(callee, frozenset()) for callee in reached))
+        return gives
+    return frozenset(construction(functions.values(), given).metatabled)
+
+
 def _finish(solver: _Solver) -> ValueFlow:
     solver.run()
     fields: dict[int, list[bytes]] = defaultdict(list)
@@ -3121,7 +3149,7 @@ def _finish(solver: _Solver) -> ValueFlow:
                      frozenset(solver.invoked), CartNames(frozenset(solver.cart_names), solver.cart_names_unknown),
                      frozenset(key[1] for key in solver.done if key[0] == "function"),
                      frozenset((key[1], key[2], key[3]) for key in solver.done if key[0] == "cfg edge"),
-                     frozenset(solver.points), solver.counts, frozenset(solver.bundles), frozenset(solver.metatabled))
+                     frozenset(solver.points), solver.counts, frozenset(solver.bundles), _metatabled(solver))
     # the reactions close over the solver, so it would wait for a collection, which compile_cart pauses, to free all
     # it built: without them it goes as soon as it's done
     solver.watchers = solver.count_watchers = None
