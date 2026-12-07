@@ -11,7 +11,7 @@ something runs code of the cart's (a call, an operator or an index that a metame
 the function returns, the class style `vec={} vec.__index=vec function vec.__add(a,b) ... end` is still building it.
 """
 from dataclasses import dataclass, replace
-from typing import Callable, Iterable, Optional
+from typing import Callable, Final, Iterable, Mapping, Optional
 
 from . import ir
 from .resolve import GlobalRef, LocalRef, Var
@@ -33,9 +33,6 @@ class _Fresh:
     # whether some path so far gave it a metatable
     metatabled: bool = False
 
-    def but(self, **changes) -> "_Fresh":
-        return replace(self, **changes)
-
 
 # what can't run any of the cart's code, so an exposed table stays fresh across it
 _INERT = (ir.Line, ir.Constant, ir.Load, ir.Store, ir.Closure, ir.Alias, ir.Phi, ir.Allocate, ir.Variadic, ir.Pick,
@@ -43,7 +40,7 @@ _INERT = (ir.Line, ir.Constant, ir.Load, ir.Store, ir.Closure, ir.Alias, ir.Phi,
 
 
 # the table has escaped, or isn't built yet: either way nothing more is learnt about it on this path
-_ESCAPED = None
+_ESCAPED: Final = None
 
 _State = Optional[_Fresh]
 
@@ -68,7 +65,7 @@ def _given_by(op: ir.Call, state: _Fresh, given: Given) -> bool:
 
 
 def _transfer(state: _State, block: ir.Block, allocation: Optional[ir.Allocate], position: Optional[int],
-              constants: dict, uses: dict[int, tuple[ir.Value, ...]], escape: Callable[[_Fresh], None],
+              constants: Mapping[ir.Value, ir.ConstantValue], uses: dict[int, tuple[ir.Value, ...]], escape: Callable[[_Fresh], None],
               given: Given = _nothing_given, first: Callable[[ir.SetMetatable], None] = lambda _op: None) -> _State:
     """`position` is where the constructor is in the block, if it's there; first is told of each setmetatable that
     gives the table its first metatable on every path."""
@@ -84,11 +81,12 @@ def _transfer(state: _State, block: ir.Block, allocation: Optional[ir.Allocate],
             at = position
         op = operations[at]
         at += 1
-        if op is allocation:
+        if allocation is not None and op is allocation:
             if state is not _ESCAPED:
                 escape(state)
-            state = _Fresh(frozenset(), frozenset(), frozenset({op.result}))
+            state = _Fresh(frozenset(), frozenset(), frozenset({allocation.result}))
             continue
+        assert state is not _ESCAPED, "a path without the table goes on only from its constructor"
         # most operations neither touch the table nor bind it, and leave it be
         if not isinstance(op, (ir.Load, ir.Store)) and state.values.isdisjoint(uses[id(op)]) \
                 and (not state.exposed or isinstance(op, _INERT)):
@@ -99,39 +97,39 @@ def _transfer(state: _State, block: ir.Block, allocation: Optional[ir.Allocate],
                 # field looks as well. The table stored into itself (`t.__index=t`) is seen by nothing new.
                 named = constants.get(key)
                 if isinstance(named, bytes):
-                    state = state.but(keys=state.keys | {named})
+                    state = replace(state, keys=state.keys | {named})
                 continue
             case ir.SetMetatable(result, owner, metatable) if owner in state.values and metatable not in state.values:
                 if not state.metatabled:
                     first(op)
                 # setmetatable gives back the table it was given
-                state = state.but(values=state.values | {result}, metatable=True, metatabled=True)
+                state = replace(state, values=state.values | {result}, metatable=True, metatabled=True)
                 continue
             case ir.Store(LocalRef(var), value) if not var.boxed:
                 holders = state.holders | {var} if value in state.values else state.holders - {var}
-                state = state.but(holders=holders)
+                state = replace(state, holders=holders)
                 continue
             case ir.Store(GlobalRef() | LocalRef() as binding, value):
                 if value in state.values:
-                    state = state.but(shared=state.shared | {binding}, exposed=True)
+                    state = replace(state, shared=state.shared | {binding}, exposed=True)
                 else:
-                    state = state.but(shared=state.shared - {binding})
+                    state = replace(state, shared=state.shared - {binding})
                 continue
             case ir.Load(result, LocalRef(var)) if var in state.holders:
-                state = state.but(values=state.values | {result})
+                state = replace(state, values=state.values | {result})
                 continue
             case ir.Load(result, GlobalRef() | LocalRef() as binding) if binding in state.shared:
-                state = state.but(values=state.values | {result})
+                state = replace(state, values=state.values | {result})
                 continue
             case ir.Alias(result, value) if value in state.values:
-                state = state.but(values=state.values | {result})
+                state = replace(state, values=state.values | {result})
                 continue
             case ir.Closure(_, captures, _) if any(isinstance(c, ir.CaptureValue) and c.value in state.values
                                                    for c in captures):
-                state = state.but(exposed=True)
+                state = replace(state, exposed=True)
                 continue
             case ir.Call() if _given_by(op, state, given):
-                escape(state.but(metatable=True))
+                escape(replace(state, metatable=True))
                 state = _ESCAPED
                 continue
         if state.values.intersection(uses[id(op)]) or state.exposed and not isinstance(op, _INERT):
@@ -164,7 +162,8 @@ def _escapes(function: ir.Function, allocation: ir.Allocate, at: int, position: 
     for block in function.blocks:
         for successor in ir.successors(block.end):
             predecessors[successor].append(block.index)
-    reached, pending = set(), [at]
+    reached: set[int] = set()
+    pending = [at]
     while pending:
         index = pending.pop()
         if index not in reached:
@@ -179,14 +178,15 @@ def _escapes(function: ir.Function, allocation: ir.Allocate, at: int, position: 
         if entered[index]:
             return _ESCAPED
         states = [out[p] for p in predecessors[index] if p in out]
-        if not states or any(state is _ESCAPED for state in states):
+        fresh = [state for state in states if state is not _ESCAPED]
+        if not states or len(fresh) != len(states):
             return _ESCAPED
         # a local holding the table on only some paths holds it after they meet, where it isn't followed
-        if len({state.holders for state in states}) > 1:
+        if len({state.holders for state in fresh}) > 1:
             return _ESCAPED
-        return _met(states)
+        return _met(fresh)
 
-    def ignore(_state):
+    def ignore(_state: _Fresh) -> None:
         pass
 
     def transfer(state: _State, index: int, escape: Callable[[_Fresh], None],
@@ -202,12 +202,12 @@ def _escapes(function: ir.Function, allocation: ir.Allocate, at: int, position: 
             continue
         out[index] = state
         pending.extend(ir.successors(blocks[index].end))
-    found = []
+    found: list[_Fresh] = []
     for index in out:
         state = entry(index)
         if state is _ESCAPED:
             # a path still holding a fresh table meets one where it escaped or was never built
-            found.extend(out[p] for p in predecessors[index] if out.get(p) is not None)
+            found.extend(held for p in predecessors[index] if (held := out.get(p)) is not None)
         transfer(state, index, found.append, first)
     return found
 
@@ -234,12 +234,13 @@ def _gives_metatable(function: ir.Function, parameter: LocalRef, uses: dict[int,
         if index == first:
             return arriving
         states = [out[p] for p in predecessors[index] if p in out]
-        if not states or any(state is _ESCAPED for state in states):
+        fresh = [state for state in states if state is not _ESCAPED]
+        if not states or len(fresh) != len(states):
             return _ESCAPED
         # a local holding the table on only some paths holds it after they meet, where it isn't followed
-        if len({state.holders for state in states}) > 1:
+        if len({state.holders for state in fresh}) > 1:
             return _ESCAPED
-        return _met(states)
+        return _met(fresh)
 
     def transfer(state: _State, index: int, escape: Callable[[_Fresh], None]) -> _State:
         return _transfer(state, blocks[index], None, None, function.constants, uses, escape, given)
@@ -257,7 +258,7 @@ def _gives_metatable(function: ir.Function, parameter: LocalRef, uses: dict[int,
         state = entry(index)
         if state is _ESCAPED and index != first:
             # a path still holding the table meets one where it escaped
-            found.extend(out[p] for p in predecessors[index] if out.get(p) is not None)
+            found.extend(held for p in predecessors[index] if (held := out.get(p)) is not None)
         left = transfer(state, index, found.append)
         if left is not _ESCAPED and isinstance(blocks[index].end, ir.Return):
             found.append(left)
