@@ -219,3 +219,29 @@ def test_loop_reassignment_does_not_forward_an_earlier_iteration(tmp_path, run_c
     ''', tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['1', '2', '2']
+
+
+# what the table itself holds is found before __index is asked, so a key the function gave a value that isn't nil is
+# that value however the table's metatable would answer a key it lacks
+PRESENT = '''
+cls={x=7}
+cls.__index=cls
+function cls.twice(s) return s.x*2 end
+function f(n) local v=setmetatable({},cls) v.x=n printh(v.x+v:twice()) end
+function main() f(1) f(2) return 0 end
+'''
+
+
+def test_a_key_stored_with_a_value_other_than_nil_is_read_past_index(tmp_path, run_cart):
+    assert field_reads(PRESENT) == 0
+    run = run_cart(PRESENT, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['3', '6']
+
+
+def test_a_key_stored_with_what_may_be_nil_is_read_through_index(tmp_path, run_cart):
+    source = PRESENT.replace("printh(v.x+v:twice())", "printh(v.x)").replace("f(2)", "f(nil)")
+    assert field_reads(source) == 1
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['1', '7']

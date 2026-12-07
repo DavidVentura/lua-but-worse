@@ -7,11 +7,11 @@ from typing import Optional
 from . import ir
 from .builtin_facts import Builtin
 from .known import settle
-from .lattice import Body
+from .lattice import Body, Shapes
 from .resolve import LocalRef
-from .table_facts import TableFacts
+from .table_facts import Access, TableFacts
 from .table_writes import KeyClass, TableWrites, Writes
-from .valueflow import Primitive, ValueFlow
+from .valueflow import Primitive, Table, ValueFlow
 
 
 def executable(function: ir.Function, flow: ValueFlow, facts: Mapping[str, Builtin], body: Body = Body.GENERIC) -> ir.Function:
@@ -217,6 +217,30 @@ class _Forwarding:
             mode = ir.IndexMode.LUA
         return same.get(owner, owner), constant, mode
 
+    def present(self, owner: ir.Value, key: ir.Value, same: dict[ir.Value, ir.Value], fields: Fields) -> Optional[ir.Value]:
+        """What a read of a table whose metatables can redirect it gives, where the table itself holds the key: the
+        value it was last given here, which isn't nil, so __index isn't asked."""
+        constant = self.constants.get(key)
+        if constant is None or self.plain(owner, ir.IndexMode.LUA) or not self.plain(owner, ir.IndexMode.RAW):
+            return None
+        stored = fields.get((same.get(owner, owner), constant, ir.IndexMode.RAW))
+        if stored is None or Primitive.NIL in self.flow.value(self.fid, stored):
+            return None
+        return stored
+
+    def landing(self, owner: ir.Value, key: ir.Value, same: dict[ir.Value, ir.Value]) -> Optional[tuple[ir.Value, bytes | int, ir.IndexMode]]:
+        """The field a write of a table whose metatables have __index stores to, where none of them has a __newindex
+        that could take it: the table's own, as a raw write's."""
+        constant = self.constants.get(key)
+        if constant is None or self.plain(owner, ir.IndexMode.LUA) or not self.plain(owner, ir.IndexMode.RAW):
+            return None
+        sites = frozenset(value.site for value in self.flow.value(self.fid, owner) if isinstance(value, Table))
+        writing = self.tables.indexing(Shapes(sites), ir.IndexMode.LUA, constant if isinstance(constant, bytes) else None,
+                                       Access.WRITE)
+        if writing.invokes or writing.redirected.unknown or writing.redirected.sites:
+            return None
+        return same.get(owner, owner), constant, ir.IndexMode.RAW
+
     def written(self, op) -> Writes:
         found = self.op_writes.get(id(op))
         if found is None:
@@ -291,6 +315,8 @@ class _Forwarding:
             case ir.Alias(result, value) | ir.SetMetatable(result, value, _) | ir.Pick(result, value, 0):
                 same[result] = same.get(value, value)
                 return None
+            case ir.LoadIndex(result, owner, key, ir.IndexMode.LUA) if (stored := self.present(owner, key, same, fields)) is not None:
+                return ir.Alias(result, stored)
             case ir.LoadIndex(result, owner, key, mode) if (field := self.field(owner, key, mode, same)) is not None:
                 if field in fields:
                     return ir.Alias(result, fields[field])
@@ -299,6 +325,10 @@ class _Forwarding:
             case ir.StoreIndex(owner, key, value, mode) if (field := self.field(owner, key, mode, same)) is not None:
                 # a write by one key changes no other key, of this table or any other; the owner's metatables
                 # cannot redirect this write, so __newindex can't run here
+                self.kept(fields, self.written(op))
+                self.known(fields, field, value)
+                return None
+            case ir.StoreIndex(owner, key, value, ir.IndexMode.LUA) if (field := self.landing(owner, key, same)) is not None:
                 self.kept(fields, self.written(op))
                 self.known(fields, field, value)
                 return None

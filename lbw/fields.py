@@ -4,7 +4,9 @@ What a function knows maps a table value and a constant key to the value its fie
 field gave it, or the last write stored it. It also knows which value each of its plain locals holds, so that
 reading a local again gives the same table rather than a new value. A read or write only counts when the table's
 metatables cannot redirect it; whatever else the value can be fails to
-index, so a read that an earlier access of the same value went through can't fail either. Knowing a field is lost
+index, so a read that an earlier access of the same value went through can't fail either. A table whose metatables
+have __index but no __newindex still holds what is written to it, and a read of a key it was last given a value other
+than nil finds that value there without asking __index. Knowing a field is lost
 to a write that may reach it: one by a key that can be its key, to a table built where its table may have been
 (table_writes.py), and to anything that may run code that isn't followed. Tables a call builds are new to it, so the
 call's writes to them can't touch what the caller already holds. Paths that meet keep what every one of them knows,
