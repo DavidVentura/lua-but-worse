@@ -1,6 +1,7 @@
 from dataclasses import dataclass
+from functools import reduce
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Mapping, Optional
+from typing import TYPE_CHECKING, Mapping, Optional, Sequence, TypeVar
 
 from . import ast, ir
 from .bounds import Bound, access_bounds
@@ -16,22 +17,30 @@ if TYPE_CHECKING:
 
 
 class FlowQueries:
-    def get(self, value):
+    # what FunctionFacts holds, which these queries read
+    values: Mapping[ir.Value, int]
+    shapes: Mapping[ir.Value, Shapes]
+    constants: Mapping[ir.Value, ir.ConstantValue]
+    counts: Mapping[ir.Value, Optional[ResultCount]]
+    bundles: Mapping[ir.Value, tuple[Contents, ...]]
+    direct: Mapping[str, tuple['DirectCall', ...]]
+
+    def get(self, value: ir.Value) -> int:
         return self.values.get(value, NONE)
 
-    def shape(self, value):
+    def shape(self, value: ir.Value) -> Shapes:
         return self.shapes.get(value, NO_SHAPES)
 
-    def count(self, value):
+    def count(self, value: ir.Value) -> ResultCount:
         count = self.counts.get(value, ResultCount(1))
         if count is None:
             raise ValueError('a nonreturning operation has no result count')
         return count
 
-    def argument_count(self, args):
+    def argument_count(self, args: ir.Arguments) -> ResultCount:
         return args.count(self.count(args.tail) if args.tail is not None else ResultCount(0))
 
-    def arguments(self, args, count):
+    def arguments(self, args: ir.Arguments, count: int) -> list[int]:
         result = []
         tail_count = self.count(args.tail) if args.tail is not None else ResultCount(0)
         for i in range(count):
@@ -49,11 +58,11 @@ class FlowQueries:
             result.append(bundle[min(position, REST)].types)
         return result
 
-    def direct_entry(self, name, args):
+    def direct_entry(self, name: str, args: ir.Arguments) -> Optional['DirectCall']:
         """The first of a builtin's direct entries that a call to it fits, if any does."""
         return self.fitting_entry(self.direct[name], args)
 
-    def fitting_entry(self, calls, args):
+    def fitting_entry(self, calls: Sequence['DirectCall'], args: ir.Arguments) -> Optional['DirectCall']:
         """The first of these entries that a call with these arguments fits, if any does."""
         count = self.argument_count(args)
         width = max([len(c.entry.params) for c in calls] + [count.value or 0])
@@ -61,7 +70,7 @@ class FlowQueries:
         constant = [i < len(args.prefix) and args.prefix[i] in self.constants for i in range(width)]
         return next((c for c in calls if c.fits(count, inputs, constant)), None)
 
-    def may_be_element_key(self, key):
+    def may_be_element_key(self, key: ir.Value) -> bool:
         # a key with no type seen yet is in code the flow hasn't reached, which can still turn out to write one
         return not isinstance(self.constants.get(key), bytes) and bool(self.get(key) & NUM or self.get(key) == NONE)
 
@@ -75,7 +84,11 @@ class OperationFacts:
     sites_access: Optional[Indexing] = None
 
 
-def operation_key(op):
+# what an operation is known by among a function's facts: its first result, or its id if it gives none
+OperationKey = ir.Value | int
+
+
+def operation_key(op: ir.Operation) -> OperationKey:
     results = ir.results(op)
     return results[0] if results else id(op)
 
@@ -87,7 +100,7 @@ class FunctionFacts(FlowQueries):
     shapes: Mapping[ir.Value, Shapes]
     var_types: Mapping[int, int]
     boxed: frozenset[int]
-    initial: Mapping[Binding | ir.Cell, int]
+    initial: Mapping[LocalRef, int]
     constants: Mapping[ir.Value, bytes | int | bool | None]
     counts: Mapping[ir.Value, Optional[ResultCount]]
     bundles: Mapping[ir.Value, tuple[Contents, ...]]
@@ -105,15 +118,15 @@ class FunctionFacts(FlowQueries):
     # metatable itself
     unprotected: frozenset[ir.Value] = frozenset()
 
-    def numeric_vars(self):
+    def numeric_vars(self) -> set[int]:
         """ids of the locals that only ever hold numbers."""
         return {vid for vid, t in self.var_types.items() if t == NUM and vid not in self.boxed}
 
-    def scalar_vars(self):
+    def scalar_vars(self) -> set[int]:
         """ids of the other locals that never hold a reference: booleans, nil, and numbers mixed with those."""
         return {vid for vid, t in self.var_types.items() if only(t, SCALAR) and t != NUM and vid not in self.boxed}
 
-    def type_of(self, expression, res: Resolution):
+    def type_of(self, expression: ast.Expr, res: Resolution) -> int:
         if isinstance(expression, (ast.Nil, ast.Bool, ast.Number, ast.String)):
             return constant_type(None if isinstance(expression, ast.Nil) else expression.bits
                                  if isinstance(expression, ast.Number) else expression.value)
@@ -155,11 +168,9 @@ def project_body(function: ir.Function, summaries: TypeSummaries, body: Body) ->
         for position, op in enumerate(block.operations):
             if (block.index, position) not in reached or not isinstance(op, (ir.Call, ir.IteratorNext, ir.Variadic)):
                 continue
-            observed = [count for context in contexts if (context, block.index, position) in flow.points
-                        if (count := flow.call_count(context, op.result)) is not None]
-            count = observed[0] if observed else None
-            for other in observed[1:]:
-                count = count.join(other)
+            observed = [seen for context in contexts if (context, block.index, position) in flow.points
+                        if (seen := flow.call_count(context, op.result)) is not None]
+            count = reduce(ResultCount.join, observed) if observed else None
             counts[op.result] = count
             if count is not None:
                 bundles[op.result] = tuple(Contents(kinds(sources),
@@ -202,12 +213,19 @@ def project_body(function: ir.Function, summaries: TypeSummaries, body: Body) ->
                             and op.arguments.prefix and not any(
                                 isinstance(v, Table) and flow.protected(v.site)
                                 for v in flow.body_value(function.index, body, op.arguments.prefix[0])))
-    immutable = lambda values: MappingProxyType(dict(values))
     expression_types = {source: values.get(value, NONE) for source, value in function.expressions.items()}
     read_types = {source: values.get(value, NONE) for source, value in function.expressions.items()
                   if isinstance(definitions.get(value), ir.Load)}
-    return FunctionFacts(function, immutable(values), immutable(shapes), immutable(var_types), boxed,
-                         immutable(initial), immutable(function.constants), immutable(counts), immutable(bundles),
-                         MappingProxyType(summaries.direct), MappingProxyType(summaries.shape_keys), operations, immutable(facts),
-                         immutable(expression_types), immutable(read_types), found_elements, kept_elements,
-                         unprotected)
+    return FunctionFacts(function, _immutable(values), _immutable(shapes), _immutable(var_types), boxed,
+                         _immutable(initial), _immutable(function.constants), _immutable(counts), _immutable(bundles),
+                         MappingProxyType(summaries.direct), MappingProxyType(summaries.shape_keys), operations,
+                         _immutable(facts), _immutable(expression_types), _immutable(read_types), found_elements,
+                         kept_elements, unprotected)
+
+
+K = TypeVar("K")
+V = TypeVar("V")
+
+
+def _immutable(values: Mapping[K, V]) -> Mapping[K, V]:
+    return MappingProxyType(dict(values))
