@@ -19,11 +19,15 @@ from collections.abc import Mapping
 
 
 def forward_fields(functions: dict[int, ir.Function], facts: Mapping[int, Mapping[tuple[int, int], ir.Value]]) -> dict[int, ir.Function]:
+    def forwarded(op: ir.Operation, value: ir.Value) -> ir.Alias:
+        (result,) = ir.results(op)
+        return ir.Alias(result, value)
+
     rewritten = {}
     for fid, function in functions.items():
         blocks = []
         for block in function.blocks:
-            operations = tuple(ir.Alias(op.result, facts[fid][block.index, position])
+            operations = tuple(forwarded(op, facts[fid][block.index, position])
                                if (block.index, position) in facts[fid] else op
                                for position, op in enumerate(block.operations))
             blocks.append(replace(block, operations=operations))

@@ -64,7 +64,7 @@ class Parameters:
     """The constants of a chain function's code as its parameters, which each call passes, so reads that differ
     only in where their keys are share one function."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         self.taken: list[tuple[Param, str]] = []
 
     def __call__(self, param: Param, value: str) -> str:
@@ -227,6 +227,7 @@ class FieldCode:
         if isinstance(read.placement, Missing) and guard == Guard.ERROR:
             guard = Guard.LOOKUP
         inner = Guard.NONE if guard == Guard.LOOKUP else guard
+        found: Optional[CRead]
         match read.placement:
             case Exact(site):
                 n, layout, slot = self.kept(site, read.key)
@@ -362,7 +363,7 @@ class FieldCode:
         """rt_inherit's rows for a read's key, which take where the key is in each __index table along its chain and
         where __index is in each of their metatables."""
         key = inherit.inherited.key
-        level: Absence | Inherit = inherit
+        level: Absence | Inherit | Through | Global = inherit
         while isinstance(level, Inherit):
             self.row(level.metatables.key, tuple(sorted(level.metatables.sites)))
             self.row(key, tuple(sorted(level.inherited.sites)))

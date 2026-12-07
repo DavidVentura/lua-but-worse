@@ -7,6 +7,7 @@ as long as the cart once a global holds it that only ever holds that table: ever
 the one table, so nothing can take it out again. It is pinned when, on every path from the constructor out of the
 function, the function assigns it to such a global; until then the value the constructor gave holds it.
 """
+from dataclasses import dataclass
 from collections import Counter, defaultdict
 from typing import Iterable, Mapping
 
@@ -62,22 +63,30 @@ def held_by_folded_table(function: ir.Function, table: ir.Value) -> bool:
                for block in function.blocks for op in block.operations)
 
 
-def global_stores(function: ir.Function) -> list[tuple[int, int, ir.Store]]:
-    return [(block.index, position, op) for block in function.blocks for position, op in enumerate(block.operations)
+@dataclass(frozen=True)
+class GlobalStore:
+    """A store of a value into a global, at its block and position there."""
+    block: int
+    position: int
+    value: ir.Value
+    name: str
+
+
+def global_stores(function: ir.Function) -> list[GlobalStore]:
+    return [GlobalStore(block.index, position, op.value, op.binding.name)
+            for block in function.blocks for position, op in enumerate(block.operations)
             if isinstance(op, ir.Store) and isinstance(op.binding, GlobalRef)]
 
 
-def kept_forever(function: ir.Function, allocate: ir.Allocate, store: tuple[int, int, ir.Store],
-                 flow: ValueFlow) -> bool:
+def kept_forever(function: ir.Function, allocate: ir.Allocate, store: GlobalStore, flow: ValueFlow) -> bool:
     """Whether the store assigns the constructor's table, on every path from it out of the function, to a global
     that holds nothing else ever."""
-    block, position, op = store
     table = frozenset({Table(allocate.source.expression)})
-    if flow.value(function.index, op.value) != table:
+    if flow.value(function.index, store.value) != table:
         return False
-    if flow.global_(op.binding.name) | flow.string_writes(GLOBALS) != table:
+    if flow.global_(store.name) | flow.string_writes(GLOBALS) != table:
         return False
-    return passes_through(function, allocate, block, position)
+    return passes_through(function, allocate, store.block, store.position)
 
 
 def passes_through(function: ir.Function, allocate: ir.Allocate, block: int, position: int) -> bool:
