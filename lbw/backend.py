@@ -183,7 +183,8 @@ def holders_last(tables: list[ir.Allocate], stores: dict[ir.Value, list[ir.Store
 # operations that do nothing but give a value, so none is written for a value nothing uses
 UNUSED_SKIPPED = (ir.Load, ir.Pick, ir.Alias, ir.Closure, ir.Constant)
 ARITH_C = {"+": "add", "-": "sub", "*": "mul", "/": "div", "\\": "idiv", "%": "mod", "^": "pow"}
-BITWISE_C = {"&": "&", "|": "|", "^^": "^", "<<": "<", ">>": ">", ">>>": "l", "<<>": "L", ">><": "R"}
+BITWISE_FIX32 = {"&": "band", "|": "bor", "^^": "bxor", "<<": "shl", ">>": "shr", ">>>": "lshr", "<<>": "rotl", ">><": "rotr"}
+DIVISION_FIX32 = {"/": "div", "\\": "fdiv", "%": "mod"}
 COMPARE = {"<", "<=", ">", ">=", "==", "!="}
 # from this many constant values a constructor copies them from data: below it, storing each takes less code than
 # the copy's call and the data together
@@ -2160,9 +2161,9 @@ class FunctionEmitter:
             compared = self.compared_c(op)
             self.define_boolean(result, f"!{compared}" if op.operator == ir.Operator.NOT_EQUAL else compared)
             return
-        if operator in BITWISE_C and len(inputs) == 2:
-            a, b = inputs
-            self.define_number(result, f"rt_bitop_value('{BITWISE_C[operator]}', {self.value_c(a)}, {self.value_c(b)})")
+        if operator in BITWISE_FIX32 and len(inputs) == 2:
+            x, y = self.number_c(inputs[0]), self.number_c(inputs[1])
+            self.define_number(result, f"fix32_{BITWISE_FIX32[operator]}(fix32_from_bits({x}), fix32_from_bits({y})).bits")
             return
         if operator == "~":
             self.define_number(result, f"rt_std_bnot({self.value_c(inputs[0])})")
@@ -2171,6 +2172,12 @@ class FunctionEmitter:
         numeric = t == NUM and not self.flow.operation_facts[operation_key(op)].invokes
         if operator == "-" and len(inputs) == 1 and numeric:
             self.define_number(result, f"rt_nneg({self.number_c(inputs[0])})")
+            return
+        if operator in DIVISION_FIX32 and numeric and type(divisor := self.flow.constants.get(inputs[1])) is int:
+            # written out, a division by a constant reduces to shifts and masks; by anything else it is rt_ndiv's
+            # (and the others') one copy, as dividing 48 bits and pico-8's clamping are too much to repeat
+            x, y = self.number_c(inputs[0]), f"((int32_t)0x{divisor & 0xFFFFFFFF:08x})"
+            self.define_number(result, f"fix32_{DIVISION_FIX32[operator]}(fix32_from_bits({x}), fix32_from_bits({y})).bits")
             return
         if operator in ARITH_C and len(inputs) == 2 and numeric:
             x, y = self.number_c(inputs[0]), self.number_c(inputs[1])

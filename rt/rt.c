@@ -3210,7 +3210,20 @@ bool rt_iteration_mm(rt_value* out, uint8_t nout, rt_value t, rt_iteration kind)
 }
 
 void rt_bitop(rt_value* out, char op, rt_value a, rt_value b) {
-    rt_move(out, RT_NUM_BITS(rt_bitop_value(op, a, b)));
+    fix32_t x = rt_tonumber_arith(a), y = rt_tonumber_arith(b);
+    fix32_t r;
+    switch (op) {
+        case '&': r = fix32_band(x, y); break;
+        case '|': r = fix32_bor(x, y); break;
+        case '^': r = fix32_bxor(x, y); break;
+        case '<': r = fix32_shl(x, y); break;
+        case '>': r = fix32_shr(x, y); break;
+        case 'l': r = fix32_lshr(x, y); break;
+        case 'L': r = fix32_rotl(x, y); break;
+        case 'R': r = fix32_rotr(x, y); break;
+        default: rt_error("unknown bitwise operator '%c'", op);
+    }
+    rt_move(out, RT_NUM_V(r));
 }
 
 void rt_bnot(rt_value* out, rt_value a) {

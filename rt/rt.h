@@ -204,8 +204,8 @@ static inline void rt_release_ref(rt_value* slot) {
     rt_decref_obj(old);
 }
 
-static inline __attribute__((always_inline)) int32_t rt_nadd(int32_t a, int32_t b) { return (int32_t)((uint32_t)a + (uint32_t)b); }
-static inline __attribute__((always_inline)) int32_t rt_nsub(int32_t a, int32_t b) { return (int32_t)((uint32_t)a - (uint32_t)b); }
+static inline int32_t rt_nadd(int32_t a, int32_t b) { return (int32_t)((uint32_t)a + (uint32_t)b); }
+static inline int32_t rt_nsub(int32_t a, int32_t b) { return (int32_t)((uint32_t)a - (uint32_t)b); }
 static inline int32_t rt_nneg(int32_t a) { return (int32_t)(0u - (uint32_t)a); }
 
 rt_box* rt_box_new(rt_value initial);
@@ -707,13 +707,15 @@ static inline bool rt_truthy(rt_value v) {
 }
 // a number operand is read inline; the slow path coerces strings and raises the error
 fix32_t rt_tonumber_arith_slow(rt_value v);
-// forced inline: for an operand known to be a number, the test then folds away instead of costing a call
+// forced inline: lbw calls this only for operands it couldn't prove are numbers, which mostly still are, so each
+// site keeps the tag test and only coercion costs a call; left to itself, -Os would often make every read a call
 static inline __attribute__((always_inline)) fix32_t rt_tonumber_arith(rt_value v) {
     return v.tag == RT_NUM ? v.num : rt_tonumber_arith_slow(v);
 }
 // an operand that can't be a string has nothing to coerce, so anything but a number is an error; one shared call
 // that never returns, so the compiler can move every site's failure out of the way
 _Noreturn void rt_arith_fail(uint32_t tag);
+// forced inline as rt_tonumber_arith is
 static inline __attribute__((always_inline)) fix32_t rt_arith_num(rt_value v) {
     if (v.tag != RT_NUM) rt_arith_fail(v.tag);
     return v.num;
@@ -779,22 +781,13 @@ static inline bool rt_eq_fast(rt_value a, rt_value b) {
 }
 
 // ---- raw fixed-point arithmetic, for values the compiler proved to be numbers ----
-static inline __attribute__((always_inline)) int32_t rt_nmul(int32_t a, int32_t b) { return (int32_t)(((int64_t)a * b) >> 16); }
-// Division by a constant, the usual case (x % 16, x \ 8, x / 2), is inlined for the compiler to reduce to shifts and
-// masks; by anything else it's a call to one copy, as dividing 48 bits and pico-8's clamping are too much to repeat
-// wherever a cart divides. __builtin_constant_p is settled when compiling, so neither costs a test when running.
-static __attribute__((noinline, unused)) int32_t rt_ndiv_call(int32_t a, int32_t b) { return fix32_div(fix32_from_bits(a), fix32_from_bits(b)).bits; }
-static __attribute__((noinline, unused)) int32_t rt_nidiv_call(int32_t a, int32_t b) { return fix32_fdiv(fix32_from_bits(a), fix32_from_bits(b)).bits; }
-static __attribute__((noinline, unused)) int32_t rt_nmod_call(int32_t a, int32_t b) { return fix32_mod(fix32_from_bits(a), fix32_from_bits(b)).bits; }
-static inline __attribute__((always_inline)) int32_t rt_ndiv(int32_t a, int32_t b) {
-    return __builtin_constant_p(b) ? fix32_div(fix32_from_bits(a), fix32_from_bits(b)).bits : rt_ndiv_call(a, b);
-}
-static inline __attribute__((always_inline)) int32_t rt_nidiv(int32_t a, int32_t b) {
-    return __builtin_constant_p(b) ? fix32_fdiv(fix32_from_bits(a), fix32_from_bits(b)).bits : rt_nidiv_call(a, b);
-}
-static inline __attribute__((always_inline)) int32_t rt_nmod(int32_t a, int32_t b) {
-    return __builtin_constant_p(b) ? fix32_mod(fix32_from_bits(a), fix32_from_bits(b)).bits : rt_nmod_call(a, b);
-}
+static inline int32_t rt_nmul(int32_t a, int32_t b) { return (int32_t)(((int64_t)a * b) >> 16); }
+// Division by a constant, the usual case (x % 16, x \ 8, x / 2), is written out by the compiler, which reduces it to
+// shifts and masks; by anything else it's a call to one copy, as dividing 48 bits and pico-8's clamping are too much to
+// repeat wherever a cart divides.
+static __attribute__((unused)) int32_t rt_ndiv(int32_t a, int32_t b) { return fix32_div(fix32_from_bits(a), fix32_from_bits(b)).bits; }
+static __attribute__((unused)) int32_t rt_nidiv(int32_t a, int32_t b) { return fix32_fdiv(fix32_from_bits(a), fix32_from_bits(b)).bits; }
+static __attribute__((unused)) int32_t rt_nmod(int32_t a, int32_t b) { return fix32_mod(fix32_from_bits(a), fix32_from_bits(b)).bits; }
 // ^ is the only arithmetic on numbers too big to compile into every cart
 int32_t rt_npow(int32_t a, int32_t b);
 
@@ -812,23 +805,6 @@ int16_t rt_opt_int_value(rt_value v, int16_t dflt);
 fix32_t rt_num_slow(rt_value v, fix32_t dflt);
 static inline fix32_t rt_num_value(rt_value v, fix32_t dflt) {
     return v.tag == RT_NUM ? v.num : rt_num_slow(v, dflt);
-}
-// op is always a literal, so the switch folds away wherever this is inlined
-static inline __attribute__((always_inline)) int32_t rt_bitop_value(char op, rt_value a, rt_value b) {
-    fix32_t x = rt_tonumber_arith(a), y = rt_tonumber_arith(b);
-    fix32_t r;
-    switch (op) {
-        case '&': r = fix32_band(x, y); break;
-        case '|': r = fix32_bor(x, y); break;
-        case '^': r = fix32_bxor(x, y); break;
-        case '<': r = fix32_shl(x, y); break;
-        case '>': r = fix32_shr(x, y); break;
-        case 'l': r = fix32_lshr(x, y); break;
-        case 'L': r = fix32_rotl(x, y); break;
-        case 'R': r = fix32_rotr(x, y); break;
-        default: rt_error("unknown bitwise operator '%c'", op);
-    }
-    return r.bits;
 }
 static inline int16_t rt_arg_int(const rt_value* args, uint16_t nargs, uint16_t i) {
     return i < nargs && args[i].tag == RT_NUM ? args[i].num.i : rt_arg_int_slow(args, nargs, i);
