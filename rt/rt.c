@@ -1482,7 +1482,7 @@ static const char* plain_holding(rt_table* t) {
     if (t->meta && t->meta - 1u >= pinned.tabs) return "a counted metatable";
     if (t->parts.hash) return "a hash part";
     if (!(t->flags & RT_TABLE_STORAGE_ARRAY) && t->parts.arr) return "an array from the pool";
-    if (t->elements != RT_SLOT_NUMBER && t->elements != RT_SLOT_TRUTH) {
+    if (RT_KINDS_RELEASED >> t->elements & 1u) {
         for (uint16_t i = 0; i < t->parts.arr_len; i++) {
             if (!plain_value(element_load(t->elements, &t->parts, i))) return "a counted element";
         }
