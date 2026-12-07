@@ -1118,3 +1118,22 @@ def test_unpack_gives_every_element_of_every_table_it_can_unpack_at_each_positio
     for name in "abcd":
         held = flow.variable(variable(infos, "main", name))
         assert Primitive.NUMBER in held and Primitive.NIL in held and (Primitive.STRING in held or Str(b"a") in held), held
+
+
+def test_every_key_read_along_a_chain_finds_what_its_tables_hold_whether_or_not_the_chain_merges():
+    for depth in (3, valueflow.MEGAMORPHIC + 6):
+        links = "\n".join(f"t{i}.__index=t{i} t{i + 1}=setmetatable({{}},t{i})" for i in range(depth))
+        flow, infos = solved(f'''
+        t0={{x=1}}
+        {links}
+        function main()
+          local t=t{depth}
+          local a,b=t.x,t.y
+          t.y="s"
+          local c=t.y
+          return a,b,c
+        end
+        ''')
+        assert Primitive.NUMBER in flow.variable(variable(infos, "main", "a")), depth
+        assert Primitive.NIL in flow.variable(variable(infos, "main", "b")), depth
+        assert {Primitive.STRING, Str(b"s")} & flow.variable(variable(infos, "main", "c")), depth

@@ -817,6 +817,16 @@ class _Without:
     excluded: int
 
 
+@dataclass
+class _ChainFollowers:
+    """What follows a site's chain of __index or __newindex tables: for each key read or written along it, what
+    takes each table of the chain and what takes its merge, and what of the chain they have taken."""
+    followers: list[tuple[Callable[[int], None], Callable[[], None]]]
+    constructors: set[int] = field(default_factory=set)
+    seen: list[int] = field(default_factory=list)
+    merged: bool = False
+
+
 @dataclass(frozen=True)
 class _TableCall:
     key: tuple[object, ...]
@@ -966,6 +976,7 @@ class _Solver:
         # handlers waits for all of them, as a call can reach most of a cart's tables and most never get a __call
         self.table_calls: dict[int, list[_TableCall]] = {}
         self.callable_sites: set[int] = set()
+        self.chain_followers: dict[tuple[int, bytes], _ChainFollowers] = {}
         # (FunctionInfo.index, the call's result) -> what the call reached, in any context
         self.callees: dict[tuple[int, ir.Value], set[AbstractValue]] = defaultdict(set)
         # (FunctionInfo.index, operation_key) -> the metamethods an operator or index ran, in any context
@@ -2082,20 +2093,36 @@ class _Solver:
         of them, merges the chain with every other such chain and calls merged instead: a chain that long is every
         table's metatable answering name with every other table, and the accesses of each key of each of them
         following each would grow with the cube of the cart's tables."""
-        chain = self.chain(site, name)
-        constructors: set[int] = set()
-
-        def tables(new):
-            if len(constructors) > MEGAMORPHIC:
-                return
-            found = [t.site for t in new if isinstance(t, Table)]
-            constructors.update(self.constructors.get(c, c) for c in found)
-            if len(constructors) > MEGAMORPHIC:
-                self.edge(chain, self.node(("merged chain", name)))
+        # whether the chain merges depends on the chain alone, so every key read or written along it shares one
+        # count of its constructors and one watcher of it, which a key joining later catches up with
+        following = self.chain_followers.get((site, name))
+        if following is not None:
+            following.followers.append((react, merged))
+            if following.merged:
                 merged()
                 return
-            for c in found:
+            for c in tuple(following.seen):
                 react(c)
+            return
+        following = self.chain_followers[site, name] = _ChainFollowers([(react, merged)])
+        chain = self.chain(site, name)
+
+        def tables(new):
+            if following.merged:
+                return
+            found = [t.site for t in new if isinstance(t, Table)]
+            following.constructors.update(self.constructors.get(c, c) for c in found)
+            if len(following.constructors) > MEGAMORPHIC:
+                following.merged = True
+                self.edge(chain, self.node(("merged chain", name)))
+                for _, merge in tuple(following.followers):
+                    merge()
+                return
+            # a key joining while these are followed catches up with them from seen, and isn't among those followed
+            following.seen.extend(found)
+            for follow, _ in tuple(following.followers):
+                for c in found:
+                    follow(c)
         self.watch(chain, tables)
 
     def site_slots(self, site: int, k: AbstractValue) -> int:
