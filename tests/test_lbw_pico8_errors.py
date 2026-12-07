@@ -14,6 +14,8 @@ import pytest
     ("local t = {5} add(t, 1, 3)", "position out of bounds"),
     ('local t = {5} add(t, 1, "x")', "position out of bounds"),
     ("local t = true return select(t, 1)", "bad argument #1 to 'select' (number expected, got boolean)"),
+    ('local t = setmetatable({}, {__concat = function() return "x" end}) local n = nil return t .. "a" .. n',
+     "attempt to concatenate a nil value"),
 ])
 def test_errors_read_as_pico8s(tmp_path, body, message, run_cart):
     run = run_cart(f"function main() {body} end", tmp_path)

@@ -3615,6 +3615,9 @@ void rt_concat(rt_value* out, const rt_value* parts, uint8_t n) {
         }
         for (; i < n; i++) {
             if (!rt_is_table(acc) && !rt_is_table(parts[i]) && !rt_is_fun(acc)) {
+                // lua names the left operand unless that one is text
+                rt_value named = rt_is_str(acc) || acc.tag == RT_NUM ? parts[i] : acc;
+                if (!rt_is_str(named) && named.tag != RT_NUM) rt_error("attempt to concatenate a %s value", rt_typename(named));
                 rt_value pair[2] = {acc, parts[i]};
                 rt_value joined = RT_NIL_V;
                 rt_concat(&joined, pair, 2);
