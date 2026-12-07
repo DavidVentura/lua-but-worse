@@ -4,10 +4,10 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 from . import ir
-from .calls import Invocation, call_components, passed, resolve as resolve_callees
+from .calls import Invocation, call_components, known_passed, resolve as resolve_callees
 from .resolve import GlobalRef, LocalRef, UpvalueRef
 from .effect_facts import CapturedTable, Effects, FreshTable, GatheredEffects, GlobalTable, Origins, Parameter, Reached, TableOrigin, UNKNOWN_TABLE, builtin_effects
-from .lattice import FunctionRecord
+from .lattice import FunctionRecord, TypeSummaries
 from .loops import domains
 from .types import FunctionAnalyses
 from .flow_facts import FunctionFacts, operation_key
@@ -35,8 +35,13 @@ def _reached(origin: TableOrigin) -> TableOrigin:
     return origin
 
 
+def _settled(record: FunctionRecord) -> Effects:
+    assert record.effect is not None, "a call's effects are asked once every function's settled"
+    return record.effect
+
+
 class FunctionEffects:
-    def __init__(self, function: ir.Function, analysis: FunctionFacts, summaries):
+    def __init__(self, function: ir.Function, analysis: FunctionFacts, summaries: TypeSummaries):
         self.flow = analysis
         self.origins: dict[ir.Value, Origins] = {}
         self.aliases: dict[LocalRef | ir.Cell, Origins] = {
@@ -67,10 +72,10 @@ class FunctionEffects:
     def get(self, value: ir.Value) -> Origins:
         return self.origins.get(value, frozenset())
 
-    def put(self, value: ir.Value, origins: Origins):
+    def put(self, value: ir.Value, origins: Origins) -> None:
         self.origins[value] = self.get(value) | origins
 
-    def follow(self, op: ir.Operation):
+    def follow(self, op: ir.Operation) -> None:
         match op:
             case ir.Load(result, GlobalRef() as binding):
                 self.put(result, frozenset({GlobalTable(binding)}))
@@ -115,19 +120,18 @@ class FunctionEffects:
         return replace(effects, table_reads=roots(effects.table_reads), table_writes=roots(effects.table_writes),
                        array_writes=roots(effects.array_writes))
 
-    def runs_code(self, op) -> bool:
+    def runs_code(self, op: ir.Operation) -> bool:
         return self.flow.operation_facts[operation_key(op)].invokes
 
     def builtin(self, name: str, *arguments: ir.Value) -> Effects:
         return self.instantiate(self.builtins[name], ir.Arguments(arguments))
 
     def call_effect(self, op: Invocation, functions: dict[int, FunctionRecord]) -> Effects:
-        effects = tuple(functions[function].effect for function in self.callees[op.result].functions)
+        effects = tuple(_settled(functions[function]) for function in self.callees[op.result].functions)
         made = self.instantiated.get(op.result)
         if made is not None and all(map(operator.is_, made[0], effects)):
             return made[1]
-        arguments = passed(op)
-        result = Effects.joined([self.call_local(op), *(self.instantiate(effect, arguments) for effect in effects)])
+        result = Effects.joined([self.call_local(op), *(self.instantiate(effect, known_passed(op)) for effect in effects)])
         self.instantiated[op.result] = effects, result
         return result
 
@@ -142,7 +146,7 @@ class FunctionEffects:
         result = Effects(unknown=callees.unknown, may_error=True,
                          callbacks=isinstance(op, ir.Call) and self.flow.operation_facts[operation_key(op)].lookup)
         for name in callees.builtins:
-            result = result.join(self.instantiate(self.builtins[name], passed(op)))
+            result = result.join(self.instantiate(self.builtins[name], known_passed(op)))
         return result
 
     def effect(self, op: ir.Operation) -> Effects:
@@ -224,7 +228,7 @@ def infer_effects(lowered: dict[int, ir.Function], analyses: FunctionAnalyses) -
         callee = pending.popleft()
         gained = gains.pop(callee)
         for caller, call in callers[callee]:
-            new = gathered[caller].add(scans[caller].instantiate(gained, passed(call)))
+            new = gathered[caller].add(scans[caller].instantiate(gained, known_passed(call)))
             if new is None:
                 continue
             if caller in gains:

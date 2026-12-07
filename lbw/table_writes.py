@@ -16,7 +16,7 @@ from typing import Iterable, Mapping, Optional
 
 from . import ir, p8scii
 from .flow_facts import operation_key
-from .calls import Callees, Invocation, call_components, passed
+from .calls import Callees, Invocation, call_components, known_passed
 from .effect_facts import FreshTable, Parameter
 from .effects import EffectSummaries
 from .resolve import GlobalRef
@@ -183,7 +183,7 @@ class TableWrites:
             found = self.uniform[sites, keys] = {site: keys for site in sites}
         return found
 
-    def of(self, fid: int, op) -> Writes:
+    def of(self, fid: int, op: ir.Operation) -> Writes:
         """What an operation of the function may write, with the tables it passes to calls as its own values."""
         scan = self.scans[fid]
         match op:
@@ -196,11 +196,11 @@ class TableWrites:
                               writes=(self.written(fid, owner, keys), redirected))
             case ir.Append(owner, _, _, _) | ir.AppendResults(owner, _, _):
                 return Writes(writes=(self.written(fid, owner, NUMBER_KEYS),))
-            case ir.Call(_, _, arguments, _):
+            case ir.Call():
                 callees = scan.callees[op.result]
-                return Writes(anything=scan.flow.operation_facts[operation_key(op)].lookup).join(self.through(fid, callees, arguments))
+                return Writes(anything=scan.flow.operation_facts[operation_key(op)].lookup).join(self.through(fid, callees, op))
             case ir.Compute(result) if result in scan.callees:
-                return self.through(fid, scan.callees[result], passed(op))
+                return self.through(fid, scan.callees[result], op)
             case ir.Store(GlobalRef(name), _):
                 # the globals are the global table's fields, which a read through an __index chain can find
                 return Writes(writes=(Write(None, self.to_sites(frozenset({GLOBALS}), frozenset({p8scii.encode(name)}))),))
@@ -209,12 +209,12 @@ class TableWrites:
                 return Writes(anything=scan.runs_code(op), writes=(self.written(fid, owner, METATABLE_KEYS),))
         return Writes(anything=scan.runs_code(op))
 
-    def through(self, fid: int, callees: Callees, arguments: ir.Arguments) -> Writes:
+    def through(self, fid: int, callees: Callees, op: Invocation) -> Writes:
         found = Writes(anything=callees.unknown)
         for function in callees.functions:
-            found = found.join(self.instantiate(fid, self.summaries[function], arguments))
+            found = found.join(self.instantiate(fid, self.summaries[function], known_passed(op)))
         for name in callees.builtins:
-            found = found.join(self.builtin(fid, name, arguments))
+            found = found.join(self.builtin(fid, name, known_passed(op)))
         return found
 
     def builtin(self, fid: int, name: str, arguments: ir.Arguments) -> Writes:

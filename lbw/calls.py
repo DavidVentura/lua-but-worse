@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Iterable, Optional
+from typing import TYPE_CHECKING, Iterable, Mapping, Optional
 
 from . import ir
 from .lattice import TAB
@@ -25,6 +25,14 @@ def passed(op: Invocation) -> Optional[ir.Arguments]:
     if isinstance(op, ir.Compute):
         return op.handler_arguments()
     return op.arguments
+
+
+def known_passed(op: Invocation) -> ir.Arguments:
+    """What a call passes the callees resolve found for it."""
+    arguments = passed(op)
+    # resolve finds no callee for an operator whose metamethod isn't passed values of the function's own
+    assert arguments is not None, "a call with callees passes them values of its function"
+    return arguments
 
 
 def resolve(function: int, call: Invocation, flow: ValueFlow, facts: "FunctionFacts") -> Callees:
@@ -57,11 +65,11 @@ class Component:
     recursive: bool
 
 
-def call_components(functions: dict[int, ir.Function], calls: dict[int, Iterable[int]]) -> list[Component]:
+def call_components(functions: Mapping[int, ir.Function], calling: Mapping[int, Iterable[int]]) -> list[Component]:
     """The strongly connected components of the call graph (Tarjan's), each after every one its functions call,
     their members in the order of the functions."""
     position = {function: index for index, function in enumerate(functions)}
-    calls = {function: sorted(set(calls.get(function, ())) & functions.keys(), key=position.__getitem__)
+    calls = {function: sorted(set(calling.get(function, ())) & functions.keys(), key=position.__getitem__)
              for function in functions}
     order: dict[int, int] = {}
     low: dict[int, int] = {}
