@@ -172,3 +172,95 @@ def test_a_local_built_in_storage_two_callers_up_is_released_by_its_tag(tmp_path
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ["1,0", "4,2"]
+
+
+def run_lines(source: str, tmp_path, run_cart) -> list[str]:
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    return run.stdout.splitlines()
+
+
+def test_a_reference_moves_into_a_local_and_out_as_the_result_at_its_last_use(tmp_path, run_cart):
+    source = '''
+    tvec={}
+    function vec(x,y,z)
+        local v={x or 0,y or 0,z or 0}
+        setmetatable(v,tvec)
+        return v
+    end
+    function obj(x) return setmetatable({x=x},tvec) end
+    function main()
+        local before=__internal_debug_tables_used()
+        for i=1,3 do
+            local a=vec(i,2)
+            local o=obj(a[1])
+            printh(a[1]+a[3]+o.x)
+        end
+        printh(__internal_debug_tables_used()-before)
+        return 0
+    end
+    '''
+    generated = compile_source(EVALUATOR, source, test_hooks=True)
+    for name in ("vec", "obj"):
+        body = function_body(generated, name)
+        assert "rt_init" not in body and "rt_store" not in body and "rt_std_setmetatable" not in body, body
+        assert "rt_release" not in body, body
+    assert run_lines(source, tmp_path, run_cart) == ["2", "4", "6", "0"]
+
+
+def test_a_reference_moves_into_an_array_a_field_and_a_closure_only_at_its_last_use(tmp_path, run_cart):
+    source = '''
+    function vec(x,y) return {x=x,y=y} end
+    function build(n)
+        local out,holder={},{p=vec(0,0)}
+        for i=1,n do
+            local v=vec(i,-i)
+            add(out,v)
+            local w=vec(i,i)
+            add(out,w)
+            printh(w.x+w.y)
+            holder.p=vec(i*2,0)
+        end
+        local last=vec(n,n)
+        local read=function() return last.x end
+        return out,holder,read
+    end
+    function main()
+        local before=__internal_debug_tables_used()
+        local out,holder,read=build(3)
+        printh(#out..","..out[1].y..","..out[6].x..","..holder.p.x..","..read())
+        out,holder,read=nil,nil,nil
+        printh(__internal_debug_tables_used()-before)
+        return 0
+    end
+    '''
+    build = function_body(compile_source(EVALUATOR, source, test_hooks=True), "build")
+    assert build.count("rt_append_handle_owned(") == 1 and build.count("rt_append_handle(") == 1, build
+    assert "rt_put_owned(" in build and "rt_shape_given(" in build and "rt_incref" not in build, build
+    assert run_lines(source, tmp_path, run_cart) == ["2", "4", "6", "6,-1,3,6,3", "0"]
+
+
+def test_a_reference_moves_on_the_path_where_it_dies_and_is_released_on_the_other(tmp_path, run_cart):
+    source = '''
+    function pick(flag,n)
+        local t={n=n}
+        local kept
+        if flag then
+            kept=t
+        else
+            printh(t.n)
+        end
+        return kept
+    end
+    function main()
+        local before=__internal_debug_tables_used()
+        local kept=pick(true,1)
+        local none=pick(false,2)
+        printh(kept.n)
+        printh(none==nil)
+        kept=nil
+        printh(__internal_debug_tables_used()-before)
+        return 0
+    end
+    '''
+    assert run_lines(source, tmp_path, run_cart) == ["2", "1", "true", "0"]

@@ -858,6 +858,10 @@ const rt_value* rt_array_span(rt_value t, int16_t first, int16_t last) {
     return &((const rt_value*)parts->arr)[first - 1];
 }
 
+// A value stored is lent by the caller, which the table then takes a reference of, or given: the caller's own
+// reference is the table's from then on.
+typedef enum { VALUE_LENT, VALUE_GIVEN } value_hand;
+
 #define RELEASE_SLOTS 32
 static inline void mark_release(uint32_t* slots, uint16_t slot, rt_value key, rt_value value) {
     bool releasable = (key.tag | value.tag) & RT_COUNTED;
@@ -1022,17 +1026,26 @@ void rt_array_trim(rt_value tv) {
     while (parts->arr_len > 0 && element_load(t->elements, parts, parts->arr_len - 1).tag == RT_NIL) parts->arr_len--;
 }
 
-void rt_shape_refs(rt_value tv, const uint8_t* checked_refs, uint8_t nchecked) {
+static inline __attribute__((always_inline)) void shape_refs(rt_value tv, const uint8_t* refs, uint8_t n,
+                                                              value_hand hand) {
     rt_table* t = tab(tv);
     rt_value* fields = table_values(t);
     // constant keys are pinned, so they need no reference
-    for (uint8_t j = 0; j < nchecked; j++) {
-        uint8_t i = checked_refs[j];
+    for (uint8_t j = 0; j < n; j++) {
+        uint8_t i = refs[j];
         rt_value value = ref_load(t->shaped.layout, fields, i);
         if (!(value.tag & RT_COUNTED)) continue;
-        rt_incref_obj(value);
+        if (hand == VALUE_LENT) rt_incref_obj(value);
         if (i < RELEASE_SLOTS) t->shaped.release_slots |= 1u << i;
     }
+}
+
+void rt_shape_refs(rt_value tv, const uint8_t* checked_refs, uint8_t nchecked) {
+    shape_refs(tv, checked_refs, nchecked, VALUE_LENT);
+}
+
+void rt_shape_given(rt_value tv, const uint8_t* given_refs, uint8_t ngiven) {
+    shape_refs(tv, given_refs, ngiven, VALUE_GIVEN);
 }
 
 static rt_value table_new(uint16_t narr, uint16_t nhash, uint16_t inline_bytes, rt_slot_kind elements) {
@@ -1397,10 +1410,11 @@ static rt_value slot_load(rt_value* values, slot_place place) {
 
 // stores a borrowed value into a slot, taking its reference and releasing what the slot held; a value of a kind
 // the slot doesn't keep means the compiler's proof was wrong
-static void slot_store(rt_table* t, rt_value* values, slot_place place, rt_value value) {
+static void slot_store(rt_table* t, rt_value* values, slot_place place, rt_value value, value_hand hand) {
     switch (place.kind) {
         case RT_SLOT_BOXED:
-            rt_store(&values[place.offset], value);
+            if (hand == VALUE_LENT) rt_incref(value);
+            rt_move(&values[place.offset], value);
             mark_release(&t->shaped.release_slots, place.offset, RT_NIL_V, value);
             return;
         case RT_SLOT_MAYBE_NUMBER:
@@ -1409,25 +1423,27 @@ static void slot_store(rt_table* t, rt_value* values, slot_place place, rt_value
                 return;
             }
             rt_shape_maybe_number(values, place.offset, place.bit, value);
-            return;
+            break;
         case RT_SLOT_NUMBER:
             if (value.tag != RT_NUM) rt_error("a %s value in a field kept for numbers", rt_typename(value));
             RT_SLOT(values, int32_t, place.offset) = value.num.bits;
-            return;
+            break;
         case RT_SLOT_TRUTH:
             RT_SLOT(values, uint8_t, place.offset) = rt_shape_truth(value);
-            return;
+            break;
         default: {
             uint16_t* slot = &RT_SLOT(values, uint16_t, place.offset);
             uint16_t old = *slot;
             *slot = rt_shape_handle(value, place.kind);
-            rt_incref(value);
+            if (hand == VALUE_LENT) rt_incref(value);
             const rt_layout* layout = t->shaped.layout;
             mark_release(&t->shaped.release_slots, layout->boxed + (place.offset - layout->handles) / 2u, RT_NIL_V, value);
             if (old) rt_decref(rt_handle_value(pinned, place.kind, old - 1u));
             return;
         }
     }
+    // the slot keeps no reference, so one given goes back
+    if (hand == VALUE_GIVEN) rt_decref(value);
 }
 
 // array index for integer keys 1..65535, or 0
@@ -1642,7 +1658,7 @@ void rt_rawset(rt_value tv, rt_value key, rt_value value) {
     rt_table* t = tab(tv);
     uint16_t field = shape_find(table_layout(t), key);
     if (field != UINT16_MAX) {
-        slot_store(t, table_values(t), place_of(table_layout(t), field), value);
+        slot_store(t, table_values(t), place_of(table_layout(t), field), value, VALUE_LENT);
         return;
     }
     const rt_table_parts* read = table_read_parts(t);
@@ -2660,14 +2676,15 @@ static rt_table* typed_table(rt_value obj, rt_slot_kind elements) {
 // A write of a value of an array's kind, not nil, one past the array part's last element, as rt_rawset appends it,
 // when the array has room for it; false, with nothing done, when it must grow first, which rt_rawset does. A key one
 // past the array can't be in the hash part, but those after it there continue the sequence once it is written.
-static inline __attribute__((always_inline)) bool append_element(rt_table* t, rt_slot_kind kind, rt_value value) {
+static inline __attribute__((always_inline)) bool append_element(rt_table* t, rt_slot_kind kind, rt_value value,
+                                                                 value_hand hand) {
     const rt_table_parts* read = table_read_parts(t);
     if (read->arr_len >= read->arr_cap) return false;
     rt_table_parts* parts = table_write_parts(t);
     uint16_t i = parts->arr_len++;
     switch (kind) {
         case RT_SLOT_BOXED:
-            rt_incref(value);
+            if (hand == VALUE_LENT) rt_incref(value);
             ((rt_value*)parts->arr)[i] = value;
             break;
         case RT_SLOT_NUMBER:
@@ -2678,7 +2695,7 @@ static inline __attribute__((always_inline)) bool append_element(rt_table* t, rt
             break;
         default:
             ((uint16_t*)parts->arr)[i] = rt_shape_handle(value, kind);
-            rt_incref(value);
+            if (hand == VALUE_LENT) rt_incref(value);
             break;
     }
     if (parts->hash_cap) array_absorb_from_hash(t);
@@ -2702,7 +2719,7 @@ void rt_set_element_boxed(rt_value obj, int32_t key, rt_value value) {
             rt_decref(old);
             return;
         }
-        if (appends_at(t, key) && append_element(t, RT_SLOT_BOXED, value)) return;
+        if (appends_at(t, key) && append_element(t, RT_SLOT_BOXED, value, VALUE_LENT)) return;
     }
     rt_setindex(obj, RT_NUM_BITS(key), value);
 }
@@ -2717,7 +2734,7 @@ void rt_set_element_number(rt_value obj, int32_t key, int32_t bits) {
             ((int32_t*)parts->arr)[i] = bits;
             return;
         }
-        if (appends_at(t, key) && append_element(t, RT_SLOT_NUMBER, RT_NUM_BITS(bits))) return;
+        if (appends_at(t, key) && append_element(t, RT_SLOT_NUMBER, RT_NUM_BITS(bits), VALUE_LENT)) return;
     }
     rt_setindex(obj, RT_NUM_BITS(key), RT_NUM_BITS(bits));
 }
@@ -2735,7 +2752,7 @@ void rt_set_element_handle(rt_value obj, int32_t key, rt_slot_kind kind, rt_valu
             rt_decref(old);
             return;
         }
-        if (appends_at(t, key) && append_element(t, kind, value)) return;
+        if (appends_at(t, key) && append_element(t, kind, value, VALUE_LENT)) return;
     }
     rt_setindex(obj, RT_NUM_BITS(key), value);
 }
@@ -2749,7 +2766,7 @@ void rt_set_element_truth(rt_value obj, int32_t key, rt_value value) {
             ((uint8_t*)parts->arr)[i] = rt_shape_truth(value);
             return;
         }
-        if (appends_at(t, key) && append_element(t, RT_SLOT_TRUTH, value)) return;
+        if (appends_at(t, key) && append_element(t, RT_SLOT_TRUTH, value, VALUE_LENT)) return;
     }
     rt_setindex(obj, RT_NUM_BITS(key), value);
 }
@@ -2758,22 +2775,44 @@ void rt_set_element_truth(rt_value obj, int32_t key, rt_value value) {
 // a nil t is quietly ignored, as rt_std_add does; growing the array is left to it.
 void rt_append_boxed(rt_value t, rt_value value) {
     if (t.tag == RT_NIL || value.tag == RT_NIL) return;
-    if (!append_element(typed_table(t, RT_SLOT_BOXED), RT_SLOT_BOXED, value)) (void)rt_std_add(t, value);
+    if (!append_element(typed_table(t, RT_SLOT_BOXED), RT_SLOT_BOXED, value, VALUE_LENT)) (void)rt_std_add(t, value);
+}
+
+void rt_append_boxed_owned(rt_value t, rt_value owned) {
+    if (t.tag == RT_NIL) {
+        rt_decref(owned);
+        return;
+    }
+    if (owned.tag == RT_NIL) return;
+    if (append_element(typed_table(t, RT_SLOT_BOXED), RT_SLOT_BOXED, owned, VALUE_GIVEN)) return;
+    (void)rt_std_add(t, owned);
+    rt_decref(owned);
 }
 
 void rt_append_number(rt_value t, int32_t bits) {
     if (t.tag == RT_NIL) return;
-    if (!append_element(typed_table(t, RT_SLOT_NUMBER), RT_SLOT_NUMBER, RT_NUM_BITS(bits))) (void)rt_std_add(t, RT_NUM_BITS(bits));
+    if (!append_element(typed_table(t, RT_SLOT_NUMBER), RT_SLOT_NUMBER, RT_NUM_BITS(bits), VALUE_LENT)) (void)rt_std_add(t, RT_NUM_BITS(bits));
 }
 
 void rt_append_handle(rt_value t, rt_slot_kind kind, rt_value value) {
     if (t.tag == RT_NIL || value.tag == RT_NIL) return;
-    if (!append_element(typed_table(t, kind), kind, value)) (void)rt_std_add(t, value);
+    if (!append_element(typed_table(t, kind), kind, value, VALUE_LENT)) (void)rt_std_add(t, value);
+}
+
+void rt_append_handle_owned(rt_value t, rt_slot_kind kind, rt_value owned) {
+    if (t.tag == RT_NIL) {
+        rt_decref(owned);
+        return;
+    }
+    if (owned.tag == RT_NIL) return;
+    if (append_element(typed_table(t, kind), kind, owned, VALUE_GIVEN)) return;
+    (void)rt_std_add(t, owned);
+    rt_decref(owned);
 }
 
 void rt_append_truth(rt_value t, rt_value value) {
     if (t.tag == RT_NIL || value.tag == RT_NIL) return;
-    if (!append_element(typed_table(t, RT_SLOT_TRUTH), RT_SLOT_TRUTH, value)) (void)rt_std_add(t, value);
+    if (!append_element(typed_table(t, RT_SLOT_TRUTH), RT_SLOT_TRUTH, value, VALUE_LENT)) (void)rt_std_add(t, value);
 }
 
 // t[i] for an all() step over an array of a kind every caller passes as a constant, so only its case is compiled
@@ -2979,10 +3018,17 @@ static slot_place place_from(uint32_t place) {
     return kind == RT_SLOT_BOXED ? (slot_place){kind, 0, offset / sizeof(rt_value)} : (slot_place){kind, RT_PLACE_BIT(place), offset};
 }
 
-void rt_put(rt_value obj, uint32_t place, uint16_t key, rt_value value) {
+// t[key] = value through __newindex, which takes its own references of what it keeps
+static void put_asking(rt_value obj, uint16_t key, rt_value value, value_hand hand) {
+    rt_setindex(obj, RT_CONST_STR(key), value);
+    if (hand == VALUE_GIVEN) rt_decref(value);
+}
+
+static inline __attribute__((always_inline)) void put(rt_value obj, uint32_t place, uint16_t key, rt_value value,
+                                                      value_hand hand) {
     if (!rt_is_table(obj)) rt_index_fail(obj);
     if (!RT_PLACE_PRESENT(place)) {
-        rt_setindex(obj, RT_CONST_STR(key), value);
+        put_asking(obj, key, value, hand);
         return;
     }
     rt_table* t = tab(obj);
@@ -2990,10 +3036,18 @@ void rt_put(rt_value obj, uint32_t place, uint16_t key, rt_value value) {
     slot_place at = place_from(place);
     // an absent key asks __newindex like any other write; without a metatable there is none to ask
     if (t->meta && slot_load(values, at).tag == RT_NIL) {
-        rt_setindex(obj, RT_CONST_STR(key), value);
+        put_asking(obj, key, value, hand);
         return;
     }
-    slot_store(t, values, at, value);
+    slot_store(t, values, at, value, hand);
+}
+
+void rt_put(rt_value obj, uint32_t place, uint16_t key, rt_value value) {
+    put(obj, place, key, value, VALUE_LENT);
+}
+
+void rt_put_owned(rt_value obj, uint32_t place, uint16_t key, rt_value owned) {
+    put(obj, place, key, owned, VALUE_GIVEN);
 }
 
 

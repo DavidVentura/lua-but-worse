@@ -158,11 +158,13 @@ def test_constructor_ownership_checks_only_unproven_values(tmp_path: Path, run_c
     '''
     generated = compile_source(EVALUATOR, source, test_hooks=True)
     # x, callback and child, the values not proven to need no reference, are handles kept unboxed (lbw/slots.py),
-    # stored directly as the compiler proved their kinds, which take their references in the one call
+    # stored directly as the compiler proved their kinds, which take their references in one call: the parameter's
+    # lent, the closure and the child given over, as nothing reads them after
     make = generated[generated.index("_make_value(rt_table_storage* table_storage, rt_value a0) {"):]
     make = make[make.index("rt_shape_begin("):make.index("\n}\n")]
     assert len(re.findall(r"RT_SLOT\(\w+, uint16_t, [^;]*\) = \(uint16_t\)\(", make)) == 3 and "rt_incref(" not in make
-    assert re.search(r"rt_shape_refs\(\w+\[\d+\], LR\d+, 3\);", make)
+    assert re.search(r"rt_shape_refs\(\w+\[\d+\], LR\d+, 1\);", make)
+    assert re.search(r"rt_shape_given\(\w+\[\d+\], LR\d+, 2\);", make)
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
 
