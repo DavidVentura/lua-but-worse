@@ -32,6 +32,8 @@ static arena tables;
 static arena closures;
 static arena coroutines;
 static arena boxes;
+// the pinned objects of each handle space, fixed when the cart registers its strings and functions
+static rt_pinned pinned;
 
 // for what nearly every object access touches: on the ESP32 PSRAM backs most of the heap, and each touch of it
 // can cost a cache miss, so these ask for internal RAM first; they still work from PSRAM, only slower
@@ -66,6 +68,14 @@ static void slots_grow(handle_slots* slots) {
 
 typedef enum { HANDLES_REUSE, HANDLES_FRESH } handle_reuse;
 
+static void slots_mark(handle_slots* slots, uint16_t idx, uint16_t word) {
+    slots->used[word] |= 1u << (idx % 32);
+    if (slots->used[word] == UINT32_MAX) {
+        slots->available[word / 32] &= ~(1u << (word % 32));
+        if (slots->available[word / 32] == 0) slots->nonfull &= ~(1u << (word / 32));
+    }
+}
+
 static uint16_t slots_take(handle_slots* slots, handle_reuse reuse) {
     uint16_t idx, word;
 #ifdef RT_DEBUG_HANDLES
@@ -83,13 +93,20 @@ static uint16_t slots_take(handle_slots* slots, handle_reuse reuse) {
         word = group * 32 + __builtin_ctz(slots->available[group]);
         idx = word * 32 + __builtin_ctz(~slots->used[word]);
     }
-    slots->used[word] |= 1u << (idx % 32);
-    if (slots->used[word] == UINT32_MAX) {
-        slots->available[word / 32] &= ~(1u << (word % 32));
-        if (slots->available[word / 32] == 0) slots->nonfull &= ~(1u << (word / 32));
-    }
+    slots_mark(slots, idx, word);
     slots->live++;
     return idx;
+}
+
+// the first n handles, before any other is taken, for objects made later at a handle known in advance
+static void slots_reserve(handle_slots* slots, uint16_t n) {
+    if (slots->live != 0) rt_error("handles reserved after others were taken");
+    while (slots->cap < n) slots_grow(slots);
+    for (uint16_t idx = 0; idx < n; idx++) slots_mark(slots, idx, idx / 32);
+    slots->live = n;
+#ifdef RT_DEBUG_HANDLES
+    if (slots->fresh < n) slots->fresh = n;
+#endif
 }
 
 static void slots_drop(handle_slots* slots, uint16_t idx) {
@@ -112,16 +129,26 @@ static void slots_reset(handle_slots* slots) {
 #endif
 }
 
+static void arena_items_grow(arena* a, uint16_t cap) {
+    if (cap == a->slots.cap) return;
+    a->items = hot_realloc(a->items, a->slots.cap * sizeof(void*));
+    if (!a->items) rt_error("out of memory growing an arena");
+    memset(a->items + cap, 0, (a->slots.cap - cap) * sizeof(void*));
+}
+
 static uint16_t arena_alloc(arena* a, void* item) {
     uint16_t cap = a->slots.cap;
     uint16_t idx = slots_take(&a->slots, HANDLES_FRESH);
-    if (cap != a->slots.cap) {
-        a->items = hot_realloc(a->items, a->slots.cap * sizeof(void*));
-        if (!a->items) rt_error("out of memory growing an arena");
-        memset(a->items + cap, 0, (a->slots.cap - cap) * sizeof(void*));
-    }
+    arena_items_grow(a, cap);
     a->items[idx] = item;
     return idx;
+}
+
+// the first n handles, whose items stay NULL until each is made
+static void arena_reserve(arena* a, uint16_t n) {
+    uint16_t cap = a->slots.cap;
+    slots_reserve(&a->slots, n);
+    arena_items_grow(a, cap);
 }
 
 static void arena_free(arena* a, uint16_t idx) {
@@ -300,18 +327,37 @@ __attribute__((weak)) _Noreturn void rt_error(const char* fmt, ...) {
 __attribute__((weak)) void rt_address_shown(void) {
 }
 
+// The strings the runtime gives or looks up itself, pinned with the cart's constants: type()'s and costatus()'s
+// answers, tostr()'s of what isn't a number, are then never counted, and finding a metamethod interns nothing
+typedef enum {
+    NAME_NIL, NAME_BOOLEAN, NAME_NUMBER, NAME_STRING, NAME_TABLE, NAME_FUNCTION, NAME_THREAD,
+    NAME_SUSPENDED, NAME_RUNNING, NAME_NORMAL, NAME_DEAD,
+    NAME_INDEX, NAME_NEWINDEX, NAME_CALL, NAME_ADD, NAME_SUB, NAME_MUL, NAME_DIV, NAME_IDIV, NAME_MOD, NAME_POW,
+    NAME_UNM, NAME_LEN, NAME_CONCAT, NAME_EQ, NAME_LT, NAME_LE, NAME_PAIRS, NAME_IPAIRS,
+    NAME_EMPTY, NAME_TRUE, NAME_FALSE, NAME_NIL_TEXT, NAME_TABLE_TEXT, NAME_FUNCTION_TEXT, NAME_THREAD_TEXT,
+    NAMES
+} runtime_name;
+static const char* const name_text[NAMES] = {
+    "nil", "boolean", "number", "string", "table", "function", "thread",
+    "suspended", "running", "normal", "dead",
+    "__index", "__newindex", "__call", "__add", "__sub", "__mul", "__div", "__idiv", "__mod", "__pow",
+    "__unm", "__len", "__concat", "__eq", "__lt", "__le", "__pairs", "__ipairs",
+    "", "true", "false", "[nil]", "[table]", "[function]", "[thread]",
+};
+// the runtime's name for each type, which type() gives
+static const uint8_t type_names[RT_TYPE_MASK + 1] = {
+    [RT_TYPE_NIL] = NAME_NIL, [RT_TYPE_BOOL] = NAME_BOOLEAN, [RT_TYPE_NUM] = NAME_NUMBER, [RT_TYPE_LOCAL_TAB] = NAME_TABLE,
+    [RT_TYPE_STR] = NAME_STRING, [RT_TYPE_TAB] = NAME_TABLE, [RT_TYPE_FUN] = NAME_FUNCTION, [RT_TYPE_THREAD] = NAME_THREAD,
+};
+
 const char* rt_typename(rt_value v) {
-    switch (v.tag) {
-        case RT_NIL: return "nil";
-        case RT_BOOL: return "boolean";
-        case RT_NUM: return "number";
-        case RT_STR: return "string";
-        case RT_TAB:
-        case RT_LOCAL_TAB: return "table";
-        case RT_FUN: return "function";
-        case RT_THREAD: return "thread";
-    }
-    return "?";
+    return name_text[type_names[rt_type_of(v)]];
+}
+
+// a string or closure is pinned or not by its handle, which every value of it must agree with
+static void check_pinned(rt_value v, rt_slot_kind kind, const char* where) {
+    if (v.tag == rt_handle_value(pinned, kind, v.idx).tag) return;
+    rt_error("%s: a %s of handle %u whose tag says it is %s", where, rt_typename(v), v.idx, v.tag & RT_COUNTED ? "counted" : "pinned");
 }
 
 void rt_check_kind(rt_value v, uint8_t kinds, const char* where) {
@@ -320,11 +366,19 @@ void rt_check_kind(rt_value v, uint8_t kinds, const char* where) {
         case RT_NIL: kind = RT_KIND_NIL; break;
         case RT_BOOL: kind = v.b ? RT_KIND_TRUE : RT_KIND_FALSE; break;
         case RT_NUM: kind = RT_KIND_NUM; break;
-        case RT_STR: kind = RT_KIND_STR; break;
         case RT_TAB:
         case RT_LOCAL_TAB: kind = RT_KIND_TAB; break;
-        case RT_FUN: kind = RT_KIND_FUN; break;
         case RT_THREAD: kind = RT_KIND_THREAD; break;
+        case RT_STR_PINNED:
+        case RT_STR_COUNTED:
+            check_pinned(v, RT_SLOT_STRING, where);
+            kind = RT_KIND_STR;
+            break;
+        case RT_FUN_PINNED:
+        case RT_FUN_COUNTED:
+            check_pinned(v, RT_SLOT_FUNCTION, where);
+            kind = RT_KIND_FUN;
+            break;
     }
     if (!(kind & kinds)) rt_error("%s: a %s, which the compiler proved it can't be (kinds 0x%02x)", where, rt_typename(v), kinds);
 }
@@ -337,13 +391,11 @@ void rt_check_empty(rt_value v, const char* where) {
 // strings: interned, so equal contents share one id
 // ======================================================================
 
-#define PINNED 0xFFFF
-
 typedef struct {
     const uint8_t* data;
     uint32_t hash;
     uint16_t len;
-    uint16_t refs;   // PINNED for constants
+    uint16_t refs;   // unused for the pinned strings
 } rt_str;
 
 static rt_str* strs;
@@ -438,27 +490,28 @@ static uint16_t str_alloc_slot(void) {
     return str_take_slot();
 }
 
-typedef enum { STRING_OWNED, STRING_PINNED, STRING_BORROWED } string_mode;
+static rt_value str_value(uint16_t id) {
+    return rt_handle_value(pinned, RT_SLOT_STRING, id);
+}
 
+typedef enum { STRING_OWNED, STRING_PINNED } string_mode;
+
+// a pinned string's bytes are the cart's or the runtime's, and outlive it
 static uint16_t str_intern(const uint8_t* data, uint16_t len, string_mode mode) {
     // made with the table, pinned, and kept out of the intern table
     if (len == 1) return data[0];
     uint32_t hash = hash_bytes(data, len);
     uint16_t id = intern_find(data, len, hash);
     if (id != INTERN_EMPTY) {
-        if (mode != STRING_OWNED) {
-            strs[id].refs = PINNED;
-        } else {
-            // checked like every other reference: past the limit it would silently become PINNED and never be freed
-            rt_incref_obj(RT_STR_V(id));
-        }
+        // only registering makes pinned strings, before any other, so what it finds is pinned too
+        if (mode == STRING_OWNED) rt_incref(str_value(id));
         return id;
     }
     // keep the table at most 3/4 full, counting tombstones
     if ((intern_filled + 1) * 4 > intern_cap * 3) intern_grow();
     id = str_alloc_slot();
     rt_str* s = &strs[id];
-    if (mode == STRING_BORROWED) {
+    if (mode == STRING_PINNED) {
         s->data = data;
     } else {
         // from the pools tables use: carts build strings a piece at a time, each piece a new string dropped soon
@@ -471,11 +524,10 @@ static uint16_t str_intern(const uint8_t* data, uint16_t len, string_mode mode) 
     }
     s->len = len;
     s->hash = hash;
-    s->refs = mode == STRING_OWNED ? 1 : PINNED;
+    s->refs = mode == STRING_OWNED ? 1 : 0;
     intern_insert(id);
     return id;
 }
-
 #define CHAR_ROW(r) r, r + 1, r + 2, r + 3, r + 4, r + 5, r + 6, r + 7, r + 8, r + 9, r + 10, r + 11, r + 12, r + 13, r + 14, r + 15
 static const uint8_t char_bytes[RT_CHAR_STRS] = {
     CHAR_ROW(0x00), CHAR_ROW(0x10), CHAR_ROW(0x20), CHAR_ROW(0x30), CHAR_ROW(0x40), CHAR_ROW(0x50), CHAR_ROW(0x60), CHAR_ROW(0x70),
@@ -488,36 +540,38 @@ static void strings_start(void) {
     for (uint16_t c = 0; c < RT_CHAR_STRS; c++) {
         uint16_t id = str_take_slot();
         if (id != c) rt_error("one-byte string %u got handle %u", c, id);
-        strs[id] = (rt_str){.data = &char_bytes[c], .hash = hash_bytes(&char_bytes[c], 1), .len = 1, .refs = PINNED};
+        strs[id] = (rt_str){.data = &char_bytes[c], .hash = hash_bytes(&char_bytes[c], 1), .len = 1};
     }
 }
 
-void rt_register_const_strs(const rt_const_str* consts, uint16_t n, uint16_t* ids) {
-    for (uint16_t i = 0; i < n; i++) {
-        ids[i] = str_intern((const uint8_t*)consts[i].data, consts[i].len, STRING_PINNED);
-    }
-}
+static uint16_t name_ids[NAMES];
+// the names that weren't among the cart's constants, which come with the string table whatever the cart does
+static uint16_t names_added;
 
-// the one-byte strings and a cart's constants are handles 0..n-1 and all pinned, so whether a string is one needs
-// no memory access
-static uint16_t cart_strs;
+static rt_value name_value(runtime_name name) {
+    return RT_CONST_STR(name_ids[name]);
+}
 
 void rt_register_cart_strs(const char* bytes, const uint16_t* offsets, uint16_t n, uint16_t* ids) {
     if (string_slots.live != 0) rt_error("a cart's constants must be the runtime's first strings");
     strings_start();
     for (uint16_t i = 0; i < n; i++) {
-        ids[i] = str_intern((const uint8_t*)bytes + offsets[i], offsets[i + 1] - offsets[i], STRING_BORROWED);
+        ids[i] = str_intern((const uint8_t*)bytes + offsets[i], offsets[i + 1] - offsets[i], STRING_PINNED);
     }
-    cart_strs = RT_CHAR_STRS + n;
     // the compiler laid out the cart's constructors for these handles
     for (uint16_t i = 0; i < n; i++) {
         if (ids[i] != RT_CHAR_STRS + i) rt_error("cart constant %u got string handle %u", i, ids[i]);
     }
+    for (uint8_t name = 0; name < NAMES; name++) {
+        name_ids[name] = str_intern((const uint8_t*)name_text[name], strlen(name_text[name]), STRING_PINNED);
+    }
+    pinned.strs = string_slots.live;
+    names_added = pinned.strs - RT_CHAR_STRS - n;
 }
 
 rt_value rt_str_new(const uint8_t* data, uint16_t len) {
     if (len == 1) return rt_str_char(data[0]);
-    return RT_STR_V(str_intern(data, len, STRING_OWNED));
+    return str_value(str_intern(data, len, STRING_OWNED));
 }
 
 const uint8_t* rt_str_data(rt_value s) {
@@ -530,7 +584,6 @@ uint16_t rt_str_len(rt_value s) {
 
 static void str_decref(uint16_t id) {
     rt_str* s = &strs[id];
-    if (s->refs == PINNED) return;
     if (s->refs == 0) rt_error("string %u released more times than referenced", id);
     if (--s->refs > 0) return;
     intern_remove(id);
@@ -758,7 +811,7 @@ static rt_tables_view* cart_view;
 
 static void view_publish(void) {
     if (cart_view == NULL) return;
-    *cart_view = (rt_tables_view){table_shape, table_fields, (rt_table* const*)tables.items};
+    *cart_view = (rt_tables_view){table_shape, table_fields, (rt_table* const*)tables.items, pinned};
 }
 
 void rt_register_tables(rt_tables_view* view) {
@@ -805,32 +858,14 @@ const rt_value* rt_array_span(rt_value t, int16_t first, int16_t last) {
     return &((const rt_value*)parts->arr)[first - 1];
 }
 
-// Constant strings and static closures are pinned: their counts never change, but finding that out through
-// rt_incref/rt_decref costs a call. Tables hold many of them (constant keys, methods copied into every
-// object), so building and freeing a table checks for them here first.
-static inline bool pinned(rt_value v) {
-    if (v.tag == RT_STR) return v.idx < cart_strs || strs[v.idx].refs == PINNED;
-    if (v.tag == RT_FUN) return ((rt_closure*)closures.items[v.idx])->refs == PINNED;
-    return false;
-}
-
-static inline void field_incref(rt_value v) {
-    if (v.tag >= RT_COUNTED_FIRST && !pinned(v)) rt_incref_obj(v);
-}
-
-static inline void field_decref(rt_value v) {
-    if (v.tag >= RT_COUNTED_FIRST && !pinned(v)) rt_decref_obj(v);
-}
-
 #define RELEASE_SLOTS 32
 static inline void mark_release(uint32_t* slots, uint16_t slot, rt_value key, rt_value value) {
-    bool releasable = (key.tag >= RT_COUNTED_FIRST && !pinned(key)) || (value.tag >= RT_COUNTED_FIRST && !pinned(value));
+    bool releasable = (key.tag | value.tag) & RT_COUNTED;
     if (releasable && slot < RELEASE_SLOTS) *slots |= 1u << slot;
 }
 
 static rt_value table_new(uint16_t narr, uint16_t nhash, uint16_t inline_bytes, rt_slot_kind elements);
 
-static const rt_tag handle_tags[] = {[RT_SLOT_STRING] = RT_STR, [RT_SLOT_TABLE] = RT_TAB, [RT_SLOT_FUNCTION] = RT_FUN};
 
 // an array part's element as a value, a handle borrowed
 static rt_value element_load(uint8_t elements, const rt_table_parts* parts, uint16_t i) {
@@ -845,7 +880,7 @@ static rt_value element_load(uint8_t elements, const rt_table_parts* parts, uint
         }
         default: {
             uint16_t handle = ((const uint16_t*)parts->arr)[i];
-            return handle ? (rt_value){.tag = handle_tags[elements], .idx = handle - 1u} : RT_NIL_V;
+            return handle ? rt_handle_value(pinned, elements, handle - 1u) : RT_NIL_V;
         }
     }
 }
@@ -854,7 +889,7 @@ static rt_value element_load(uint8_t elements, const rt_table_parts* parts, uint
 // the array doesn't keep means the compiler's proof was wrong
 static void element_init(uint8_t elements, rt_table_parts* parts, uint16_t i, rt_value value) {
     if (__builtin_expect(elements == RT_SLOT_BOXED, 1)) {
-        field_incref(value);
+        rt_incref(value);
         ((rt_value*)parts->arr)[i] = value;
         return;
     }
@@ -867,8 +902,8 @@ static void element_init(uint8_t elements, rt_table_parts* parts, uint16_t i, rt
             ((uint8_t*)parts->arr)[i] = rt_shape_truth(value);
             return;
         default:
-            ((uint16_t*)parts->arr)[i] = rt_shape_handle(value, handle_tags[elements]);
-            field_incref(value);
+            ((uint16_t*)parts->arr)[i] = rt_shape_handle(value, elements);
+            rt_incref(value);
             return;
     }
 }
@@ -876,7 +911,7 @@ static void element_init(uint8_t elements, rt_table_parts* parts, uint16_t i, rt
 static void element_store(uint8_t elements, rt_table_parts* parts, uint16_t i, rt_value value) {
     rt_value old = element_load(elements, parts, i);
     element_init(elements, parts, i, value);
-    field_decref(old);
+    rt_decref(old);
 }
 
 // a nil written over an element: only the last of a number array can take one, as that shrinks the array
@@ -893,7 +928,7 @@ static void element_clear(uint8_t elements, rt_table_parts* parts, uint16_t i) {
     } else {
         ((uint16_t*)parts->arr)[i] = 0;
     }
-    field_decref(old);
+    rt_decref(old);
 }
 
 // after the element at the end was cleared, so # stays a border
@@ -909,8 +944,8 @@ static rt_value ref_load(const rt_layout* layout, rt_value* values, uint16_t ref
     uint16_t nth = ref - layout->boxed;
     uint16_t handle = RT_SLOT(values, uint16_t, layout->handles + nth * 2u);
     if (!handle) return RT_NIL_V;
-    rt_tag tag = nth < layout->strings ? RT_STR : nth < layout->strings + layout->tables ? RT_TAB : RT_FUN;
-    return (rt_value){.tag = tag, .idx = handle - 1u};
+    rt_slot_kind kind = nth < layout->strings ? RT_SLOT_STRING : nth < layout->strings + layout->tables ? RT_SLOT_TABLE : RT_SLOT_FUNCTION;
+    return rt_handle_value(pinned, kind, handle - 1u);
 }
 
 static uint16_t ref_count(const rt_layout* layout) {
@@ -977,7 +1012,7 @@ void rt_values_from_nums(rt_value* values, const int32_t* nums, uint16_t n) {
 }
 
 void rt_values_from_strs(rt_value* values, const uint16_t* strs, uint16_t n) {
-    for (uint16_t i = 0; i < n; i++) values[i] = RT_STR_V(strs[i]);
+    for (uint16_t i = 0; i < n; i++) values[i] = RT_CONST_STR(strs[i]);
 }
 
 void rt_array_trim(rt_value tv) {
@@ -994,7 +1029,7 @@ void rt_shape_refs(rt_value tv, const uint8_t* checked_refs, uint8_t nchecked) {
     for (uint8_t j = 0; j < nchecked; j++) {
         uint8_t i = checked_refs[j];
         rt_value value = ref_load(t->shaped.layout, fields, i);
-        if (value.tag < RT_COUNTED_FIRST || pinned(value)) continue;
+        if (!(value.tag & RT_COUNTED)) continue;
         rt_incref_obj(value);
         if (i < RELEASE_SLOTS) t->shaped.release_slots |= 1u << i;
     }
@@ -1072,7 +1107,7 @@ static rt_value data_item(const uint8_t** at, const rt_value* refs) {
         case DATA_NUMBER:
             return RT_NUM_BITS(data_number_code(data_count64(at)));
         case DATA_STRING:
-            return RT_STR_V(data_count(at));
+            return RT_CONST_STR(data_count(at));
         case DATA_TABLE:
             return refs[data_count(at)];
     }
@@ -1086,7 +1121,7 @@ static uint16_t data_handle(const uint8_t** at, uint8_t kind, const rt_value* re
     if (!data || kind == RT_SLOT_STRING) return (uint16_t)data;
     rt_value value = refs[data - 1];
     if (kind != RT_SLOT_TABLE || value.tag != RT_TAB) rt_error("a %s value in a field kept for tables", rt_typename(value));
-    field_incref(value);
+    rt_incref(value);
     return (uint16_t)(value.idx + 1u);
 }
 
@@ -1096,7 +1131,7 @@ static void data_elements(const uint8_t** at, uint8_t elements, void* arr, uint1
         switch (elements) {
             case RT_SLOT_BOXED: {
                 rt_value value = data_item(at, refs);
-                field_incref(value);
+                rt_incref(value);
                 ((rt_value*)arr)[i] = value;
                 break;
             }
@@ -1120,7 +1155,7 @@ static void data_slots(const uint8_t** at, rt_value tv, rt_value* fields, const 
     for (; ref < layout->boxed; ref++) {
         rt_value value = data_item(at, refs);
         fields[ref] = value;
-        if (value.tag < RT_COUNTED_FIRST || pinned(value)) continue;
+        if (!(value.tag & RT_COUNTED)) continue;
         rt_incref_obj(value);
         if (ref < RELEASE_SLOTS) t->shaped.release_slots |= 1u << ref;
     }
@@ -1211,13 +1246,13 @@ void rt_tables_from_data(const uint8_t* data, const rt_layout* const* layouts, r
 static void table_parts_free(uint8_t elements, const rt_table_parts* parts) {
     // numbers and truths hold no references
     if (elements != RT_SLOT_NUMBER && elements != RT_SLOT_TRUTH) {
-        for (uint16_t i = 0; i < parts->arr_len; i++) field_decref(element_load(elements, parts, i));
+        for (uint16_t i = 0; i < parts->arr_len; i++) rt_decref(element_load(elements, parts, i));
     }
     if (parts->hash_cap > RELEASE_SLOTS) {
         for (uint16_t i = 0; i < parts->hash_cap; i++) {
             if (parts->hash[i].key.tag == RT_NIL || parts->hash[i].key.tag == RT_DEAD) continue;
-            field_decref(parts->hash[i].key);
-            field_decref(parts->hash[i].value);
+            rt_decref(parts->hash[i].key);
+            rt_decref(parts->hash[i].value);
         }
     } else {
         // only the slots marked as holding something to release; the buffer is often in PSRAM, so not
@@ -1225,8 +1260,8 @@ static void table_parts_free(uint8_t elements, const rt_table_parts* parts) {
         for (uint32_t slots = parts->release_slots; slots; slots &= slots - 1) {
             rt_entry* e = &parts->hash[__builtin_ctz(slots)];
             if (e->key.tag == RT_NIL || e->key.tag == RT_DEAD) continue;
-            field_decref(e->key);
-            field_decref(e->value);
+            rt_decref(e->key);
+            rt_decref(e->value);
         }
     }
     pool_release(parts->arr, parts->arr_cap * element_size(elements));
@@ -1240,10 +1275,10 @@ static void table_destroy(rt_table* t) {
         rt_value* values = table_values(t);
         uint16_t refs = ref_count(layout);
         if (refs > RELEASE_SLOTS) {
-            for (uint16_t ref = 0; ref < refs; ref++) field_decref(ref_load(layout, values, ref));
+            for (uint16_t ref = 0; ref < refs; ref++) rt_decref(ref_load(layout, values, ref));
         } else {
             for (uint32_t slots = t->shaped.release_slots; slots; slots &= slots - 1) {
-                field_decref(ref_load(layout, values, __builtin_ctz(slots)));
+                rt_decref(ref_load(layout, values, __builtin_ctz(slots)));
             }
         }
         if (t->shaped.local) t->shaped.local->table = RT_NIL_V;
@@ -1260,7 +1295,7 @@ static void table_destroy(rt_table* t) {
         }
     } else if (t->storage_array) {
         // a hash part would have moved the elements to the heap first
-        for (uint16_t i = 0; i < t->dictionary.arr_len; i++) field_decref(element_load(t->elements, &t->dictionary, i));
+        for (uint16_t i = 0; i < t->dictionary.arr_len; i++) rt_decref(element_load(t->elements, &t->dictionary, i));
         table_storage(t)->table = RT_NIL_V;
     } else {
         table_parts_free(t->elements, &t->dictionary);
@@ -1299,7 +1334,8 @@ static bool key_eq(rt_value a, rt_value b) {
 }
 
 static uint16_t shape_find(const rt_layout* shape, rt_value key) {
-    if (shape == NULL || key.tag != RT_STR) return UINT16_MAX;
+    // a layout's keys are the cart's constants, which no counted string can be
+    if (shape == NULL || key.tag != RT_STR_PINNED) return UINT16_MAX;
     uint16_t mask = shape->cap - 1;
     for (uint16_t slot = hash_home(key, shape->cap);; slot = (slot + 1) & mask) {
         uint8_t index = shape->index[slot];
@@ -1354,7 +1390,7 @@ static rt_value slot_load(rt_value* values, slot_place place) {
         }
         default: {
             uint16_t handle = RT_SLOT(values, uint16_t, place.offset);
-            return handle ? (rt_value){.tag = handle_tags[place.kind], .idx = handle - 1u} : RT_NIL_V;
+            return handle ? rt_handle_value(pinned, place.kind, handle - 1u) : RT_NIL_V;
         }
     }
 }
@@ -1384,11 +1420,11 @@ static void slot_store(rt_table* t, rt_value* values, slot_place place, rt_value
         default: {
             uint16_t* slot = &RT_SLOT(values, uint16_t, place.offset);
             uint16_t old = *slot;
-            *slot = rt_shape_handle(value, handle_tags[place.kind]);
-            field_incref(value);
+            *slot = rt_shape_handle(value, place.kind);
+            rt_incref(value);
             const rt_layout* layout = t->shaped.layout;
             mark_release(&t->shaped.release_slots, layout->boxed + (place.offset - layout->handles) / 2u, RT_NIL_V, value);
-            if (old) field_decref((rt_value){.tag = handle_tags[place.kind], .idx = old - 1u});
+            if (old) rt_decref(rt_handle_value(pinned, place.kind, old - 1u));
             return;
         }
     }
@@ -1565,9 +1601,9 @@ rt_value rt_all_next_string(rt_value s, int32_t* cursor) {
 }
 
 uint16_t rt_all_length(rt_value t) {
-    switch (t.tag) {
-        case RT_NIL: return 0;
-        case RT_STR: return rt_str_len(t);
+    switch (rt_type_of(t)) {
+        case RT_TYPE_NIL: return 0;
+        case RT_TYPE_STR: return rt_str_len(t);
         default: return rt_rawlen(t);
     }
 }
@@ -1575,7 +1611,7 @@ uint16_t rt_all_length(rt_value t) {
 rt_value rt_all_next(rt_value t, int32_t* cursor, rt_value* last) {
     if (t.tag == RT_NIL) return RT_NIL_V;
     // a string's characters can't move under the loop, so the step needs no element given last
-    if (t.tag == RT_STR) return rt_all_next_string(t, cursor);
+    if (rt_is_str(t)) return rt_all_next_string(t, cursor);
     int16_t i = (int16_t)*cursor;
     rt_table* table = tab(t);
     rt_value cur = rawget_borrowed(table, RT_INT(i));
@@ -1685,7 +1721,7 @@ static inline __attribute__((always_inline)) bool entry_from(rt_table* t, const 
         rt_value v = slot_load(table_values(t), place_of(layout, field));
         if (v.tag == RT_NIL) continue;
         *pos = at + 1;
-        *key = RT_STR_V(layout->keys[field]);
+        *key = RT_CONST_STR(layout->keys[field]);
         *value = v;
         return true;
     }
@@ -1709,7 +1745,7 @@ static bool continues_at(const rt_table_parts* parts, const rt_layout* layout, u
     uint32_t at = pos - 1;
     if (at < parts->arr_len) return key_eq(key, RT_INT(pos));
     at -= parts->arr_len;
-    if (at < nfields) return key.tag == RT_STR && key.idx == layout->keys[at];
+    if (at < nfields) return key.tag == RT_STR_PINNED && key.idx == layout->keys[at];
     at -= nfields;
     if (at >= parts->hash_cap) return false;
     const rt_entry* e = &parts->hash[at];
@@ -1750,7 +1786,7 @@ bool rt_next(rt_value tv, rt_value key, rt_value* out_key, rt_value* out_value) 
         uint16_t field = pos - parts->arr_len;
         rt_value value = slot_load(table_values(t), place_of(table_layout(t), field));
         if (value.tag == RT_NIL) continue;
-        rt_store(out_key, RT_STR_V(table_layout(t)->keys[field]));
+        rt_store(out_key, RT_CONST_STR(table_layout(t)->keys[field]));
         rt_store(out_value, value);
         return true;
     }
@@ -1847,24 +1883,14 @@ rt_value rt_getmetatable(rt_value tv) {
     return t->meta ? (rt_value){.tag = RT_TAB, .idx = t->meta - 1u} : RT_NIL_V;
 }
 
-// metamethod names are interned on first use and pinned
-static rt_value metaname(const char* name, uint16_t* cache) {
-    if (*cache == 0) *cache = str_intern((const uint8_t*)name, strlen(name), STRING_BORROWED) + 1;
-    return RT_STR_V(*cache - 1u);
-}
-
-// type()'s answers, by tag, interned and pinned like the metamethod names, so asking allocates nothing
-static uint16_t type_names[8];
-
 rt_value rt_type_name(rt_value v) {
-    _Static_assert(RT_THREAD < 8, "a tag indexes type_names");
-    return metaname(rt_typename(v), &type_names[v.tag]);
+    return name_value(type_names[rt_type_of(v)]);
 }
 
-static rt_value metamethod(rt_value v, const char* name, uint16_t* cache) {
+static rt_value metamethod(rt_value v, runtime_name name) {
     rt_value meta = rt_getmetatable(v);
     if (meta.tag == RT_NIL) return RT_NIL_V;
-    return rawget_borrowed(tab(meta), metaname(name, cache));
+    return rawget_borrowed(tab(meta), name_value(name));
 }
 
 // ======================================================================
@@ -1895,11 +1921,9 @@ static void coroutine_free(uint16_t idx);
 
 void rt_incref_obj(rt_value v) {
     switch (v.tag) {
-        case RT_STR:
-            if (strs[v.idx].refs != PINNED) {
-                if (strs[v.idx].refs == PINNED - 1) rt_error("string reference count overflow");
-                strs[v.idx].refs++;
-            }
+        case RT_STR_COUNTED:
+            if (strs[v.idx].refs == UINT16_MAX) rt_error("string reference count overflow");
+            strs[v.idx].refs++;
             return;
         case RT_LOCAL_TAB:
 #ifdef RT_CHECK_LOCAL_LIFETIMES
@@ -1911,10 +1935,9 @@ void rt_incref_obj(rt_value v) {
             if (table_refs[v.idx] == UINT16_MAX) rt_error("table reference count overflow");
             table_refs[v.idx]++;
             return;
-        case RT_FUN: {
+        case RT_FUN_COUNTED: {
             rt_closure* c = closures.items[v.idx];
-            if (c->refs == PINNED) return;
-            if (c->refs == PINNED - 1) rt_error("closure reference count overflow");
+            if (c->refs == UINT16_MAX) rt_error("closure reference count overflow");
             c->refs++;
             return;
         }
@@ -1931,7 +1954,7 @@ void rt_incref_obj(rt_value v) {
 
 void rt_decref_obj(rt_value v) {
     switch (v.tag) {
-        case RT_STR:
+        case RT_STR_COUNTED:
             str_decref(v.idx);
             return;
         case RT_LOCAL_TAB:
@@ -1944,9 +1967,8 @@ void rt_decref_obj(rt_value v) {
             if (table_refs[v.idx] == 0) rt_error("table released more times than referenced");
             if (--table_refs[v.idx] == 0) table_free(v.idx);
             return;
-        case RT_FUN: {
+        case RT_FUN_COUNTED: {
             rt_closure* c = closures.items[v.idx];
-            if (c->refs == PINNED) return;
             if (c->refs == 0) rt_error("closure released more times than referenced");
             if (--c->refs == 0) closure_free(v.idx);
             return;
@@ -1996,20 +2018,28 @@ rt_value rt_closure_new(rt_fn fn, uint8_t nup, const uint32_t* boxed) {
     c->nup = nup;
     c->boxed = boxed;
     c->idx = arena_alloc(&closures, c);
-    return (rt_value){.tag = RT_FUN, .idx = c->idx};
+    return (rt_value){.tag = RT_FUN_COUNTED, .idx = c->idx};
 }
 
 rt_closure* rt_closure_get(rt_value f) {
     return closures.items[f.idx];
 }
 
-void rt_closure_static(rt_value* out, rt_fn fn, uint32_t* cache) {
-    if (*cache == 0) {
-        rt_value f = rt_closure_new(fn, 0, NULL);
-        rt_closure_get(f)->refs = PINNED;
-        *cache = f.idx + 1;
+void rt_register_closures(uint16_t end) {
+    if (end < RT_RUNTIME_CLOSURES) rt_error("a cart's closures must come after the runtime's");
+    arena_reserve(&closures, end);
+    pinned.funs = end;
+}
+
+void rt_closure_static(rt_value* out, rt_fn fn, uint16_t handle) {
+    if (handle >= pinned.funs) rt_error("closure handle %u was not reserved for a function without upvalues", handle);
+    if (closures.items[handle] == NULL) {
+        rt_closure* c = xcalloc(1, sizeof(rt_closure));
+        c->fn = fn;
+        c->idx = handle;
+        closures.items[handle] = c;
     }
-    rt_move(out, (rt_value){.tag = RT_FUN, .idx = *cache - 1});
+    rt_move(out, (rt_value){.tag = RT_FUN_PINNED, .idx = handle});
 }
 
 static void closure_free(uint16_t idx) {
@@ -2111,7 +2141,6 @@ void rt_return(rt_value* out, uint8_t nout, const rt_value* values, uint16_t n) 
     }
 }
 
-static uint16_t mm_call;
 
 // set by resumable call sites just before they dispatch, and taken by the frame of a resumable callee; any
 // other call clears it, so a frame only learns it may suspend when nothing but resumable frames lie below
@@ -2123,7 +2152,7 @@ static void call_mm(rt_value* out, uint8_t nout, rt_value handler, const rt_valu
 // otherwise be in the frame of every call between the cart's functions, a recursive one's at every level
 static __attribute__((noinline)) void call_through_metamethod(rt_value* out, uint8_t nout, rt_value f,
                                                               const rt_value* args, uint16_t nargs) {
-    rt_value handler = metamethod(f, "__call", &mm_call);
+    rt_value handler = metamethod(f, NAME_CALL);
     if (handler.tag == RT_NIL) rt_error("attempt to call a %s value", rt_typename(f));
     rt_value inline_buf[RT_EXPAND_INLINE + 1];
     rt_value* with_self = rt_scratch(inline_buf, RT_EXPAND_INLINE + 1, (uint32_t)nargs + 1);
@@ -2135,7 +2164,7 @@ static __attribute__((noinline)) void call_through_metamethod(rt_value* out, uin
 
 void rt_call(rt_value* out, uint8_t nout, rt_value f, const rt_value* args, uint16_t nargs) {
     co_pending_resumable = false;
-    if (f.tag != RT_FUN) {
+    if (!rt_is_fun(f)) {
         call_through_metamethod(out, nout, f, args, nargs);
         return;
     }
@@ -2162,7 +2191,7 @@ void rt_method_call(rt_value* out, uint8_t nout, rt_value name, const rt_value* 
 void rt_call_method(rt_value* out, uint8_t nout, rt_value method, uint16_t name, const rt_value* args, uint16_t nargs) {
     // the method may replace itself in its receiver while it runs
     rt_incref(method);
-    call_owned_method(out, nout, method, RT_STR_V(name), args, nargs);
+    call_owned_method(out, nout, method, RT_CONST_STR(name), args, nargs);
 }
 
 // ======================================================================
@@ -2183,7 +2212,7 @@ static void co_set_transfer(rt_co* co, const rt_value* values, uint16_t n) {
 }
 
 static void frame_free(rt_frame* f) {
-    if (f->self != NULL) rt_decref((rt_value){.tag = RT_FUN, .idx = f->self->idx});
+    if (f->self != NULL) rt_decref(rt_handle_value(pinned, RT_SLOT_FUNCTION, f->self->idx));
     free(f);
 }
 
@@ -2212,7 +2241,7 @@ void* rt_frame_enter(size_t size, rt_fn fn, rt_closure* self, void (*release)(rt
     rt_frame* f = xcalloc(1, size);
     f->fn = fn;
     f->self = self;
-    if (self != NULL) rt_incref((rt_value){.tag = RT_FUN, .idx = self->idx});
+    if (self != NULL) rt_incref(rt_handle_value(pinned, RT_SLOT_FUNCTION, self->idx));
     f->release = release;
     f->may_suspend = co != NULL && co_pending_resumable;
     co_pending_resumable = false;
@@ -2249,7 +2278,7 @@ static bool co_suspended(void) {
 
 bool rt_rcall(rt_value* out, uint8_t nout, rt_value f, const rt_value* args, uint16_t nargs) {
     if (co_current != NULL && co_current->resuming) return co_resume_callee(out, nout);
-    if (f.tag != RT_FUN) {
+    if (!rt_is_fun(f)) {
         // a __call metamethod runs through rt_call, so it can't suspend
         rt_call(out, nout, f, args, nargs);
         return false;
@@ -2304,7 +2333,7 @@ static rt_tail* tail_hold(rt_value held, rt_fn fn, rt_closure* self, const rt_va
 }
 
 rt_tail* rt_tail_value(rt_value f, const rt_value* args, uint16_t nargs) {
-    if (f.tag != RT_FUN) return tail_hold(f, NULL, NULL, args, nargs);
+    if (!rt_is_fun(f)) return tail_hold(f, NULL, NULL, args, nargs);
     rt_closure* c = rt_closure_get(f);
     return tail_hold(f, c->fn, c, args, nargs);
 }
@@ -2321,7 +2350,7 @@ rt_tail* rt_tail_method(rt_value name, const rt_value* args, uint16_t nargs) {
 }
 
 rt_tail* rt_tail_static(rt_fn fn, rt_closure* self, const rt_value* args, uint16_t nargs) {
-    rt_value held = self != NULL ? (rt_value){.tag = RT_FUN, .idx = self->idx} : RT_NIL_V;
+    rt_value held = self != NULL ? rt_handle_value(pinned, RT_SLOT_FUNCTION, self->idx) : RT_NIL_V;
     return tail_hold(held, fn, self, args, nargs);
 }
 
@@ -2365,7 +2394,7 @@ bool rt_yield_point(rt_value* out, uint8_t nout, const rt_value* args, uint16_t 
 
 void rt_bi_cocreate(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
     rt_value body = rt_arg(args, nargs, 0);
-    if (body.tag != RT_FUN) rt_error("bad argument #1 to 'cocreate' (function expected, got %s)", rt_typename(body));
+    if (!rt_is_fun(body)) rt_error("bad argument #1 to 'cocreate' (function expected, got %s)", rt_typename(body));
     rt_co* co = xcalloc(1, sizeof(rt_co));
     co->body = body;
     rt_incref(body);
@@ -2444,11 +2473,10 @@ void rt_bi_coresume(rt_value* out, uint8_t nout, const rt_value* args, uint16_t 
 void rt_bi_costatus(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
     rt_value cov = rt_arg(args, nargs, 0);
     if (cov.tag != RT_THREAD) rt_error("bad argument #1 to 'costatus' (coroutine expected, got %s)", rt_typename(cov));
-    static const char* names[] = {"suspended", "running", "normal", "dead"};
-    const char* name = names[((rt_co*)coroutines.items[cov.idx])->status];
-    rt_value s = rt_str_new((const uint8_t*)name, strlen(name));
+    _Static_assert(NAME_SUSPENDED + CO_RUNNING == NAME_RUNNING && NAME_SUSPENDED + CO_NORMAL == NAME_NORMAL
+                   && NAME_SUSPENDED + CO_DEAD == NAME_DEAD, "a coroutine's status picks its name");
+    rt_value s = name_value(NAME_SUSPENDED + ((rt_co*)coroutines.items[cov.idx])->status);
     rt_return(out, nout, &s, 1);
-    rt_decref(s);
 }
 
 void rt_bi_yield(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
@@ -2460,8 +2488,6 @@ void rt_bi_yield(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nar
 // operators
 // ======================================================================
 
-static uint16_t mm_index, mm_newindex, mm_add, mm_sub, mm_mul, mm_div, mm_mod, mm_pow, mm_idiv, mm_unm,
-    mm_len, mm_concat, mm_eq, mm_lt, mm_le, mm_pairs, mm_ipairs;
 
 // Calls a metamethod's handler. Compiled code may pass borrowed values, and user code in the handler could free
 // them, or the handler itself by dropping its metatable, mid-call; they're held until it returns.
@@ -2490,7 +2516,7 @@ static bool coerce_number(rt_value v, fix32_t* n) {
         *n = v.num;
         return true;
     }
-    return v.tag == RT_STR && rt_parse_number(rt_str_data(v), rt_str_len(v), n);
+    return rt_is_str(v) && rt_parse_number(rt_str_data(v), rt_str_len(v), n);
 }
 
 // pico-8 indexes strings by position, rounded down and counted from the end when negative, a string spelling a
@@ -2514,7 +2540,7 @@ static void string_index(rt_value* out, rt_value s, rt_value key) {
 
 rt_value rt_get(rt_value obj, rt_value key) {
     for (uint8_t depth = 0; depth < 100; depth++) {
-        if (obj.tag == RT_STR) {
+        if (rt_is_str(obj)) {
             rt_value* slot = &borrow_ring[borrow_next];
             borrow_next = (borrow_next + 1) % BORROW_RING;
             string_index(slot, obj, key);
@@ -2523,9 +2549,9 @@ rt_value rt_get(rt_value obj, rt_value key) {
         if (!rt_is_table(obj)) rt_error("attempt to index a %s value", rt_typename(obj));
         rt_value raw = rawget_borrowed(tab(obj), key);
         if (raw.tag != RT_NIL) return raw;
-        rt_value handler = metamethod(obj, "__index", &mm_index);
+        rt_value handler = metamethod(obj, NAME_INDEX);
         if (handler.tag == RT_NIL) return RT_NIL_V;
-        if (handler.tag == RT_FUN) {
+        if (rt_is_fun(handler)) {
             rt_value* slot = &borrow_ring[borrow_next];
             borrow_next = (borrow_next + 1) % BORROW_RING;
             call_binary_mm(slot, handler, obj, key);
@@ -2573,7 +2599,6 @@ rt_value rt_get_num(rt_value obj, int32_t key) {
 
 
 static rt_table* typed_table(rt_value obj, rt_slot_kind elements);
-static rt_slot_kind handle_kind(rt_tag tag);
 
 // the table an element read the compiler typed reads, checked: a wrong proof would read the elements as another kind
 static const rt_table_parts* typed_parts(rt_value obj, rt_slot_kind elements) {
@@ -2602,13 +2627,13 @@ rt_value rt_get_element_number(rt_value obj, int32_t key) {
     return rt_get(obj, RT_NUM_BITS(key));
 }
 
-rt_value rt_get_element_handle(rt_value obj, int32_t key, rt_tag tag) {
+rt_value rt_get_element_handle(rt_value obj, int32_t key, rt_slot_kind kind) {
     if (rt_is_table(obj)) {
-        const rt_table_parts* parts = typed_parts(obj, handle_kind(tag));
+        const rt_table_parts* parts = typed_parts(obj, kind);
         uint16_t i;
         if (element_index(parts, key, &i)) {
             uint16_t handle = ((const uint16_t*)parts->arr)[i];
-            if (handle) return (rt_value){.tag = tag, .idx = handle - 1u};
+            if (handle) return rt_handle_value(pinned, kind, handle - 1u);
         }
     }
     return rt_get(obj, RT_NUM_BITS(key));
@@ -2642,7 +2667,7 @@ static inline __attribute__((always_inline)) bool append_element(rt_table* t, rt
     uint16_t i = parts->arr_len++;
     switch (kind) {
         case RT_SLOT_BOXED:
-            field_incref(value);
+            rt_incref(value);
             ((rt_value*)parts->arr)[i] = value;
             break;
         case RT_SLOT_NUMBER:
@@ -2652,8 +2677,8 @@ static inline __attribute__((always_inline)) bool append_element(rt_table* t, rt
             ((uint8_t*)parts->arr)[i] = rt_shape_truth(value);
             break;
         default:
-            ((uint16_t*)parts->arr)[i] = rt_shape_handle(value, handle_tags[kind]);
-            field_incref(value);
+            ((uint16_t*)parts->arr)[i] = rt_shape_handle(value, kind);
+            rt_incref(value);
             break;
     }
     if (parts->hash_cap) array_absorb_from_hash(t);
@@ -2672,9 +2697,9 @@ void rt_set_element_boxed(rt_value obj, int32_t key, rt_value value) {
         uint16_t i;
         if (element_index(parts, key, &i) && ((rt_value*)parts->arr)[i].tag != RT_NIL) {
             rt_value old = ((rt_value*)parts->arr)[i];
-            field_incref(value);
+            rt_incref(value);
             ((rt_value*)parts->arr)[i] = value;
-            field_decref(old);
+            rt_decref(old);
             return;
         }
         if (appends_at(t, key) && append_element(t, RT_SLOT_BOXED, value)) return;
@@ -2697,18 +2722,17 @@ void rt_set_element_number(rt_value obj, int32_t key, int32_t bits) {
     rt_setindex(obj, RT_NUM_BITS(key), RT_NUM_BITS(bits));
 }
 
-void rt_set_element_handle(rt_value obj, int32_t key, rt_tag tag, rt_value value) {
+void rt_set_element_handle(rt_value obj, int32_t key, rt_slot_kind kind, rt_value value) {
     if (rt_is_table(obj) && value.tag != RT_NIL) {
-        rt_slot_kind kind = handle_kind(tag);
         rt_table* t = typed_table(obj, kind);
         rt_table_parts* parts = table_write_parts(t);
         uint16_t i;
         if (element_index(parts, key, &i) && ((uint16_t*)parts->arr)[i]) {
             uint16_t* slot = &((uint16_t*)parts->arr)[i];
-            rt_value old = {.tag = tag, .idx = *slot - 1u};
-            *slot = rt_shape_handle(value, tag);
-            field_incref(value);
-            field_decref(old);
+            rt_value old = rt_handle_value(pinned, kind, *slot - 1u);
+            *slot = rt_shape_handle(value, kind);
+            rt_incref(value);
+            rt_decref(old);
             return;
         }
         if (appends_at(t, key) && append_element(t, kind, value)) return;
@@ -2742,9 +2766,8 @@ void rt_append_number(rt_value t, int32_t bits) {
     if (!append_element(typed_table(t, RT_SLOT_NUMBER), RT_SLOT_NUMBER, RT_NUM_BITS(bits))) (void)rt_std_add(t, RT_NUM_BITS(bits));
 }
 
-void rt_append_handle(rt_value t, rt_tag tag, rt_value value) {
+void rt_append_handle(rt_value t, rt_slot_kind kind, rt_value value) {
     if (t.tag == RT_NIL || value.tag == RT_NIL) return;
-    rt_slot_kind kind = handle_kind(tag);
     if (!append_element(typed_table(t, kind), kind, value)) (void)rt_std_add(t, value);
 }
 
@@ -2768,7 +2791,7 @@ static inline __attribute__((always_inline)) rt_value all_element(rt_table* tabl
         }
         default: {
             uint16_t handle = ((const uint16_t*)parts->arr)[i - 1];
-            return handle ? (rt_value){.tag = handle_tags[kind], .idx = handle - 1u} : RT_NIL_V;
+            return handle ? rt_handle_value(pinned, kind, handle - 1u) : RT_NIL_V;
         }
     }
 }
@@ -2827,10 +2850,10 @@ rt_value rt_all_next_borrowed_truth(rt_value t, int32_t* cursor) {
     return all_next_borrowed_of(t, cursor, RT_SLOT_TRUTH);
 }
 
-rt_value rt_all_next_borrowed_handle(rt_value t, int32_t* cursor, rt_tag tag) {
-    switch (tag) {
-        case RT_STR: return all_next_borrowed_of(t, cursor, RT_SLOT_STRING);
-        case RT_TAB: return all_next_borrowed_of(t, cursor, RT_SLOT_TABLE);
+rt_value rt_all_next_borrowed_handle(rt_value t, int32_t* cursor, rt_slot_kind kind) {
+    switch (kind) {
+        case RT_SLOT_STRING: return all_next_borrowed_of(t, cursor, RT_SLOT_STRING);
+        case RT_SLOT_TABLE: return all_next_borrowed_of(t, cursor, RT_SLOT_TABLE);
         default: return all_next_borrowed_of(t, cursor, RT_SLOT_FUNCTION);
     }
 }
@@ -2847,10 +2870,10 @@ rt_value rt_all_next_truth(rt_value t, int32_t* cursor, rt_value* last) {
     return all_next_of(t, cursor, last, RT_SLOT_TRUTH);
 }
 
-rt_value rt_all_next_handle(rt_value t, int32_t* cursor, rt_value* last, rt_tag tag) {
-    switch (tag) {
-        case RT_STR: return all_next_of(t, cursor, last, RT_SLOT_STRING);
-        case RT_TAB: return all_next_of(t, cursor, last, RT_SLOT_TABLE);
+rt_value rt_all_next_handle(rt_value t, int32_t* cursor, rt_value* last, rt_slot_kind kind) {
+    switch (kind) {
+        case RT_SLOT_STRING: return all_next_of(t, cursor, last, RT_SLOT_STRING);
+        case RT_SLOT_TABLE: return all_next_of(t, cursor, last, RT_SLOT_TABLE);
         default: return all_next_of(t, cursor, last, RT_SLOT_FUNCTION);
     }
 }
@@ -2878,7 +2901,7 @@ void rt_array_remove(rt_value tv, uint16_t at) {
     rt_table* t = tab(tv);
     rt_table_parts* parts = table_write_parts(t);
     if (at < 1 || at > parts->arr_len) rt_error("array removal outside the array part");
-    field_decref(element_load(t->elements, parts, at - 1));
+    rt_decref(element_load(t->elements, parts, at - 1));
     size_t size = element_size(t->elements);
     uint8_t* arr = parts->arr;
     memmove(arr + (at - 1) * size, arr + at * size, (parts->arr_len - at) * size);
@@ -2909,19 +2932,19 @@ void rt_index(rt_value* out, rt_value obj, rt_value key) {
                 rt_store(out, raw);
                 return;
             }
-            rt_value handler = metamethod(obj, "__index", &mm_index);
+            rt_value handler = metamethod(obj, NAME_INDEX);
             if (handler.tag == RT_NIL) {
                 rt_store(out, RT_NIL_V);
                 return;
             }
-            if (handler.tag == RT_FUN) {
+            if (rt_is_fun(handler)) {
                 call_binary_mm(out, handler, obj, key);
                 return;
             }
             obj = handler;
             continue;
         }
-        if (obj.tag == RT_STR) {
+        if (rt_is_str(obj)) {
             string_index(out, obj, key);
             return;
         }
@@ -2959,7 +2982,7 @@ static slot_place place_from(uint32_t place) {
 void rt_put(rt_value obj, uint32_t place, uint16_t key, rt_value value) {
     if (!rt_is_table(obj)) rt_index_fail(obj);
     if (!RT_PLACE_PRESENT(place)) {
-        rt_setindex(obj, RT_STR_V(key), value);
+        rt_setindex(obj, RT_CONST_STR(key), value);
         return;
     }
     rt_table* t = tab(obj);
@@ -2967,26 +2990,23 @@ void rt_put(rt_value obj, uint32_t place, uint16_t key, rt_value value) {
     slot_place at = place_from(place);
     // an absent key asks __newindex like any other write; without a metatable there is none to ask
     if (t->meta && slot_load(values, at).tag == RT_NIL) {
-        rt_setindex(obj, RT_STR_V(key), value);
+        rt_setindex(obj, RT_CONST_STR(key), value);
         return;
     }
     slot_store(t, values, at, value);
 }
 
-static rt_slot_kind handle_kind(rt_tag tag) {
-    return tag == RT_STR ? RT_SLOT_STRING : tag == RT_TAB ? RT_SLOT_TABLE : RT_SLOT_FUNCTION;
-}
 
 void rt_setindex(rt_value obj, rt_value key, rt_value value) {
     // bounded, so a metatable cycle errors instead of overflowing the stack
     for (uint8_t depth = 0; depth < 100; depth++) {
         if (!rt_is_table(obj)) rt_error("attempt to index a %s value", rt_typename(obj));
-        rt_value handler = metamethod(obj, "__newindex", &mm_newindex);
+        rt_value handler = metamethod(obj, NAME_NEWINDEX);
         if (handler.tag == RT_NIL || rawget_borrowed(tab(obj), key).tag != RT_NIL) {
             rt_rawset(obj, key, value);
             return;
         }
-        if (handler.tag == RT_FUN) {
+        if (rt_is_fun(handler)) {
             rt_value args[3] = {obj, key, value};
             call_mm(NULL, 0, handler, args, 3);
             return;
@@ -3035,20 +3055,19 @@ void rt_arith(rt_value* out, char op, rt_value a, rt_value b) {
         rt_arith(out, op, RT_NUM_V(x), RT_NUM_V(y));
         return;
     }
-    const char* name;
-    uint16_t* cache;
+    runtime_name name;
     switch (op) {
-        case '+': name = "__add"; cache = &mm_add; break;
-        case '-': name = "__sub"; cache = &mm_sub; break;
-        case '*': name = "__mul"; cache = &mm_mul; break;
-        case '/': name = "__div"; cache = &mm_div; break;
-        case '\\': name = "__idiv"; cache = &mm_idiv; break;
-        case '%': name = "__mod"; cache = &mm_mod; break;
-        case '^': name = "__pow"; cache = &mm_pow; break;
+        case '+': name = NAME_ADD; break;
+        case '-': name = NAME_SUB; break;
+        case '*': name = NAME_MUL; break;
+        case '/': name = NAME_DIV; break;
+        case '\\': name = NAME_IDIV; break;
+        case '%': name = NAME_MOD; break;
+        case '^': name = NAME_POW; break;
         default: rt_error("unknown arithmetic operator '%c'", op);
     }
-    rt_value handler = metamethod(a, name, cache);
-    if (handler.tag == RT_NIL) handler = metamethod(b, name, cache);
+    rt_value handler = metamethod(a, name);
+    if (handler.tag == RT_NIL) handler = metamethod(b, name);
     if (handler.tag == RT_NIL) {
         rt_tonumber_arith(coerce_number(a, &x) ? b : a);
     }
@@ -3065,18 +3084,18 @@ void rt_unm_slow(rt_value* out, rt_value a) {
         rt_move(out, RT_NUM_V(fix32_invert_sign(x)));
         return;
     }
-    rt_value handler = metamethod(a, "__unm", &mm_unm);
+    rt_value handler = metamethod(a, NAME_UNM);
     if (handler.tag == RT_NIL) rt_tonumber_arith(a);
     call_binary_mm(out, handler, a, a);
 }
 
 void rt_len(rt_value* out, rt_value a) {
-    if (a.tag == RT_STR) {
+    if (rt_is_str(a)) {
         rt_move(out, RT_INT(rt_str_len(a)));
         return;
     }
     if (rt_is_table(a)) {
-        rt_value handler = metamethod(a, "__len", &mm_len);
+        rt_value handler = metamethod(a, NAME_LEN);
         if (handler.tag != RT_NIL) {
             call_binary_mm(out, handler, a, RT_NIL_V);
             return;
@@ -3088,7 +3107,7 @@ void rt_len(rt_value* out, rt_value a) {
 }
 
 bool rt_iteration_mm(rt_value* out, uint8_t nout, rt_value t, rt_iteration kind) {
-    rt_value handler = kind == RT_ITERATE_PAIRS ? metamethod(t, "__pairs", &mm_pairs) : metamethod(t, "__ipairs", &mm_ipairs);
+    rt_value handler = kind == RT_ITERATE_PAIRS ? metamethod(t, NAME_PAIRS) : metamethod(t, NAME_IPAIRS);
     if (handler.tag == RT_NIL) return false;
     rt_value results[3] = {RT_NIL_V, RT_NIL_V, RT_NIL_V};
     call_mm(results, 3, handler, &t, 1);
@@ -3130,7 +3149,7 @@ static void builder_put(rt_builder* b, const uint8_t* data, uint32_t n) {
 
 // appends the string form of a string or number, or returns false for other types
 static bool builder_put_value(rt_builder* b, rt_value v) {
-    if (v.tag == RT_STR) {
+    if (rt_is_str(v)) {
         builder_put(b, rt_str_data(v), rt_str_len(v));
         return true;
     }
@@ -3153,7 +3172,7 @@ static void builder_unshare(rt_builder* b) {
 }
 
 void rt_builder_set(rt_builder* b, rt_value s) {
-    if (s.tag != RT_STR) rt_error("a string local was given a %s", rt_typename(s));
+    if (!rt_is_str(s)) rt_error("a string local was given a %s", rt_typename(s));
     rt_store(&b->str, s);
     b->stale = true;
 }
@@ -3204,15 +3223,15 @@ void rt_concat(rt_value* out, const rt_value* parts, uint8_t n) {
             if (i >= n) break;
         }
         for (; i < n; i++) {
-            if (!rt_is_table(acc) && !rt_is_table(parts[i]) && acc.tag != RT_FUN) {
+            if (!rt_is_table(acc) && !rt_is_table(parts[i]) && !rt_is_fun(acc)) {
                 rt_value pair[2] = {acc, parts[i]};
                 rt_value joined = RT_NIL_V;
                 rt_concat(&joined, pair, 2);
                 rt_move(&acc, joined);
                 continue;
             }
-            rt_value handler = metamethod(acc, "__concat", &mm_concat);
-            if (handler.tag == RT_NIL) handler = metamethod(parts[i], "__concat", &mm_concat);
+            rt_value handler = metamethod(acc, NAME_CONCAT);
+            if (handler.tag == RT_NIL) handler = metamethod(parts[i], NAME_CONCAT);
             if (handler.tag == RT_NIL) {
                 rt_error("attempt to concatenate a %s value", rt_typename(rt_is_table(acc) ? acc : parts[i]));
             }
@@ -3251,7 +3270,7 @@ rt_value rt_tonum_joined(const rt_value* parts, uint8_t n) {
     uint8_t bytes[32];
     uint16_t len = 0;
     for (uint8_t i = 0; i < n; i++) {
-        if (parts[i].tag != RT_STR) return tonum_joined_built(parts, n);
+        if (!rt_is_str(parts[i])) return tonum_joined_built(parts, n);
         const rt_str* part = &strs[parts[i].idx];
         if (len + part->len > sizeof bytes) return tonum_joined_built(parts, n);
         memcpy(bytes + len, part->data, part->len);
@@ -3264,8 +3283,8 @@ rt_value rt_tonum_joined(const rt_value* parts, uint8_t n) {
 bool rt_eq(rt_value a, rt_value b) {
     if (key_eq(a, b)) return true;
     if (!rt_is_table(a) || !rt_is_table(b)) return false;
-    rt_value handler = metamethod(a, "__eq", &mm_eq);
-    if (handler.tag == RT_NIL) handler = metamethod(b, "__eq", &mm_eq);
+    rt_value handler = metamethod(a, NAME_EQ);
+    if (handler.tag == RT_NIL) handler = metamethod(b, NAME_EQ);
     if (handler.tag == RT_NIL) return false;
     rt_value result = RT_NIL_V;
     call_binary_mm(&result, handler, a, b);
@@ -3281,9 +3300,9 @@ static int str_compare(rt_value a, rt_value b) {
     return (int)la - (int)lb;
 }
 
-static bool compare_mm(rt_value a, rt_value b, const char* name, uint16_t* cache) {
-    rt_value handler = metamethod(a, name, cache);
-    if (handler.tag == RT_NIL) handler = metamethod(b, name, cache);
+static bool compare_mm(rt_value a, rt_value b, runtime_name name) {
+    rt_value handler = metamethod(a, name);
+    if (handler.tag == RT_NIL) handler = metamethod(b, name);
     if (handler.tag == RT_NIL) rt_error("attempt to compare %s with %s", rt_typename(a), rt_typename(b));
     rt_value result = RT_NIL_V;
     call_binary_mm(&result, handler, a, b);
@@ -3294,44 +3313,44 @@ static bool compare_mm(rt_value a, rt_value b, const char* name, uint16_t* cache
 
 bool rt_lt(rt_value a, rt_value b) {
     if (a.tag == RT_NUM && b.tag == RT_NUM) return a.num.bits < b.num.bits;
-    if (a.tag == RT_STR && b.tag == RT_STR) return str_compare(a, b) < 0;
-    return compare_mm(a, b, "__lt", &mm_lt);
+    if (rt_is_str(a) && rt_is_str(b)) return str_compare(a, b) < 0;
+    return compare_mm(a, b, NAME_LT);
 }
 
 bool rt_le(rt_value a, rt_value b) {
     if (a.tag == RT_NUM && b.tag == RT_NUM) return a.num.bits <= b.num.bits;
-    if (a.tag == RT_STR && b.tag == RT_STR) return str_compare(a, b) <= 0;
-    return compare_mm(a, b, "__le", &mm_le);
+    if (rt_is_str(a) && rt_is_str(b)) return str_compare(a, b) <= 0;
+    return compare_mm(a, b, NAME_LE);
 }
 
 void rt_tostring(rt_value* out, rt_value v) {
     char buf[32];
-    switch (v.tag) {
-        case RT_STR:
+    switch (rt_type_of(v)) {
+        case RT_TYPE_STR:
             rt_store(out, v);
             return;
-        case RT_NUM:
+        case RT_TYPE_NUM:
             print_fix32(v.num, buf);
             break;
-        case RT_NIL:
-            strcpy(buf, "nil");
-            break;
-        case RT_BOOL:
-            strcpy(buf, v.b ? "true" : "false");
-            break;
-        case RT_LOCAL_TAB:
+        case RT_TYPE_NIL:
+            rt_move(out, name_value(NAME_NIL));
+            return;
+        case RT_TYPE_BOOL:
+            rt_move(out, name_value(v.b ? NAME_TRUE : NAME_FALSE));
+            return;
+        case RT_TYPE_LOCAL_TAB:
             rt_address_shown();
             snprintf(buf, sizeof(buf), "table: 0x%08x", (unsigned)(uintptr_t)v.local);
             break;
-        case RT_TAB:
+        case RT_TYPE_TAB:
             rt_address_shown();
             snprintf(buf, sizeof(buf), "table: 0x%08x", (unsigned)v.idx);
             break;
-        case RT_FUN:
+        case RT_TYPE_FUN:
             rt_address_shown();
             snprintf(buf, sizeof(buf), "function: 0x%08x", (unsigned)v.idx);
             break;
-        case RT_THREAD:
+        case RT_TYPE_THREAD:
             rt_address_shown();
             snprintf(buf, sizeof(buf), "thread: 0x%08x", (unsigned)v.idx);
             break;
@@ -3456,14 +3475,13 @@ uint16_t rt_debug_tables_used(void) {
 
 uint16_t rt_debug_strings_used(void) {
     // the one-byte strings come with the table, whatever the cart does
-    return string_slots.live == 0 ? 0 : string_slots.live - RT_CHAR_STRS;
+    return string_slots.live == 0 ? 0 : string_slots.live - RT_CHAR_STRS - names_added;
 }
 
 uint16_t rt_debug_closures_used(void) {
     uint16_t n = 0;
     for (uint16_t i = 0; i < closures.slots.cap; i++) {
-        rt_closure* c = closures.items[i];
-        if ((closures.slots.used[i / 32] & (1u << (i % 32))) && c->refs != PINNED) n++;
+        if (i >= pinned.funs && (closures.slots.used[i / 32] & (1u << (i % 32)))) n++;
     }
     return n;
 }
@@ -3471,7 +3489,7 @@ uint16_t rt_debug_closures_used(void) {
 uint16_t rt_debug_max_refcount(void) {
     uint16_t max = 0;
     for (uint16_t i = 0; i < string_slots.cap; i++) {
-        if ((string_slots.used[i / 32] & (1u << (i % 32))) && strs[i].refs != PINNED && strs[i].refs > max) max = strs[i].refs;
+        if (i >= pinned.strs && (string_slots.used[i / 32] & (1u << (i % 32))) && strs[i].refs > max) max = strs[i].refs;
     }
     for (uint16_t i = 0; i < tables.slots.cap; i++) {
         if (!(tables.slots.used[i / 32] & (1u << (i % 32)))) continue;
@@ -3526,21 +3544,21 @@ static void print_p8scii(const uint8_t* s, uint16_t len) {
 }
 
 void rt_tostr_text(rt_value v, char* buf) {
-    switch (v.tag) {
-        case RT_NUM: print_fix32(v.num, buf); return;
-        case RT_NIL: strcpy(buf, "[nil]"); return;
-        case RT_BOOL: strcpy(buf, v.b ? "true" : "false"); return;
-        case RT_LOCAL_TAB:
-        case RT_TAB: strcpy(buf, "[table]"); return;
-        case RT_FUN: strcpy(buf, "[function]"); return;
-        case RT_THREAD: strcpy(buf, "[thread]"); return;
-        case RT_STR: break;
+    switch (rt_type_of(v)) {
+        case RT_TYPE_NUM: print_fix32(v.num, buf); return;
+        case RT_TYPE_NIL: strcpy(buf, "[nil]"); return;
+        case RT_TYPE_BOOL: strcpy(buf, v.b ? "true" : "false"); return;
+        case RT_TYPE_LOCAL_TAB:
+        case RT_TYPE_TAB: strcpy(buf, "[table]"); return;
+        case RT_TYPE_FUN: strcpy(buf, "[function]"); return;
+        case RT_TYPE_THREAD: strcpy(buf, "[thread]"); return;
+        case RT_TYPE_STR: break;
     }
     rt_error("no tostr text for a %s value", rt_typename(v));
 }
 
 void rt_print_value(rt_value v) {
-    if (v.tag == RT_STR) {
+    if (rt_is_str(v)) {
         print_p8scii(rt_str_data(v), rt_str_len(v));
         putchar('\n');
         return;
@@ -3619,7 +3637,7 @@ void rt_reset(void) {
     free(table_chunks);
     table_chunks = NULL;
     table_chunk_count = 0;
-    cart_strs = 0;
+    pinned = (rt_pinned){0};
     for (uint8_t k = 0; k < POOL_CLASSES; k++) {
         while (pool_free_list[k] != NULL) {
             void* p = pool_free_list[k];
@@ -3638,9 +3656,4 @@ void rt_reset(void) {
     borrow_next = 0;
     co_current = NULL;
     co_pending_resumable = false;
-    // the metamethod names were interned strings
-    mm_index = mm_newindex = mm_add = mm_sub = mm_mul = mm_div = mm_mod = mm_pow = mm_idiv = mm_unm = 0;
-    mm_len = mm_concat = mm_eq = mm_lt = mm_le = mm_call = mm_pairs = mm_ipairs = 0;
-    memset(type_names, 0, sizeof(type_names));
-    rt_builtins_reset();
 }

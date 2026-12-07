@@ -1,14 +1,15 @@
 from pathlib import Path
 
-from lbw.layout import RT_STR, capacity, layout
+from lbw.layout import RT_STR_PINNED, capacity, layout
 
 
 def test_string_tag_matches_runtime():
     header = (Path(__file__).resolve().parent.parent / "rt" / "rt.h").read_text()
     import re
-    enum = re.sub(r"//.*", "", header[header.index("RT_NIL = 0"):header.index("RT_THREAD")])
-    names = re.findall(r"\b(RT_[A-Z_]+)\b", enum)
-    assert names.index("RT_STR") == RT_STR
+    types = re.sub(r"//.*", "", header[header.index("RT_TYPE_NIL = 0"):header.index("} rt_type;")])
+    names = re.findall(r"\b(RT_TYPE_[A-Z_]+)\b", types)
+    assert names.index("RT_TYPE_STR") == RT_STR_PINNED
+    assert "RT_STR_PINNED = RT_TYPE_STR," in header
 
 
 def test_capacity_leaves_room():

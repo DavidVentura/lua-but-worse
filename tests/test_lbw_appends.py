@@ -138,7 +138,7 @@ EXPECTED = [
 
 def test_add_goes_straight_into_an_array_of_each_kind(tmp_path, run_cart):
     generated = compile_source(EVALUATOR, SOURCE, test_hooks=True)
-    for append in ("rt_append_number(", "RT_TAB, ", "RT_STR, ", "rt_append_truth(", "rt_append_boxed("):
+    for append in ("rt_append_number(", "RT_SLOT_TABLE, ", "RT_SLOT_STRING, ", "rt_append_truth(", "rt_append_boxed("):
         assert append in generated
     run = run_cart(SOURCE, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr

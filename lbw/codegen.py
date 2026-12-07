@@ -622,9 +622,9 @@ class CartGen:
         return self.builtins[name]
 
     @staticmethod
-    def closure_cache(name: str) -> str:
-        """Where rt_closure_static keeps the one closure of a function without upvalues, by the function's C name."""
-        return f"CLOSURES.{name}"
+    def closure_handle(name: str) -> str:
+        """The handle of the one closure of a function without upvalues, by the function's C name."""
+        return f"CL_{name}"
 
     def builtin_wrapper(self, name: str) -> str:
         self.used_wrappers.add(name)
@@ -719,10 +719,12 @@ class CartGen:
         out += [f"    {self.c_string(value)}" for value, _ in consts] or ['    ""']
         out[-1] += ";"
         out.append(f"static const uint16_t K_OFFSETS[{len(offsets)}] = {{{', '.join(map(str, offsets))}}};")
-        # one struct, so a restart forgets every closure with one memset rather than a store for each
-        caches = [*self.function_names.values(), *sorted(self.builtin_wrapper(n) for n in self.used_wrappers)] \
+        # each pinned closure has its handle from when the cart starts, after the runtime's own
+        pinned = [*self.function_names.values(), *sorted(self.builtin_wrapper(n) for n in self.used_wrappers)] \
             + (["env_index", "env_newindex"] if self.uses_env else [])
-        out.append(f"static struct {{ uint32_t {', '.join(caches)}; }} CLOSURES;")
+        handles = [f"{self.closure_handle(name)} = RT_RUNTIME_CLOSURES" if i == 0 else self.closure_handle(name)
+                   for i, name in enumerate(pinned)]
+        out.append(f"enum {{ {''.join(h + ', ' for h in handles)}CLOSURES_END }};")
         for info_id, name in self.function_names.items():
             if info_id in self.unreached:
                 continue
@@ -825,12 +827,12 @@ class CartGen:
         ] + [f"    [{k}] = {v}," for k, v in sorted(entries.items())] + [
             "};",
             f"static const rt_fn ENV_BUILTIN_FN[{max(len(wrappers), 1)}] = {{{', '.join(wrappers) or 'NULL'}}};",
-            f"static uint32_t* const ENV_BUILTIN_CACHE[{max(len(wrappers), 1)}] = {{{', '.join(f'&{self.closure_cache(w)}' for w in wrappers) or 'NULL'}}};",
+            f"static const uint16_t ENV_BUILTIN_CLOSURE[{max(len(wrappers), 1)}] = {{{', '.join(self.closure_handle(w) for w in wrappers) or '0'}}};",
             f"static const int32_t ENV_GLYPH_BITS[{max(len(glyph_bits), 1)}] = {{{', '.join(glyph_bits) or '0'}}};",
             "",
             "// cart strings are handles 0..RT_CHAR_STRS+K-1, so a key's handle finds its entry",
             "static env_name env_name_of(rt_value key) {",
-            "    if (key.tag != RT_STR || key.idx >= sizeof(ENV_NAMES) / sizeof(ENV_NAMES[0])) return (env_name){ENV_NONE, 0};",
+            "    if (key.tag != RT_STR_PINNED || key.idx >= sizeof(ENV_NAMES) / sizeof(ENV_NAMES[0])) return (env_name){ENV_NONE, 0};",
             "    return ENV_NAMES[key.idx];",
             "}",
             "",
@@ -842,7 +844,7 @@ class CartGen:
             "    }",
             "    rt_value v = RT_NIL_V;",
             "    if (n.kind == ENV_BUILTIN) {",
-            "        rt_closure_static(&v, ENV_BUILTIN_FN[n.index], ENV_BUILTIN_CACHE[n.index]);",
+            "        rt_closure_static(&v, ENV_BUILTIN_FN[n.index], ENV_BUILTIN_CLOSURE[n.index]);",
             "    } else if (n.kind == ENV_GLYPH) {",
             "        v = RT_NUM_BITS(ENV_GLYPH_BITS[n.index]);",
             "    } else {",
@@ -871,10 +873,10 @@ class CartGen:
             "    ENV = rt_table_new(0, 0);",
             "    rt_value meta = rt_table_new(0, 2);",
             "    rt_value f = RT_NIL_V;",
-            f"    rt_closure_static(&f, env_index, &{self.closure_cache('env_index')});",
-            f"    rt_rawset(meta, RT_STR_V({index_key}), f);",
-            f"    rt_closure_static(&f, env_newindex, &{self.closure_cache('env_newindex')});",
-            f"    rt_rawset(meta, RT_STR_V({newindex_key}), f);",
+            f"    rt_closure_static(&f, env_index, {self.closure_handle('env_index')});",
+            f"    rt_rawset(meta, RT_CONST_STR({index_key}), f);",
+            f"    rt_closure_static(&f, env_newindex, {self.closure_handle('env_newindex')});",
+            f"    rt_rawset(meta, RT_CONST_STR({newindex_key}), f);",
             "    rt_release(&f);",
             "    rt_setmetatable(ENV, meta);",
             "    rt_release(&meta);",
@@ -887,7 +889,7 @@ class CartGen:
         # a cart that redefines a builtin reads the original first (`_pal = pal`), so the global starts as it;
         # built first, since naming a wrapper is what makes it one the reset below must clear
         seeding = [
-            f"    rt_closure_static(&G[{gi}], {self.builtin_wrapper(name)}, &{self.closure_cache(self.builtin_wrapper(name))});"
+            f"    rt_closure_static(&G[{gi}], {self.builtin_wrapper(name)}, {self.closure_handle(self.builtin_wrapper(name))});"
             for name, gi in sorted(self.globals.items(), key=lambda kv: kv[1]) if name in self.builtins
         ] + [
             # pico-8 starts the glyph globals at their buttons and patterns, and a cart may assign them
@@ -898,8 +900,8 @@ class CartGen:
             "static void run_main(void) {",
             # a restarted cart runs again from nothing: the runtime was reset, so these point at freed objects
             "    memset(G, 0, sizeof(G));",
-            "    memset(&CLOSURES, 0, sizeof(CLOSURES));",
             f"    rt_register_cart_strs(K_BYTES, K_OFFSETS, {nconsts}, K);",
+            "    rt_register_closures(CLOSURES_END);",
             "    rt_register_tables(&TV);",
         ] + (["    env_init();"] if self.uses_env else []) + seeding + [
             "    cart_main(NULL, NULL, 0, NULL, 0);",

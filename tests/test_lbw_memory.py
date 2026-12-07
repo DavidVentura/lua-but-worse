@@ -95,16 +95,14 @@ static int probe_constant_strings(int variant) {
     for (unsigned pass=0;pass<3;pass++) {
         uint16_t ids[1];
         rt_register_cart_strs(text,cart_strings_offsets,1,ids);
-        assert(ids[0]==RT_CHAR_STRS && rt_str_data(RT_STR_V(RT_CHAR_STRS))==(const uint8_t*)text);
-        char transient[]="temporary";
-        const rt_const_str strings[]={{transient,9}};
-        rt_register_const_strs(strings,1,ids);
-        transient[0]='!';
-        assert(memcmp(rt_str_data(RT_STR_V(ids[0])),"temporary",9)==0);
+        assert(ids[0]==RT_CHAR_STRS && rt_str_data(RT_CONST_STR(RT_CHAR_STRS))==(const uint8_t*)text);
+        rt_value named=rt_type_name(RT_NIL_V);
+        assert(named.tag==RT_STR_PINNED && rt_str_new((const uint8_t*)"nil",3).word==named.word);
         rt_value value=rt_str_new((const uint8_t*)text,8);
-        assert(value.idx==RT_CHAR_STRS);
+        assert(value.idx==RT_CHAR_STRS && value.tag==RT_STR_PINNED);
         rt_decref(value);
         rt_value dynamic=rt_str_new((const uint8_t*)"dynamic",7);
+        assert(dynamic.tag==RT_STR_COUNTED);
         rt_decref(dynamic);
         rt_reset();
         assert(rt_debug_strings_used()==0 && string_slots.cap==0 && tables.slots.cap==0);
@@ -132,22 +130,22 @@ static int probe_shaped_tables(int local) {
     rt_table_storage storage={.fields=fields,.capacity=2};
     rt_value table=shaped(&layout,initial,NULL,0,local ? &storage : NULL);
     assert(tab(table)->shaped.extra==NULL);
-    rt_rawset(table,RT_STR_V(RT_CHAR_STRS+2),RT_NIL_V);
+    rt_rawset(table,RT_CONST_STR(RT_CHAR_STRS+2),RT_NIL_V);
     assert(tab(table)->shaped.extra==NULL);
     rt_rawset(table,RT_INT(1),RT_INT(21));
-    rt_rawset(table,RT_STR_V(RT_CHAR_STRS+2),RT_INT(9));
+    rt_rawset(table,RT_CONST_STR(RT_CHAR_STRS+2),RT_INT(9));
     assert(rt_rawlen(table)==1);
-    assert(rt_get(table,RT_STR_V(RT_CHAR_STRS)).num.i==7 && rt_get(table,RT_STR_V(RT_CHAR_STRS+2)).num.i==9);
-    rt_setindex(table,RT_STR_V(RT_CHAR_STRS),RT_INT(10));
-    rt_setindex(table,RT_STR_V(RT_CHAR_STRS+2),RT_INT(12));
+    assert(rt_get(table,RT_CONST_STR(RT_CHAR_STRS)).num.i==7 && rt_get(table,RT_CONST_STR(RT_CHAR_STRS+2)).num.i==9);
+    rt_setindex(table,RT_CONST_STR(RT_CHAR_STRS),RT_INT(10));
+    rt_setindex(table,RT_CONST_STR(RT_CHAR_STRS+2),RT_INT(12));
     assert(rt_checked_values(table,&layout)[0].num.i==10);
     int count=0,total=0;
     rt_value key=RT_NIL_V,value=RT_NIL_V;
     while(rt_next(table,key,&key,&value)) {count++;total+=value.num.i;}
     assert(count==4 && total==51);
     rt_release(&key); rt_release(&value);
-    rt_rawset(table,RT_STR_V(RT_CHAR_STRS+2),RT_NIL_V);
-    assert(rt_get(table,RT_STR_V(RT_CHAR_STRS+2)).tag==RT_NIL);
+    rt_rawset(table,RT_CONST_STR(RT_CHAR_STRS+2),RT_NIL_V);
+    assert(rt_get(table,RT_CONST_STR(RT_CHAR_STRS+2)).tag==RT_NIL);
     rt_decref(table);
     assert(storage.table.tag==RT_NIL && rt_debug_tables_used()==0);
     rt_reset();
@@ -171,7 +169,7 @@ static int probe_shaped_release(int local) {
     uint16_t ids[3];
     rt_register_cart_strs("k0k1pinned",strings_offsets,3,ids);
     for (unsigned mode=0;mode<3;mode++) {
-        rt_value initial[]={RT_INT(7),RT_STR_V(RT_CHAR_STRS+2)},fields[2];
+        rt_value initial[]={RT_INT(7),RT_CONST_STR(RT_CHAR_STRS+2)},fields[2];
         rt_table_storage storage={.fields=fields,.capacity=2};
         const uint8_t checked[]={1};
         rt_value table=shaped(&layout,initial,checked,1,local ? &storage : NULL);
@@ -182,14 +180,14 @@ static int probe_shaped_release(int local) {
         if (mode) {
             rt_value child=rt_table_new(0,0);
             rt_value text=rt_str_new((const uint8_t*)"dynamic",7);
-            rt_rawset(table,RT_STR_V(RT_CHAR_STRS),child);
-            rt_rawset(table,RT_STR_V(RT_CHAR_STRS+1),text);
+            rt_rawset(table,RT_CONST_STR(RT_CHAR_STRS),child);
+            rt_rawset(table,RT_CONST_STR(RT_CHAR_STRS+1),text);
             rt_decref(child);
             rt_decref(text);
             assert(tab(table)->shaped.release_slots==3);
             if (mode==2) {
-                rt_rawset(table,RT_STR_V(RT_CHAR_STRS),RT_INT(9));
-                rt_rawset(table,RT_STR_V(RT_CHAR_STRS+1),RT_STR_V(RT_CHAR_STRS+2));
+                rt_rawset(table,RT_CONST_STR(RT_CHAR_STRS),RT_INT(9));
+                rt_rawset(table,RT_CONST_STR(RT_CHAR_STRS+1),RT_CONST_STR(RT_CHAR_STRS+2));
             }
         }
         rt_decref(table);
@@ -211,7 +209,7 @@ def test_shaped_table_release_handles_scalar_pinned_and_mutated_fields(probes, l
 LOCAL_VALUES = '''
 static rt_value local_values_read_x(rt_value table) {
     assert(rt_is_table(table));
-    return rt_get(table,RT_STR_V(RT_CHAR_STRS));
+    return rt_get(table,RT_CONST_STR(RT_CHAR_STRS));
 }
 static int probe_local_values(int variant) {
     static const uint16_t strings_offsets[]={0,2,4};
@@ -230,7 +228,7 @@ static int probe_local_values(int variant) {
         rt_value alias=RT_NIL_V;
         rt_store(&alias,table);
         assert(storage.refs==2 && rt_eq_fast(table,alias));
-        rt_setindex(alias,RT_STR_V(RT_CHAR_STRS),RT_INT(9));
+        rt_setindex(alias,RT_CONST_STR(RT_CHAR_STRS),RT_INT(9));
         rt_decref(table);
         assert(storage.refs==1 && local_values_read_x(alias).num.i==9);
         rt_release(&alias);
@@ -255,7 +253,7 @@ static void abandoned_sidecars_frame(const rt_layout* layout) {
     rt_value table=shaped(layout,initial,NULL,0,&storage);
     rt_value child=rt_table_new(0,0);
     rt_rawset(table,RT_INT(1),child);
-    rt_rawset(table,RT_STR_V(RT_CHAR_STRS+2),child);
+    rt_rawset(table,RT_CONST_STR(RT_CHAR_STRS+2),child);
     rt_decref(child);
     assert(local_parts!=NULL);
 }
@@ -297,7 +295,7 @@ static void local_arrays_frame(rt_value child, unsigned grow) {
         rt_rawset(table,RT_INT(3),child);
         assert(!tab(table)->storage_array && local_parts!=NULL && rt_rawlen(table)==3);
         assert(rt_get_num(table,1<<16).num.i==7 && rt_get_num(table,3<<16).idx==child.idx);
-        rt_rawset(table,RT_STR_V(RT_CHAR_STRS),child);
+        rt_rawset(table,RT_CONST_STR(RT_CHAR_STRS),child);
     }
     if (grow==2) return;
     rt_decref(table);

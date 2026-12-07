@@ -2,8 +2,8 @@
 #define RT_BUILTINS_H
 #include "rt.h"
 
-// forgets the builtins' cached closures and strings, for rt_reset
-void rt_builtins_reset(void);
+// the runtime's own functions without upvalues, whose pinned closures have the handles before the cart's
+typedef enum { RT_CLOSURE_NEXT, RT_CLOSURE_EMPTY_ITER, RT_CLOSURE_IPAIRS_ITER, RT_RUNTIME_CLOSURES } rt_runtime_closure;
 
 typedef enum { RT_ITERATE_PAIRS, RT_ITERATE_IPAIRS } rt_iteration;
 // pico-8, like Lua 5.2, lets a table's metatable give its own pairs (__pairs) and ipairs (__ipairs): if t's does,

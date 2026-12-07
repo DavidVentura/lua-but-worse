@@ -85,7 +85,7 @@ def test_functions_only_called_by_name_make_no_closure(tmp_path, run_cart):
     assert re.search(r"rt_closure_static\([^;]*\bf\d+_named\b", generated)
     # one with upvalues is called through the closure its global holds
     assert re.search(r"rt_closure_new\(f\d+_captures\b", generated)
-    assert "memset(&CLOSURES, 0, sizeof(CLOSURES));" in generated
+    assert "rt_register_closures(CLOSURES_END);" in generated
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ["ok"]

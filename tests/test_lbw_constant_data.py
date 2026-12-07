@@ -44,8 +44,8 @@ def test_constructors_of_mixed_constants_copy_their_values_from_data(tmp_path, r
     '''
     generated = compile_source(EVALUATOR, src, test_hooks=True)
     # the same constants are one array in the cart's data however many constructors copy them
-    assert len(re.findall(r"static const rt_value D\d+\[5\] = \{RT_NUM_BITS\(\(\(int32_t\)0x00010000\)\), RT_STR_V\(\d+\), RT_TRUE_V, "
-                          r"RT_STR_V\(\d+\), RT_NIL_V\};", generated)) == 1
+    assert len(re.findall(r"static const rt_value D\d+\[5\] = \{RT_NUM_BITS\(\(\(int32_t\)0x00010000\)\), RT_CONST_STR\(\d+\), RT_TRUE_V, "
+                          r"RT_CONST_STR\(\d+\), RT_NIL_V\};", generated)) == 1
     assert generated.count("memcpy(") == 2
     run = run_cart(src, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr

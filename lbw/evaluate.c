@@ -3,6 +3,7 @@
 #include <setjmp.h>
 #include <stdbool.h>
 #include "rt.h"
+#include "builtins.h"
 
 static jmp_buf* failing;
 
@@ -19,6 +20,14 @@ uint8_t rt_peek(uint16_t addr) {
 
 void rt_address_shown(void) {
     rt_error("an address");
+}
+
+// the runtime as a cart without constants or functions starts it
+void lbw_start(void) {
+    static const uint16_t offsets[1] = {0};
+    rt_reset();
+    rt_register_cart_strs("", offsets, 0, NULL);
+    rt_register_closures(RT_RUNTIME_CLOSURES);
 }
 
 typedef void (*lbw_builtin)(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs);

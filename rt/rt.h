@@ -9,16 +9,41 @@
 #include <stdint.h>
 #include "../fix32.h"
 
+// What a value is, the low bits of its tag
 typedef enum {
-    RT_NIL = 0,     // zeroed memory is nil
-    RT_BOOL,
-    RT_NUM,
-    // just below the counted tags, so a build trusting frame tables' lifetimes counts from RT_STR (RT_COUNTED_FIRST)
-    RT_LOCAL_TAB,
-    RT_STR,
-    RT_TAB,
-    RT_FUN,
-    RT_THREAD,      // a coroutine
+    RT_TYPE_NIL = 0,
+    RT_TYPE_BOOL,
+    RT_TYPE_NUM,
+    RT_TYPE_LOCAL_TAB,
+    RT_TYPE_STR,
+    RT_TYPE_TAB,
+    RT_TYPE_FUN,
+    RT_TYPE_THREAD,
+} rt_type;
+#define RT_TYPE_MASK 7u
+// Set in the tag of a value whose object counts its references. An object is pinned or counted from when it is made
+// (see rt_pinned), so its values all have the one tag, and testing this bit is all it takes to skip counting both a
+// scalar and a pinned object, without a call or a load.
+#define RT_COUNTED 8u
+// A table in frame storage dies with its frame, or when its storage is next built in, as the compiler proved
+// nothing keeps it past either; so it counts no references. A build checking that proof counts them too, and stops
+// the cart when one is still referenced at its end.
+#ifdef RT_CHECK_LOCAL_LIFETIMES
+#define RT_LOCAL_COUNTED RT_COUNTED
+#else
+#define RT_LOCAL_COUNTED 0u
+#endif
+typedef enum {
+    RT_NIL = RT_TYPE_NIL,     // zeroed memory is nil
+    RT_BOOL = RT_TYPE_BOOL,
+    RT_NUM = RT_TYPE_NUM,
+    RT_LOCAL_TAB = RT_TYPE_LOCAL_TAB | RT_LOCAL_COUNTED,
+    RT_STR_PINNED = RT_TYPE_STR,
+    RT_FUN_PINNED = RT_TYPE_FUN,
+    RT_STR_COUNTED = RT_TYPE_STR | RT_COUNTED,
+    RT_TAB = RT_TYPE_TAB | RT_COUNTED,
+    RT_FUN_COUNTED = RT_TYPE_FUN | RT_COUNTED,
+    RT_THREAD = RT_TYPE_THREAD | RT_COUNTED,   // a coroutine
 } rt_tag;
 
 // 8 bytes on 32-bit targets, so a value travels in two registers without repacking. The 64-bit member is what
@@ -38,8 +63,17 @@ typedef union {
 } rt_value;
 _Static_assert(sizeof(rt_value) == 2 * sizeof(uintptr_t), "rt_value must stay two words");
 
+static inline rt_type rt_type_of(rt_value v) {
+    return (rt_type)(v.tag & RT_TYPE_MASK);
+}
 static inline bool rt_is_table(rt_value v) {
     return v.tag == RT_TAB || v.tag == RT_LOCAL_TAB;
+}
+static inline bool rt_is_str(rt_value v) {
+    return rt_type_of(v) == RT_TYPE_STR;
+}
+static inline bool rt_is_fun(rt_value v) {
+    return rt_type_of(v) == RT_TYPE_FUN;
 }
 
 #define RT_NIL_V          ((rt_value){.tag = RT_NIL, .idx = 0})
@@ -49,7 +83,8 @@ static inline bool rt_is_table(rt_value v) {
 #define RT_NUM_BITS(x)    ((rt_value){.tag = RT_NUM, .num = {.bits = (int32_t)(x)}})
 #define RT_INT(x)         RT_NUM_BITS((uint32_t)(int16_t)(x) << 16)
 #define RT_NUM_V(f)       ((rt_value){.tag = RT_NUM, .num = (f)})
-#define RT_STR_V(id)      ((rt_value){.tag = RT_STR, .idx = (id)})
+// one of a cart's constant strings, or a one-byte string, which are pinned
+#define RT_CONST_STR(id)  ((rt_value){.tag = RT_STR_PINNED, .idx = (id)})
 
 // requested result count meaning "all of them": results go to rt_mret
 #define RT_MULTRET 255
@@ -116,8 +151,8 @@ rt_tail* rt_tail_static(rt_fn fn, rt_closure* self, const rt_value* args, uint16
 void rt_tail_call(rt_value* out, uint8_t nout, void* frame, rt_tail* tail);
 
 // ---- reference counting ----
-// reference counting for strings, tables and closures; the inline wrappers below keep every other value
-// from paying for a call, which matters because most values compiled code moves around are numbers
+// reference counting for strings, tables and closures; the inline wrappers below keep every other value, and the
+// pinned ones, from paying for a call, which matters because most values compiled code moves around are numbers
 // called by the engine once per frame: returns memory the runtime kept for reuse but didn't need this frame
 void rt_frame_end(void);
 // frees every object at once, whatever its count, for a cart that is restarting or being replaced: its
@@ -127,19 +162,11 @@ void rt_reset(void);
 void rt_incref_obj(rt_value v);
 void rt_decref_obj(rt_value v);
 // out of line, rt_release, rt_store and rt_move each made a second call just to test the tag
-// A table in frame storage dies with its frame, or when its storage is next built in, as the compiler proved
-// nothing keeps it past either; so it counts no references, and values are counted from RT_STR. A build checking
-// that proof counts them too, and stops the cart when one is still referenced at its end.
-#ifdef RT_CHECK_LOCAL_LIFETIMES
-#define RT_COUNTED_FIRST RT_LOCAL_TAB
-#else
-#define RT_COUNTED_FIRST RT_STR
-#endif
 static inline __attribute__((always_inline)) void rt_incref(rt_value v) {
-    if (v.tag >= RT_COUNTED_FIRST) rt_incref_obj(v);
+    if (v.tag & RT_COUNTED) rt_incref_obj(v);
 }
 static inline __attribute__((always_inline)) void rt_decref(rt_value v) {
-    if (v.tag >= RT_COUNTED_FIRST) rt_decref_obj(v);
+    if (v.tag & RT_COUNTED) rt_decref_obj(v);
 }
 // moves an owned reference into dst, releasing what dst held
 static inline void rt_move(rt_value* dst, rt_value owned) {
@@ -170,7 +197,7 @@ static inline void rt_init_ref(rt_value* empty, rt_value src) {
     rt_incref_obj(src);
     *empty = src;
 }
-// the compiler proved the slot holds a string, table, function or coroutine, so its tag needn't be tested
+// the compiler proved the slot holds a table or coroutine, which are always counted, so its tag needn't be tested
 static inline void rt_release_ref(rt_value* slot) {
     rt_value old = *slot;
     *slot = RT_NIL_V;
@@ -207,20 +234,15 @@ void rt_check_kind(rt_value v, uint8_t kinds, const char* where);
 void rt_check_empty(rt_value v, const char* where);
 
 // ---- strings ----
-typedef struct {
-    const char* data;
-    uint16_t len;
-} rt_const_str;
-// registers a cart's constant strings, which are never freed; ids[i] receives the id of strs[i]
-void rt_register_const_strs(const rt_const_str* strs, uint16_t n, uint16_t* ids);
 // Handle c is the string of the one byte c, made with the string table and never freed: carts take strings apart
 // a character at a time, and such a string then costs neither a lookup nor a count.
 #define RT_CHAR_STRS 256
 static inline rt_value rt_str_char(uint8_t c) {
-    return RT_STR_V(c);
+    return RT_CONST_STR(c);
 }
 // a cart's own constants of other lengths, which must come out as handles RT_CHAR_STRS + 0..n-1 (see hash_home
-// in rt.c): string i is bytes[offsets[i]..offsets[i + 1]), so offsets has n + 1 entries
+// in rt.c): string i is bytes[offsets[i]..offsets[i + 1]), so offsets has n + 1 entries. The runtime's own names
+// (type()'s and costatus()'s answers, the metamethods') come next, pinned with them.
 void rt_register_cart_strs(const char* bytes, const uint16_t* offsets, uint16_t n, uint16_t* ids);
 rt_value rt_str_new(const uint8_t* data, uint16_t len);   // owned
 const uint8_t* rt_str_data(rt_value s);
@@ -253,6 +275,21 @@ typedef struct {
 // what a slot holds, in the order a layout keeps them (lbw/slots.py SlotKind)
 typedef enum { RT_SLOT_BOXED, RT_SLOT_MAYBE_NUMBER, RT_SLOT_NUMBER, RT_SLOT_STRING, RT_SLOT_TABLE, RT_SLOT_FUNCTION,
                RT_SLOT_TRUTH } rt_slot_kind;
+// Each handle space starts with its pinned objects, which count no references and live until the cart is reset: the
+// strings below `strs` (the one-byte strings, the cart's constants and the runtime's own names) and the closures
+// below `funs` (one for each of the cart's functions without upvalues, rt_register_closures). Their tags say so, so
+// a value made from a handle alone, as a typed slot keeps it, finds its tag here.
+typedef struct {
+    uint16_t strs;
+    uint16_t funs;
+} rt_pinned;
+static inline rt_value rt_handle_value(rt_pinned pinned, rt_slot_kind kind, uint16_t idx) {
+    switch (kind) {
+        case RT_SLOT_STRING: return (rt_value){.tag = idx < pinned.strs ? RT_STR_PINNED : RT_STR_COUNTED, .idx = idx};
+        case RT_SLOT_TABLE: return (rt_value){.tag = RT_TAB, .idx = idx};
+        default: return (rt_value){.tag = idx < pinned.funs ? RT_FUN_PINNED : RT_FUN_COUNTED, .idx = idx};
+    }
+}
 typedef struct rt_entry rt_entry;
 typedef struct rt_table_storage rt_table_storage;
 typedef struct {
@@ -326,9 +363,11 @@ void rt_tables_from_data(const uint8_t* data, const rt_layout* const* layouts, r
 #define RT_SLOT(values, type, offset) (*(type*)((uint8_t*)(values) + (offset)))
 // a constructor's value for an unboxed slot: the handle as the slot keeps it, with
 // its reference taken by rt_shape_refs; a value of a kind the slot doesn't keep means the compiler's proof was wrong
-static inline uint16_t rt_shape_handle(rt_value value, rt_tag tag) {
+static inline uint16_t rt_shape_handle(rt_value value, rt_slot_kind kind) {
     if (value.tag == RT_NIL) return 0;
-    if (value.tag != tag) rt_error("a %s value in a field kept for another kind", rt_typename(value));
+    // a table built in a frame's storage has no handle, and its type isn't RT_TYPE_TAB
+    rt_type type = kind == RT_SLOT_STRING ? RT_TYPE_STR : kind == RT_SLOT_TABLE ? RT_TYPE_TAB : RT_TYPE_FUN;
+    if (rt_type_of(value) != type) rt_error("a %s value in a field kept for another kind", rt_typename(value));
     return (uint16_t)(value.idx + 1);
 }
 static inline int32_t rt_shape_number(rt_value value) {
@@ -360,32 +399,32 @@ void rt_shape_refs(rt_value t, const uint8_t* checked_slots, uint8_t nchecked);
 rt_value rt_get_num(rt_value obj, int32_t key);
 // value borrowed; obj[key] = value for a key the compiler proved is a number
 void rt_set_num(rt_value obj, int32_t key, rt_value value);
-// rt_get_num for a table whose array part the compiler proved keeps values, numbers, handles of `tag` or truths, checked
+// rt_get_num for a table whose array part the compiler proved keeps values, numbers, handles of `kind` or truths, checked
 // at run time; an element that isn't there asks everything rt_get_num would
 rt_value rt_get_element_boxed(rt_value obj, int32_t key);
 rt_value rt_get_element_number(rt_value obj, int32_t key);
-rt_value rt_get_element_handle(rt_value obj, int32_t key, rt_tag tag);
+rt_value rt_get_element_handle(rt_value obj, int32_t key, rt_slot_kind kind);
 rt_value rt_get_element_truth(rt_value obj, int32_t key);
 // rt_set_num for a table whose array part the compiler proved keeps that kind, checked; a write that isn't over a
 // present element does everything rt_set_num would
 void rt_set_element_boxed(rt_value obj, int32_t key, rt_value value);
 void rt_set_element_number(rt_value obj, int32_t key, int32_t bits);
-void rt_set_element_handle(rt_value obj, int32_t key, rt_tag tag, rt_value value);
+void rt_set_element_handle(rt_value obj, int32_t key, rt_slot_kind kind, rt_value value);
 void rt_set_element_truth(rt_value obj, int32_t key, rt_value value);
 // add(t, value) for t a table or nil, the table's array part proven to keep that kind, checked
 void rt_append_boxed(rt_value t, rt_value value);
 void rt_append_number(rt_value t, int32_t bits);
-void rt_append_handle(rt_value t, rt_tag tag, rt_value value);
+void rt_append_handle(rt_value t, rt_slot_kind kind, rt_value value);
 void rt_append_truth(rt_value t, rt_value value);
 // rt_all_next_borrowed and rt_all_next for a table (or nil) whose array part the compiler proved keeps that kind,
 // checked
 rt_value rt_all_next_borrowed_boxed(rt_value t, int32_t* cursor);
 rt_value rt_all_next_borrowed_number(rt_value t, int32_t* cursor);
-rt_value rt_all_next_borrowed_handle(rt_value t, int32_t* cursor, rt_tag tag);
+rt_value rt_all_next_borrowed_handle(rt_value t, int32_t* cursor, rt_slot_kind kind);
 rt_value rt_all_next_borrowed_truth(rt_value t, int32_t* cursor);
 rt_value rt_all_next_boxed(rt_value t, int32_t* cursor, rt_value* last);
 rt_value rt_all_next_number(rt_value t, int32_t* cursor, rt_value* last);
-rt_value rt_all_next_handle(rt_value t, int32_t* cursor, rt_value* last, rt_tag tag);
+rt_value rt_all_next_handle(rt_value t, int32_t* cursor, rt_value* last, rt_slot_kind kind);
 rt_value rt_all_next_truth(rt_value t, int32_t* cursor, rt_value* last);
 // t[first..last], borrowed, into out if all of it lives in t's array part, whatever its elements are kept as
 bool rt_array_values(rt_value t, int16_t first, int16_t last, rt_value* out);
@@ -416,8 +455,11 @@ void rt_table_setlist(rt_value t, uint16_t first, const rt_value* values, uint16
 // ---- closures and calls ----
 rt_value rt_closure_new(rt_fn fn, uint8_t nup, const uint32_t* boxed);   // owned; caller fills up[]
 rt_closure* rt_closure_get(rt_value f);
-// a closure without upvalues is created once per function and never freed
-void rt_closure_static(rt_value* out, rt_fn fn, uint32_t* cache);
+// The handles below end are each the one pinned closure of a function without upvalues: the runtime's own
+// (rt_runtime_closure) and from RT_RUNTIME_CLOSURES the cart's
+void rt_register_closures(uint16_t end);
+// a closure without upvalues is created once per function, at its handle, and never freed
+void rt_closure_static(rt_value* out, rt_fn fn, uint16_t handle);
 void rt_call(rt_value* out, uint8_t nout, rt_value f, const rt_value* args, uint16_t nargs);
 // a method call, whose receiver is the first of its arguments
 void rt_method_call(rt_value* out, uint8_t nout, rt_value name, const rt_value* args, uint16_t nargs);
@@ -459,7 +501,9 @@ typedef struct {
     // a shaped table's values
     rt_value* const* fields;
     rt_table* const* items;
+    rt_pinned pinned;
 } rt_tables_view;
+// after the cart registered its strings and closures, whose pinned handles the view carries
 void rt_register_tables(rt_tables_view* view);
 // a row of where one key is in each layout keeps, at RT_ROW(id), the entry for the tables of layout id: a cart's
 // layout n, of id 0x8001 + n, at n + 1, and at 0 the tables of no layout, whose id is 0
@@ -506,34 +550,32 @@ static inline rt_value rt_maybe_number_at(const rt_value* values, uint16_t offse
     if (!(RT_PRESENCE(values, offset, bit) >> (bit % 32u) & 1u)) return RT_NIL_V;
     return RT_NUM_BITS(RT_SLOT(values, int32_t, offset));
 }
-static inline rt_value rt_handle_at(const rt_value* values, uint16_t offset, rt_tag tag) {
+static inline rt_value rt_handle_at(const rt_tables_view* view, const rt_value* values, uint16_t offset, rt_slot_kind kind) {
     uint16_t handle = RT_SLOT(values, uint16_t, offset);
-    return handle ? (rt_value){.tag = tag, .idx = handle - 1u} : RT_NIL_V;
+    return handle ? rt_handle_value(view->pinned, kind, handle - 1u) : RT_NIL_V;
 }
 static inline rt_value rt_truth_at(const rt_value* values, uint16_t offset) {
     uint8_t truth = RT_SLOT(values, uint8_t, offset);
     return truth ? (rt_value){.tag = RT_BOOL, .b = truth - 1u} : RT_NIL_V;
 }
 // what a slot holds as a value, borrowed, for a place of any kind
-static inline rt_value rt_load(const rt_value* values, uint32_t place) {
+static inline rt_value rt_load(const rt_tables_view* view, const rt_value* values, uint32_t place) {
     uint16_t offset = RT_PLACE_OFFSET(place);
     switch (RT_PLACE_KIND(place)) {
         case RT_SLOT_BOXED: return RT_SLOT(values, rt_value, offset);
         case RT_SLOT_MAYBE_NUMBER: return rt_maybe_number_at(values, offset, RT_PLACE_BIT(place));
         case RT_SLOT_NUMBER: return RT_NUM_BITS(RT_SLOT(values, int32_t, offset));
         case RT_SLOT_TRUTH: return rt_truth_at(values, offset);
-        case RT_SLOT_STRING: return rt_handle_at(values, offset, RT_STR);
-        case RT_SLOT_TABLE: return rt_handle_at(values, offset, RT_TAB);
-        default: return rt_handle_at(values, offset, RT_FUN);
+        default: return rt_handle_at(view, values, offset, RT_PLACE_KIND(place));
     }
 }
 // what a row's place holds in t, nil where t's layout lacks the key
 static inline rt_value rt_place_get(const rt_tables_view* view, rt_value t, uint32_t place) {
-    return RT_PLACE_PRESENT(place) ? rt_load(rt_values_of(view, t), place) : RT_NIL_V;
+    return RT_PLACE_PRESENT(place) ? rt_load(view, rt_values_of(view, t), place) : RT_NIL_V;
 }
 // rt_place_get for a row whose places are all of one kind
 static inline rt_value rt_place_get_as(const rt_tables_view* view, rt_value t, uint32_t place, rt_slot_kind kind) {
-    return RT_PLACE_PRESENT(place) ? rt_load(rt_values_of(view, t), (place & 0xF8FFFFFFu) | (uint32_t)kind << 24) : RT_NIL_V;
+    return RT_PLACE_PRESENT(place) ? rt_load(view, rt_values_of(view, t), (place & 0xF8FFFFFFu) | (uint32_t)kind << 24) : RT_NIL_V;
 }
 // the number at a row's place in t, for a row of number slots in every layout
 static inline int32_t rt_place_number(const rt_tables_view* view, rt_value t, uint32_t place) {
@@ -553,7 +595,7 @@ static inline rt_value rt_or_inherit(rt_value value, rt_value (*inherit)(rt_valu
 }
 // a read's value, or when it is nil what a full lookup finds, as a metatable may give more
 static inline rt_value rt_or_get(rt_value value, rt_value t, uint16_t key) {
-    return value.tag != RT_NIL ? value : rt_get(t, RT_STR_V(key));
+    return value.tag != RT_NIL ? value : rt_get(t, RT_CONST_STR(key));
 }
 static inline rt_value rt_value_at(const rt_value* values, uint16_t slot) {
     return values[slot];
@@ -889,14 +931,14 @@ static inline int32_t rt_std_bnot(rt_value a) {
 
 // Bumped whenever what carts and the firmware pass between them changes without changing the names below (a
 // value's layout, how it's passed): carts built for another number would load and then misbehave.
-#define RT_ABI 8
+#define RT_ABI 9
 
 // Every out-of-line symbol compiled carts may reference: the ELF loader resolves carts against this list,
 // so a function added above but missing here fails to load instead of linking against garbage.
 // The static inline helpers compile into each cart, the small fix32 operations (fix32.h) among them.
 #define RT_EXPORTS(X) \
     X(rt_incref_obj) X(rt_decref_obj) X(rt_box_new) X(rt_box_incref) X(rt_box_decref) X(rt_error) X(rt_typename) X(rt_check_kind) X(rt_check_empty) \
-    X(rt_register_const_strs) X(rt_register_cart_strs) X(rt_str_new) X(rt_str_data) X(rt_str_len) \
+    X(rt_register_cart_strs) X(rt_register_closures) X(rt_str_new) X(rt_str_data) X(rt_str_len) \
     X(rt_arena_now) X(rt_arena_rewind) X(rt_arena_take) X(rt_arena_storage) \
     X(rt_table_new) X(rt_table_new_typed) X(rt_tables_from_data) X(rt_shape_begin) X(rt_array_begin) X(rt_values_from_nums) X(rt_values_from_strs) X(rt_array_trim) X(rt_get_num) X(rt_set_num) X(rt_get_element_boxed) X(rt_get_element_number) X(rt_get_element_handle) X(rt_get_element_truth) X(rt_set_element_boxed) X(rt_set_element_number) X(rt_set_element_handle) X(rt_set_element_truth) X(rt_append_boxed) X(rt_append_number) X(rt_append_handle) X(rt_append_truth) X(rt_all_next_borrowed_boxed) X(rt_all_next_borrowed_number) X(rt_all_next_borrowed_handle) X(rt_all_next_borrowed_truth) X(rt_all_next_boxed) X(rt_all_next_number) X(rt_all_next_handle) X(rt_all_next_truth) X(rt_array_values) X(rt_array_remove) X(rt_reserve_appends) X(rt_reserve_elements) X(rt_shape_refs) X(rt_checked_values) X(rt_checked_place) X(rt_put) X(rt_register_tables) X(rt_index_fail) X(rt_call_method) X(rt_rawget) X(rt_rawset) X(rt_rawlen) X(rt_next) X(rt_pairs_next) X(rt_pairs_next_borrowed) X(rt_ipairs_next) X(rt_ipairs_next_borrowed) X(rt_setmetatable) X(rt_getmetatable) \
     X(rt_table_setlist) X(rt_closure_new) X(rt_closure_get) X(rt_closure_static) X(rt_call) X(rt_method_call) \

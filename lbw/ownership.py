@@ -1,6 +1,6 @@
 from enum import Enum, auto
 
-from .lattice import ANY, NONE, SCALAR, only
+from .lattice import ANY, FUN, NONE, SCALAR, STR, only
 from .valueflow import AbstractValue, Fn, Native, Primitive, Str
 
 
@@ -38,6 +38,7 @@ def classify(types: int, lifetime: Lifetime) -> Ownership:
         return Ownership.SCALAR
     if lifetime == Lifetime.IMMORTAL:
         return Ownership.IMMORTAL_REFERENCE
-    if not types & SCALAR:
+    # a string or function may be pinned, which only its tag says, so testing it saves a call for those
+    if not types & (SCALAR | STR | FUN):
         return Ownership.COUNTED_REFERENCE
     return Ownership.MAYBE_COUNTED

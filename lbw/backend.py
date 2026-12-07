@@ -38,7 +38,7 @@ class Repr(Enum):
 
 
 # the tag of the values an unboxed handle slot holds
-HANDLE_TAGS = {SlotKind.STRING: "RT_STR", SlotKind.TABLE: "RT_TAB", SlotKind.FUNCTION: "RT_FUN"}
+HANDLE_SLOTS = {kind: f"RT_SLOT_{kind.name}" for kind in (SlotKind.STRING, SlotKind.TABLE, SlotKind.FUNCTION)}
 HANDLE_KINDS = {SlotKind.STRING: STR, SlotKind.TABLE: TAB, SlotKind.FUNCTION: FUN}
 # the C type an unboxed slot or element of each kind is
 UNBOXED_TYPES = {SlotKind.MAYBE_NUMBER: "int32_t", SlotKind.NUMBER: "int32_t", SlotKind.STRING: "uint16_t",
@@ -1408,7 +1408,7 @@ class FunctionEmitter:
             self.values[result] = Emitted(Repr.NUMBER, f"((int32_t)0x{value & 0xFFFFFFFF:08x})")
         else:
             index = self.cart.const_str(value)
-            self.values[result] = Emitted(Repr.VALUE, f"RT_STR_V({index})", pinned=True)
+            self.values[result] = Emitted(Repr.VALUE, f"RT_CONST_STR({index})", pinned=True)
             self.const_strs[result] = index
 
     def load(self, result: ir.Value, binding):
@@ -1446,7 +1446,7 @@ class FunctionEmitter:
             case GlobalRef(name) if self.cart.is_builtin(name):
                 slot = self.slot()
                 wrapper = self.cart.builtin_wrapper(name)
-                self.emit(f"rt_closure_static(&{self.slot_ref(slot)}, {wrapper}, &{self.cart.closure_cache(wrapper)});")
+                self.emit(f"rt_closure_static(&{self.slot_ref(slot)}, {wrapper}, {self.cart.closure_handle(wrapper)});")
                 self.values[result] = Emitted(Repr.VALUE, self.slot_ref(slot), owned=slot)
             case GlobalRef(name):
                 self.define(result, Repr.VALUE, CReference(f"G[{self.cart.global_index(name)}]"), Validity.MUTABLE)
@@ -1568,7 +1568,7 @@ class FunctionEmitter:
                 case SlotKind.TRUTH:
                     read = f"rt_get_element_truth({o}, {self.number_c(key)})"
                 case handle:
-                    read = f"rt_get_element_handle({o}, {self.number_c(key)}, {HANDLE_TAGS[handle]})"
+                    read = f"rt_get_element_handle({o}, {self.number_c(key)}, {HANDLE_SLOTS[handle]})"
         else:
             read = f"rt_get({o}, {k})"
         self.define(result, Repr.VALUE, CExpression(read), Validity.MUTABLE)
@@ -1604,7 +1604,7 @@ class FunctionEmitter:
                 case SlotKind.TRUTH:
                     self.emit(f"rt_set_element_truth({o}, {k}, {self.value_c(value)});")
                 case handle:
-                    self.emit(f"rt_set_element_handle({o}, {k}, {HANDLE_TAGS[handle]}, {self.value_c(value)});")
+                    self.emit(f"rt_set_element_handle({o}, {k}, {HANDLE_SLOTS[handle]}, {self.value_c(value)});")
         else:
             self.emit(f"rt_setindex({self.value_c(owner)}, {self.value_c(key)}, {self.value_c(value)});")
 
@@ -1692,7 +1692,7 @@ class FunctionEmitter:
             case Proof.UNPROVEN, SlotKind.TRUTH:
                 self.emit(f"{slot} = rt_shape_truth({c});")
             case Proof.UNPROVEN, handle:
-                self.emit(f"{slot} = rt_shape_handle({c}, {HANDLE_TAGS[handle]});")
+                self.emit(f"{slot} = rt_shape_handle({c}, {HANDLE_SLOTS[handle]});")
         return proof
 
     def stored_number(self, value: ir.Value) -> str:
@@ -1894,7 +1894,7 @@ class FunctionEmitter:
         else:
             self.declare(CType.ELEMENTS, elements, begin)
             self.write_elements(elements, kind, values)
-            if kind in HANDLE_TAGS:
+            if kind in HANDLE_SLOTS:
                 for i in checked:
                     self.emit(f"rt_incref({self.value_c(values[i])});")
         last = self.flow.get(values[-1])
@@ -2060,7 +2060,7 @@ class FunctionEmitter:
             case SlotKind.TRUTH:
                 self.emit(f"rt_append_truth({o}, {self.value_c(value)});")
             case handle:
-                self.emit(f"rt_append_handle({o}, {HANDLE_TAGS[handle]}, {self.value_c(value)});")
+                self.emit(f"rt_append_handle({o}, {HANDLE_SLOTS[handle]}, {self.value_c(value)});")
 
     def append_results(self, owner: ir.Value, start: int, bundle: ir.Value):
         if isinstance(self.definitions_of(bundle), ir.Variadic) and self.flow.count(bundle).value is None:
@@ -2097,10 +2097,10 @@ class FunctionEmitter:
             if info.upvalues:
                 self.fill(target, f"rt_closure_new({UNREACHABLE}, 0, NULL)")
             else:
-                self.emit(f"rt_closure_static(&{target}, {UNREACHABLE}, &{self.cart.closure_cache(c_name)});")
+                self.emit(f"rt_closure_static(&{target}, {UNREACHABLE}, {self.cart.closure_handle(c_name)});")
             return
         if not info.upvalues:
-            self.emit(f"rt_closure_static(&{target}, {c_name}, &{self.cart.closure_cache(c_name)});")
+            self.emit(f"rt_closure_static(&{target}, {c_name}, {self.cart.closure_handle(c_name)});")
             return
         self.fill(target, f"rt_closure_new({c_name}, {len(info.upvalues)}, {c_name}_boxed)")
         c = self.new_label("cl")
@@ -2122,13 +2122,13 @@ class FunctionEmitter:
 
     def calls_self(self, result: ir.Value, function: ir.Value):
         # a function that captures nothing can be called without its closure, as a direct call does, but has only
-        # the one closure, which its cache holds
+        # the one closure, pinned at its handle
         value = self.value_c(function)
         if self.info.upvalues:
-            same = f"{value}.idx == self->idx"
+            same = f"{value}.tag == RT_FUN_COUNTED && {value}.idx == self->idx"
         else:
-            same = f"{value}.idx + 1 == {self.cart.closure_cache(self.cart.function_name(self.info))}"
-        self.define_boolean(result, f"{value}.tag == RT_FUN && {same}")
+            same = f"{value}.tag == RT_FUN_PINNED && {value}.idx == {self.cart.closure_handle(self.cart.function_name(self.info))}"
+        self.define_boolean(result, same)
 
     def numeric_state(self, state: ir.Value, start: ir.Value, stop: ir.Value, step: ir.Value):
         bounds = []
@@ -2433,7 +2433,7 @@ class FunctionEmitter:
         self.prepare_tail(op.arguments)
         match op.target:
             case ir.Method(name):
-                key = f"RT_STR_V({self.cart.const_str(name)})"
+                key = f"RT_CONST_STR({self.cart.const_str(name)})"
                 # the receiver goes first in the arguments, which are then the method's own
                 if op.arguments.tail is not None and op.arguments.tail in self.expanded:
                     array, count, fixed = self.expanded[op.arguments.tail]
@@ -2529,7 +2529,7 @@ class FunctionEmitter:
             args, n = self.arguments_array(arguments), self.arguments_count(arguments)
         match op.target:
             case ir.Method(name):
-                held = f"rt_tail_method(RT_STR_V({self.cart.const_str(name)}), {args}, {n})"
+                held = f"rt_tail_method(RT_CONST_STR({self.cart.const_str(name)}), {args}, {n})"
             case ir.Indirect(function):
                 held = f"rt_tail_value({self.value_c(function)}, {args}, {n})"
             case ir.Direct(function):
@@ -2736,7 +2736,7 @@ class FunctionEmitter:
             case SlotKind.BOXED | SlotKind.NUMBER | SlotKind.TRUTH:
                 return f"{step}_{elements.name.lower()}({', '.join(args)})"
             case handle:
-                return f"{step}_handle({', '.join(args + (HANDLE_TAGS[handle],))})"
+                return f"{step}_handle({', '.join(args + (HANDLE_SLOTS[handle],))})"
 
     def borrowed_loop(self, state: ir.Value) -> bool:
         step = next((op for block in self.function.blocks for op in block.operations

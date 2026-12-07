@@ -17,10 +17,16 @@ def test_immortal_references_need_neither_retain_nor_decref(types):
     assert result == Ownership.IMMORTAL_REFERENCE
 
 
-@pytest.mark.parametrize("types", [STR, FUN, TAB, THREAD, STR | TAB | FUN | THREAD])
+@pytest.mark.parametrize("types", [TAB, THREAD, TAB | THREAD])
 def test_definite_reference_can_skip_tag_checks(types):
     result = classify(types, Lifetime.MAY_BE_COUNTED)
     assert result == Ownership.COUNTED_REFERENCE
+
+
+@pytest.mark.parametrize("types", [STR, FUN, STR | TAB, FUN | THREAD])
+def test_maybe_pinned_references_test_their_tag(types):
+    result = classify(types, Lifetime.MAY_BE_COUNTED)
+    assert result == Ownership.MAYBE_COUNTED
 
 
 @pytest.mark.parametrize("types", [NONE, ANY, NIL | TAB, NUM | STR])

@@ -31,19 +31,6 @@ static rt_value get(rt_value t, int16_t i) {
 
 // ---- output and conversion ----
 
-// closures and strings the builtins make once and reuse; their handles belong to one runtime lifetime
-static uint32_t next_cache;
-static uint32_t empty_cache;
-static uint32_t iter_cache;
-static uint16_t n_id;
-
-void rt_builtins_reset(void) {
-    next_cache = 0;
-    empty_cache = 0;
-    iter_cache = 0;
-    n_id = 0;
-}
-
 void rt_bi_printh(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
     // printh() prints nothing at all, printh(nil) the text of nil
     if (nargs > 0) rt_print_value(args[0]);
@@ -62,7 +49,7 @@ void rt_bi_tostring(rt_value* out, uint8_t nout, const rt_value* args, uint16_t 
 void rt_bi_trace(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
     uint16_t first = nargs > 0 && args[0].tag == RT_THREAD ? 1 : 0;
     rt_value message = rt_arg(args, nargs, first);
-    if (message.tag != RT_NIL && message.tag != RT_STR && message.tag != RT_NUM) {
+    if (message.tag != RT_NIL && !rt_is_str(message) && message.tag != RT_NUM) {
         ret1(out, nout, message);
         return;
     }
@@ -103,7 +90,7 @@ void rt_bi_tostr(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nar
         ret1_owned(out, nout, rt_str_new((const uint8_t*)"", 0));
         return;
     }
-    if (v.tag == RT_STR) {
+    if (rt_is_str(v)) {
         ret1(out, nout, v);
         return;
     }
@@ -229,7 +216,7 @@ rt_value rt_std_tonum(rt_value v) {
     // pico-8 converts booleans to 1 and 0, which carts use to turn button states into numbers
     if (v.tag == RT_BOOL) return RT_INT(v.b ? 1 : 0);
     fix32_t n;
-    if (v.tag == RT_STR && rt_parse_number(rt_str_data(v), rt_str_len(v), &n)) return RT_NUM_V(n);
+    if (rt_is_str(v) && rt_parse_number(rt_str_data(v), rt_str_len(v), &n)) return RT_NUM_V(n);
     return RT_NIL_V;
 }
 
@@ -246,7 +233,7 @@ void rt_bi_type(rt_value* out, uint8_t nout, const rt_value* args, uint16_t narg
 void rt_bi_assert(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
     if (!rt_truthy(rt_arg(args, nargs, 0))) {
         rt_value msg = rt_arg(args, nargs, 1);
-        if (msg.tag == RT_STR) rt_error("assertion failed: %.*s", rt_str_len(msg), rt_str_data(msg));
+        if (rt_is_str(msg)) rt_error("assertion failed: %.*s", rt_str_len(msg), rt_str_data(msg));
         rt_error("assertion failed!");
     }
     rt_return(out, nout, args, nargs);
@@ -353,7 +340,7 @@ static rt_value all_step(rt_value t, int16_t* i, rt_value* last) {
 
 // pico-8's all walks 1 to #t reading t[i], so nil (taken as empty) and strings walk as well as tables do
 void rt_all_check(rt_value t) {
-    if (t.tag != RT_NIL && t.tag != RT_STR) arg_table(&t, 1, 0, "all");
+    if (t.tag != RT_NIL && !rt_is_str(t)) arg_table(&t, 1, 0, "all");
 }
 
 // pairs(t) as a loop compiled to iterate t itself: nil ends at once, and anything else that isn't a table is what
@@ -385,7 +372,7 @@ void rt_bi_foreach(rt_value* out, uint8_t nout, const rt_value* args, uint16_t n
         return;
     }
     // foreach walks what all() would, a string by its characters
-    if (t.tag != RT_STR) t = arg_table(args, nargs, 0, "foreach");
+    if (!rt_is_str(t)) t = arg_table(args, nargs, 0, "foreach");
     // keep the table and callback alive even if the callback drops the last other reference
     rt_incref(t);
     rt_incref(f);
@@ -419,7 +406,7 @@ rt_value rt_std_all(rt_value t) {
     rt_all_check(t);
     if (t.tag == RT_NIL) {
         rt_value f = RT_NIL_V;
-        rt_closure_static(&f, empty_iter, &empty_cache);
+        rt_closure_static(&f, empty_iter, RT_CLOSURE_EMPTY_ITER);
         return f;
     }
     static const uint32_t unboxed[1] = {0};
@@ -458,9 +445,9 @@ void rt_bi_pairs(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nar
     rt_value results[3] = {RT_NIL_V, rt_arg(args, nargs, 0), RT_NIL_V};
     // pico-8's pairs(nil) gives an iterator that ends at once, which isn't next: next(nil) is an error
     if (results[1].tag == RT_NIL) {
-        rt_closure_static(&results[0], empty_iter, &empty_cache);
+        rt_closure_static(&results[0], empty_iter, RT_CLOSURE_EMPTY_ITER);
     } else {
-        rt_closure_static(&results[0], next_closure, &next_cache);
+        rt_closure_static(&results[0], next_closure, RT_CLOSURE_NEXT);
     }
     rt_return(out, nout, results, 3);
     rt_release(&results[0]);
@@ -495,7 +482,7 @@ static void ipairs_iter(rt_closure* self, rt_value* out, uint8_t nout, const rt_
 void rt_bi_ipairs(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
     if (rt_iteration_mm(out, nout, rt_arg(args, nargs, 0), RT_ITERATE_IPAIRS)) return;
     rt_value results[3] = {RT_NIL_V, rt_arg(args, nargs, 0), RT_INT(0)};
-    rt_closure_static(&results[0], ipairs_iter, &iter_cache);
+    rt_closure_static(&results[0], ipairs_iter, RT_CLOSURE_IPAIRS_ITER);
     rt_return(out, nout, results, 3);
 }
 
@@ -531,13 +518,7 @@ void rt_bi_unpack(rt_value* out, uint8_t nout, const rt_value* args, uint16_t na
 rt_value rt_std_pack(const rt_value* args, uint16_t nargs) {
     rt_value t = rt_table_new(nargs, 1);
     rt_table_setlist(t, 1, args, nargs);
-    static const rt_const_str n_name = {"n", 1};
-    if (n_id == 0) {
-        uint16_t id;
-        rt_register_const_strs(&n_name, 1, &id);
-        n_id = id + 1;
-    }
-    rt_rawset(t, RT_STR_V(n_id - 1), RT_INT(nargs));
+    rt_rawset(t, rt_str_char('n'), RT_INT(nargs));
     return t;
 }
 
@@ -547,12 +528,12 @@ void rt_bi_pack(rt_value* out, uint8_t nout, const rt_value* args, uint16_t narg
 
 void rt_bi_select(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
     rt_value n = rt_arg(args, nargs, 0);
-    if (n.tag == RT_STR && rt_str_len(n) == 1 && rt_str_data(n)[0] == '#') {
+    if (rt_is_str(n) && rt_str_len(n) == 1 && rt_str_data(n)[0] == '#') {
         ret1(out, nout, RT_INT(nargs - 1));
         return;
     }
     // select is lua's own, which refuses what isn't a number where the console's functions read it as 0
-    if (n.tag != RT_NUM && n.tag != RT_STR) rt_error("bad argument #1 to 'select' (number expected, got %s)", rt_typename(n));
+    if (n.tag != RT_NUM && !rt_is_str(n)) rt_error("bad argument #1 to 'select' (number expected, got %s)", rt_typename(n));
     int16_t i = rt_arg_int(args, nargs, 0);
     if (i < 0) i = nargs + i;
     if (i < 1) rt_error("bad argument #1 to 'select' (index out of range)");
@@ -612,7 +593,7 @@ void rt_bi_rawequal(rt_value* out, uint8_t nout, const rt_value* args, uint16_t 
 }
 
 int32_t rt_std_rawlen(rt_value v) {
-    return RT_INT(v.tag == RT_STR ? rt_str_len(v) : rt_rawlen(arg_table(&v, 1, 0, "rawlen"))).num.bits;
+    return RT_INT(rt_is_str(v) ? rt_str_len(v) : rt_rawlen(arg_table(&v, 1, 0, "rawlen"))).num.bits;
 }
 
 void rt_bi_rawlen(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
@@ -629,7 +610,7 @@ rt_value rt_std_sub(rt_value s, rt_value first, rt_value last) {
         rt_release(&as_str);
         return part;
     }
-    if (s.tag != RT_STR) return RT_NIL_V;
+    if (!rt_is_str(s)) return RT_NIL_V;
     int32_t len = rt_str_len(s);
     int32_t i = rt_num_value(first, fix32_from_int16(1)).i;
     // the end must be a number: pico-8 ignores anything else, even a string that spells one
@@ -646,7 +627,7 @@ rt_value rt_std_sub(rt_value s, rt_value first, rt_value last) {
 void rt_bi_sub(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
     rt_value s = rt_arg(args, nargs, 0);
     // pico-8 gives nothing for anything else, rather than an error
-    if (s.tag != RT_STR && s.tag != RT_NUM) {
+    if (!rt_is_str(s) && s.tag != RT_NUM) {
         rt_return(out, nout, NULL, 0);
         return;
     }
@@ -676,7 +657,7 @@ void rt_bi_chr(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs
 
 // the code of a string's byte at pos, nil outside it, and for anything that isn't a string
 static rt_value ord_code(rt_value s, int32_t pos) {
-    int32_t len = s.tag == RT_STR ? rt_str_len(s) : 0;
+    int32_t len = rt_is_str(s) ? rt_str_len(s) : 0;
     return pos >= 1 && pos <= len ? RT_INT(rt_str_data(s)[pos - 1]) : RT_NIL_V;
 }
 
@@ -727,7 +708,7 @@ static void split_piece(rt_value t, uint16_t n, const uint8_t* data, uint16_t le
 void rt_bi_split(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
     rt_value arg = rt_arg(args, nargs, 0);
     // pico-8 gives nothing for anything but text or a number, which carts pass for "no list"
-    if (arg.tag != RT_STR && arg.tag != RT_NUM) {
+    if (!rt_is_str(arg) && arg.tag != RT_NUM) {
         rt_return(out, nout, NULL, 0);
         return;
     }
@@ -741,7 +722,7 @@ void rt_bi_split(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nar
     rt_value t = rt_table_new(0, 0);
     uint16_t n = 0;
     // a number separator splits into pieces of that many characters, and an empty one into single characters
-    bool chunked = sep.tag == RT_NUM || (sep.tag == RT_STR && rt_str_len(sep) == 0);
+    bool chunked = sep.tag == RT_NUM || (rt_is_str(sep) && rt_str_len(sep) == 0);
     if (chunked) {
         uint16_t size = sep.tag == RT_NUM && sep.num.i > 0 ? sep.num.i : 1;
         for (uint16_t at = 0; at < len; at += size) split_piece(t, ++n, data + at, len - at < size ? len - at : size, convert);
@@ -749,7 +730,7 @@ void rt_bi_split(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nar
         ret1_owned(out, nout, t);
         return;
     }
-    uint8_t sep_char = sep.tag == RT_STR ? rt_str_data(sep)[0] : ',';
+    uint8_t sep_char = rt_is_str(sep) ? rt_str_data(sep)[0] : ',';
     uint16_t start = 0;
     for (uint16_t at = 0; at <= len; at++) {
         if (at < len && data[at] != sep_char) continue;

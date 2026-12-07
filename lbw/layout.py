@@ -7,7 +7,7 @@ constructor whose keys are all constant strings can then be built by placing eac
 into its slot. tests/test_lbw_layout.py checks the result against the runtime's own inserts.
 """
 
-RT_STR = 4   # the runtime's tag for strings, which the hash mixes in
+RT_STR_PINNED = 4   # the runtime's tag for the cart's constant strings, which are pinned, and the hash mixes in
 CHAR_STRS = 256   # rt.h's RT_CHAR_STRS
 # rt_layout counts its keys and indexes its slots with uint8_t
 MAX_KEYS = 192
@@ -17,7 +17,7 @@ MAX_ELEMENTS = 0xFFFF
 
 def home_slot(handle: int, cap: int) -> int:
     bits = handle ^ (handle >> 16)
-    return (((bits ^ (RT_STR << 28)) * 2654435761) & 0xFFFFFFFF) >> (33 - cap.bit_length())
+    return (((bits ^ (RT_STR_PINNED << 28)) * 2654435761) & 0xFFFFFFFF) >> (33 - cap.bit_length())
 
 
 def capacity(nhash: int) -> int:

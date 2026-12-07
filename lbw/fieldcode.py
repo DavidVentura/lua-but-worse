@@ -57,8 +57,7 @@ def exact_read(values: str, layout: Layout, slot: int) -> CRead:
             return CRead(Form.VALUE, f"rt_maybe_number_at({values}, {place.offset}, {place.bit % 32})")
         case SlotKind.TRUTH:
             return CRead(Form.VALUE, f"rt_truth_at({values}, {place.offset})")
-    tag = {SlotKind.STRING: "RT_STR", SlotKind.TABLE: "RT_TAB", SlotKind.FUNCTION: "RT_FUN"}[place.kind]
-    return CRead(Form.VALUE, f"rt_handle_at({values}, {place.offset}, {tag})")
+    return CRead(Form.VALUE, f"rt_handle_at(&TV, {values}, {place.offset}, RT_SLOT_{place.kind.name})")
 
 
 def place_c(layout: Layout, slot: int) -> str:
@@ -114,7 +113,7 @@ class FieldCode:
 
     def read(self, o: str, read: Read, guard: Guard) -> CRead:
         key = self.const_str(read.key)
-        lookup = f"rt_get({o}, RT_STR_V({key}))"
+        lookup = f"rt_get({o}, RT_CONST_STR({key}))"
         # a key no layout has needs no table's values, so a nil owner goes to the lookup that errors for it
         if isinstance(read.placement, Missing) and guard == Guard.ERROR:
             guard = Guard.LOOKUP
@@ -150,7 +149,7 @@ class FieldCode:
             case Absence.NIL:
                 return code if code is not None else "RT_NIL_V"
             case Absence.LOOKUP:
-                return f"rt_or_get({code}, {o}, {key})" if code is not None else f"rt_get({o}, RT_STR_V({key}))"
+                return f"rt_or_get({code}, {o}, {key})" if code is not None else f"rt_get({o}, RT_CONST_STR({key}))"
             case Inherit():
                 inherit = self.inherit(absent)
                 return f"rt_or_inherit({code}, {inherit}, {o})" if code is not None else f"{inherit}({o})"

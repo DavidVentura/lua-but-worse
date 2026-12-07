@@ -38,6 +38,7 @@ class Evaluation:
 
 
 class _Tag(IntEnum):
+    """The runtime's rt_type, a tag's low bits, which for nil, booleans and numbers are the whole tag."""
     NIL = 0
     BOOL = 1
     NUM = 2
@@ -46,6 +47,9 @@ class _Tag(IntEnum):
     TAB = 5
     FUN = 6
     THREAD = 7
+
+
+_TYPE_MASK = 7
 
 
 class _Payload(ctypes.Union):
@@ -124,11 +128,8 @@ class Evaluator:
         library.rt_setindex.argtypes = [_Value, _Value, _Value]
         library.rt_num_slow.restype = ctypes.c_int32
         library.rt_num_slow.argtypes = [_Value, ctypes.c_int32]
-        library.rt_register_cart_strs.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_uint16), ctypes.c_uint16,
-                                                  ctypes.POINTER(ctypes.c_uint16)]
-        # strings start with a cart's constants, here those of a cart that has none
-        library.rt_reset()
-        library.rt_register_cart_strs(b"", (ctypes.c_uint16 * 1)(0), 0, None)
+        # strings and closures start with a cart's, here those of a cart that has none
+        library.lbw_start()
 
     def call(self, symbol: str, args: tuple[Folded, ...]) -> tuple[Folded, ...] | None:
         """Every result of the builtin with C symbol `symbol` on `args`, or None when the call errors or gives
@@ -289,7 +290,7 @@ class Evaluator:
         return value
 
     def read(self, value: _Value, reading: _Reading) -> Folded:
-        match value.tag:
+        match value.tag & _TYPE_MASK:
             case _Tag.NIL:
                 return None
             case _Tag.BOOL:
