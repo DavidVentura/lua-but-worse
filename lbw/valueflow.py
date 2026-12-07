@@ -1739,9 +1739,23 @@ class _Solver:
         """Every value site's metatables hold under name, gathered once for all who look it up."""
         node = self.node(("handlers", site, name))
         if self.once(("handlers", site, name)):
-            self.each_table(self.metatable(site), lambda m: (self.edge(self.field(m, name), node),
-                                                             self.edge(self.strings(m), node)))
+            self.watch(self.metatable(site), lambda new: self.metatables_handlers(new, name, node))
         return node
+
+    def metatables_handlers(self, metatables: frozenset, name: bytes, target: int):
+        """What the tables among metatables hold under name, into target: the metatables a site's tables gain come
+        in the same batches for the many sites their values reach, so each batch's handlers are gathered once and
+        joined by every site gaining it, rather than each site joining each metatable's on its own."""
+        sites = frozenset(m.site for m in metatables if isinstance(m, Table))
+        if not sites:
+            return
+        key = ("metatables handlers", sites, name)
+        node = self.node(key)
+        if self.once(key):
+            for meta in sorted(sites):
+                self.edge(self.field(meta, name), node)
+                self.edge(self.strings(meta), node)
+        self.edge(node, target)
 
     def table_global_reads(self) -> Callable[[int, ir.Operation], GlobalReads]:
         """What each operation of a function reads of the globals through the global table held as a value: a

@@ -1156,3 +1156,20 @@ def test_a_read_along_a_chain_finds_nil_only_where_the_chain_can_end_at_a_table_
         Primitive.NIL not in flow.variable(variable(infos, "main", "a")), flow.variable(variable(infos, "main", "a"))
     assert Primitive.NIL in flow.variable(variable(infos, "main", "b"))
     assert Primitive.NIL in flow.variable(variable(infos, "main", "c"))
+
+
+def test_the_handlers_of_every_metatable_a_site_can_have_answer_its_operators():
+    flow, infos = solved('''
+    mt1={__add=function(a,b) return 1 end}
+    mt2={__add=function(a,b) return "s" end}
+    function pick() if rnd(1)<0.5 then return mt1 end return mt2 end
+    function main()
+      local o=setmetatable({},pick())
+      local p=setmetatable({},rnd(1)<0.5 and mt1 or mt2)
+      local r,q=o+1,p+1
+      return r,q
+    end
+    ''')
+    for name in "rq":
+        held = flow.variable(variable(infos, "main", name))
+        assert Primitive.NUMBER in held and {Primitive.STRING, Str(b"s")} & held, held
