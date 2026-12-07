@@ -1359,45 +1359,15 @@ class _Solver:
             if self.once(("invoke", key, callee)):
                 self.reached(key, callee)
             return
+        if isinstance(callee, Fn):
+            self.invoke_function(key, callee, args, result, through_value)
+            return
         shared_args = self.shared_args(key, callee, args)
         if not self.once(("invoke", key, callee)):
             return
         self.reached(key, callee)
         args = shared_args
         match callee:
-            case Fn(function):
-                self.invoked.add(function)
-                def syntactic(value):
-                    if isinstance(value, Context):
-                        return value.function
-                    if isinstance(value, tuple):
-                        return tuple(syntactic(part) for part in value)
-                    return value
-                context = Context(function, syntactic(key), EntryMode.GENERIC if through_value else EntryMode.DIRECT)
-                self.functions[context] = self.functions[function]
-                self.infos[context] = self.infos[function]
-                caller = self.frame(key)
-                if caller is not None:
-                    self.link_frames(caller, context, key)
-                if key[0] == "start":
-                    self.add(self.node(("coroutines", context)), {Coroutine(key[1])})
-                self.function(context)
-                if through_value:
-                    self.through_values.add(function)
-                info = self.infos[function]
-                count = len(info.params)
-                for i, param in enumerate(info.params):
-                    self.edge(args[min(i, REST)], self.node(("param", context, i)))
-                    self.edge(args[min(i, REST)], self.var(param))
-                for j in range(REST + 1):
-                    self.edge(args[REST if j == REST else min(count + j, REST)], self.pos(("va", context), j))
-                for j in range(REST + 1):
-                    self.edge(self.pos(("ret", context), j), self.pos(result, j))
-                    self.edge(self.pos(("ret", context), j), self.pos(("ret", function), j))
-                self.edge(self.node(("normal return", context)), self.node(("normal", result)))
-                self.watch_count(("ret", context), lambda count: self.add_count(result, count))
-                self.watch_count(("invoke args", key, callee), lambda count: self.add_count(
-                    ("va", context), VARYING if count.value is None else ResultCount(max(0, count.value - len(info.params)))))
             case Native(name):
                 if name == "yield":
                     return
@@ -1420,6 +1390,59 @@ class _Solver:
                 self.watch(self.node(("iterated", site)), iterated)
                 for j in range(REST + 1):
                     self.add(self.pos(result, j), NIL_VALUE)
+
+    def invoke_function(self, key: tuple, callee: Fn, args: list[int], result: tuple, through_value: bool):
+        """A call of a cart function runs in the context of its syntactic call site, whichever context of the caller
+        makes it: what each makes the call with goes into the context's own arguments, and the context's results
+        come back to each. Only the context, not each caller's call, then hands its arguments to the parameters."""
+        function = callee.function
+
+        def syntactic(value):
+            if isinstance(value, Context):
+                return value.function
+            if isinstance(value, tuple):
+                return tuple(syntactic(part) for part in value)
+            return value
+        context = Context(function, syntactic(key), EntryMode.GENERIC if through_value else EntryMode.DIRECT)
+        given = self.positions(("context args", context))
+        source_bundle = self.keys[args[0]][0]
+        if self.once(("context count", context, source_bundle)):
+            self.watch_count(source_bundle, lambda count: self.add_count(("context args", context), count))
+        for source, target in zip(args, given):
+            self.edge(source, target)
+        if not self.once(("invoke", key, callee)):
+            return
+        self.reached(key, callee)
+        self.invoked.add(function)
+        self.functions[context] = self.functions[function]
+        self.infos[context] = self.infos[function]
+        caller = self.frame(key)
+        if caller is not None:
+            self.link_frames(caller, context, key)
+        if key[0] == "start":
+            self.add(self.node(("coroutines", context)), {Coroutine(key[1])})
+        self.enter(context, given)
+        if through_value:
+            self.through_values.add(function)
+        for j in range(REST + 1):
+            self.edge(self.pos(("ret", context), j), self.pos(result, j))
+        self.edge(self.node(("normal return", context)), self.node(("normal", result)))
+        self.watch_count(("ret", context), lambda count: self.add_count(result, count))
+
+    def enter(self, context: Context, given: list[int]):
+        """The context's parameters, varargs and results, from its own arguments, once for every call it runs."""
+        if not self.once(("entered", context)):
+            return
+        self.function(context)
+        params = self.infos[context.function].params
+        for i, param in enumerate(params):
+            self.edge(given[min(i, REST)], self.node(("param", context, i)))
+            self.edge(given[min(i, REST)], self.var(param))
+        for j in range(REST + 1):
+            self.edge(given[REST if j == REST else min(len(params) + j, REST)], self.pos(("va", context), j))
+            self.edge(self.pos(("ret", context), j), self.pos(("ret", context.function), j))
+        self.watch_count(("context args", context), lambda count: self.add_count(
+            ("va", context), VARYING if count.value is None else ResultCount(max(0, count.value - len(params)))))
 
     def reached(self, key: tuple, callee: AbstractValue):
         """Records that the call, operator or access of key can reach callee."""

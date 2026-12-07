@@ -1037,3 +1037,34 @@ def test_the_tables_whose_chain_reaches_the_global_table_are_found_going_over_ea
     assert found.count(frozenset({"speed"})) == objects
     # each table's metatables once, and each metatable's __index tables once
     assert len(asked) <= 2 * (objects + levels) + 3 * levels + 10
+
+
+def test_a_call_made_in_every_context_of_its_caller_hands_its_callee_the_arguments_once(monkeypatch):
+    # the callee's context is the call's syntactic site, so what each of the caller's contexts passes joins in the same
+    # parameters: handed over by each of them, a caller with many contexts multiplies the edges into them
+    solvers = []
+    init = valueflow._Solver.__init__
+
+    def capture(self, *arguments):
+        solvers.append(self)
+        init(self, *arguments)
+    monkeypatch.setattr(valueflow._Solver, "__init__", capture)
+    callers = 30
+    calls = "\n".join(f"printh(outer({{n={i}}}))" for i in range(callers))
+    flow, infos = solved(f"""
+    function inner(t) return t.n end
+    function outer(t) return inner(t) end
+    function main()
+        {calls}
+    end
+    """)
+    solver = solvers[-1]
+    inner = function(infos, "inner").index
+    contexts = [key[1] for key in solver.ids if key[0] == "param" and isinstance(key[1], valueflow.Context)
+                and key[1].function == inner]
+    assert len(contexts) == 1
+    param = solver.find(solver.ids["param", contexts[0], 0])
+    sources = [node for node, targets in enumerate(solver.edges) if targets is not None
+               and param in valueflow._targets(targets, solver.find)]
+    assert len(sources) == 1
+    assert sites(flow.parameter(function(infos, "inner"), 0)) == sites(flow.parameter(function(infos, "outer"), 0))
