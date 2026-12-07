@@ -13,13 +13,14 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from fractions import Fraction
 from pathlib import Path
-from typing import Iterable, Optional
+from functools import partial
+from typing import Callable, Iterable, Optional, Sequence
 
-from . import ast, ir, p8scii
+from . import ast, effect_facts, ir, p8scii
 from .allocation import plan_allocations
 from .fix32 import decimal_bits
 from .builtin_facts import BUILTINS, NUMERIC, Builtin, Calls, Retains
-from .evaluate import Evaluator, Folded
+from .evaluate import Evaluation, Evaluator, Folded
 from .folding import Folder
 from .cartfold import CartFolder, Effects, Folding, definitions, foldable_builtin, foldable_functions, \
     invariant_candidates, invariant_values, pure_functions, recorded_console, start_functions
@@ -36,6 +37,8 @@ from .known import settle
 from .table_writes import Keys, TableWrites
 from .effects import borrowed_loops, infer_effects
 from .presize import presized_loops
+from .flow_facts import FunctionFacts
+from .calls import known_passed
 from .storage import StorageAnalysis
 from .ir import lower as lower_functions
 from . import valueflow
@@ -49,11 +52,11 @@ from .frame_tables import (FrameTable, calling_into_arena, frame_table, lendable
 from .slots import Counts, Elements, Held, Kept, Layout, SlotKind, arrangements, element_kind, stored
 from .resumable import resumable_functions
 from .results import ResultCount, VARYING
-from .resolve import EnvRef, FunctionInfo, GlobalRef, Resolution, resolve
+from .resolve import EnvRef, FunctionInfo, GlobalRef, Resolution, Var, resolve
 from .lexer import GLYPH_GLOBALS
 
 
-def boxed_words(upvalues: list) -> list[str]:
+def boxed_words(upvalues: Sequence[Var]) -> list[str]:
     """A closure's boxed mask, as rt_closure reads it: bit i % 32 of word i / 32 set when upvalue i is a box."""
     words = [0] * ((len(upvalues) + 31) // 32)
     for i, var in enumerate(upvalues):
@@ -268,7 +271,7 @@ DIRECT_RESULTS = {"NONE": ReturnKind.NONE, "NUMBER": ReturnKind.NUMBER, "BOOLEAN
 
 
 def native_layout(info: FunctionInfo, params: tuple[int, ...], extra: tuple[str, ...]) -> ArgumentLayout:
-    words = sum(1 if t == NUM else 2 for t in params) + bool(info.upvalues) + 2 * info.node.is_vararg + len(extra)
+    words = sum(1 if t == NUM else 2 for t in params) + bool(info.upvalues) + 2 * info.definition.is_vararg + len(extra)
     return ArgumentLayout.PACKED if words > MAX_NATIVE_ARG_WORDS else ArgumentLayout.POSITIONAL
 
 
@@ -327,7 +330,7 @@ def site_tables(flow: valueflow.ValueFlow, shape_keys: dict[int, tuple[bytes, ..
     def held(site: int, key: bytes) -> bool:
         return bool(flow.string_writes(site)) or any(value != valueflow.Primitive.NIL for value in flow.field(site, key))
 
-    def tables_of(values: frozenset) -> Optional[frozenset[int]]:
+    def tables_of(values: frozenset[valueflow.AbstractValue]) -> Optional[frozenset[int]]:
         if any(not isinstance(value, valueflow.Table) and value != valueflow.Primitive.NIL for value in values):
             return None
         return frozenset(value.site for value in values if isinstance(value, valueflow.Table))
@@ -415,7 +418,8 @@ class CartGen:
         runtime = {name: function for name, function in builtins.functions.items() if name in BUILTINS}
         builtin_folder = Folder(builtins.evaluator,
                                 {name: (function.symbol, function.facts) for name, function in runtime.items()})
-        functions, starts = None, {}
+        functions: Optional[CartFolder] = None
+        starts: dict[int, StartFold] = {}
         if folding == Folding.BUILTINS_AND_FUNCTIONS:
             functions, starts = self.function_folder(builtins, runtime, builtin_folder, defined)
         folder = replace(builtin_folder, functions=functions, starts=starts)
@@ -509,12 +513,9 @@ class CartGen:
         self.borrowed_loops = frozenset().union(*(
             borrowed_loops(self.table_writes, function)
             for fid, function in self.lowered_functions.items()))
-        records = self.type_summaries.functions
-        self.presized = {fid: presized_loops(function, self.analyses.body(fid), self.table_writes, lambda op, fid=fid: (
-            self.effects.call(fid, op, records)
-            if isinstance(op, (ir.Call, ir.Compute)) and op.result in self.effects.scans[fid].callees
-            else self.effects.scans[fid].effect(op)))
-            for fid, function in self.lowered_functions.items()}
+        self.presized = {fid: presized_loops(function, self.analyses.body(fid), self.table_writes,
+                                             partial(self.operation_effect, fid))
+                         for fid, function in self.lowered_functions.items()}
         # a function whose one result is always a table it builds takes storage for it from each direct call,
         # which passes its own frame's or none, so one body serves both
         for info, _ in self.function_bodies():
@@ -553,24 +554,32 @@ class CartGen:
         return frozenset(name for name, info in self.known_globals.items()
                          if name not in escaping and name not in loaded and not info.upvalues)
 
-    def call_dispatch(self, function: int, facts, op: ir.Call | ir.Compute) -> Optional[Dispatch]:
+    def operation_effect(self, fid: int, op: ir.Operation) -> effect_facts.Effects:
+        if isinstance(op, (ir.Call, ir.Compute)) and op.result in self.effects.scans[fid].callees:
+            return self.effects.call(fid, op, self.type_summaries.functions)
+        return self.effects.scans[fid].effect(op)
+
+    def call_dispatch(self, function: int, facts: FunctionFacts, op: ir.Call | ir.Compute) -> Optional[Dispatch]:
         """How a call through a value, a method call or an operator that may run a metamethod reaches what the flow
         shows it can call, when some of that can be called straight through a native entry: a resumable function's
         calls stay the runtime's, which can resume them."""
         if function in self.resumable or function in self.unreached:
             return None
         handler_of = None
+        values: frozenset[valueflow.AbstractValue]
+        equality = False
         match op:
             case ir.Compute():
                 handler_of = self.handler_operand(facts, op)
                 if handler_of is None:
                     return None
+                equality = op.operator in (ir.Operator.EQUAL, ir.Operator.NOT_EQUAL)
                 name = operator_metamethods(op.operator.value, len(op.inputs))[0].encode("latin1")
                 handler = self.flow.metamethod(facts.shape(handler_of).sites, name)
                 if handler is None:
                     return None
                 # the handler is read from the operand's metatable, which gives no closure to read captures from
-                values, closure, arguments = frozenset({valueflow.Fn(handler)}), False, op.handler_arguments()
+                values, closure, arguments = frozenset({valueflow.Fn(handler)}), False, known_passed(op)
             case ir.Call(_, ir.Indirect(value), arguments):
                 values, closure = self.flow.value(function, value), True
             case ir.Call(result, ir.Method(name), arguments):
@@ -600,7 +609,7 @@ class CartGen:
         if handler_of is not None:
             # every table the operand can be holds the target there, so the operand being a table tells it apart,
             # and the runtime's operator takes the rest; equal tables are equal without asking __eq
-            guarded = facts.get(handler_of) != TAB or op.operator in (ir.Operator.EQUAL, ir.Operator.NOT_EQUAL)
+            guarded = facts.get(handler_of) != TAB or equality
             return Dispatch(tuple(targets), guarded, handler_of=handler_of)
         others = len(values) - len(targets)
         dispatch = Dispatch(tuple(targets), others > 0, others == 1 and valueflow.Primitive.NIL in values)
@@ -608,12 +617,13 @@ class CartGen:
         if dispatch.tested and (not closure or arguments.tail is not None):
             return None
         # a method found by the runtime's lookup, which an __index function can take, is still looked up
-        if isinstance(op.target, ir.Method) and not closure and facts.operation_facts[op.result].lookup:
+        if isinstance(op, ir.Call) and isinstance(op.target, ir.Method) and not closure \
+                and facts.operation_facts[op.result].lookup:
             return None
         return dispatch
 
     @staticmethod
-    def handler_operand(facts, op: ir.Compute) -> Optional[ir.Value]:
+    def handler_operand(facts: FunctionFacts, op: ir.Compute) -> Optional[ir.Value]:
         """The operand whose metatable an operator that may run a metamethod takes it from, when every table it can
         be is one the flow knows: the runtime takes the first's, as handler_arguments orders them, and the second's
         when the first isn't a table."""
@@ -626,7 +636,8 @@ class CartGen:
             return None
         return operand
 
-    def direct_target(self, value, arguments: ir.Arguments, facts, closure: bool) -> Optional[int | str]:
+    def direct_target(self, value: valueflow.AbstractValue, arguments: ir.Arguments, facts: FunctionFacts,
+                      closure: bool) -> Optional[int | str]:
         """What a call through value calls directly: a cart function by its native entry, when the arguments fit it
         and its captures can be read from the closure, or a builtin."""
         match value:
@@ -640,14 +651,14 @@ class CartGen:
                 return function
         return None
 
-    def native_builtin(self, name: str, arguments: ir.Arguments, facts) -> bool:
+    def native_builtin(self, name: str, arguments: ir.Arguments, facts: FunctionFacts) -> bool:
         """Whether a call of the builtin with these arguments has an entry of its own, rather than the generic one."""
         if name in self.direct:
             return facts.direct_entry(name, arguments) is not None
         return name in NATIVE_BUILTINS and facts.fitting_entry(NATIVE_BUILTINS[name], arguments) is not None
 
     @staticmethod
-    def numbers_fit(entry: "NativeEntry", arguments: ir.Arguments, facts) -> bool:
+    def numbers_fit(entry: "NativeEntry", arguments: ir.Arguments, facts: FunctionFacts) -> bool:
         """Whether every numeric parameter of a positional entry surely gets a number or its default."""
         if entry.layout != ArgumentLayout.POSITIONAL:
             return True
@@ -843,7 +854,7 @@ class CartGen:
     def global_safe(name: str) -> str:
         return "".join(c if c.isalnum() or c == "_" else f"_{ord(c):x}" for c in name)
 
-    def held(self, values: frozenset) -> Held:
+    def held(self, values: frozenset[valueflow.AbstractValue]) -> Held:
         """What a slot or an array part holding these values holds, its counting as the values' ownership says."""
         # a table's site can build some in a frame's storage, but those never reach a table's slot or element but
         # in a frame holder, whose slots keep them boxed (codegen.frame_built)
@@ -959,10 +970,10 @@ class CartGen:
         out[-1] += ";"
         out.append(f"static const uint16_t K_OFFSETS[{len(offsets)}] = {{{', '.join(map(str, offsets))}}};")
         # each pinned closure has its handle from when the cart starts, after the runtime's own
-        pinned = [*self.function_names.values(), *sorted(self.builtin_wrapper(n) for n in self.used_wrappers)] \
+        closures = [*self.function_names.values(), *sorted(self.builtin_wrapper(n) for n in self.used_wrappers)] \
             + (["env_index", "env_newindex"] if self.uses_env else [])
         handles = [f"{self.closure_handle(name)} = RT_RUNTIME_CLOSURES" if i == 0 else self.closure_handle(name)
-                   for i, name in enumerate(pinned)]
+                   for i, name in enumerate(closures)]
         out.append(f"enum {{ {''.join(h + ', ' for h in handles)}CLOSURES_END }};")
         for info_id, name in self.function_names.items():
             if info_id in self.unreached:
@@ -1004,7 +1015,7 @@ class CartGen:
             return CartFolder(evaluator, definitions(self.chunk, self.res, {n: defined[n] for n in names}),
                               lambda chunk: folding_cart(chunk, hosting, readable, console), seeds, console, anywhere)
 
-        def constant(functions: CartFolder):
+        def constant(functions: CartFolder) -> Callable[[str, tuple[Folded, ...]], Optional[Evaluation]]:
             return lambda name, args: builtin_folder.fold(name, args) if self.is_builtin(name) \
                 else functions.fold(name, args) if functions.folds(name) else None
 
@@ -1038,7 +1049,10 @@ class CartGen:
         newindex_key = self.const_str(b"__newindex")
         entries = {}
         # a folding cart has only some of the cart's globals: any other would read as nil, which it may not be
-        refused = (lambda name: name not in self.hosted.readable) if self.hosted is not None else (lambda name: False)
+        hosted = self.hosted
+
+        def refused(name: str) -> bool:
+            return hosted is not None and name not in hosted.readable
         for name, gi in self.globals.items():
             kind = "ENV_REFUSED" if refused(name) else "ENV_FIXED" if name in self.known_globals else "ENV_SLOT"
             entries[self.const_str(p8scii.encode(name))] = f"{{{kind}, {gi}}}"
@@ -1213,7 +1227,9 @@ def folding_cart(chunk: ast.Block, builtins: Builtins, readable: frozenset[str],
                  console: tuple[str, ...]) -> tuple[str, dict[str, int]]:
     """The C of a cart of the functions a cart's calls are folded with, and where each global is in it: its
     `console` functions record their calls by their index there."""
-    names = tuple(sorted(stmt.targets[0].name for stmt in chunk.stmts if isinstance(stmt.values[0], ast.Function)))
+    names = tuple(sorted(target.name for stmt in chunk.stmts
+                         if isinstance(stmt, ast.Assign) and isinstance(stmt.values[0], ast.Function)
+                         for target in stmt.targets[:1] if isinstance(target, ast.Name)))
     cart = CartGen(chunk, resolve(chunk), builtins, [], "fold.lua", False, KindChecks.TRUSTED, Folding.BUILTINS,
                    Hosted(names, readable))
     recorders = [f"void lbw_console_{name}(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) "
