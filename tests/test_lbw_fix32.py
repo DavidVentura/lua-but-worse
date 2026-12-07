@@ -77,3 +77,38 @@ def test_comparison_uses_signed_16_16_order():
 ])
 def test_reads_as_number_agrees_with_rt_parse_number(text, expected):
     assert const_fold.reads_as_number(text) == expected
+
+
+def test_division_by_a_whole_constant_matches_the_general_division(tmp_path):
+    # carts divide by literals, which fix32_div does in 32 bits when the divisor is a whole number; the general
+    # path, reached here through a divisor the compiler can't see, is the reference
+    import subprocess
+    from pathlib import Path
+    root = Path(__file__).resolve().parent.parent
+    wholes = [*range(2, 18), 30, 100, 128, 1000, 32767]
+    wholes += [-n for n in wholes] + [-32768]
+    checks = "\n".join(
+        f"    {{ const int32_t b = (int32_t)0x{(n << 16) & 0xffffffff:08x}u;"
+        f" if (fix32_div(fix32_from_bits(a), fix32_from_bits(b)).bits != vdiv(a, b)"
+        f" || fix32_mod(fix32_from_bits(a), fix32_from_bits(b)).bits != vmod(a, b)) return 1; }}"
+        for n in wholes)
+    source = tmp_path / "division.c"
+    source.write_text(f"""#include "fix32.h"
+__attribute__((noipa)) static int32_t vdiv(int32_t a, int32_t b) {{ return fix32_div(fix32_from_bits(a), fix32_from_bits(b)).bits; }}
+__attribute__((noipa)) static int32_t vmod(int32_t a, int32_t b) {{ return fix32_mod(fix32_from_bits(a), fix32_from_bits(b)).bits; }}
+static int check(int32_t a) {{
+{checks}
+    return 0;
+}}
+int main(void) {{
+    const int32_t edges[] = {{0x7fffffff, (int32_t)0x80000000u, (int32_t)0x80000001u, 0x7fff0000, (int32_t)0x80010000u}};
+    for (unsigned i = 0; i < sizeof(edges) / sizeof(edges[0]); i++) if (check(edges[i])) return 1;
+    for (int32_t a = -0x30000; a <= 0x30000; a++) if (check(a)) return 1;
+    uint32_t x = 2463534242u;
+    for (int i = 0; i < 200000; i++) {{ x ^= x << 13; x ^= x >> 17; x ^= x << 5; if (check((int32_t)x)) return 1; }}
+    return 0;
+}}
+""")
+    binary = tmp_path / "division"
+    subprocess.run(["gcc", "-O2", f"-I{root}", str(source), "-o", str(binary)], check=True)
+    assert subprocess.run([str(binary)]).returncode == 0

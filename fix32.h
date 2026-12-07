@@ -99,6 +99,9 @@ static inline __attribute__((always_inline)) fix32_t fix32_div(fix32_t a, fix32_
 
 	// This special case ensures 0x8000/0x1 = 0x8000, not 0x8000.0001
 	if (_b == 0x10000) return a;
+	// by a whole number other than 0, 1 or -1, the 16.16 quotient (a * 2^16) / (n * 2^16) truncates as a / n does, and
+	// can't overflow: a division by a constant that a 32-bit cpu does by multiplying, rather than a 64-bit division call
+	if (__builtin_constant_p(_b) && (_b & 0xFFFF) == 0 && _b != 0 && _b != -0x10000) return fix32_from_bits(_a / (_b >> 16));
 
 	// a quotient past either end clamps to it, as dividing by zero does; the negative end is 0x8000.0001, not
 	// 0x8000.0000, just like PICO-8
