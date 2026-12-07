@@ -31,7 +31,7 @@ from .lattice import ANY, BOOL, NIL, NONE, NUM, SCALAR, STR, TAB, Body, only, op
 from .types import FunctionAnalyses, constructor_keys, escaping_functions, grow_constructors, grown_keys, named_accesses
 from .fields import forward_fields
 from .controlflow import executable, forwarding
-from .table_writes import TableWrites
+from .table_writes import Keys, TableWrites
 from .effects import borrowed_loops, infer_effects
 from .presize import presized_loops
 from .storage import StorageAnalysis
@@ -42,7 +42,7 @@ from .layout import CHAR_STRS, layout
 from .access import Fixed, Metatables, Tables, merged_keys, read as planned_read
 from .fieldcode import FieldCode, HeldTables
 from .ownership import counts
-from .frame_tables import FrameTable, calling_into_arena, frame_table
+from .frame_tables import FrameTable, calling_into_arena, frame_table, lendable, written_after_building
 from .slots import Counts, Held, Layout, SlotKind, arrangements, element_kind
 from .resumable import resumable_functions
 from .results import ResultCount, VARYING
@@ -388,7 +388,9 @@ class CartGen:
         self.data: dict[tuple[str, tuple[str, ...]], str] = {}
         self.shapes: dict[frozenset[bytes], int] = {}
         self.constructor_refs: dict[tuple[int, ...], int] = {}
-        self.frame_tables: dict[tuple[int, Optional[frozenset[bytes]]], FrameTable] = {}
+        self.frame_tables: dict[tuple[int, Optional[frozenset[bytes]], frozenset[bytes]], FrameTable] = {}
+        # worked out once a constructor in a frame's storage asks
+        self.written_after_building: Optional[tuple[Optional[dict[int, Keys]]]] = None
         self.functions_out: list[list[str]] = []
         defined = self.defined_once()
         self.init = defined.get("_init")
@@ -783,13 +785,19 @@ class CartGen:
         """The handle of the one closure of a function without upvalues, by the function's C name."""
         return f"CL_{name}"
 
-    def frame_table(self, site: int, layout_keys: Optional[frozenset[bytes]]) -> FrameTable:
+    def frame_table(self, site: int, layout_keys: Optional[frozenset[bytes]], lent: frozenset[bytes]) -> FrameTable:
         """How a table of site counts references when built in a frame's storage."""
-        found = self.frame_tables.get((site, layout_keys))
+        found = self.frame_tables.get((site, layout_keys, lent))
         if found is None:
-            found = self.frame_tables[site, layout_keys] = frame_table(self.flow, site, layout_keys,
-                                                                       self.captured_functions, self.pinned)
+            found = self.frame_tables[site, layout_keys, lent] = frame_table(self.flow, site, layout_keys, lent,
+                                                                             self.captured_functions, self.pinned)
         return found
+
+    def lendable(self, site: int, key: bytes) -> bool:
+        """Whether a constructor of site can lend key a value something else keeps alive for the table's life."""
+        if self.written_after_building is None:
+            self.written_after_building = (written_after_building(self.table_writes),)
+        return lendable(self.written_after_building[0], site, key)
 
     def builtin_wrapper(self, name: str) -> str:
         self.used_wrappers.add(name)

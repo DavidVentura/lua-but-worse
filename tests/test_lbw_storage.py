@@ -928,3 +928,33 @@ def test_a_frame_whose_tables_die_before_it_calls_into_the_arena_uses_the_room_a
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['14']
+
+
+@pytest.mark.parametrize('body,lent', [
+    # the caller keeps name alive for the whole call, and nothing writes p.name after the constructor
+    ('local p={x=i,name=name} total+=#p.name+p.x', True),
+    ('local p={x=i,name=name} if i==2 then p.name="zz" end total+=#p.name+p.x', False),
+    ('local s=name..i local p={x=i,name=s} total+=#p.name+p.x-1', False),
+])
+def test_a_frame_table_holds_what_something_else_keeps_alive_for_the_call_without_a_reference(body, lent, tmp_path,
+                                                                                            run_cart):
+    source = '''
+    function f(name, n)
+        local total=0
+        for i=1,n do
+            ''' + body + '''
+        end
+        return total
+    end
+    function main()
+        printh(f(sub("abcd",1,2+flr(rnd(1))), 3+flr(rnd(1))))
+        return 0
+    end
+    '''
+    generated = compile_source(EVALUATOR, source, test_hooks=True)
+    body_c = function_body(generated, "f")
+    assert "rt_shape_begin(" in body_c and "(L" in body_c.split("rt_shape_begin(")[1].split(",")[1], body_c
+    assert ("rt_shape_refs(" not in body_c and "RT_FRAME_PLAIN" in body_c) == lent, body_c
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['12']

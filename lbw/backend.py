@@ -16,6 +16,7 @@ from .liveness import color_locals, solve
 from .resolve import Binding, FunctionInfo, GlobalRef, LocalRef, UpvalueRef, Var, binding_order
 from .builtin_facts import NUMERIC, rnd_picks
 from .results import ResultCount
+from .frame_tables import whole_call
 from .ownership import Lifetime, Ownership, classify, lifetime_of
 from .fix32 import reads_as_number
 from .flow_facts import operation_key
@@ -39,6 +40,10 @@ class Repr(Enum):
     SCALAR = auto()     # an rt_value that never holds a reference
     VALUE = auto()      # an rt_value that may hold one
 
+
+
+# how many of a table's references its release bits cover (rt.c)
+RELEASE_SLOTS = 32
 
 
 def storage_bytes(storages: Iterable[ir.FrameStorage]) -> str:
@@ -1988,8 +1993,9 @@ class FunctionEmitter:
         from .codegen import CodegenError
         allocate = self.definitions_of(result)
         values = self.pending_constructors.pop(result)
+        lent = self.lent_fields(allocate, values)
         counted = [i for i, value in enumerate(values)
-                   if self.ownership[value] not in (Ownership.SCALAR, Ownership.IMMORTAL_REFERENCE)]
+                   if self.ownership[value] not in (Ownership.SCALAR, Ownership.IMMORTAL_REFERENCE) and i not in lent]
         # the values nothing reads after give the table their references, rather than lend them for it to take its own
         given = self.given_values(values, counted)
         checked = [i for i in counted if i not in given]
@@ -2008,7 +2014,8 @@ class FunctionEmitter:
         self.expect_empty(target)
         # the fields are written where the table keeps them, rather than gathered for the runtime to copy
         fields = self.new_label("f")
-        kind = self.cart.frame_table(allocate.source.expression, frozenset(allocate.keys + allocate.grown))
+        kind = self.cart.frame_table(allocate.source.expression, frozenset(allocate.keys + allocate.grown),
+                                     frozenset(allocate.keys[i] for i in lent))
         self.declare(CType.VALUES, fields, f"rt_shape_begin(&LAYOUT{n}, {storage}, {kind.value}, &{target})")
         by_slot: list[Optional[ir.Value]] = [None] * len(arranged.slots)
         for i, value in enumerate(values):
@@ -2059,6 +2066,22 @@ class FunctionEmitter:
         handle = self.cart.pinned.get(self.definitions_of(table).source.expression)
         if handle is not None:
             self.emit(f"rt_pin_table(&{self.values[table].c}, {handle});")
+
+    def lent_fields(self, allocate: ir.Allocate, values: list[ir.Value]) -> frozenset[int]:
+        """Of a constructor's values, by position, those a table in this frame's storage holds without a reference
+        of its own: each kept alive for the whole call by something else, under a key nothing else writes, so the
+        table neither takes a reference when built nor releases one when it dies."""
+        if allocate.positional or not isinstance(allocate.storage, (ir.FrameStorage, ir.ArenaStorage)):
+            return frozenset()
+        _, arranged = self.cart.layout(allocate.keys + allocate.grown)
+        # a table of more references than its release bits cover releases every one of them
+        if arranged.references() > RELEASE_SLOTS:
+            return frozenset()
+        site = allocate.source.expression
+        return frozenset(i for i, value in enumerate(values)
+                         if self.ownership[value] not in (Ownership.SCALAR, Ownership.IMMORTAL_REFERENCE)
+                         and whole_call(self.definitions_of, self.kinds, value)
+                         and self.cart.lendable(site, allocate.keys[i]))
 
     def given_values(self, values: list[ir.Value], counted: list[int]) -> dict[int, Taken]:
         """Of the values a table is built with, by position, those whose references it can take over: each a slot
@@ -2130,7 +2153,7 @@ class FunctionEmitter:
         self.expect_empty(target)
         elements = self.new_label("f")
         kind = self.cart.elements_of(allocate.source.expression)
-        held = self.cart.frame_table(allocate.source.expression, None)
+        held = self.cart.frame_table(allocate.source.expression, None, frozenset())
         begin = f"rt_array_begin({len(values)}, {kind.c}, {storage}, {held.value}, &{target})"
         if kind == SlotKind.BOXED:
             self.declare(CType.VALUES, elements, f"(rt_value*){begin}")
