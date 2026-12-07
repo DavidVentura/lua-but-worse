@@ -15,17 +15,19 @@ fewer steps leaves the table with room it doesn't use, and nothing else.
 from dataclasses import dataclass
 from enum import Enum, auto
 from functools import reduce
-from typing import Callable, Optional
+from typing import Callable, Mapping, Optional, TypeGuard
 
 from . import ir
 from .effect_facts import Effects
 from .flow_facts import FunctionFacts, operation_key
 from .lattice import NIL, STR, TAB, only
 from .loops import Domain, domains
-from .resolve import GlobalRef, LocalRef, UpvalueRef
+from .resolve import Binding, GlobalRef, LocalRef, UpvalueRef
 from .table_writes import NUMBER_KEYS, TableWrites, Writes
 
 _ONE = 1 << 16
+_Definitions = Mapping[ir.Value, ir.Operation]
+_Stores = Mapping[Binding | ir.Cell, list[ir.Value]]
 
 
 class Growth(Enum):
@@ -46,7 +48,7 @@ class Presize:
 
 @dataclass(frozen=True)
 class _Write:
-    binding: LocalRef | UpvalueRef | GlobalRef
+    binding: Binding
     growth: Growth
     op: ir.Operation
 
@@ -56,12 +58,12 @@ def presized_loops(function: ir.Function, facts: FunctionFacts, writes: TableWri
     """The tables each loop of the function grows, by the loop's state value; `effect_of` gives what an operation
     of the function may do, its callees' effects included."""
     definitions = {result: op for block in function.blocks for op in block.operations for result in ir.results(op)}
-    stores: dict[object, list[ir.Value]] = {}
+    stores: dict[Binding | ir.Cell, list[ir.Value]] = {}
     for block in function.blocks:
         for op in block.operations:
             if isinstance(op, ir.Store):
                 stores.setdefault(op.binding, []).append(op.value)
-    found = {}
+    found: dict[ir.Value, tuple[Presize, ...]] = {}
     every = domains(function)
     for domain in every:
         enclosing = tuple(other for other in every if any(block is domain.header for block in other.body))
@@ -72,8 +74,8 @@ def presized_loops(function: ir.Function, facts: FunctionFacts, writes: TableWri
 
 
 def _presized(domain: Domain, enclosing: tuple[Domain, ...], function: ir.Function, facts: FunctionFacts,
-              writes: TableWrites, effect_of: Callable[[ir.Operation], Effects], definitions,
-              stores) -> tuple[Presize, ...]:
+              writes: TableWrites, effect_of: Callable[[ir.Operation], Effects], definitions: _Definitions,
+              stores: _Stores) -> tuple[Presize, ...]:
     if domain.visit == ir.Visit.ENTRIES or not domain.body or domain.exit is None:
         return ()
     body = {block.index: block for block in domain.body}
@@ -100,7 +102,7 @@ def _presized(domain: Domain, enclosing: tuple[Domain, ...], function: ir.Functi
             return ()
         if others.affects(walked, NUMBER_KEYS):
             return ()
-    found = []
+    found: list[Presize] = []
     for binding in dict.fromkeys(write.binding for write in candidates):
         mine = [write for write in candidates if write.binding == binding]
         growth = mine[0].growth
@@ -125,15 +127,15 @@ def _presized(domain: Domain, enclosing: tuple[Domain, ...], function: ir.Functi
     return tuple(found)
 
 
-def _owner(op) -> ir.Value:
+def _owner(op: ir.Operation) -> ir.Value:
     match op:
         case ir.Append(owner, _, _, _) | ir.StoreIndex(owner, _, _, _):
             return owner
     raise AssertionError(op)
 
 
-def _growing(op, domain: Domain, function: ir.Function, facts: FunctionFacts, definitions,
-             stores) -> Optional[_Write]:
+def _growing(op: ir.Operation, domain: Domain, function: ir.Function, facts: FunctionFacts,
+             definitions: _Definitions, stores: _Stores) -> Optional[_Write]:
     """The table an operation grows by one element, if it's add(t,v), t[#t+1]=v or t[i]=v with i the loop's key
     from 1, with v never nil, on a table only (or nil, which add leaves alone)."""
     match op:
@@ -156,7 +158,7 @@ def _growing(op, domain: Domain, function: ir.Function, facts: FunctionFacts, de
     return _Write(binding, growth, op)
 
 
-def _binding(value: ir.Value, definitions) -> Optional[LocalRef | UpvalueRef | GlobalRef]:
+def _binding(value: ir.Value, definitions: _Definitions) -> Optional[Binding]:
     op = definitions.get(value)
     if not isinstance(op, ir.Load) or isinstance(op.binding, ir.Cell):
         return None
@@ -165,7 +167,7 @@ def _binding(value: ir.Value, definitions) -> Optional[LocalRef | UpvalueRef | G
     return op.binding
 
 
-def _is_length_plus_one(key: ir.Value, owner: ir.Value, facts: FunctionFacts, definitions) -> bool:
+def _is_length_plus_one(key: ir.Value, owner: ir.Value, facts: FunctionFacts, definitions: _Definitions) -> bool:
     op = definitions.get(key)
     if not isinstance(op, ir.Compute) or op.operator != ir.Operator.ADD:
         return False
@@ -182,7 +184,8 @@ def _is_length_plus_one(key: ir.Value, owner: ir.Value, facts: FunctionFacts, de
     return False
 
 
-def _is_key(key: ir.Value, domain: Domain, function: ir.Function, definitions, stores) -> bool:
+def _is_key(key: ir.Value, domain: Domain, function: ir.Function, definitions: _Definitions,
+            stores: _Stores) -> bool:
     """Whether the key is the loop's own, in a domain that visits 1, 2, ... up to its count."""
     if domain.key is None:
         return False
@@ -202,11 +205,12 @@ def _is_key(key: ir.Value, domain: Domain, function: ir.Function, definitions, s
     return False
 
 
-def _stored(binding, domain: Domain) -> bool:
+def _stored(binding: Binding, domain: Domain) -> bool:
     return any(isinstance(op, ir.Store) and op.binding == binding for block in domain.body for op in block.operations)
 
 
-def _invariant(binding, body: dict[int, ir.Block], effects: Effects) -> bool:
+def _invariant(binding: Binding, body: dict[int, ir.Block],
+               effects: Effects) -> TypeGuard[LocalRef | UpvalueRef | GlobalRef]:
     """Whether every step finds the same table in the variable: nothing in the loop assigns it."""
     if any(isinstance(op, ir.Store) and op.binding == binding for block in body.values() for op in block.operations):
         return False
