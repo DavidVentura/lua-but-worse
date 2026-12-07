@@ -1984,7 +1984,8 @@ class _Solver:
         be a function."""
         node = self.node(("chain functions", site, name))
         if self.once(("chain functions", site, name)):
-            self.each_table(self.chain(site, name), lambda c: self.edge(self.function_handled(c, name), node))
+            self.each_batch(self.chain(site, name), lambda tables: self.edge(
+                self.batch_union(("functions handled", name), tables, lambda c: self.function_handled(c, name)), node))
         return node
 
     def chain(self, site: int, name: bytes) -> int:
@@ -1993,8 +1994,8 @@ class _Solver:
         if not self.once(("chain", site, name)):
             return chain
         self.add(chain, {Table(site)})
-        self.metamethod(("chain", site, name), site, name, lambda handler: self.edge(
-            self.chain(handler.site, name), chain) if isinstance(handler, Table) else None)
+        self.each_batch(self.handlers(site, name), lambda handlers: self.edge(
+            self.batch_union(("chains", name), handlers, lambda handler: self.chain(handler, name)), chain))
         return chain
 
     def function_handled(self, site: int, name: bytes) -> int:
@@ -2220,7 +2221,8 @@ class _Solver:
         function, which every access of the same range from site's tables shares."""
         node = self.node(("asking functions", bound, site))
         if self.once(("asking functions", bound, site)):
-            self.each_table(self.asking(bound, site), lambda c: self.edge(self.function_handled(c, b"__index"), node))
+            self.each_batch(self.asking(bound, site), lambda tables: self.edge(self.batch_union(
+                ("functions handled", b"__index"), tables, lambda c: self.function_handled(c, b"__index")), node))
         return node
 
     def bounded_lookup(self, bound: Range, site: int, k: AbstractValue, mode: ir.IndexMode) -> int:
@@ -2239,8 +2241,9 @@ class _Solver:
             asked = self.node(("bounded asked", bound, site, k, mode))
             self.watch(missing, lambda _new: self.edge(asked, node))
             # a table there is where the read goes on
-            self.metamethod(("index", site, k), site, b"__index", lambda handler: self.edge(
-                self.bounded_lookup(bound, handler.site, k, mode), asked) if isinstance(handler, Table) else None)
+            self.each_batch(self.handlers(site, b"__index"), lambda handlers: self.edge(self.batch_union(
+                ("bounded lookups", bound, k, mode), handlers, lambda handler: self.bounded_lookup(bound, handler, k, mode)),
+                asked))
         return node
 
     def asking(self, bound: Range, site: int) -> int:
@@ -2252,8 +2255,8 @@ class _Solver:
 
         def missed(_new):
             self.add(node, {Table(site)})
-            self.metamethod(("asking", site), site, b"__index", lambda handler: self.edge(
-                self.asking(bound, handler.site), node) if isinstance(handler, Table) else None)
+            self.each_batch(self.handlers(site, b"__index"), lambda handlers: self.edge(
+                self.batch_union(("askings", bound), handlers, lambda handler: self.asking(bound, handler)), node))
         self.watch(self.missing(bound, site), missed)
         return node
 
@@ -2445,6 +2448,29 @@ class _Solver:
 
     def each_table(self, node: int, react: Callable[[int], None]):
         self.watch(node, lambda new: [react(t.site) for t in new if isinstance(t, Table)])
+
+    def each_batch(self, node: int, react: Callable[[frozenset[int]], None]):
+        """Calls react with the sites of the tables node gains, as they come in together."""
+        def tables(new: frozenset) -> None:
+            sites = frozenset(t.site for t in new if isinstance(t, Table))
+            if sites:
+                react(sites)
+        self.watch(node, tables)
+
+    def batch_union(self, family: tuple, sites: frozenset[int], member: Callable[[int], int]) -> int:
+        """What member's node of each of sites holds, gathered once for the batch: the tables a node gains come in
+        the same batches for the many nodes the same values reach, along chains of __index tables say, so each of
+        them joins the batch rather than each of its tables."""
+        if len(sites) == 1:
+            (site,) = sites
+            return member(site)
+        key = family + (sites,)
+        fresh = key not in self.ids
+        node = self.node(key)
+        if fresh:
+            for site in sorted(sites):
+                self.edge(member(site), node)
+        return node
 
     # ---- operations ----
 

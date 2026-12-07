@@ -1192,3 +1192,21 @@ def test_a_number_key_write_stores_its_value_along_every_chain_of_newindex_table
     ''')
     for name in "xy":
         assert {Primitive.STRING, Str(b"s")} & flow.variable(variable(infos, "main", name)), name
+
+
+def test_a_bounded_read_follows_every_index_table_and_function_a_table_can_have():
+    flow, infos = solved('''
+    function main()
+      local numbers,texts={1,2,3},{"a","b","c"}
+      local asked=setmetatable({},{__index=function(t,k) return true end})
+      local o=setmetatable({},rnd(1)<0.5 and {__index=numbers} or {__index=texts})
+      local p=setmetatable({},rnd(1)<0.5 and {__index=asked} or {__index=numbers})
+      for i=1,3 do
+        local v,w=o[i],p[i]
+        printh(tostr(v)..tostr(w))
+      end
+    end
+    ''')
+    v, w = (flow.variable(variable(infos, "main", name)) for name in "vw")
+    assert Primitive.NUMBER in v and {Primitive.STRING, Str(b"a")} & v, v
+    assert Primitive.NUMBER in w and Primitive.TRUE in w, w
