@@ -978,3 +978,30 @@ def test_a_frame_table_holding_only_frame_tables_that_hold_nothing_to_release_co
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['42']
+
+
+def test_a_frame_table_reads_back_its_fields_on_a_32_bit_target(tmp_path):
+    # the ESP's rt_value is aligned to 4 bytes, so a gap between the storage's header and its values that a 64-bit
+    # host never has puts the fields the runtime writes where the cart doesn't read them
+    import subprocess
+    from conftest import ROOT
+    source = '''
+    function sum(t) return t.x+t.y end
+    function main()
+        local p={x=1+flr(rnd(1)),y=2}
+        printh(sum(p))
+        return 0
+    end
+    '''
+    generated = compile_source(EVALUATOR, source, test_hooks=True)
+    assert "_frame + 0)" in generated or "rt_arena_take(" in generated
+    cart = tmp_path / "cart.c"
+    cart.write_text(generated)
+    sources = [cart, ROOT / "rt" / "rt.c", ROOT / "rt" / "builtins.c", ROOT / "fix32.c",
+               ROOT / "tests" / "lbw_support" / "exit_on_crash.c", ROOT / "tests" / "lbw_support" / "runner.c"]
+    build = subprocess.run(["gcc", "-m32", "-std=gnu11", "-O0", f"-I{ROOT / 'rt'}", f"-I{ROOT}", *map(str, sources),
+                            "-lm", "-o", str(tmp_path / "cart")], capture_output=True, text=True)
+    assert build.returncode == 0, build.stderr
+    run = subprocess.run([str(tmp_path / "cart")], capture_output=True, text=True, timeout=60)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['3']

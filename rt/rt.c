@@ -612,6 +612,9 @@ struct rt_entry {
 _Static_assert(sizeof(rt_table) == 24, "table metadata must fit six words");
 _Static_assert(sizeof(rt_table_storage) == 32, "local table storage must match the compiler frame budget");
 #endif
+// the runtime finds a table's values just past its header wherever the table is
+_Static_assert(offsetof(rt_table_storage, values) == offsetof(rt_table_storage, header) + sizeof(rt_table),
+               "a frame table's values must follow its header");
 
 static size_t element_size(rt_slot_kind elements) {
     return rt_kind_size(elements);

@@ -369,10 +369,10 @@ struct rt_table_storage {
     // its place among the live tables in frame storage, which a rewind checks none is in what it gives back
     uint16_t live;
 #endif
-    rt_table header;
-    // aligned as the ESP aligns an rt_value, so the storage is the size the compiler's frame budget counts on every
-    // 32-bit target, checking lifetimes or not
-    _Alignas(8) rt_value values[];
+    // aligned past the counts, so the storage is the size the compiler's frame budget counts on every 32-bit
+    // target, checking lifetimes or not, and its values follow the header as a heap table's do
+    _Alignas(8) rt_table header;
+    rt_value values[];
 };
 // What a table built in a frame's storage can come to hold, as the compiler proved it: nothing to release when it
 // dies (a reference it counted, a buffer from the pool or a metatable), so it needn't know when that is and counts
@@ -646,7 +646,7 @@ void rt_put(rt_value t, uint32_t place, uint16_t key, rt_value value);
 // the same for a value the caller no longer reads, whose reference the table takes over
 void rt_put_owned(rt_value t, uint32_t place, uint16_t key, rt_value owned);
 static inline rt_value* rt_values_of(const rt_tables_view* view, rt_value t) {
-    return t.tag & RT_LOCAL ? (rt_value*)(t.local + 1) : (rt_value*)(view->items[t.idx] + 1);
+    return t.tag & RT_LOCAL ? t.local->values : (rt_value*)(view->items[t.idx] + 1);
 }
 static inline uint16_t rt_layout_of(const rt_tables_view* view, rt_value t) {
     return t.tag & RT_LOCAL ? t.local->header.layout : view->shape[t.idx];
