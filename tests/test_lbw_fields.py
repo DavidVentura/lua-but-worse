@@ -128,14 +128,14 @@ def test_add_changes_only_number_keys():
 def test_rawset_changes_the_key_it_names():
     assert field_reads('''
     function f(p, k) local a, b = p.x, p.y rawset(p, k, 5) printh(a + p.x + b + p.y) end
-    function main() f({x=1, y=2}, "x") return 0 end
+    function main() f({x=1, y=2}, "x") f({x=1, y=2}, "z") return 0 end
     ''') == 3
 
 
 def test_a_computed_key_changes_every_name_and_a_number_only_number_keys():
     assert field_reads('''
     function f(p, k, i) local a = p.x p[i] = 1 local b = p.x p[k] = 1 printh(a + b + p.x) end
-    function main() f({x=1}, "x", 2) return 0 end
+    function main() f({x=1}, "x", 2) f({x=1}, "z", 3) return 0 end
     ''') == 2
 
 

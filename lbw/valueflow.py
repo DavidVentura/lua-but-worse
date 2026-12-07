@@ -407,6 +407,31 @@ def _piece_kinds(text: AbstractValue, separator: AbstractValue, convert: bool) -
     return frozenset(Primitive.NUMBER if convert and reads_as_number(piece) else Primitive.STRING for piece in pieces)
 
 
+def raw_equality(left: frozenset, right: frozenset, single_sites: set[int]) -> frozenset:
+    """What comparing a value of left with one of right without __eq can give: TRUE where some pair can be the same
+    value, FALSE where some pair can differ. Values of different sources differ, but for a computed string being a
+    constant one, and for builtins, which can be the same function under two names."""
+    def strings(values: frozenset) -> bool:
+        return any(isinstance(value, Str) for value in values)
+
+    def natives(values: frozenset) -> bool:
+        return any(isinstance(value, Native) for value in values)
+    outcomes = set()
+    if left & right or Primitive.STRING in left and (Primitive.STRING in right or strings(right)) \
+            or Primitive.STRING in right and strings(left) or natives(left) and natives(right):
+        outcomes.add(Primitive.TRUE)
+    if len(left) > 1 or len(right) > 1 or left != right or not _one_object(next(iter(left)), single_sites):
+        outcomes.add(Primitive.FALSE)
+    return frozenset(outcomes)
+
+
+def _one_object(value: AbstractValue, single_sites: set[int]) -> bool:
+    """Whether everything the value stands for is one Lua value, which is then always equal to itself."""
+    # a builtin stands for what behaves as it does: pairs gives a function stepping as next does, which isn't next
+    return value in (Primitive.NIL, Primitive.FALSE, Primitive.TRUE) or isinstance(value, Str) \
+        or isinstance(value, Table) and value.site in single_sites
+
+
 def constant(value: bytes | int | bool | None) -> AbstractValue:
     if value is None:
         return Primitive.NIL
@@ -2267,7 +2292,10 @@ class _Solver:
                 self.add(result, {Primitive.TRUE if comparison[operator] else Primitive.FALSE})
                 return
         if operator == "not":
-            self.watch(inputs[0], lambda _new: self.add(result, BOOLEAN))
+            def negated(new):
+                self.add(result, {Primitive.TRUE if value in (Primitive.NIL, Primitive.FALSE) else Primitive.FALSE
+                                  for value in new})
+            self.watch(inputs[0], negated)
             return
         if operator in BITWISE or operator == "~":
             def numeric(_new):
@@ -2312,9 +2340,14 @@ class _Solver:
         ready = False
         untabled = [False] * len(inputs)
         gave = False
+        equality = operator in ("==", "~=", "!=")
 
         def operand(position: int, new: frozenset):
             nonlocal ready, gave
+            if equality and all(self.bits_held(node) for node in inputs):
+                outcomes = raw_equality(self.held(inputs[0]), self.held(inputs[1]), self.single_sites)
+                self.add(result, outcomes if operator == "==" else {
+                    Primitive.FALSE if outcome == Primitive.TRUE else Primitive.TRUE for outcome in outcomes})
             if ready:
                 groups = {position: new}
             elif all(self.bits_held(node) for node in inputs):
@@ -2327,7 +2360,7 @@ class _Solver:
                 for site in {value.site for value in group if isinstance(value, Table)}:
                     self.edge(self.handlers(site, name), handlers)
             # # of a table is its length unless __len answers
-            if not gave and (operator in ("==", "~=", "!=") or operator == "#" or all(untabled)):
+            if not gave and not equality and (operator == "#" or all(untabled)):
                 gave = True
                 self.add(result, gives)
         for position, node in enumerate(inputs):
@@ -3092,8 +3125,13 @@ class _Solver:
                 self.edge(args[0], out[0])
                 nil_after(1)
             case "getmetatable":
+                def unset(new):
+                    # a table given its metatable before anything could see it never has none
+                    if any(not isinstance(value, Table) or value.site not in self.metatabled for value in new):
+                        self.add(out[0], NIL_VALUE)
+                self.watch(args[0], unset)
                 self.each_table(args[0], lambda s: self.edge(self.metatable(s), out[0]))
-                gives(NIL_VALUE)
+                gives(NIL_VALUE, 1)
             case "rawget":
                 self.read(key, args[0], args[1], out[0], ir.IndexMode.RAW)
                 nil_after(1)
@@ -3278,7 +3316,11 @@ class _Solver:
             case "ord":
                 gives(NUMBER | NIL_VALUE)
             case "rawequal":
-                self.add(out[0], BOOLEAN)
+                def compared(_new):
+                    if self.bits_held(args[0]) and self.bits_held(args[1]):
+                        self.add(out[0], raw_equality(self.held(args[0]), self.held(args[1]), self.single_sites))
+                self.watch(args[0], compared)
+                self.watch(args[1], compared)
                 nil_after(1)
             case "rawlen":
                 self.add(out[0], NUMBER)

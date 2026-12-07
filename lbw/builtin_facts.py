@@ -48,12 +48,14 @@ class Builtin:
     suspends: bool
     calls: Calls
     numeric: Optional[Numeric]
+    # some arguments make it raise an error, rather than give back
+    fails: bool
 
 
 def _math(arity: int, fix32: Optional[str]) -> Builtin:
     return Builtin(results=ResultCount(1), type=NUM, retains=Retains.NOTHING, reads=False, writes=False,
                    array_writes=False, allocates=False, external=False, suspends=False, calls=Calls.NEVER,
-                   numeric=Numeric(arity, fix32))
+                   numeric=Numeric(arity, fix32), fails=False)
 
 
 # The runtime's builtins (rt/builtins.h), as their implementations in rt/builtins.c and rt/rt.c behave. An engine
@@ -70,149 +72,149 @@ BUILTINS = {
     # tonum gives nothing for what it can't convert
     "tonum": Builtin(results=VARYING, type=NUM | NIL, retains=Retains.NOTHING, reads=False, writes=False,
                      array_writes=False, allocates=False, external=False, suspends=False, calls=Calls.NEVER,
-                     numeric=None),
+                     numeric=None, fails=False),
     "type": Builtin(results=ResultCount(1), type=STR, retains=Retains.NOTHING, reads=False, writes=False,
                     array_writes=False, allocates=False, external=False, suspends=False, calls=Calls.NEVER,
-                    numeric=None),
+                    numeric=None, fails=False),
     "rawequal": Builtin(results=ResultCount(1), type=BOOL, retains=Retains.NOTHING, reads=False, writes=False,
                         array_writes=False, allocates=False, external=False, suspends=False, calls=Calls.NEVER,
-                        numeric=None),
+                        numeric=None, fails=False),
     # assert and select give back their own arguments
     "assert": Builtin(results=VARYING, type=ANY, retains=Retains.EVERYTHING, reads=False, writes=False,
                       array_writes=False, allocates=False, external=False, suspends=False, calls=Calls.NEVER,
-                      numeric=None),
+                      numeric=None, fails=True),
     "select": Builtin(results=VARYING, type=ANY, retains=Retains.EVERYTHING, reads=False, writes=False,
                       array_writes=False, allocates=False, external=False, suspends=False, calls=Calls.NEVER,
-                      numeric=None),
+                      numeric=None, fails=True),
     # an __eq handler it calls is handed both values, and can keep them
     "__internal_debug_assert_eq": Builtin(results=ResultCount(0), type=NONE, retains=Retains.EVERYTHING,
                                           reads=False, writes=False, array_writes=False, allocates=False,
-                                          external=True, suspends=False, calls=Calls.EQUALITY, numeric=None),
+                                          external=True, suspends=False, calls=Calls.EQUALITY, numeric=None, fails=True),
     "__internal_debug_tables_used": Builtin(results=ResultCount(1), type=NUM, retains=Retains.NOTHING, reads=False,
                                             writes=False, array_writes=False, allocates=False, external=True,
-                                            suspends=False, calls=Calls.NEVER, numeric=None),
+                                            suspends=False, calls=Calls.NEVER, numeric=None, fails=False),
     "__internal_debug_str_used": Builtin(results=ResultCount(1), type=NUM, retains=Retains.NOTHING, reads=False,
                                          writes=False, array_writes=False, allocates=False, external=True,
-                                         suspends=False, calls=Calls.NEVER, numeric=None),
+                                         suspends=False, calls=Calls.NEVER, numeric=None, fails=False),
     "__internal_debug_objects_used": Builtin(results=ResultCount(1), type=NUM, retains=Retains.NOTHING, reads=False,
                                              writes=False, array_writes=False, allocates=False, external=True,
-                                             suspends=False, calls=Calls.NEVER, numeric=None),
+                                             suspends=False, calls=Calls.NEVER, numeric=None, fails=False),
 
     # an __eq handler count calls is handed the elements and the value searched for, and can keep them
     "count": Builtin(results=ResultCount(1), type=NUM, retains=Retains.EVERYTHING, reads=True, writes=False,
                      array_writes=False, allocates=False, external=False, suspends=False, calls=Calls.EQUALITY,
-                     numeric=None),
+                     numeric=None, fails=True),
     "rawlen": Builtin(results=ResultCount(1), type=NUM, retains=Retains.NOTHING, reads=True, writes=False,
                       array_writes=False, allocates=False, external=False, suspends=False, calls=Calls.NEVER,
-                      numeric=None),
+                      numeric=None, fails=True),
     "rawget": Builtin(results=ResultCount(1), type=ANY, retains=Retains.CONTENTS, reads=True, writes=False,
                       array_writes=False, allocates=False, external=False, suspends=False, calls=Calls.NEVER,
-                      numeric=None),
+                      numeric=None, fails=True),
     # a metatable is a heap table, which the analyses must see as a foreign result
     "getmetatable": Builtin(results=ResultCount(1), type=TAB | NIL, retains=Retains.EVERYTHING, reads=True,
                             writes=False, array_writes=False, allocates=False, external=False, suspends=False,
-                            calls=Calls.NEVER, numeric=None),
+                            calls=Calls.NEVER, numeric=None, fails=False),
     # next gives nothing past the last key, inext one nil past the last element
     "next": Builtin(results=VARYING, type=ANY, retains=Retains.CONTENTS, reads=True, writes=False,
                     array_writes=False, allocates=False, external=False, suspends=False, calls=Calls.NEVER,
-                    numeric=None),
+                    numeric=None, fails=True),
     "unpack": Builtin(results=VARYING, type=ANY, retains=Retains.CONTENTS, reads=True, writes=False,
                       array_writes=False, allocates=False, external=False, suspends=False, calls=Calls.NEVER,
-                      numeric=None),
+                      numeric=None, fails=True),
     "inext": Builtin(results=VARYING, type=ANY, retains=Retains.CONTENTS, reads=True, writes=False,
                      array_writes=False, allocates=False, external=False, suspends=False, calls=Calls.NEVER,
-                     numeric=None),
+                     numeric=None, fails=True),
 
     "tostr": Builtin(results=ResultCount(1), type=STR, retains=Retains.NOTHING, reads=False, writes=False,
                      array_writes=False, allocates=True, external=False, suspends=False, calls=Calls.NEVER,
-                     numeric=None),
+                     numeric=None, fails=False),
     # trace gives back a message that isn't text as it is
     "trace": Builtin(results=ResultCount(1), type=ANY, retains=Retains.EVERYTHING, reads=False, writes=False,
                      array_writes=False, allocates=True, external=False, suspends=False, calls=Calls.NEVER,
-                     numeric=None),
+                     numeric=None, fails=False),
     "tostring": Builtin(results=ResultCount(1), type=STR, retains=Retains.NOTHING, reads=False, writes=False,
                         array_writes=False, allocates=True, external=False, suspends=False, calls=Calls.NEVER,
-                        numeric=None),
+                        numeric=None, fails=False),
     "chr": Builtin(results=ResultCount(1), type=STR, retains=Retains.NOTHING, reads=False, writes=False,
                    array_writes=False, allocates=True, external=False, suspends=False, calls=Calls.NEVER,
-                   numeric=None),
+                   numeric=None, fails=False),
     # the table split gives is on the heap, which the analyses must see as a foreign result; of anything but text or
     # a number it gives nothing
     "split": Builtin(results=VARYING, type=TAB | NIL, retains=Retains.EVERYTHING, reads=False, writes=False,
                      array_writes=False, allocates=True, external=False, suspends=False, calls=Calls.NEVER,
-                     numeric=None),
+                     numeric=None, fails=False),
     # pack keeps its arguments in the table it gives
     "pack": Builtin(results=ResultCount(1), type=TAB, retains=Retains.EVERYTHING, reads=False, writes=False,
                     array_writes=False, allocates=True, external=False, suspends=False, calls=Calls.NEVER,
-                    numeric=None),
+                    numeric=None, fails=False),
     # a coroutine keeps its body
     "cocreate": Builtin(results=ResultCount(1), type=THREAD, retains=Retains.EVERYTHING, reads=False, writes=False,
                         array_writes=False, allocates=True, external=False, suspends=False, calls=Calls.NEVER,
-                        numeric=None),
+                        numeric=None, fails=True),
     # the iterator all gives keeps its table, and pairs and ipairs give back theirs
     "all": Builtin(results=ResultCount(1), type=FUN, retains=Retains.EVERYTHING, reads=False, writes=False,
                    array_writes=False, allocates=True, external=False, suspends=False, calls=Calls.NEVER,
-                   numeric=None),
+                   numeric=None, fails=True),
     # pairs and ipairs look their table's metatable up for __pairs and __ipairs, and give three values either way
     "pairs": Builtin(results=ResultCount(3), type=ANY, retains=Retains.EVERYTHING, reads=True, writes=False,
                      array_writes=False, allocates=True, external=False, suspends=False, calls=Calls.ITERATION,
-                     numeric=None),
+                     numeric=None, fails=True),
     "ipairs": Builtin(results=ResultCount(3), type=ANY, retains=Retains.EVERYTHING, reads=True, writes=False,
                       array_writes=False, allocates=True, external=False, suspends=False, calls=Calls.ITERATION,
-                      numeric=None),
+                      numeric=None, fails=True),
     # sub of something that is neither a string nor a number gives nothing, and ord gives one result per char
     "sub": Builtin(results=VARYING, type=STR | NIL, retains=Retains.NOTHING, reads=False, writes=False,
                    array_writes=False, allocates=True, external=False, suspends=False, calls=Calls.NEVER,
-                   numeric=None),
+                   numeric=None, fails=False),
     "ord": Builtin(results=VARYING, type=NUM | NIL, retains=Retains.NOTHING, reads=False, writes=False,
                    array_writes=False, allocates=False, external=False, suspends=False, calls=Calls.NEVER,
-                   numeric=None),
+                   numeric=None, fails=False),
 
     # add with no table gives nothing, and del and deli give nothing when there is nothing to remove
     "add": Builtin(results=VARYING, type=ANY, retains=Retains.EVERYTHING, reads=True, writes=True,
                    array_writes=True, allocates=False, external=False, suspends=False, calls=Calls.NEVER,
-                   numeric=None),
+                   numeric=None, fails=True),
     # deli only moves the table's own elements, and gives the one it removed
     "deli": Builtin(results=VARYING, type=ANY, retains=Retains.CONTENTS, reads=True, writes=True,
                     array_writes=True, allocates=False, external=False, suspends=False, calls=Calls.NEVER,
-                    numeric=None),
+                    numeric=None, fails=True),
     # an __eq handler del calls is handed the elements and the value searched for, and can keep them
     "del": Builtin(results=VARYING, type=ANY, retains=Retains.EVERYTHING, reads=True, writes=True,
                    array_writes=True, allocates=False, external=False, suspends=False, calls=Calls.EQUALITY,
-                   numeric=None),
+                   numeric=None, fails=True),
     "rawset": Builtin(results=ResultCount(1), type=TAB, retains=Retains.EVERYTHING, reads=True, writes=True,
                       array_writes=True, allocates=False, external=False, suspends=False, calls=Calls.NEVER,
-                      numeric=None),
+                      numeric=None, fails=True),
     "setmetatable": Builtin(results=ResultCount(1), type=TAB, retains=Retains.EVERYTHING, reads=True, writes=True,
                             array_writes=False, allocates=False, external=False, suspends=False, calls=Calls.NEVER,
-                            numeric=None),
+                            numeric=None, fails=True),
 
     # yield hands its arguments to the resumer, and gives what the next resume passes
     "yield": Builtin(results=VARYING, type=ANY, retains=Retains.EVERYTHING, reads=False, writes=False,
                      array_writes=False, allocates=False, external=False, suspends=True, calls=Calls.NEVER,
-                     numeric=None),
+                     numeric=None, fails=True),
     "foreach": Builtin(results=ResultCount(0), type=NONE, retains=Retains.EVERYTHING, reads=True, writes=False,
                        array_writes=False, allocates=False, external=False, suspends=False, calls=Calls.ALWAYS,
-                       numeric=None),
+                       numeric=None, fails=True),
     # a resume that fails gives a message it makes
     "coresume": Builtin(results=VARYING, type=ANY, retains=Retains.EVERYTHING, reads=False, writes=False,
                         array_writes=False, allocates=True, external=False, suspends=False, calls=Calls.ALWAYS,
-                        numeric=None),
+                        numeric=None, fails=True),
     "costatus": Builtin(results=ResultCount(1), type=STR, retains=Retains.NOTHING, reads=False, writes=False,
                         array_writes=False, allocates=True, external=False, suspends=False, calls=Calls.NEVER,
-                        numeric=None),
+                        numeric=None, fails=True),
 
     "printh": Builtin(results=ResultCount(0), type=NONE, retains=Retains.NOTHING, reads=False, writes=False,
                       array_writes=False, allocates=False, external=True, suspends=False, calls=Calls.NEVER,
-                      numeric=None),
+                      numeric=None, fails=False),
     # the random number generator's state is the runtime's own
     "srand": Builtin(results=ResultCount(0), type=NONE, retains=Retains.NOTHING, reads=False, writes=False,
                      array_writes=False, allocates=False, external=True, suspends=False, calls=Calls.NEVER,
-                     numeric=None),
+                     numeric=None, fails=False),
     # rnd picks an element of a table argument
     "rnd": Builtin(results=ResultCount(1), type=ANY, retains=Retains.CONTENTS, reads=True, writes=False,
                    array_writes=False, allocates=False, external=True, suspends=False, calls=Calls.NEVER,
-                   numeric=None),
+                   numeric=None, fails=False),
 }
 
 def rnd_picks(argument: int) -> bool:

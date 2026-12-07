@@ -5,6 +5,8 @@ from types import MappingProxyType
 from typing import Optional
 
 from . import ir
+from .builtin_facts import Builtin
+from .known import settle
 from .lattice import Body
 from .resolve import LocalRef
 from .table_facts import TableFacts
@@ -12,7 +14,7 @@ from .table_writes import KeyClass, TableWrites, Writes
 from .valueflow import Primitive, ValueFlow
 
 
-def executable(function: ir.Function, flow: ValueFlow, body: Body = Body.GENERIC) -> ir.Function:
+def executable(function: ir.Function, flow: ValueFlow, facts: Mapping[str, Builtin], body: Body = Body.GENERIC) -> ir.Function:
     reached, edges = flow.reached(function.index, body), flow.edges(function.index, body)
     blocks = []
     for block in function.blocks:
@@ -36,15 +38,9 @@ def executable(function: ir.Function, flow: ValueFlow, body: Body = Body.GENERIC
         blocks = [ir.Block(function.blocks[0].index, (), ir.Unreachable())]
     blocks, walking_calls = walked(function, blocks, flow)
     blocks = without_unfinished_constructors(reverse_postorder(blocks))
-    results = {value for block in blocks for op in block.operations for value in ir.results(op)}
     # a body of known kinds can run less than the generic one storage was planned for
-    targets = {op.storage if isinstance(op, ir.Allocate) else op.result_storage
-               for block in blocks for op in block.operations if isinstance(op, (ir.Allocate, ir.Call, ir.Compute))}
-    return replace(function, blocks=tuple(blocks), unreachable=(),
-                   frame_storage=tuple(target for target in function.frame_storage if target in targets),
-                   calls={source: call for source, call in (function.calls | walking_calls).items()
-                          if call.result in results},
-                   expressions={source: value for source, value in function.expressions.items() if value in results})
+    return settle(replace(function, blocks=tuple(blocks), unreachable=(), calls=function.calls | walking_calls),
+                  flow, body, facts).function
 
 
 def walked(function: ir.Function, blocks: list[ir.Block], flow: ValueFlow) -> tuple[list[ir.Block], dict[int, ir.Invocation]]:

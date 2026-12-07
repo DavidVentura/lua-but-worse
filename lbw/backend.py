@@ -201,7 +201,7 @@ class FunctionEmitter:
         self.cart = cart
         self.info = info
         self.c_name = c_name
-        self.function = executable(function, cart.type_summaries.flow, body)
+        self.function = executable(function, cart.type_summaries.flow, cart.facts, body)
         self.first_metatables = first_metatables(self.function)
         self.res = cart.res
         self.resumable = info.index in cart.resumable

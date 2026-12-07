@@ -179,7 +179,8 @@ def test_a_chain_something_can_break_stays_a_walk(tmp_path, run_cart, kind_check
 @MODES
 def test_reads_whose_chains_differ_only_in_where_their_keys_are_share_a_function(tmp_path, run_cart, kind_checks):
     source = '''
-    Class={a=1,b=2,c=3,d=true,e=false}
+    -- truths the flow can't tell, which it would read as constants without a chain
+    Class={a=1,b=2,c=3,d=rnd()<2,e=rnd()<0}
     Class.__index=Class
     function Class.f() return 10 end
     function Class.g() return 20 end

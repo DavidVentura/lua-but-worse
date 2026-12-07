@@ -392,8 +392,9 @@ def test_constructors_one_read_finds_together_share_a_layout_of_all_their_keys(t
     '''
     generated = compile_source(EVALUATOR, source, test_hooks=True)
     main = function_body(generated, "main")
-    # each grows the key it lacks, which starts nil and is no key pairs() finds
-    assert shaped_reads(main) == 6 and "rt_get(" not in main
+    # each grows the key it lacks, which starts nil and is no key pairs() finds; a read of the key a table lacks is
+    # nil, which the flow knows
+    assert shaped_reads(main) == 4 and "rt_get(" not in main
     assert len(re.findall(r"static const rt_layout LAYOUT\d+ = \{\d+, \d+, 4,", generated)) == 1
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr

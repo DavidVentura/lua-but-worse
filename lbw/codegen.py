@@ -115,13 +115,14 @@ def api_functions(header: Path, macro: str) -> dict[str, Builtin]:
         if name in found:
             raise ParseError(f"{header}: {macro} lists {name} twice")
         # the header's contract for every engine function: it talks to the console, and never writes the contents of
-        # a table it is passed
+        # a table it is passed; the header says nothing of what arguments it refuses
         found[name] = Builtin(
             # a value past those a call gives is nil, so a count that varies can mean nil
             results=results, type=t | NIL if results == VARYING else t,
             retains=Retains.EVERYTHING if "RETAINS" in effects else Retains.NOTHING,
             reads="READS" in effects, writes=False, array_writes=False, allocates="ALLOCATES" in effects, external=True,
-            suspends="SUSPENDS" in effects, calls=Calls.ALWAYS if "CALLS" in effects else Calls.NEVER, numeric=None)
+            suspends="SUSPENDS" in effects, calls=Calls.ALWAYS if "CALLS" in effects else Calls.NEVER, numeric=None,
+            fails=True)
     return found
 
 
@@ -425,7 +426,7 @@ class CartGen:
                 functions.close()
         flow = valueflow.solve(res, self.lowered_functions, self.is_builtin, self.direct, self.facts, entry_points,
                                defined.get("_init"), host_calls)
-        self.lowered_functions = {fid: executable(function, flow) for fid, function in self.lowered_functions.items()}
+        self.lowered_functions = {fid: executable(function, flow, self.facts) for fid, function in self.lowered_functions.items()}
         self.type_summaries = valueflow.type_summaries(flow, res, self.lowered_functions, self.direct, self.facts)
         self.analyses = FunctionAnalyses(res, self.lowered_functions, self.type_summaries)
         # a grown key starts nil, as an absent one reads, so growing changes no value the flow found and growing

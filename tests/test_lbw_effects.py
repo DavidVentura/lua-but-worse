@@ -24,7 +24,7 @@ def test_global_reads_and_reassignments_are_separate():
     found, _, _ = summaries("""
     function read() return speed + 1 end
     function write() other = 2 end
-    function main() read() write() end
+    function main() speed = 3 read() write() end
     """)
     assert GlobalRef("speed") in found["read"].global_reads
     assert found["read"].preserves_values
@@ -57,7 +57,7 @@ def test_table_writes_follow_parameter_aliases_and_transitive_calls():
 def test_global_table_mutation_does_not_reassign_the_binding():
     found, _, _ = summaries("""
     function mutate() shared.x = 1 end
-    function main() mutate() end
+    function main() shared = {} mutate() end
     """)
     assert found["mutate"].table_writes == frozenset({GlobalTable(GlobalRef("shared"))})
     assert not found["mutate"].global_writes

@@ -78,10 +78,10 @@ def test_api_functions_take_every_fact_from_the_header(tmp_path):
     found = api_functions(path, 'API')
     assert found['plain'] == Builtin(
         results=ResultCount(0), type=NONE, retains=Retains.NOTHING, reads=False, writes=False, array_writes=False,
-        allocates=False, external=True, suspends=False, calls=Calls.NEVER, numeric=None)
+        allocates=False, external=True, suspends=False, calls=Calls.NEVER, numeric=None, fails=True)
     assert found['busy'] == Builtin(
         results=ResultCount(1), type=TAB, retains=Retains.EVERYTHING, reads=True, writes=False, array_writes=False,
-        allocates=True, external=True, suspends=True, calls=Calls.ALWAYS, numeric=None)
+        allocates=True, external=True, suspends=True, calls=Calls.ALWAYS, numeric=None, fails=True)
 
 
 def test_console_api_facts_are_the_headers(tmp_path):
