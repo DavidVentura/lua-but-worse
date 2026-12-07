@@ -1891,7 +1891,6 @@ class FunctionEmitter:
         those something after the run reads come out owned, in slots of their own."""
         made = {table.result: TableRef(i) for i, table in enumerate(run.tables)}
         given = {value: TableRef(len(run.tables) + i) for i, value in enumerate(run.inputs)}
-        layouts: dict[int, int] = {}
         storages: list[str] = []
 
         def item(value: ir.Value) -> Item:
@@ -1924,7 +1923,7 @@ class FunctionEmitter:
                 values: list[Item] = [0 if kind == SlotKind.NUMBER else None for kind in arranged.kinds]
                 for i, value in slotted.items():
                     values[arranged.slots[i]] = item(value)
-                begin = Shaped(layouts.setdefault(n, len(layouts)), arranged, tuple(values))
+                begin = Shaped(n + 1, arranged, tuple(values))
             else:
                 assert not slotted
                 # the entries from 1 up go straight into the array part, as rawset would have put them
@@ -1939,7 +1938,6 @@ class FunctionEmitter:
             tables.append(TableData(begin, storage, tuple((item(store.key), item(store.value)) for store in entries)))
         outputs = tuple(i for i, table in enumerate(run.tables) if table.result in self.uses)
         data = self.cart.static_data("uint8_t", tuple(map(str, encode(Run(tuple(tables), len(run.inputs), outputs)))))
-        layouts_c = self.cart.static_data("rt_layout* const", tuple(f"&LAYOUT{n}" for n in layouts)) if layouts else "NULL"
         storages_c = "NULL"
         if storages:
             assert not self.resumable, "a frame that can suspend keeps no storage"
@@ -1957,7 +1955,7 @@ class FunctionEmitter:
             self.expect_empty(self.slot_ref(first + j))
             self.values[run.tables[i].result] = Emitted(Repr.VALUE, self.slot_ref(first + j), owned=first + j)
         outputs_c = f"&{self.slot_ref(first)}" if outputs else "NULL"
-        self.emit(f"rt_tables_from_data({data}, {layouts_c}, {storages_c}, {inputs_c}, {outputs_c});")
+        self.emit(f"rt_tables_from_data({data}, {storages_c}, {inputs_c}, {outputs_c});")
 
     def construct(self, result: ir.Value):
         from .codegen import CodegenError

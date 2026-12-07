@@ -801,30 +801,38 @@ static rt_table* tab(rt_value t) {
 
 // What refcounting and field access touch on every table, by handle and apart from the structs: these arrays
 // stay small enough for internal RAM, while the structs and their buffers sit in PSRAM. A shaped table's layout
-// and field array are fixed for its lifetime, so cached addressing stays valid until it is freed.
+// is fixed for its lifetime, and its values follow its struct, so cached addressing stays valid until it is freed.
 static uint16_t* table_refs;
 static uint16_t* table_shape;       // the layout id of a shaped table, 0 for any other
-static rt_value** table_fields;     // a shaped table's field values
 static uint16_t table_hot_cap;
 // the running cart's copy of where these are, which its compiled accesses read
 static rt_tables_view* cart_view;
+// the running cart's layouts, by id
+static const rt_layout* const* cart_layouts;
+static uint16_t cart_layout_count;
 
 static void view_publish(void) {
     if (cart_view == NULL) return;
-    *cart_view = (rt_tables_view){table_shape, table_fields, (rt_table* const*)tables.items, pinned};
+    *cart_view = (rt_tables_view){table_shape, (rt_table* const*)tables.items, pinned};
 }
 
-void rt_register_tables(rt_tables_view* view) {
+void rt_register_tables(rt_tables_view* view, const rt_layout* const* layouts, uint16_t n) {
     cart_view = view;
+    cart_layouts = layouts;
+    cart_layout_count = n;
     view_publish();
+}
+
+static const rt_layout* layout_numbered(uint32_t id) {
+    if (id == 0 || id >= cart_layout_count) rt_error("invalid table data");
+    return cart_layouts[id];
 }
 
 static void table_hot_grow(void) {
     if (table_hot_cap >= tables.slots.cap) return;
     table_refs = hot_realloc(table_refs, tables.slots.cap * sizeof(uint16_t));
     table_shape = hot_realloc(table_shape, tables.slots.cap * sizeof(uint16_t));
-    table_fields = hot_realloc(table_fields, tables.slots.cap * sizeof(rt_value*));
-    if (table_refs == NULL || table_shape == NULL || table_fields == NULL) rt_error("out of memory for tables");
+    if (table_refs == NULL || table_shape == NULL) rt_error("out of memory for tables");
     table_hot_cap = tables.slots.cap;
     // tables.items grew with them
     view_publish();
@@ -982,7 +990,6 @@ rt_value* rt_shape_begin(const rt_layout* layout, rt_table_storage* storage, rt_
         storage->table = tv;
     } else {
         table_shape[tv.idx] = layout->id;
-        table_fields[tv.idx] = fields;
     }
     *table = tv;
     return fields;
@@ -1197,8 +1204,8 @@ static void data_slots(const uint8_t** at, rt_value tv, rt_value* fields, const 
     *at += ntruths;
 }
 
-void rt_tables_from_data(const uint8_t* data, const rt_layout* const* layouts, rt_table_storage* const* storages,
-                         const rt_value* inputs, rt_value* outputs) {
+void rt_tables_from_data(const uint8_t* data, rt_table_storage* const* storages, const rt_value* inputs,
+                         rt_value* outputs) {
     const uint8_t* at = data;
     uint32_t ntables = data_count(&at), ninputs = data_count(&at), noutputs = data_count(&at);
     const uint8_t* named = at;
@@ -1213,7 +1220,7 @@ void rt_tables_from_data(const uint8_t* data, const rt_layout* const* layouts, r
         rt_value tv;
         switch (first & DATA_BEGIN) {
             case DATA_SHAPED: {
-                const rt_layout* layout = layouts[data_count(&at)];
+                const rt_layout* layout = layout_numbered(data_count(&at));
                 rt_table_storage* storage = first & DATA_IN_STORAGE ? storages[data_count(&at)] : NULL;
                 rt_value* fields = rt_shape_begin(layout, storage, &tv);
                 data_slots(&at, tv, fields, layout, refs);
@@ -1322,7 +1329,6 @@ static void table_free(uint16_t idx) {
     // free first, so a cycle back to this table can't release it twice
     arena_free(&tables, idx);
     table_shape[idx] = 0;
-    table_fields[idx] = NULL;
     table_destroy(t);
 }
 
@@ -3004,7 +3010,7 @@ rt_value* rt_checked_values(rt_value obj, const rt_layout* layout) {
 uint32_t rt_checked_place(rt_value obj, const uint32_t* row, uint16_t n) {
     if (!rt_is_table(obj)) rt_error("field access to a %s value", rt_typename(obj));
     const rt_layout* found = table_layout(tab(obj));
-    uint16_t i = RT_ROW(found != NULL ? found->id : 0u);
+    uint16_t i = found != NULL ? found->id : 0u;
     if (i >= n || row[i] == 0) rt_error("field access to a table of a shape the compiler didn't expect");
     return row[i];
 }
@@ -3464,7 +3470,7 @@ bool rt_arg_opt_bool(const rt_value* args, uint16_t nargs, uint16_t i, bool dflt
 #include "esp_memory_utils.h"
 // how many of the hot arrays ended up in PSRAM, which hot_realloc only falls back to
 uint8_t rt_debug_hot_external(void) {
-    const void* hot[] = {table_refs, table_shape, table_fields, strs, strings_owned, intern, tables.items,
+    const void* hot[] = {table_refs, table_shape, strs, strings_owned, intern, tables.items,
                          closures.items, boxes.items, tables.slots.used, string_slots.used};
     uint8_t external = 0;
     for (size_t i = 0; i < sizeof(hot) / sizeof(hot[0]); i++) external += hot[i] != NULL && esp_ptr_external_ram(hot[i]);
@@ -3524,7 +3530,7 @@ static void debug_tables(void) {
         if (parts->arr_cap && !t->storage_array) arrays += pool_size(parts->arr_cap * element_size(t->elements));
         if (parts->hash_cap) hashes += pool_size(parts->hash_cap * sizeof(rt_entry));
     }
-    size_t handles = (size_t)table_hot_cap * (2 * sizeof(uint16_t) + sizeof(rt_value*));
+    size_t handles = (size_t)table_hot_cap * 2 * sizeof(uint16_t);
     printf("tables: %lu with a layout, %lu without; bytes: %lu headers and values, %lu arrays, %lu hash parts, "
            "%lu by handle for %u handles\n", (unsigned long)keyed, (unsigned long)plain, (unsigned long)headers,
            (unsigned long)arrays, (unsigned long)hashes, (unsigned long)handles, (unsigned)table_hot_cap);
@@ -3707,11 +3713,11 @@ void rt_reset(void) {
     intern_cap = intern_filled = 0;
     free(table_refs);
     free(table_shape);
-    free(table_fields);
     table_refs = table_shape = NULL;
-    table_fields = NULL;
     table_hot_cap = 0;
     cart_view = NULL;
+    cart_layouts = NULL;
+    cart_layout_count = 0;
     for (uint16_t i = 0; i < table_chunk_count; i++) free(table_chunks[i]);
     free(table_chunks);
     table_chunks = NULL;

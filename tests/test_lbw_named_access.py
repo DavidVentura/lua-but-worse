@@ -194,7 +194,7 @@ def test_a_read_of_one_layout_finds_tables_built_in_the_frame_and_on_the_heap(tm
     '''
     generated = compile_source(EVALUATOR, source, test_hooks=True)
     for name in ("pick", "pack"):
-        assert "TV.fields[" not in function_body(generated, name)
+        assert "rt_heap_values(" not in function_body(generated, name)
     check(source, tmp_path, run_cart, kind_checks, ['-1 9 3 -3'])
 
 
@@ -217,7 +217,7 @@ def test_a_row_reads_tables_of_no_layout_as_lacking_the_key(tmp_path, run_cart, 
     end
     '''
     main = function_body(compile_source(EVALUATOR, source, test_hooks=True), "main")
-    assert "RT_ROW(" in main and "rt_get(" not in main and "rt_setindex(" not in main
+    assert re.search(r"ROW\d+\[rt_", main) and "rt_get(" not in main and "rt_setindex(" not in main
     run = run_cart(source, tmp_path, kind_checks=kind_checks)
     assert run.returncode == 0, run.stdout + run.stderr
     lines = run.stdout.splitlines()

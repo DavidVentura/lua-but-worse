@@ -722,7 +722,7 @@ class CartGen:
             self.layouts += [
                 f"static const uint16_t LK{n}[] = {{{', '.join(map(str, kidx))}}};",
                 f"static const uint8_t LI{n}[] = {{{', '.join(map(str, index))}}};",
-                f"static const rt_layout LAYOUT{n} = {{{cap}, {0x8001 + n}, {len(keys)}, "
+                f"static const rt_layout LAYOUT{n} = {{{cap}, {n + 1}, {len(keys)}, "
                 f"{arranged.count(SlotKind.BOXED)}, {arranged.count(SlotKind.MAYBE_NUMBER)}, {arranged.count(SlotKind.NUMBER)}, "
                 f"{arranged.count(SlotKind.STRING)}, {arranged.count(SlotKind.TABLE)}, "
                 f"{arranged.count(SlotKind.FUNCTION)}, RT_SLOT_{arranged.elements.name}, {arranged.bytes_c(SlotKind.TRUTH)}, "
@@ -849,6 +849,8 @@ class CartGen:
             # the global _ENV as a table, and the globals only ever named through it
             out.append("static rt_value ENV, ENV_REST;")
         out += self.layouts
+        # by id, the tables of no layout taking id 0
+        out.append(f"static const rt_layout* const LAYOUTS[] = {{{', '.join(['NULL'] + [f'&LAYOUT{n}' for n in range(len(self.shapes))])}}};")
         out += self.fields.declarations()
         out += [f"static const {ctype} D{i}[{len(items)}] = {{{', '.join(items)}}};"
                 for i, ((ctype, items), _) in enumerate(self.data.items())]
@@ -1045,7 +1047,7 @@ class CartGen:
             "    memset(G, 0, sizeof(G));",
             f"    rt_register_cart_strs(K_BYTES, K_OFFSETS, {nconsts}, K);",
             "    rt_register_closures(CLOSURES_END);",
-            "    rt_register_tables(&TV);",
+            "    rt_register_tables(&TV, LAYOUTS, sizeof(LAYOUTS) / sizeof(LAYOUTS[0]));",
         ] + (["    env_init();"] if self.uses_env else []) + seeding + [
             "    cart_main(NULL, NULL, 0, NULL, 0);",
             "}",

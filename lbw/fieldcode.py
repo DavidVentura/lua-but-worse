@@ -91,7 +91,7 @@ class FieldCode:
         local = any(site in self.framed for site in sites)
         if guard == Guard.ERROR:
             return f"rt_table_values(&TV, {o})" if local else f"rt_heap_table_values(&TV, {o})"
-        return f"rt_values_of(&TV, {o})" if local else f"TV.fields[{o}.idx]"
+        return f"rt_values_of(&TV, {o})" if local else f"rt_heap_values(&TV, {o})"
 
     def row(self, key: bytes, sites: tuple[int, ...]) -> tuple[str, set[SlotKind], bool]:
         """The row of where key is, with the kinds of its slots in these sites' layouts and whether all have it; a site
@@ -115,7 +115,7 @@ class FieldCode:
         if self.checks == KindChecks.CHECKED:
             return f"rt_checked_place({o}, {row}, sizeof({row}) / sizeof({row}[0]))"
         layout = f"rt_table_layout(&TV, {o})" if guard == Guard.ERROR else f"rt_layout_of(&TV, {o})"
-        return f"{row}[RT_ROW({layout})]"
+        return f"{row}[{layout}]"
 
     def read(self, o: str, read: Read, guard: Guard) -> CRead:
         key = self.const_str(read.key)

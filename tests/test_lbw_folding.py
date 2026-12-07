@@ -502,7 +502,7 @@ def test_folded_tables_built_from_data_take_the_frame_storage_the_analysis_gave_
     function main() return 0 end
     '''
     c = compile_source(EVALUATOR, src, test_hooks=True)
-    assert re.search(r"rt_tables_from_data\(D\d+, D\d+, L\d+_s, NULL, ", c)
+    assert re.search(r"rt_tables_from_data\(D\d+, L\d+_s, NULL, ", c)
     run = run_cart(src, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ["42"]

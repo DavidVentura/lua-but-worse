@@ -355,10 +355,10 @@ void* rt_array_begin(uint16_t n, rt_slot_kind elements, rt_table_storage* storag
 // a table whose array part keeps its elements as `elements`; rt_table_new's keeps values
 rt_value rt_table_new_typed(uint16_t narr, uint16_t nhash, rt_slot_kind elements);
 // Tables whose every entry the compiler worked out, built from the bytes it wrote for them (lbw/tabledata.py):
-// their shapes' layouts, the storages they are built in and the tables they hold that the cart had already, as the
-// data names them; the tables it names as handed out go to outputs, each owned
-void rt_tables_from_data(const uint8_t* data, const rt_layout* const* layouts, rt_table_storage* const* storages,
-                         const rt_value* inputs, rt_value* outputs);
+// the storages they are built in and the tables they hold that the cart had already, as the data names them, and
+// the layouts of their shapes by the ids the cart registered; the tables it names as handed out go to outputs, each owned
+void rt_tables_from_data(const uint8_t* data, rt_table_storage* const* storages, const rt_value* inputs,
+                         rt_value* outputs);
 // an unboxed slot of a table's values, at an offset in bytes the compiler worked out from its layout
 #define RT_SLOT(values, type, offset) (*(type*)((uint8_t*)(values) + (offset)))
 // a constructor's value for an unboxed slot: the handle as the slot keeps it, with
@@ -503,16 +503,14 @@ void rt_setindex(rt_value obj, rt_value key, rt_value value);
 typedef struct {
     // the layout id of a shaped table, 0 for any other
     const uint16_t* shape;
-    // a shaped table's values
-    rt_value* const* fields;
+    // a shaped table's values follow its struct
     rt_table* const* items;
     rt_pinned pinned;
 } rt_tables_view;
-// after the cart registered its strings and closures, whose pinned handles the view carries
-void rt_register_tables(rt_tables_view* view);
-// a row of where one key is in each layout keeps, at RT_ROW(id), the entry for the tables of layout id: a cart's
-// layout n, of id 0x8001 + n, at n + 1, and at 0 the tables of no layout, whose id is 0
-#define RT_ROW(id) ((id) & 0x7FFFu)
+// The cart's view, after the cart registered its strings and closures, whose pinned handles the view carries, and
+// its n layouts by id: a cart's layout k has id k + 1, and layouts[0], for the tables of no layout, is NULL. A row
+// of where one key is in each layout keeps the entry for the tables of layout id at index id.
+void rt_register_tables(rt_tables_view* view, const rt_layout* const* layouts, uint16_t n);
 // Where a key is in a layout, as the compiler works it out for an access, and in a row of where one key is in each
 // layout by id: present, the slot's kind, a maybe-number's presence bit, and its offset in bytes from the values
 #define RT_PLACE(kind, bit, offset) (0x80000000u | (uint32_t)(kind) << 24 | (uint32_t)(bit) << 16 | (uint32_t)(offset))
@@ -532,7 +530,7 @@ void rt_put(rt_value t, uint32_t place, uint16_t key, rt_value value);
 // the same for a value the caller no longer reads, whose reference the table takes over
 void rt_put_owned(rt_value t, uint32_t place, uint16_t key, rt_value owned);
 static inline rt_value* rt_values_of(const rt_tables_view* view, rt_value t) {
-    return t.tag == RT_LOCAL_TAB ? (rt_value*)(t.local + 1) : view->fields[t.idx];
+    return t.tag == RT_LOCAL_TAB ? (rt_value*)(t.local + 1) : (rt_value*)(view->items[t.idx] + 1);
 }
 static inline uint16_t rt_layout_of(const rt_tables_view* view, rt_value t) {
     if (t.tag != RT_LOCAL_TAB) return view->shape[t.idx];
@@ -547,7 +545,11 @@ static inline rt_value* rt_table_values(const rt_tables_view* view, rt_value t) 
 // rt_table_values for tables the compiler proved are never built in a frame's storage
 static inline rt_value* rt_heap_table_values(const rt_tables_view* view, rt_value t) {
     if (t.tag != RT_TAB) rt_index_fail(t);
-    return view->fields[t.idx];
+    return (rt_value*)(view->items[t.idx] + 1);
+}
+// the values of a table the compiler proved is a heap table
+static inline rt_value* rt_heap_values(const rt_tables_view* view, rt_value t) {
+    return (rt_value*)(view->items[t.idx] + 1);
 }
 static inline uint16_t rt_table_layout(const rt_tables_view* view, rt_value t) {
     if (!rt_is_table(t)) rt_index_fail(t);
@@ -954,7 +956,7 @@ static inline int32_t rt_std_bnot(rt_value a) {
 
 // Bumped whenever what carts and the firmware pass between them changes without changing the names below (a
 // value's layout, how it's passed): carts built for another number would load and then misbehave.
-#define RT_ABI 10
+#define RT_ABI 11
 
 // Every out-of-line symbol compiled carts may reference: the ELF loader resolves carts against this list,
 // so a function added above but missing here fails to load instead of linking against garbage.

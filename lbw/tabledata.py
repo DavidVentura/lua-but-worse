@@ -28,7 +28,7 @@ Item = Union[None, bool, int, StringConstant, TableRef]
 
 @dataclass(frozen=True)
 class Shaped:
-    """A table of a layout, with the value of each of its slots in slot order."""
+    """A table of a layout, by the id the cart registers it under, with the value of each of its slots in slot order."""
     layout: int
     arranged: Layout
     values: tuple[Item, ...]
