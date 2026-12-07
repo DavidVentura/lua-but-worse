@@ -1,5 +1,5 @@
 """The whole-cart value flow (lbw/valueflow.py): what each variable, parameter and field can hold."""
-from lbw import valueflow
+from lbw import ir, valueflow
 from lbw.cartfold import Folding
 from lbw.codegen import CartGen, ENTRY_POINTS
 from lbw.compile import builtins_from
@@ -958,3 +958,36 @@ def test_tables_on_many_chains_are_followed_once_for_all_of_them(monkeypatch):
     solved("function main()\n" + "\n".join(chain + reads) + "\nend")
     followed = [key for key in solvers[-1].done if isinstance(key, tuple) and key[0] == "missed"]
     assert len(followed) <= objects + levels
+
+
+def test_reads_through_the_global_table_are_told_from_the_bits_of_what_their_tables_are(monkeypatch):
+    # an access in a cart whose every value can be every table reads most of the cart's tables, and the start order
+    # asks of each access whether one of them is the global table or reaches it along a chain of __index tables
+    solvers = []
+    init = valueflow._Solver.__init__
+
+    def capture(self, *arguments):
+        solvers.append(self)
+        init(self, *arguments)
+    monkeypatch.setattr(valueflow._Solver, "__init__", capture)
+    tables = "\n".join(f"add(every, {{x = {i}}})" for i in range(50))
+    solved(f"""
+    every = {{}}
+    speed = 1
+    function main()
+        {tables}
+        for t in all(every) do printh(t.x) end
+        local env = setmetatable({{}}, {{__index = _ENV}})
+        printh(env.speed)
+    end
+    """)
+    solver = solvers[-1]
+    reads = solver.table_global_reads()
+    decoded = []
+    decode = solver.decode
+    monkeypatch.setattr(solver, "decode", lambda bits: decoded.append(bits) or decode(bits))
+    found = [reads(fid, op) for fid, function in solver.functions.items() for block in function.blocks
+             for op in block.operations if isinstance(op, ir.LoadIndex)]
+    assert frozenset({"speed"}) in found
+    # what the chains of the tables are made of is decoded once for each table, not each access's tables
+    assert sum(bits.bit_count() for bits in decoded) < 50

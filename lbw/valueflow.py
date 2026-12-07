@@ -1434,9 +1434,26 @@ class _Solver:
                 return frozenset(names[k.value] for k in keys if k.value in names)
             return EveryGlobal.EVERY
 
+        # as bits, the global table, and the tables whose chain reaches it: an access's tables are most of the
+        # cart's in a cart whose every value can be every table, and each access would go through all of them
+        reaching_bits: list[int] = []
+
+        def reaching_tables() -> tuple[int, int]:
+            if not reaching_bits:
+                found = 0
+                for value, index in self.index.items():
+                    if isinstance(value, Table) and chain_reaches(value.site):
+                        found |= 1 << index
+                own = self.index.get(Table(GLOBALS))
+                reaching_bits.extend((0 if own is None else 1 << own, found))
+            return reaching_bits[0], reaching_bits[1]
+
         def indexed(fid: int, owner: ir.Value, key: Callable[[], GlobalReads], mode: ir.IndexMode) -> GlobalReads:
-            sites = [value.site for value in held(("v", fid, owner)) if isinstance(value, Table)]
-            if any(site == GLOBALS or mode == ir.IndexMode.LUA and chain_reaches(site) for site in sites):
+            node = self.ids.get(("v", fid, owner))
+            if node is None:
+                return frozenset()
+            globals_table, chained = reaching_tables()
+            if self.bits_held(node) & (chained if mode == ir.IndexMode.LUA else globals_table):
                 return key()
             return frozenset()
 
