@@ -11,7 +11,7 @@ from lbw.c import KindChecks
 from lbw.compile import compile_source
 from lbw.valueflow import Primitive, Table
 from test_lbw_ownership import function_body
-from test_lbw_valueflow import solved, variable
+from test_lbw_valueflow import function, solved, variable
 
 MAPPED = '''
 function mp(array, fn)
@@ -111,3 +111,23 @@ def test_a_call_reaching_the_tables_of_many_contexts_of_one_constructor_isnt_meg
     end
     ''')
     assert not any(context.site == valueflow.MERGED for context in flow.contexts), flow.contexts
+
+
+def test_a_call_that_goes_megamorphic_leaves_no_context_of_its_own_for_what_it_reached_first():
+    count = valueflow.MEGAMORPHIC + 6
+    functions = "\n".join(f"function f{i}(x) return x end" for i in range(count))
+    listed = ",".join(f"f{i}" for i in range(count))
+    flow, infos = solved(f'''
+    {functions}
+    function many() return {{{listed}}} end
+    function main()
+        local g=f0
+        if (rnd(1)<0.5) g=many()[flr(rnd({count}))+1]
+        g(1)
+    end
+    ''')
+    # f0 reaches the call before many's functions do: had it been called on its own then, its context would stay
+    # beside the merged one the call joins once it can reach them all
+    first = function(infos, "f0").index
+    reached = [context for context in flow.contexts if context.function == first]
+    assert reached and all(context.site == valueflow.MERGED for context in reached), reached

@@ -817,6 +817,17 @@ class _Without:
     excluded: int
 
 
+@dataclass(frozen=True)
+class _CallsApart:
+    """The calls of callees a call reached, each on its own, made once the solve has nothing else to do if still_apart
+    holds then: past it the call is merged, and the merged call makes them."""
+    key: tuple[object, ...]
+    callees: tuple[AbstractValue, ...]
+    args: list[int]
+    result: tuple[object, ...]
+    still_apart: Callable[[], bool]
+
+
 class _Solver:
     def __init__(self, res: Resolution, functions: dict[int, ir.Function], infos: dict[int, FunctionInfo],
                  is_builtin: Callable[[str], bool], direct: dict, facts: dict[str, Builtin], initialized: set[str]):
@@ -933,6 +944,11 @@ class _Solver:
         self.counts: dict[tuple, ResultCount] = {}
         self.count_watchers: dict[tuple, list] = {}
         self.count_pending: deque[tuple] = deque()
+        # what a call that can still go megamorphic reaches waits for the solve to have nothing else to do: the
+        # values a call reaches come in over many steps, and a call merged only after calling some of them on its own
+        # would keep their contexts beside the merged one, each with its tables and accesses, though the merged call
+        # gives its result all theirs give
+        self.apart: deque[_CallsApart] = deque()
         self.operation_points: dict[tuple, tuple] = {}
         # a global's node after operations that can write it: the node before them, and what each wrote
         self.global_previous: dict[int, tuple[int, list[int], GlobalRef]] = {}
@@ -1071,7 +1087,13 @@ class _Solver:
         return True
 
     def run(self):
-        while self.pending or self.reactions or self.count_pending:
+        while self.pending or self.reactions or self.count_pending or self.apart:
+            if not (self.pending or self.reactions or self.count_pending):
+                calls = self.apart.popleft()
+                if calls.still_apart():
+                    for callee in calls.callees:
+                        self.invoke(calls.key, callee, calls.args, calls.result)
+                continue
             if self.count_pending:
                 react, count = self.count_pending.popleft()
                 react(count)
@@ -1564,8 +1586,7 @@ class _Solver:
                 merged = True
                 self.megamorphic(key, method, args, result, lambda value: True)
                 return
-            for c in new:
-                self.invoke(key, c, given, result)
+            self.apart.append(_CallsApart(key, tuple(new), given, result, lambda: not merged))
         self.watch(self.node(("index results", access)), lambda new: call(new, args))
 
         def sites(new):
@@ -1607,8 +1628,7 @@ class _Solver:
             if len(reached) > megamorphic:
                 self.megamorphic(key, callee, args, result, accept)
                 return
-            for c in accepted:
-                self.invoke(key, c, args, result)
+            self.apart.append(_CallsApart(key, tuple(accepted), args, result, lambda: len(reached) <= megamorphic))
         self.watch(callee, react)
 
     def megamorphic(self, key: tuple, callee: int, args: list[int], result: tuple,
