@@ -2375,6 +2375,10 @@ class _Solver:
             self.block_bindings[function, target] = {}
         incoming = self.block_bindings[function, target]
         restrictions = self.branch_restriction(function, predecessor, target)
+        # the variables the branch narrows, each of which must hold something of a kind it lets through for the
+        # branch to be taken: a branch narrowing one to nothing is never taken, and its block would otherwise run
+        # with values that never come
+        narrowed: list[tuple[int, int]] = []
         for binding, source in previous.items():
             restriction = restrictions.get(binding)
             if restriction is None:
@@ -2401,6 +2405,7 @@ class _Solver:
             if shared:
                 incoming[binding] = self.node(("binding", function, target, binding))
             self.narrow(original, incoming[binding], allowed)
+            narrowed.append((original, allowed.mask))
             if isinstance(binding, GlobalRef):
                 name = Str(p8scii.encode(binding.name))
                 for changed in writes:
@@ -2422,7 +2427,22 @@ class _Solver:
                                    self.add(dest, new - excluded if allowed else new & excluded))
                     else:
                         self.edge(self.v(function, value), self.v(function, op.result))
-        self.reactions.append((lambda _: self.activate(function, target), self.bits({Primitive.TRUE})))
+        def taken():
+            self.done.add(("taken edge", function, predecessor, target))
+            self.activate(function, target)
+        if not narrowed:
+            self.reactions.append((lambda _: taken(), self.bits({Primitive.TRUE})))
+            return
+        waiting = set(range(len(narrowed)))
+
+        def passed(index: int, mask: int, new: frozenset):
+            if index not in waiting or not any(kind(value) & mask for value in new):
+                return
+            waiting.discard(index)
+            if not waiting:
+                taken()
+        for index, (original, mask) in enumerate(narrowed):
+            self.watch(original, lambda new, index=index, mask=mask: passed(index, mask, new))
 
     def narrow(self, source: int, dest: int, narrowing: Narrowing):
         """dest gets what source holds that narrowing lets through."""
@@ -3176,7 +3196,7 @@ def _finish(solver: _Solver) -> ValueFlow:
                      {site: frozenset(names) for site, names in solver.constructed.items()}, frozenset(solver.initialized),
                      frozenset(solver.invoked), CartNames(frozenset(solver.cart_names), solver.cart_names_unknown),
                      frozenset(key[1] for key in solver.done if key[0] == "function"),
-                     frozenset((key[1], key[2], key[3]) for key in solver.done if key[0] == "cfg edge"),
+                     frozenset((key[1], key[2], key[3]) for key in solver.done if key[0] == "taken edge"),
                      frozenset(solver.points), solver.counts, frozenset(solver.bundles), _metatabled(solver))
     # the reactions close over the solver, so it would wait for a collection, which compile_cart pauses, to free all
     # it built: without them it goes as soon as it's done

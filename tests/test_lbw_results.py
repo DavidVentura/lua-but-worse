@@ -96,3 +96,21 @@ def test_expanded_prefixes_survive_nested_result_calls(tmp_path, run_cart):
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['3', '7', '8', '3']
+
+
+def test_a_branch_narrowing_a_variable_to_nothing_is_never_taken(tmp_path, run_cart):
+    # t is only ever a table, so the code after the type test never runs, and split there has no count
+    source = '''
+    function pieces(t)
+        if type(t) == "table" then return #t end
+        return split(t, ",")
+    end
+    function main()
+        printh(pieces({1, 2}))
+        add({}, pieces({3}))
+        return 0
+    end
+    '''
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['2']
