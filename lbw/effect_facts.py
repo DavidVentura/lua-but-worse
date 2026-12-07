@@ -83,44 +83,65 @@ class Effects:
     def joined(effects: "Iterable[Effects]") -> "Effects":
         """The join of all of effects, each set gathered once: joining them one at a time copies what the ones
         before gave again at every step, and a call can reach hundreds of functions that each touch most tables."""
-        sets: dict[str, set] = {name: set() for name in SET_FIELDS}
-        flags = dict.fromkeys(FLAG_FIELDS, False)
+        gathered = GatheredEffects(Effects())
         for effect in effects:
-            for name, gathered in sets.items():
-                gathered.update(getattr(effect, name))
-            for name in FLAG_FIELDS:
-                flags[name] = flags[name] or getattr(effect, name)
-        return Effects(**{name: frozenset(gathered) for name, gathered in sets.items()}, **flags)
+            gathered.take(effect)
+        return gathered.effects()
 
 
 class GatheredEffects:
     """Effects gathered a part at a time, in sets that grow in place, telling what each part adds."""
 
     def __init__(self, start: Effects):
-        self.sets: dict[str, set] = {name: set(getattr(start, name)) for name in SET_FIELDS}
-        self.flags: dict[str, bool] = {name: getattr(start, name) for name in FLAG_FIELDS}
+        self.global_reads = set(start.global_reads)
+        self.global_writes = set(start.global_writes)
+        self.captured_reads = set(start.captured_reads)
+        self.captured_writes = set(start.captured_writes)
+        self.table_reads = set(start.table_reads)
+        self.table_writes = set(start.table_writes)
+        self.array_writes = set(start.array_writes)
+        self.callbacks, self.suspends, self.unknown = start.callbacks, start.suspends, start.unknown
+        self.external, self.allocates, self.may_error = start.external, start.allocates, start.may_error
+
+    def take(self, effect: Effects) -> None:
+        self.global_reads.update(effect.global_reads)
+        self.global_writes.update(effect.global_writes)
+        self.captured_reads.update(effect.captured_reads)
+        self.captured_writes.update(effect.captured_writes)
+        self.table_reads.update(effect.table_reads)
+        self.table_writes.update(effect.table_writes)
+        self.array_writes.update(effect.array_writes)
+        self.callbacks = self.callbacks or effect.callbacks
+        self.suspends = self.suspends or effect.suspends
+        self.unknown = self.unknown or effect.unknown
+        self.external = self.external or effect.external
+        self.allocates = self.allocates or effect.allocates
+        self.may_error = self.may_error or effect.may_error
 
     def add(self, effect: Effects) -> "Effects | None":
         """Takes in effect, and gives what of it wasn't here, or None if all of it was."""
-        new_sets = {}
-        for name, held in self.sets.items():
-            gained = getattr(effect, name) - held
-            if gained:
-                held.update(gained)
-                new_sets[name] = gained
-        new_flags = {name: True for name, held in self.flags.items() if not held and getattr(effect, name)}
-        self.flags.update(new_flags)
-        if not new_sets and not new_flags:
-            return None
-        return Effects(**new_sets, **new_flags)
+        gained = Effects(
+            global_reads=effect.global_reads - self.global_reads,
+            global_writes=effect.global_writes - self.global_writes,
+            captured_reads=effect.captured_reads - self.captured_reads,
+            captured_writes=effect.captured_writes - self.captured_writes,
+            table_reads=effect.table_reads - self.table_reads,
+            table_writes=effect.table_writes - self.table_writes,
+            array_writes=effect.array_writes - self.array_writes,
+            callbacks=effect.callbacks and not self.callbacks, suspends=effect.suspends and not self.suspends,
+            unknown=effect.unknown and not self.unknown, external=effect.external and not self.external,
+            allocates=effect.allocates and not self.allocates, may_error=effect.may_error and not self.may_error)
+        self.take(gained)
+        return None if gained == NO_EFFECTS else gained
 
     def effects(self) -> Effects:
-        return Effects(**{name: frozenset(held) for name, held in self.sets.items()}, **self.flags)
+        return Effects(frozenset(self.global_reads), frozenset(self.global_writes), frozenset(self.captured_reads),
+                       frozenset(self.captured_writes), frozenset(self.table_reads), frozenset(self.table_writes),
+                       frozenset(self.array_writes), self.callbacks, self.suspends, self.unknown, self.external,
+                       self.allocates, self.may_error)
 
 
-SET_FIELDS = ("global_reads", "global_writes", "captured_reads", "captured_writes", "table_reads", "table_writes",
-              "array_writes")
-FLAG_FIELDS = ("callbacks", "suspends", "unknown", "external", "allocates", "may_error")
+NO_EFFECTS = Effects()
 
 
 def custom_iteration(kind: ir.IteratorKind, summaries: TypeSummaries) -> bool:
@@ -128,18 +149,22 @@ def custom_iteration(kind: ir.IteratorKind, summaries: TypeSummaries) -> bool:
     return kind.metamethod is not None and summaries.may_define(kind.metamethod.decode())
 
 
+def _calls_back(name: str, calls: Calls, summaries: TypeSummaries) -> bool:
+    match calls:
+        case Calls.NEVER:
+            return False
+        case Calls.EQUALITY:
+            return summaries.may_define("__eq")
+        case Calls.ITERATION:
+            return custom_iteration(ir.IteratorKind[name.upper()], summaries)
+        case Calls.ALWAYS:
+            return True
+
+
 def builtin_effects(name: str, summaries: TypeSummaries) -> Effects:
     builtin = summaries.facts[name]
     first = frozenset({Parameter(0)})
-    match builtin.calls:
-        case Calls.NEVER:
-            callbacks = False
-        case Calls.EQUALITY:
-            callbacks = summaries.may_define("__eq")
-        case Calls.ITERATION:
-            callbacks = custom_iteration(ir.IteratorKind[name.upper()], summaries)
-        case Calls.ALWAYS:
-            callbacks = True
+    callbacks = _calls_back(name, builtin.calls, summaries)
     return Effects(table_reads=first if builtin.reads else frozenset(),
                    table_writes=first if builtin.writes else frozenset(),
                    array_writes=first if builtin.array_writes else frozenset(),
