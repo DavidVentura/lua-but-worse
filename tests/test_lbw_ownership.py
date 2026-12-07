@@ -1,7 +1,11 @@
+import re
+
 import pytest
 
+from lbw.compile import compile_source
 from lbw.lattice import ANY, BOOL, FUN, NIL, NONE, NUM, STR, TAB, THREAD
 from lbw.ownership import Lifetime, Ownership, classify
+from conftest import EVALUATOR
 
 
 @pytest.mark.parametrize("types", [NIL, BOOL, NUM, NIL | BOOL | NUM])
@@ -135,3 +139,36 @@ def test_captured_dynamic_values_survive_suspension_and_loop_reuse(tmp_path, run
     assert run.stdout.splitlines() == ['1', 'dynamic', '1', 'dynamic',
                                        '2', 'dynamic', '2', 'dynamic',
                                        '3', 'dynamic', '3', 'dynamic']
+
+
+def function_body(generated: str, name: str) -> str:
+    match = re.search(rf"\nstatic \w+ f\d+_{name}\w*\([^;{{]*\) {{\n.*?\n}}\n", generated, re.S)
+    assert match, name
+    return match.group(0)
+
+
+def test_a_local_built_in_storage_two_callers_up_is_released_by_its_tag(tmp_path, run_cart):
+    # minus builds where rotate says through vec, so d may be a frame table, which a trusted build doesn't count:
+    # an untested release would call out of line to do nothing
+    source = '''
+    function vec(x,y) return {x=x,y=y} end
+    function minus(a,b) return vec(a.x-b.x,a.y-b.y) end
+    function rotate(points,o)
+        local out={}
+        for p in all(points) do
+            local d=minus(p,o)
+            add(out,vec(d.y,d.x))
+        end
+        return out
+    end
+    function main()
+        for p in all(rotate({vec(1,2),vec(3,5)},vec(1,1))) do printh(p.x..","..p.y) end
+        return 0
+    end
+    '''
+    rotate = function_body(compile_source(EVALUATOR, source, test_hooks=True), "rotate")
+    assert "_table" in rotate
+    assert "rt_release_ref" not in rotate
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ["1,0", "4,2"]

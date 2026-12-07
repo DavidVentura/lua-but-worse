@@ -789,6 +789,7 @@ class CartGen:
         # a table built in a frame's storage is a pointer, which a table handle can't hold
         framed = frame_built(((id(info), function) for info, function, _ in emitted), self.metamethod_calls,
                              self.direct_calls)
+        self.framed = framed
         shape_keys = self.type_summaries.shape_keys
         boxed = frozenset((site, name) for site, keys in shape_keys.items() if site in self.frame_holders for name in keys
                           if any(isinstance(value, valueflow.Table) and value.site in framed

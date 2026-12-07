@@ -286,7 +286,7 @@ class FunctionEmitter:
         for value in self.definitions:
             types = self.flow.get(value)
             candidates = frozenset(v for v in flow.value(self.function.index, value) if value_kind(v) & types)
-            self.ownership[value] = classify(types, lifetime_of(candidates, self.cart.captured_functions))
+            self.ownership[value] = classify(types, lifetime_of(candidates, self.cart.captured_functions, self.cart.framed))
         # the statement each operation belongs to, counted from its block's start; its end shares the last one
         self.segments = {}
         for block in self.function.blocks:
@@ -970,12 +970,19 @@ class FunctionEmitter:
     def release_binding(self, binding):
         kind, name = self.bindings.get(binding, (None, None))
         if kind == "slot":
-            t = self.flow.var_types.get(id(binding.var), ANY) if isinstance(binding, LocalRef) else ANY
-            self.emit(self.release_c(name, classify(t, Lifetime.MAY_BE_COUNTED)))
+            self.emit(self.release_c(name, self.binding_ownership(binding)))
         elif kind == "box":
             self.emit(f"if ({name}) {{ rt_box_decref({name}); {name} = NULL; }}")
         elif kind == "builder":
             self.emit(f"rt_builder_clear(&{name});")
+
+    def binding_ownership(self, binding) -> Ownership:
+        if not isinstance(binding, LocalRef):
+            return classify(ANY, Lifetime.MAY_BE_COUNTED)
+        t = self.flow.var_types.get(id(binding.var), ANY)
+        flow = self.cart.type_summaries.flow
+        candidates = frozenset(v for v in flow.variable(binding.var) if value_kind(v) & t)
+        return classify(t, lifetime_of(candidates, self.cart.captured_functions, self.cart.framed))
 
     def block_liveness(self, block: ir.Block, uses_at: list[set]) -> Iterator[tuple[set, set]]:
         """What is live after each operation, and before it, in order."""
