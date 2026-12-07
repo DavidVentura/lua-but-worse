@@ -65,16 +65,19 @@ bool fix32_leq(fix32_t a, fix32_t b) {
 fix32_t fix32_sqrt(fix32_t v) {
 	// pico-8 gives 0 for a negative
 	if (v.bits <= 0) return fix32_from_bits(0);
-	// the root of the 16.32 value, truncated: a digit of the result per pair of bits
-	uint64_t rest = (uint64_t)(uint32_t)v.bits << 16, root = 0;
-	uint64_t bit = 1ull << (2 * ((63 - __builtin_clzll(rest)) / 2));
-	for (; bit; bit >>= 2) {
-		if (rest >= root + bit) {
-			rest -= root + bit;
-			root = (root >> 1) + bit;
-		} else {
-			root >>= 1;
-		}
+	// the root of the 16.32 value, truncated: a digit of the result per pair of bits, 16 pairs from v and then 8 of
+	// zeros. The remainder stays below twice the root, under 2^25, so it's all 32-bit arithmetic, which the ESP32
+	// does in single instructions.
+	uint32_t pairs = (uint32_t)__builtin_clz((uint32_t)v.bits) / 2;
+	uint32_t rest = (uint32_t)v.bits << (2 * pairs), root = 0, remainder = 0;
+	for (; pairs < 24; pairs++) {
+		remainder = (remainder << 2) | (rest >> 30);
+		rest <<= 2;
+		uint32_t trial = (root << 2) | 1;
+		// without a branch, as which way it goes is as good as random
+		uint32_t digit = remainder >= trial;
+		remainder -= trial & -digit;
+		root = (root << 1) | digit;
 	}
 	return fix32_from_bits((int32_t)root);
 }
