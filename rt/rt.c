@@ -1123,6 +1123,14 @@ void* rt_array_begin(uint16_t n, rt_slot_kind elements, rt_table_storage* storag
     return storage_fields(storage);
 }
 
+rt_value* rt_shape_new(const rt_layout* layout, rt_value* table) {
+    return rt_shape_begin(layout, NULL, RT_FRAME_COUNTED, table);
+}
+
+void* rt_array_new(uint16_t n, rt_slot_kind elements, rt_value* table) {
+    return rt_array_begin(n, elements, NULL, RT_FRAME_COUNTED, table);
+}
+
 void rt_values_from_nums(rt_value* values, const int32_t* nums, uint16_t n) {
     for (uint16_t i = 0; i < n; i++) values[i] = RT_NUM_BITS(nums[i]);
 }

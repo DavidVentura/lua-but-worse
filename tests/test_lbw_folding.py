@@ -451,7 +451,7 @@ def test_the_tables_a_call_at_the_start_left_are_built_from_data_as_the_cart_lay
     init = c[c.index("_init_direct(void) {"):]
     init = init[:init.index("\n}\n")]
     assert init.count("rt_tables_from_data(") == 1
-    assert "rt_rawset" not in init and "rt_shape_begin" not in init and "rt_array_begin" not in init
+    assert "rt_rawset" not in init and "rt_shape_" not in init and "rt_array_begin" not in init and "rt_array_new" not in init
     run = run_cart(src, tmp_path, Runner.INIT)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ["a13trues17", "b2.5[nil]falsecx", "truetruetruetruetrue", "3623432",

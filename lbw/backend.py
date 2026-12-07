@@ -2008,15 +2008,19 @@ class FunctionEmitter:
         # a value that may count is one a slot's kind takes as a reference (Layout.reference)
         refs = self.constructor_refs(arranged, checked)
         given_refs = self.constructor_refs(arranged, list(given))
-        storage = self.storage_target(allocate.storage) or "NULL"
+        storage = self.storage_target(allocate.storage)
         slot = self.slot()
         target = self.slot_ref(slot)
         self.expect_empty(target)
         # the fields are written where the table keeps them, rather than gathered for the runtime to copy
         fields = self.new_label("f")
-        kind = self.cart.frame_table(allocate.source.expression, frozenset(allocate.keys + allocate.grown),
-                                     frozenset(allocate.keys[i] for i in lent))
-        self.declare(CType.VALUES, fields, f"rt_shape_begin(&LAYOUT{n}, {storage}, {kind.value}, &{target})")
+        if storage is None:
+            begin = f"rt_shape_new(&LAYOUT{n}, &{target})"
+        else:
+            kind = self.cart.frame_table(allocate.source.expression, frozenset(allocate.keys + allocate.grown),
+                                         frozenset(allocate.keys[i] for i in lent))
+            begin = f"rt_shape_begin(&LAYOUT{n}, {storage}, {kind.value}, &{target})"
+        self.declare(CType.VALUES, fields, begin)
         by_slot: list[Optional[ir.Value]] = [None] * len(arranged.slots)
         for i, value in enumerate(values):
             by_slot[arranged.slots[i]] = value
@@ -2147,14 +2151,17 @@ class FunctionEmitter:
             self.store_unboxed(elements, Placement(kind, str(kind.facts.repr.size * i), 0), value)
 
     def construct_array(self, result: ir.Value, allocate: ir.Allocate, values: list[ir.Value], checked: list[int]):
-        storage = self.storage_target(allocate.storage) or "NULL"
+        storage = self.storage_target(allocate.storage)
         slot = self.slot()
         target = self.slot_ref(slot)
         self.expect_empty(target)
         elements = self.new_label("f")
         kind = self.cart.elements_of(allocate.source.expression)
-        held = self.cart.frame_table(allocate.source.expression, None, frozenset())
-        begin = f"rt_array_begin({len(values)}, {kind.c}, {storage}, {held.value}, &{target})"
+        if storage is None:
+            begin = f"rt_array_new({len(values)}, {kind.c}, &{target})"
+        else:
+            held = self.cart.frame_table(allocate.source.expression, None, frozenset())
+            begin = f"rt_array_begin({len(values)}, {kind.c}, {storage}, {held.value}, &{target})"
         if kind == SlotKind.BOXED:
             self.declare(CType.VALUES, elements, f"(rt_value*){begin}")
             self.write_fields(elements, values)

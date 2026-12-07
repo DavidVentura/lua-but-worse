@@ -26,10 +26,10 @@ def test_constructors_of_constant_numbers_copy_their_fix32_words_from_data(tmp_p
     assert re.search(r"static const int32_t D\d+\[4\] = \{\(int32_t\)0x00010000, \(int32_t\)0x00020000, "
                      r"\(int32_t\)0x00008000, \(int32_t\)0xfffd0000\}", generated)
     # an array of numbers keeps their words, so the data is copied in as it is
-    assert len(re.findall(r"rt_array_begin\(\d+, RT_SLOT_NUMBER, ", generated)) == 2
+    assert len(re.findall(r"rt_array_(?:begin|new)\(\d+, RT_SLOT_NUMBER, ", generated)) == 2
     assert len(re.findall(r"memcpy\(\w+, D\d+, sizeof\(D\d+\)\);", generated)) == 2
     # past what frame storage holds, the table is the heap's, still written in place
-    assert "rt_array_begin(300, RT_SLOT_NUMBER, NULL," in generated and "rt_rawset" not in generated
+    assert "rt_array_new(300, RT_SLOT_NUMBER, &" in generated and "rt_rawset" not in generated
     run = run_cart(src, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ["599", "1.5"]
