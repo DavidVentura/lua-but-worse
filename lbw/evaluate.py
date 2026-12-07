@@ -123,7 +123,7 @@ class Evaluator:
         library.rt_str_len.restype = ctypes.c_uint16
         library.rt_str_len.argtypes = [_Value]
         library.rt_array_begin.restype = ctypes.POINTER(_Value)
-        library.rt_array_begin.argtypes = [ctypes.c_uint16, ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(_Value)]
+        library.rt_array_begin.argtypes = [ctypes.c_uint16, ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(_Value)]
         library.rt_setindex.argtypes = [_Value, _Value, _Value]
         library.rt_num_slow.restype = ctypes.c_int32
         library.rt_num_slow.argtypes = [_Value, ctypes.c_int32]
@@ -274,7 +274,7 @@ class Evaluator:
             ctypes.memmove(ctypes.byref(value), ctypes.byref(made[id(folded)]), ctypes.sizeof(_Value))
             self.lib.lbw_hold(value)
             return value
-        elements = self.lib.rt_array_begin(len(folded.array), SlotKind.BOXED.facts.number, None, ctypes.byref(value))
+        elements = self.lib.rt_array_begin(len(folded.array), SlotKind.BOXED.facts.number, None, 0, ctypes.byref(value))
         if made is not None:
             made[id(folded)] = value
             tables[id(folded)] = folded

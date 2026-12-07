@@ -525,6 +525,19 @@ class ValueFlow:
     def string_writes(self, site: int) -> frozenset:
         return self._get(("strings", site))
 
+    def other_writes(self, site: int) -> frozenset:
+        """What writes with a key that is neither a number nor a string put in site's tables."""
+        return self._get(("others", site))
+
+    def table_keys(self, site: int) -> frozenset:
+        """The keys writes can put in site's tables: each constant string, and the kinds of the others."""
+        return self._get(("keys", site))
+
+    def resized(self, site: int) -> bool:
+        """Whether anything writes number keys to site's tables after they're built, or a builtin changes their
+        elements."""
+        return bool(self.bits.get(("resized", site), 0))
+
     def handlers(self, sites: frozenset[int], names: tuple[str, ...]) -> frozenset:
         """What the metatables of sites' tables hold under any of names."""
         # every operation of the cart's tables asks, mostly of the same tables

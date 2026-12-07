@@ -42,6 +42,7 @@ from .layout import CHAR_STRS, layout
 from .access import Fixed, Metatables, Tables, merged_keys, read as planned_read
 from .fieldcode import FieldCode, HeldTables
 from .ownership import counts
+from .frame_tables import FrameTable, frame_table
 from .slots import Counts, Held, Layout, SlotKind, arrangements, element_kind
 from .resumable import resumable_functions
 from .results import ResultCount, VARYING
@@ -387,6 +388,7 @@ class CartGen:
         self.data: dict[tuple[str, tuple[str, ...]], str] = {}
         self.shapes: dict[frozenset[bytes], int] = {}
         self.constructor_refs: dict[tuple[int, ...], int] = {}
+        self.frame_tables: dict[tuple[int, Optional[frozenset[bytes]]], FrameTable] = {}
         self.functions_out: list[list[str]] = []
         defined = self.defined_once()
         self.init = defined.get("_init")
@@ -780,6 +782,14 @@ class CartGen:
     def closure_handle(name: str) -> str:
         """The handle of the one closure of a function without upvalues, by the function's C name."""
         return f"CL_{name}"
+
+    def frame_table(self, site: int, layout_keys: Optional[frozenset[bytes]]) -> FrameTable:
+        """How a table of site counts references when built in a frame's storage."""
+        found = self.frame_tables.get((site, layout_keys))
+        if found is None:
+            found = self.frame_tables[site, layout_keys] = frame_table(self.flow, site, layout_keys,
+                                                                       self.captured_functions, self.pinned)
+        return found
 
     def builtin_wrapper(self, name: str) -> str:
         self.used_wrappers.add(name)

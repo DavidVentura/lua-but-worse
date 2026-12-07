@@ -34,7 +34,7 @@ static void strings(uint16_t n) {
 }
 static rt_value shaped(const rt_layout* layout, rt_table_storage* storage, rt_value value) {
     rt_value table = RT_NIL_V;
-    rt_value* fields = rt_shape_begin(layout, storage, &table);
+    rt_value* fields = rt_shape_begin(layout, storage, RT_FRAME_COUNTED, &table);
     for (uint16_t i = 0; i < layout->n; i++) fields[i] = value;
     uint8_t checked[64];
     for (uint8_t i = 0; i < layout->n; i++) checked[i] = i;
@@ -117,7 +117,7 @@ def test_a_local_array_moves_to_the_pool_when_it_outgrows_its_storage(tmp_path, 
     rt_arena_mark mark = rt_arena_now();
     rt_table_storage* storage = rt_arena_storage(2);
     rt_value t = RT_NIL_V;
-    rt_value* elements = rt_array_begin(2, RT_SLOT_BOXED, storage, &t);
+    rt_value* elements = rt_array_begin(2, RT_SLOT_BOXED, storage, RT_FRAME_COUNTED, &t);
     elements[0] = RT_INT(7);
     elements[1] = child;
     rt_incref(child);
@@ -135,7 +135,7 @@ def test_a_local_array_moves_to_the_pool_when_it_outgrows_its_storage(tmp_path, 
         return 0;
     }
     rt_decref(t);
-    assert(storage->table.tag == RT_NIL && table_refs[child.idx] == 1);
+    assert(storage->refs == 0 && table_refs[child.idx] == 1);
     rt_arena_rewind(mark);
     rt_decref(child);
     assert(rt_debug_tables_used() == 0);
@@ -151,7 +151,7 @@ def test_a_table_in_frame_storage_is_a_table_by_its_type_and_reaches_its_storage
     rt_arena_mark mark = rt_arena_now();
     rt_table_storage* storage = rt_arena_storage(2);
     rt_value local = RT_NIL_V;
-    rt_value* elements = rt_array_begin(2, RT_SLOT_BOXED, storage, &local);
+    rt_value* elements = rt_array_begin(2, RT_SLOT_BOXED, storage, RT_FRAME_PLAIN, &local);
     elements[0] = RT_INT(1);
     elements[1] = RT_INT(2);
     rt_value heap = rt_table_new(0, 0);
@@ -167,3 +167,63 @@ def test_a_table_in_frame_storage_is_a_table_by_its_type_and_reaches_its_storage
     rt_arena_rewind(mark);
     ''')
     assert out.split() == ["table", "table", "2"]
+
+
+def run_lifetimes_probe(tmp_path, runtime, body: str, checked: bool) -> subprocess.CompletedProcess:
+    source = tmp_path / "main.c"
+    source.write_text(PRELUDE + "int main(void) {\n" + body + "\n    return 0;\n}\n")
+    exe = tmp_path / ("checked" if checked else "trusted")
+    compile = [flag for flag in runtime.compile if flag != "-DRT_CHECK_LOCAL_LIFETIMES"]
+    compile += ["-DRT_CHECK_LOCAL_LIFETIMES"] if checked else []
+    objects = [str(o) for o in runtime.objects if o.stem != "rt"]
+    subprocess.run([*compile, str(source), *objects, "-lm", "-o", str(exe)], check=True, capture_output=True, text=True)
+    return runtime.run(exe)
+
+
+UNRELEASED = r'''
+    strings(1);
+    static uint16_t keys[1];
+    static uint8_t index[4];
+    static rt_layout layout;
+    layout = boxed_layout(1, keys, index, 4);
+    const rt_layout* layouts[] = {NULL, &layout};
+    rt_register_tables(&view, layouts, 2, 0);
+    rt_arena_mark mark = rt_arena_now();
+    rt_table_storage* storage = rt_arena_storage(1);
+    rt_value t = shaped(&layout, storage, RT_INT(1));
+    rt_arena_mark taken = rt_arena_now();
+    assert(taken.used > mark.used || taken.chunk != mark.chunk);
+    (void)t;
+    rt_arena_rewind(mark);
+    rt_arena_mark back = rt_arena_now();
+    assert(back.chunk == mark.chunk && back.used == mark.used);
+    printf("rewound\n");
+'''
+
+
+@pytest.mark.parametrize("checked", [False, True], ids=["trusted", "checked"])
+def test_a_rewind_only_restores_the_arena_and_a_checked_build_stops_at_a_frame_table_left_unreleased(tmp_path, runtime,
+                                                                                                      checked):
+    run = run_lifetimes_probe(tmp_path, runtime, UNRELEASED, checked)
+    if checked:
+        assert run.returncode != 0 and "outlived its frame" in run.stdout + run.stderr
+        return
+    assert run.returncode == 0 and run.stdout.split() == ["rewound"], run.stdout + run.stderr
+
+
+def test_a_checked_build_stops_at_a_plain_frame_table_holding_something_to_release(tmp_path, runtime):
+    run = run_lifetimes_probe(tmp_path, runtime, r'''
+    strings(1);
+    const rt_layout* layouts[] = {NULL};
+    rt_register_tables(&view, layouts, 1, 0);
+    rt_arena_mark mark = rt_arena_now();
+    rt_value t = RT_NIL_V;
+    rt_value* elements = rt_array_begin(1, RT_SLOT_BOXED, rt_arena_storage(1), RT_FRAME_PLAIN, &t);
+    elements[0] = RT_INT(1);
+    rt_value child = rt_table_new(0, 0);
+    rt_rawset(t, RT_INT(1), child);
+    rt_decref(child);
+    rt_decref(t);
+    rt_arena_rewind(mark);
+    ''', True)
+    assert run.returncode != 0 and "proven to hold nothing to release holds a counted element" in run.stdout + run.stderr

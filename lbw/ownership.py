@@ -34,6 +34,8 @@ def lifetime_of(values: frozenset[AbstractValue], captured_functions: frozenset[
 
 
 def immortal(value: AbstractValue, captured_functions: frozenset[int], pinned: Container[int]) -> bool:
+    """Whether a value is never counted: a scalar, a constant string, a builtin, a function without upvalues or a
+    pinned table."""
     if isinstance(value, (Primitive, Str, Native)):
         return value != Primitive.STRING
     if isinstance(value, Fn):

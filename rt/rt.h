@@ -27,9 +27,10 @@ typedef enum {
 // Set in the tag of a table built in a frame's storage, whose payload is then that storage rather than a handle: a
 // table is a table by its type alone, and only what reaches into one looks at this bit.
 #define RT_LOCAL 16u
-// A table in frame storage dies with its frame, or when its storage is next built in, as the compiler proved
-// nothing keeps it past either; so it counts no references. A build checking that proof counts them too, and stops
-// the cart when one is still referenced at its end.
+// A table in frame storage dies with its frame, or before its storage is next built in, as the compiler proved
+// nothing keeps it past either. One the compiler proved holds nothing to release (rt_frame_table) then needs no
+// count: nothing need know when it dies. A build checking those proofs counts them too, and stops the cart when one
+// is still referenced at its frame's end or held something to release.
 #ifdef RT_CHECK_LOCAL_LIFETIMES
 #define RT_LOCAL_COUNTED RT_COUNTED
 #else
@@ -39,7 +40,8 @@ typedef enum {
     RT_NIL = RT_TYPE_NIL,     // zeroed memory is nil
     RT_BOOL = RT_TYPE_BOOL,
     RT_NUM = RT_TYPE_NUM,
-    RT_LOCAL_TAB = RT_TYPE_TAB | RT_LOCAL | RT_LOCAL_COUNTED,
+    RT_LOCAL_TAB = RT_TYPE_TAB | RT_LOCAL | RT_COUNTED,
+    RT_LOCAL_TAB_PLAIN = RT_TYPE_TAB | RT_LOCAL | RT_LOCAL_COUNTED,
     RT_STR_PINNED = RT_TYPE_STR,
     RT_FUN_PINNED = RT_TYPE_FUN,
     RT_TAB_PINNED = RT_TYPE_TAB,
@@ -336,6 +338,8 @@ enum {
     RT_TABLE_LOCAL = 1 << 0,
     // its array part is its storage's buffer, which the table doesn't own
     RT_TABLE_STORAGE_ARRAY = 1 << 1,
+    // built in a frame's storage as RT_FRAME_PLAIN, which a build checking lifetimes holds it to when it dies
+    RT_TABLE_PLAIN = 1 << 2,
 };
 // the high bits of rt_table.flags: the log2 of its hash part's capacity, 0 for none
 #define RT_TABLE_HASH_SHIFT 4
@@ -357,21 +361,27 @@ typedef struct {
     rt_table_parts parts;
 } rt_table;
 struct rt_table_storage {
-    rt_value table;
-    // the storage taken from the arena before this one, which a rewind retires after it
-    struct rt_table_storage* below;
-    uint16_t capacity;
-    // counted only when checking lifetimes (RT_CHECK_LOCAL_LIFETIMES)
+    // counted by an RT_FRAME_COUNTED table, and by every one when checking lifetimes
     uint16_t refs;
+    // its place plus one among the tables in frame storage whose parts came from the pool, 0 if they didn't
+    uint16_t grown;
+#ifdef RT_CHECK_LOCAL_LIFETIMES
+    // its place among the live tables in frame storage, which a rewind checks none is in what it gives back
+    uint16_t live;
+#endif
     rt_table header;
-    // then capacity values
+    // aligned as the ESP aligns an rt_value, so the storage is the size the compiler's frame budget counts on every
+    // 32-bit target, checking lifetimes or not
+    _Alignas(8) rt_value values[];
 };
-// Where the frame arena reached, which a frame rewinds it to when it returns, giving back what it took after and
-// retiring the tables built in it
+// What a table built in a frame's storage can come to hold, as the compiler proved it: nothing to release when it
+// dies (a reference it counted, a buffer from the pool or a metatable), so it needn't know when that is and counts
+// no references; or something, so it counts them and releases what it holds with its last one
+typedef enum { RT_FRAME_PLAIN, RT_FRAME_COUNTED } rt_frame_table;
+// Where the frame arena reached, which a frame rewinds it to when it returns, giving back what it took after
 typedef struct {
     uint16_t chunk;
     uint32_t used;
-    rt_table_storage* live;
 } rt_arena_mark;
 rt_arena_mark rt_arena_now(void);
 void rt_arena_rewind(rt_arena_mark mark);
@@ -380,11 +390,11 @@ void* rt_arena_take(uint32_t bytes);
 rt_table_storage* rt_arena_storage(uint16_t capacity);
 // A table of this layout, in storage or else on the heap, stored owned into *table (which holds nothing): the
 // cart then writes every one of the returned fields before anything reads the table, without references
-rt_value* rt_shape_begin(const rt_layout* layout, rt_table_storage* storage, rt_value* table);
+rt_value* rt_shape_begin(const rt_layout* layout, rt_table_storage* storage, rt_frame_table kind, rt_value* table);
 // A constructor of only positional values, in storage or else on the heap, stored owned into *table (which holds
 // nothing): the cart then writes every one of the returned n elements, as `elements` keeps them and each with its
 // reference, before anything reads the table, and calls rt_array_trim after them if the last can be nil
-void* rt_array_begin(uint16_t n, rt_slot_kind elements, rt_table_storage* storage, rt_value* table);
+void* rt_array_begin(uint16_t n, rt_slot_kind elements, rt_table_storage* storage, rt_frame_table kind, rt_value* table);
 // a table whose array part keeps its elements as `elements`; rt_table_new's keeps values
 rt_value rt_table_new_typed(uint16_t narr, uint16_t nhash, rt_slot_kind elements);
 // Tables whose every entry the compiler worked out, built from the bytes it wrote for them (lbw/tabledata.py):

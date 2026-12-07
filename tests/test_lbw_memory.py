@@ -23,7 +23,7 @@ static rt_value shaped(const rt_layout* layout, const rt_value* values, const ui
     layouts[1] = layout;
     rt_register_tables(&view, layouts, 2, 0);
     rt_value table = RT_NIL_V;
-    rt_value* fields = rt_shape_begin(layout, storage, &table);
+    rt_value* fields = rt_shape_begin(layout, storage, RT_FRAME_COUNTED, &table);
     for (uint16_t i = 0; i < layout->n; i++) fields[i] = values[i];
     if (nchecked) rt_shape_refs(table, checked, nchecked);
     return table;
@@ -152,7 +152,7 @@ static int probe_shaped_tables(int local) {
     rt_rawset(table,RT_CONST_STR(RT_CHAR_STRS+2),RT_NIL_V);
     assert(rt_get(table,RT_CONST_STR(RT_CHAR_STRS+2)).tag==RT_NIL);
     rt_decref(table);
-    assert(storage->table.tag==RT_NIL && rt_debug_tables_used()==0);
+    assert(storage->refs==0 && rt_debug_tables_used()==0);
     rt_reset();
     return 0;
 }
@@ -196,7 +196,7 @@ static int probe_shaped_release(int local) {
             }
         }
         rt_decref(table);
-        assert(storage->table.tag==RT_NIL && rt_debug_tables_used()==0);
+        assert(storage->refs==0 && rt_debug_tables_used()==0);
         assert(rt_debug_strings_used()==3);
     }
     rt_reset();
@@ -237,7 +237,7 @@ static int probe_local_values(int variant) {
         rt_decref(table);
         assert(storage->refs==1 && local_values_read_x(alias).num.i==9);
         rt_release(&alias);
-        assert(storage->refs==0 && storage->table.tag==RT_NIL);
+        assert(storage->refs==0);
     }
     rt_reset();
     return 0;
@@ -288,7 +288,7 @@ LOCAL_ARRAYS = '''
 static void local_arrays_frame(rt_value child, unsigned grow) {
     rt_table_storage* storage=rt_arena_storage(2);
     rt_value table=RT_NIL_V;
-    rt_value* slots=rt_array_begin(2,RT_SLOT_BOXED,storage,&table);
+    rt_value* slots=rt_array_begin(2,RT_SLOT_BOXED,storage,RT_FRAME_COUNTED,&table);
     slots[0]=RT_INT(7);
     slots[1]=child;
     rt_incref(child);
@@ -303,7 +303,7 @@ static void local_arrays_frame(rt_value child, unsigned grow) {
     }
     if (grow==2) return;
     rt_decref(table);
-    assert(storage->table.tag==RT_NIL);
+    assert(storage->refs==0);
 }
 static int probe_local_arrays(int grow) {
     static const uint16_t strings_offsets[]={0,5};

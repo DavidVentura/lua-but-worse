@@ -377,7 +377,7 @@ def test_runtime_reset_after_local_storage_frame_unwinds(tmp_path, runtime):
     static rt_value shaped(const rt_layout* layout, const rt_value* values, const uint8_t* checked, uint8_t nchecked,
                            rt_table_storage* storage) {
         rt_value table = RT_NIL_V;
-        rt_value* fields = rt_shape_begin(layout, storage, &table);
+        rt_value* fields = rt_shape_begin(layout, storage, RT_FRAME_COUNTED, &table);
         for (uint16_t i = 0; i < layout->n; i++) fields[i] = values[i];
         if (nchecked) rt_shape_refs(table, checked, nchecked);
         return table;
@@ -833,3 +833,26 @@ def test_whether_owners_grew_since_looks_at_the_fewer_of_them_and_what_grew_sinc
     assert function.grown_since(frozenset(owners[:2]), 1)
     assert not function.grown_since(frozenset(owners[:2]), 2)
     assert Counted.asked <= 4
+
+
+def test_a_frame_table_counts_references_only_where_it_can_hold_something_to_release(tmp_path, run_cart):
+    source = '''
+    function main()
+        local total=0
+        local word=sub("abcd",1,2+flr(rnd(1)))
+        for i=1,3 do
+            local point={x=i,y=i*2}
+            total+=point.x+point.y
+            local named={x=i,name=word..i}
+            total+=#named.name
+        end
+        printh(total)
+        return 0
+    end
+    '''
+    generated = compile_source(EVALUATOR, source, test_hooks=True)
+    begins = [line for line in generated.splitlines() if "rt_shape_begin(" in line]
+    assert len(begins) == 2 and "RT_FRAME_PLAIN" in begins[0] and "RT_FRAME_COUNTED" in begins[1], begins
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['27']

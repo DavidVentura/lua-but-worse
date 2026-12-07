@@ -366,24 +366,20 @@ static void check_pinned(rt_value v, rt_slot_kind kind, const char* where) {
 
 void rt_check_kind(rt_value v, uint8_t kinds, const char* where) {
     uint8_t kind = 0;
-    switch (v.tag) {
-        case RT_NIL: kind = RT_KIND_NIL; break;
-        case RT_BOOL: kind = v.b ? RT_KIND_TRUE : RT_KIND_FALSE; break;
-        case RT_NUM: kind = RT_KIND_NUM; break;
-        case RT_TAB:
-        case RT_TAB_PINNED:
-            check_pinned(v, RT_SLOT_TABLE, where);
+    switch (rt_type_of(v)) {
+        case RT_TYPE_NIL: kind = RT_KIND_NIL; break;
+        case RT_TYPE_BOOL: kind = v.b ? RT_KIND_TRUE : RT_KIND_FALSE; break;
+        case RT_TYPE_NUM: kind = RT_KIND_NUM; break;
+        case RT_TYPE_TAB:
+            if (!(v.tag & RT_LOCAL)) check_pinned(v, RT_SLOT_TABLE, where);
             kind = RT_KIND_TAB;
             break;
-        case RT_LOCAL_TAB: kind = RT_KIND_TAB; break;
-        case RT_THREAD: kind = RT_KIND_THREAD; break;
-        case RT_STR_PINNED:
-        case RT_STR_COUNTED:
+        case RT_TYPE_THREAD: kind = RT_KIND_THREAD; break;
+        case RT_TYPE_STR:
             check_pinned(v, RT_SLOT_STRING, where);
             kind = RT_KIND_STR;
             break;
-        case RT_FUN_PINNED:
-        case RT_FUN_COUNTED:
+        case RT_TYPE_FUN:
             check_pinned(v, RT_SLOT_FUNCTION, where);
             kind = RT_KIND_FUN;
             break;
@@ -614,7 +610,7 @@ struct rt_entry {
 
 #if UINTPTR_MAX == UINT32_MAX
 _Static_assert(sizeof(rt_table) == 24, "table metadata must fit six words");
-_Static_assert(sizeof(rt_table_storage) == 40, "local table storage must match the compiler frame budget");
+_Static_assert(sizeof(rt_table_storage) == 32, "local table storage must match the compiler frame budget");
 #endif
 
 static size_t element_size(rt_slot_kind elements) {
@@ -638,6 +634,7 @@ static rt_table_storage* table_storage(rt_table* t) {
 
 // The tables the compiler proved die with a frame are built in the arena: a frame notes where the arena reached
 // when it started and rewinds to that when it returns, so they take nothing from the heap or the table handles.
+// Each is released before its frame returns, which the compiler proved, so a rewind gives back only the memory.
 // Its chunks stay once taken for the frames after, so it holds the most any chain of frames used until the cart
 // ends; an error ends the cart, which rt_reset rewinds all of.
 #define ARENA_CHUNK 4096
@@ -649,35 +646,41 @@ static arena_chunk* arena_chunks;
 static uint16_t arena_chunk_count, arena_chunk_cap;
 static uint16_t arena_current;
 static uint32_t arena_used;
-// the storage taken last, whose `below` lead to the rest
-static rt_table_storage* arena_live;
+#ifdef RT_CHECK_LOCAL_LIFETIMES
+static rt_table_storage** live_tables;
+static uint16_t live_count, live_cap;
+#endif
+// The tables in frame storage whose parts came from the pool, which they free when they die; an error leaves them
+// to rt_reset, which no table handle leads to them
+static rt_table_storage** grown_tables;
+static uint16_t grown_count, grown_cap;
 
 rt_arena_mark rt_arena_now(void) {
-    return (rt_arena_mark){.chunk = arena_current, .used = arena_used, .live = arena_live};
+    return (rt_arena_mark){.chunk = arena_current, .used = arena_used};
 }
 
 static rt_value* storage_fields(rt_table_storage* storage) {
-    return (rt_value*)(storage + 1);
+    return storage->values;
 }
 
-static void table_destroy(rt_table* t);
-
-// what a table in the storage holds goes back once nothing can read the table, which the compiler proved by the
-// storage's next table or the frame's end; a build checking that proof wants it already released by then
-static void storage_retire(rt_table_storage* storage) {
-    if (storage->table.tag == RT_NIL) return;
 #ifdef RT_CHECK_LOCAL_LIFETIMES
-    rt_error("local table outlived its storage");
-#endif
-    table_destroy(&storage->header);
+// whether storage is in what a rewind to mark gives back
+static bool arena_after(rt_arena_mark mark, const rt_table_storage* storage) {
+    const uint8_t* at = (const uint8_t*)storage;
+    for (uint16_t i = mark.chunk; i < arena_chunk_count && i <= arena_current; i++) {
+        const uint8_t* from = arena_chunks[i].data + (i == mark.chunk ? mark.used : 0);
+        if (at >= from && at < arena_chunks[i].data + arena_chunks[i].size) return true;
+    }
+    return false;
 }
+#endif
 
 void rt_arena_rewind(rt_arena_mark mark) {
-    while (arena_live != mark.live) {
-        rt_table_storage* storage = arena_live;
-        arena_live = storage->below;
-        storage_retire(storage);
+#ifdef RT_CHECK_LOCAL_LIFETIMES
+    for (uint16_t i = 0; i < live_count; i++) {
+        if (arena_after(mark, live_tables[i])) rt_error("a table in frame storage outlived its frame");
     }
+#endif
     for (uint16_t i = mark.chunk; i < arena_chunk_count && i <= arena_current; i++) {
         uint32_t from = i == mark.chunk ? mark.used : 0;
         POOL_POISON(arena_chunks[i].data + from, arena_chunks[i].size - from);
@@ -720,11 +723,7 @@ void* rt_arena_take(uint32_t bytes) {
 
 rt_table_storage* rt_arena_storage(uint16_t capacity) {
     rt_table_storage* storage = rt_arena_take(sizeof(rt_table_storage) + capacity * sizeof(rt_value));
-    storage->table = RT_NIL_V;
-    storage->below = arena_live;
-    storage->capacity = capacity;
     storage->refs = 0;
-    arena_live = storage;
     return storage;
 }
 
@@ -738,14 +737,64 @@ static void arena_reset(void) {
     arena_chunk_count = arena_chunk_cap = 0;
     arena_current = 0;
     arena_used = 0;
-    arena_live = NULL;
+#ifdef RT_CHECK_LOCAL_LIFETIMES
+    free(live_tables);
+    live_tables = NULL;
+    live_count = live_cap = 0;
+#endif
+    free(grown_tables);
+    grown_tables = NULL;
+    grown_count = grown_cap = 0;
+}
+
+// a table in frame storage whose parts now come from the pool, unless it was already known to
+static void storage_grown(rt_table* t) {
+    if (!(t->flags & RT_TABLE_LOCAL)) return;
+    rt_table_storage* storage = table_storage(t);
+    if (storage->grown) return;
+    if (grown_count == grown_cap) {
+        grown_cap = grown_cap ? grown_cap * 2 : 8;
+        grown_tables = realloc(grown_tables, grown_cap * sizeof(*grown_tables));
+        if (grown_tables == NULL) rt_error("out of memory for the frame arena");
+    }
+    grown_tables[grown_count++] = storage;
+    storage->grown = grown_count;
+}
+
+static void storage_shrunk(rt_table_storage* storage) {
+    if (!storage->grown) return;
+    rt_table_storage* last = grown_tables[--grown_count];
+    grown_tables[storage->grown - 1] = last;
+    last->grown = storage->grown;
+    storage->grown = 0;
+}
+
+// a table of `kind` starting in storage, its struct cleared as arena memory still holds what an earlier frame built
+// there
+static rt_value storage_begin(rt_table_storage* storage, rt_frame_table kind, uint8_t flags) {
+#ifdef RT_CHECK_LOCAL_LIFETIMES
+    if (storage->refs) rt_error("a table in frame storage outlived its storage");
+    if (live_count == live_cap) {
+        live_cap = live_cap ? live_cap * 2 : 8;
+        live_tables = realloc(live_tables, live_cap * sizeof(*live_tables));
+        if (live_tables == NULL) rt_error("out of memory for the frame arena");
+    }
+    storage->live = live_count;
+    live_tables[live_count++] = storage;
+    if (kind == RT_FRAME_PLAIN) flags |= RT_TABLE_PLAIN;
+#endif
+    storage->refs = 1;
+    storage->grown = 0;
+    memset(&storage->header, 0, sizeof(storage->header));
+    storage->header.flags = RT_TABLE_LOCAL | flags;
+    return (rt_value){.tag = kind == RT_FRAME_PLAIN ? RT_LOCAL_TAB_PLAIN : RT_LOCAL_TAB, .local = storage};
 }
 
 // The smallest hash part or layout index, as lbw/layout.py's capacity() starts from. hash_home shifts a 32-bit
 // product right by one more than the capacity's leading zeros, which for a capacity of one is the whole width.
 #define HASH_MIN_CAP 4
 // A local table whose elements live in its storage's buffer, about to grow them: they move to the pool, which
-// the table then owns as any other's, and frees when its storage retires or the runtime resets.
+// the table then owns as any other's, and frees when it dies or the runtime resets.
 static rt_table_parts* table_heap_parts(rt_table* t) {
     rt_table_parts* parts = &t->parts;
     if (!(t->flags & RT_TABLE_STORAGE_ARRAY)) return parts;
@@ -755,6 +804,7 @@ static rt_table_parts* table_heap_parts(rt_table* t) {
     parts->arr = arr;
     parts->arr_cap = pool_size(parts->arr_cap * size) / size;
     t->flags &= (uint8_t)~RT_TABLE_STORAGE_ARRAY;
+    storage_grown(t);
     return parts;
 }
 
@@ -1043,51 +1093,32 @@ static uint32_t bits_from(uint32_t mask, uint16_t n) {
 }
 
 
-rt_value* rt_shape_begin(const rt_layout* layout, rt_table_storage* storage, rt_value* table) {
-    if (storage && storage->capacity < layout->n) rt_error("invalid local table storage");
-    if (storage) storage_retire(storage);
-    rt_value tv = storage ? (rt_value){.tag = RT_LOCAL_TAB, .local = storage}
-                          : table_new(0, 0, layout->bytes, layout->elements);
+rt_value* rt_shape_begin(const rt_layout* layout, rt_table_storage* storage, rt_frame_table kind, rt_value* table) {
+    rt_value tv = storage ? storage_begin(storage, kind, 0) : table_new(0, 0, layout->bytes, layout->elements);
     rt_table* t = tab(tv);
-    if (storage) {
-        storage->refs = 1;
-        // arena memory still holds what an earlier frame built there
-        memset(t, 0, sizeof(*t));
-        t->flags = RT_TABLE_LOCAL;
-    }
     t->elements = layout->elements;
     // Shared keys need no per-instance clearing; the cart writes every value slot next.
     t->layout = layout->id;
     rt_value* fields = table_values(t);
     // the cart writes every value and presence word next, the nils too, so they aren't cleared here
-    if (storage) {
-        storage->table = tv;
-    } else {
-        table_shape[tv.idx] = layout->id;
-    }
+    if (!storage) table_shape[tv.idx] = layout->id;
     *table = tv;
     return fields;
 }
 
-void* rt_array_begin(uint16_t n, rt_slot_kind elements, rt_table_storage* storage, rt_value* table) {
+void* rt_array_begin(uint16_t n, rt_slot_kind elements, rt_table_storage* storage, rt_frame_table kind, rt_value* table) {
     if (storage == NULL) {
         *table = table_new(n, 0, 0, elements);
         rt_table_parts* parts = &tab(*table)->parts;
         parts->arr_len = n;
         return parts->arr;
     }
-    if (storage->capacity < n) rt_error("invalid local table storage");
-    storage_retire(storage);
+    *table = storage_begin(storage, kind, RT_TABLE_STORAGE_ARRAY);
     rt_table* t = &storage->header;
-    memset(t, 0, sizeof(*t));
-    t->flags = RT_TABLE_LOCAL | RT_TABLE_STORAGE_ARRAY;
     t->elements = elements;
     t->parts.arr = storage_fields(storage);
-    t->parts.arr_cap = storage->capacity;
+    t->parts.arr_cap = n;
     t->parts.arr_len = n;
-    storage->refs = 1;
-    storage->table = (rt_value){.tag = RT_LOCAL_TAB, .local = storage};
-    *table = storage->table;
     return storage_fields(storage);
 }
 
@@ -1314,14 +1345,14 @@ void rt_tables_from_data(const uint8_t* data, rt_table_storage* const* storages,
             case DATA_SHAPED: {
                 const rt_layout* layout = layout_numbered(data_count(&at));
                 rt_table_storage* storage = first & DATA_IN_STORAGE ? storages[data_count(&at)] : NULL;
-                rt_value* fields = rt_shape_begin(layout, storage, &tv);
+                rt_value* fields = rt_shape_begin(layout, storage, RT_FRAME_COUNTED, &tv);
                 data_slots(&at, tv, fields, layout, refs);
                 break;
             }
             case DATA_POSITIONAL: {
                 uint16_t n = (uint16_t)data_count(&at);
                 rt_table_storage* storage = first & DATA_IN_STORAGE ? storages[data_count(&at)] : NULL;
-                void* arr = rt_array_begin(n, elements, storage, &tv);
+                void* arr = rt_array_begin(n, elements, storage, RT_FRAME_COUNTED, &tv);
                 data_elements(&at, elements, arr, n, refs);
                 break;
             }
@@ -1420,11 +1451,37 @@ static void parts_free(rt_table* t, uint16_t refs) {
     pool_release(parts->hash, cap * sizeof(rt_entry));
 }
 
+#ifdef RT_CHECK_LOCAL_LIFETIMES
+// what a table the compiler proved holds nothing to release holds anyway
+static const char* plain_holding(const rt_table* t) {
+    if (t->release) return "a reference";
+    if (t->meta && t->meta - 1u >= pinned.tabs) return "a counted metatable";
+    if (t->parts.hash) return "a hash part";
+    if (!(t->flags & RT_TABLE_STORAGE_ARRAY) && t->parts.arr) return "an array from the pool";
+    if (t->elements != RT_SLOT_NUMBER && t->elements != RT_SLOT_TRUTH) {
+        for (uint16_t i = 0; i < t->parts.arr_len; i++) {
+            if (element_load(t->elements, &t->parts, i).tag & RT_COUNTED) return "a counted element";
+        }
+    }
+    return NULL;
+}
+#endif
+
 static void table_destroy(rt_table* t) {
     const rt_layout* layout = table_layout(t);
     uint16_t refs = release_refs(layout);
+#ifdef RT_CHECK_LOCAL_LIFETIMES
+    const char* held = t->flags & RT_TABLE_PLAIN ? plain_holding(t) : NULL;
+    if (held) rt_error("a table in frame storage proven to hold nothing to release holds %s", held);
+    if (t->flags & RT_TABLE_LOCAL) {
+        rt_table_storage* storage = table_storage(t);
+        rt_table_storage* last = live_tables[--live_count];
+        live_tables[storage->live] = last;
+        last->live = storage->live;
+    }
+#endif
     if (layout) refs_free(t, layout, refs);
-    if (t->flags & RT_TABLE_LOCAL) table_storage(t)->table = RT_NIL_V;
+    if (t->flags & RT_TABLE_LOCAL) storage_shrunk(table_storage(t));
     parts_free(t, refs);
     if (t->meta) rt_decref(rt_handle_value(pinned, RT_SLOT_TABLE, t->meta - 1u));
     if (table_owns_block(t)) pool_release(t, sizeof(rt_table) + layout->bytes);
@@ -1654,6 +1711,7 @@ static void hash_grow(rt_table* t) {
     while (cap * 3 <= (uint32_t)(live + 1) * 4) cap *= 2;
     if (cap > 0x8000) rt_error("table too large");
     parts->hash = pool_alloc(cap * sizeof(rt_entry));
+    storage_grown(t);
     set_hash_cap(t, (uint16_t)cap);
     t->hash_filled = 0;
     // reinserting marks the slots in their new places
@@ -1682,6 +1740,7 @@ static void array_reserve(rt_table* t, uint16_t n) {
     pool_release(parts->arr, parts->arr_cap * size);
     parts->arr = grown;
     parts->arr_cap = pool_size(cap * size) / size;
+    storage_grown(t);
 }
 
 // Room for n elements, exactly when the array is empty but never less than array_reserve's first buffer, which a
@@ -1700,6 +1759,7 @@ static void array_room(rt_table* t, uint32_t n) {
     pool_release(parts->arr, parts->arr_cap * size);
     parts->arr = grown;
     parts->arr_cap = pool_size(cap * size) / size;
+    storage_grown(t);
 }
 
 void rt_reserve_appends(rt_value tv, int32_t n) {
@@ -2101,10 +2161,8 @@ void rt_incref_obj(rt_value v) {
             strs[v.idx].refs++;
             return;
         case RT_LOCAL_TAB:
-#ifdef RT_CHECK_LOCAL_LIFETIMES
             if (v.local->refs == UINT16_MAX) rt_error("table reference count overflow");
             v.local->refs++;
-#endif
             return;
         case RT_TAB:
             if (table_refs[v.idx] == UINT16_MAX) rt_error("table reference count overflow");
@@ -2133,10 +2191,8 @@ void rt_decref_obj(rt_value v) {
             str_decref(v.idx);
             return;
         case RT_LOCAL_TAB:
-#ifdef RT_CHECK_LOCAL_LIFETIMES
             if (v.local->refs == 0) rt_error("table released more times than referenced");
             if (--v.local->refs == 0) table_destroy(&v.local->header);
-#endif
             return;
         case RT_TAB:
             if (table_refs[v.idx] == 0) rt_error("table released more times than referenced");
@@ -3965,9 +4021,8 @@ static void release_coroutine(void* item) {
 
 void rt_reset(void) {
     // the buffers of the tables in frame storage that an error left live, which no handle reaches
-    for (rt_table_storage* storage = arena_live; storage != NULL; storage = storage->below) {
-        if (storage->table.tag == RT_NIL) continue;
-        rt_table* t = &storage->header;
+    for (uint16_t i = 0; i < grown_count; i++) {
+        rt_table* t = &grown_tables[i]->header;
         if (!(t->flags & RT_TABLE_STORAGE_ARRAY)) free(t->parts.arr);
         free(t->parts.hash);
     }

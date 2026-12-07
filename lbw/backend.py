@@ -2001,7 +2001,8 @@ class FunctionEmitter:
         self.expect_empty(target)
         # the fields are written where the table keeps them, rather than gathered for the runtime to copy
         fields = self.new_label("f")
-        self.declare(CType.VALUES, fields, f"rt_shape_begin(&LAYOUT{n}, {storage}, &{target})")
+        kind = self.cart.frame_table(allocate.source.expression, frozenset(allocate.keys + allocate.grown))
+        self.declare(CType.VALUES, fields, f"rt_shape_begin(&LAYOUT{n}, {storage}, {kind.value}, &{target})")
         by_slot: list[Optional[ir.Value]] = [None] * len(arranged.slots)
         for i, value in enumerate(values):
             by_slot[arranged.slots[i]] = value
@@ -2122,7 +2123,8 @@ class FunctionEmitter:
         self.expect_empty(target)
         elements = self.new_label("f")
         kind = self.cart.elements_of(allocate.source.expression)
-        begin = f"rt_array_begin({len(values)}, {kind.c}, {storage}, &{target})"
+        held = self.cart.frame_table(allocate.source.expression, None)
+        begin = f"rt_array_begin({len(values)}, {kind.c}, {storage}, {held.value}, &{target})"
         if kind == SlotKind.BOXED:
             self.declare(CType.VALUES, elements, f"(rt_value*){begin}")
             self.write_fields(elements, values)

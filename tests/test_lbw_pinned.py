@@ -282,7 +282,7 @@ def test_a_pinned_table_in_an_array_kept_for_tables_stops_the_cart(tmp_path, run
     rt_value kept = rt_table_new(0, 0);
     rt_pin_table(&kept, 0);
     rt_value list = RT_NIL_V;
-    rt_array_begin(0, RT_SLOT_COUNTED_TABLE, NULL, &list);
+    rt_array_begin(0, RT_SLOT_COUNTED_TABLE, NULL, RT_FRAME_COUNTED, &list);
     rt_set_element_handle(list, 1 << 16, RT_SLOT_COUNTED_TABLE, kept);
     """, tmp_path, runtime)
     assert run.returncode != 0
