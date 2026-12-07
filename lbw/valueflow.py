@@ -320,6 +320,25 @@ _CALLED_WALKS = {kind.builtin: kind for kind in ir.IteratorKind if kind.called}
 _STEP_WALKS = {kind.builtin: kind for kind in ir.IteratorKind if not kind.called}
 
 
+def _called_walk(callee: frozenset, callee_value: bool, walks: dict[str, ir.IteratorKind]) -> Optional[ir.IteratorKind]:
+    """The loop of walks a call whose callee can be what callee holds is, if it can only reach one such builtin, or
+    that and nil through a value: calling nil errors, which the loop then does before it starts."""
+    named = callee - NIL_VALUE if callee_value else callee
+    if len(named) != 1:
+        return None
+    (only,) = named
+    return walks.get(only.name) if isinstance(only, Native) else None
+
+
+def call_walk_of(callee: frozenset, callee_value: bool) -> Optional[Walking]:
+    """The loop a call whose results nothing reads is (IterationOrigin.CALL): foreach's, or the call alone. None
+    while what it calls isn't known yet."""
+    if not callee:
+        return None
+    kind = _called_walk(callee, callee_value, ir.EACH_WALKS)
+    return Walking(kind) if kind is not None else CALLING
+
+
 def walk_of(callee: Optional[frozenset], callee_value: bool, function: frozenset, control: frozenset,
             starts_first: bool) -> Optional[Walking]:
     """The loop a generic for is from what its values can be: callee, what the call its expressions are the results
@@ -331,11 +350,9 @@ def walk_of(callee: Optional[frozenset], callee_value: bool, function: frozenset
     if callee is not None:
         if not callee:
             return None
-        named = callee - NIL_VALUE if callee_value else callee
-        if len(named) == 1:
-            (only,) = named
-            if isinstance(only, Native) and only.name in _CALLED_WALKS:
-                return Walking(_CALLED_WALKS[only.name])
+        kind = _called_walk(callee, callee_value, _CALLED_WALKS)
+        if kind is not None:
+            return Walking(kind)
     if not function or not control:
         return None
     named = function - NIL_VALUE
@@ -2351,11 +2368,17 @@ class _Solver:
         starts_first = type(zero) is int and zero == 0
 
         def classify(_new):
-            found = walk_of(self.held(callee) if callee is not None else None, callee_value, self.held(functions),
-                            self.held(controls), starts_first)
+            if op.origin == ir.IterationOrigin.CALL:
+                found = call_walk_of(self.held(callee), callee_value)
+            else:
+                found = walk_of(self.held(callee) if callee is not None else None, callee_value, self.held(functions),
+                                self.held(controls), starts_first)
             if found is not None:
                 self.add(walking, {found})
-        for node in (functions, controls) if callee is None else (functions, controls, callee):
+        # a call's loop is decided by what it calls alone
+        deciding = (callee,) if op.origin == ir.IterationOrigin.CALL else \
+            (functions, controls) if callee is None else (functions, controls, callee)
+        for node in deciding:
             self.watch(node, classify)
 
         def walked(new):
@@ -2380,6 +2403,17 @@ class _Solver:
                 if walk.kind is not None and self.once(("walk", function, op.result, walk.kind)):
                     self.iterate(function, op.result, walk.kind, start.result, op.control)
         self.watch(walking, walked)
+        if start.origin == ir.IterationOrigin.CALL:
+            def ended(new):
+                # a call that is no loop here made all of its call already: its loop ends before it starts
+                if CALLING in new and self.once(("ended step", function, op.result)):
+                    bundle = ("b", function, op.result)
+                    self.add_count(bundle, VARYING)
+                    for target in self.positions(bundle):
+                        self.add(target, NIL_VALUE)
+                    self.add(self.node(("normal", bundle)), {Primitive.TRUE})
+            self.watch(walking, ended)
+            return
 
         def calling(_new):
             found = self.held(everywhere)

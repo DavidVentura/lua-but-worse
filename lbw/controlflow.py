@@ -34,26 +34,30 @@ def executable(function: ir.Function, flow: ValueFlow, body: Body = Body.GENERIC
         blocks.append(replace(block, operations=operations, end=end))
     if not blocks:
         blocks = [ir.Block(function.blocks[0].index, (), ir.Unreachable())]
-    blocks = without_unfinished_constructors(reverse_postorder(walked(function.index, blocks, flow)))
+    blocks, walking_calls = walked(function, blocks, flow)
+    blocks = without_unfinished_constructors(reverse_postorder(blocks))
     results = {value for block in blocks for op in block.operations for value in ir.results(op)}
     # a body of known kinds can run less than the generic one storage was planned for
     targets = {op.storage if isinstance(op, ir.Allocate) else op.result_storage
                for block in blocks for op in block.operations if isinstance(op, (ir.Allocate, ir.Call, ir.Compute))}
     return replace(function, blocks=tuple(blocks), unreachable=(),
                    frame_storage=tuple(target for target in function.frame_storage if target in targets),
-                   calls={source: call for source, call in function.calls.items() if call.result in results},
+                   calls={source: call for source, call in (function.calls | walking_calls).items()
+                          if call.result in results},
                    expressions={source: value for source, value in function.expressions.items() if value in results})
 
 
-def walked(fid: int, blocks: list[ir.Block], flow: ValueFlow) -> list[ir.Block]:
+def walked(function: ir.Function, blocks: list[ir.Block], flow: ValueFlow) -> tuple[list[ir.Block], dict[int, ir.Invocation]]:
     """The blocks with each generic for made the loop value-flow found it to be (ValueFlow.walk): a builtin's loop
     walking its table, or the call of its function at each step. A loop all(), pairs() or ipairs() start walks the
     call's first argument without the call being made, and the values it gave are then the loop's own. What goes
     comes after the last call of its block, the loop's builtin that always returns, so the operations after it keep
-    the points the flow reached them at."""
+    the points the flow reached them at. A call that is foreach's loop is that loop, and the call its body makes
+    is then the one of its source; any other call keeps none of its loop. Also gives those calls by source."""
+    fid = function.index
     starts = {op.result: op for block in blocks for op in block.operations if isinstance(op, ir.IterationStart)}
     if not starts:
-        return blocks
+        return blocks, {}
     walks = {value: flow.walk(fid, start.loop) for value, start in starts.items()}
     definitions = {result: op for block in blocks for op in block.operations for result in ir.results(op)}
     uses: dict[ir.Value, int] = {}
@@ -69,7 +73,40 @@ def walked(fid: int, blocks: list[ir.Block], flow: ValueFlow) -> list[ir.Block]:
     def becomes(op, *operations):
         made[id(op)] = list(operations)
 
+    lowered = {block.index: block for block in function.blocks}
+    by_index = {block.index: block for block in blocks}
+    # where a call is no loop, the operations after it in its block, and its loop's blocks, are gone
+    ends: dict[int, ir.Jump] = {}
+    gone: set[int] = set()
+    walking_calls: dict[int, ir.Invocation] = {}
     for value, start in starts.items():
+        if start.origin != ir.IterationOrigin.CALL:
+            continue
+        kind = walks[value]
+        call = definitions[start.call]
+        block = next(block for block in blocks if start in block.operations)
+        assert isinstance(block.end, ir.Jump), "a call's loop starts where its block ends"
+        header = lowered[block.end.target]
+        assert isinstance(header.end, ir.Branch)
+        if kind is not None:
+            # foreach gives nothing, which the statement's call still picks its first of
+            becomes(call, ir.Constant(call.result, None))
+            called = nil_called(call.target.value) if isinstance(call.target, ir.Indirect) else None
+            becomes(start, ir.IteratorState(start.result, kind, start.argument, called))
+            body = by_index.get(header.end.yes)
+            if body is not None:
+                each = next(op for op in body.operations if isinstance(op, ir.Call))
+                walking_calls[start.loop] = ir.Invocation(each.result, each.target, each.arguments)
+            continue
+        for op in block.operations[block.operations.index(call) + 1:]:
+            becomes(op)
+        ends[block.index] = ir.Jump(header.end.no)
+        gone.update((header.index, header.end.yes))
+        assert not any(isinstance(op, ir.Phi) for op in by_index[header.end.no].operations)
+
+    for value, start in starts.items():
+        if start.origin == ir.IterationOrigin.CALL:
+            continue
         kind = walks[value]
         argument = definitions.get(start.argument)
         # the call's first argument picked from the trailing call it was given, for the loop alone to walk
@@ -93,12 +130,13 @@ def walked(fid: int, blocks: list[ir.Block], flow: ValueFlow) -> list[ir.Block]:
                 else ir.Constant(start.control, None))
     for block in blocks:
         for op in block.operations:
-            if isinstance(op, ir.IterationStep):
+            if isinstance(op, ir.IterationStep) and block.index not in gone:
                 start, kind = starts[op.start], walks[op.start]
                 becomes(op, ir.step_call(start, op) if kind is None else ir.IteratorNext(
                     op.result, kind, start.result, op.control, kind == ir.IteratorKind.ALL and op.may_equal, op.loop))
-    return [replace(block, operations=tuple(new for op in block.operations for new in made.get(id(op), (op,))))
-            for block in blocks]
+    return [replace(block, operations=tuple(new for op in block.operations for new in made.get(id(op), (op,))),
+                    end=ends.get(block.index, block.end))
+            for block in blocks if block.index not in gone], walking_calls
 
 
 def without_unfinished_constructors(blocks: list[ir.Block]) -> list[ir.Block]:
@@ -277,13 +315,17 @@ class _Forwarding:
 
     def run(self) -> dict[tuple[int, int], ir.Value]:
         reached = self.flow.reached(self.fid, Body.GENERIC)
-        edges = self.flow.edges(self.fid, Body.GENERIC)
         blocks = {block.index: block for block in self.function.blocks}
         entry = self.function.blocks[0].index
         if (entry, 0) not in reached:
             return {}
-        successors = {index: {target for source, target in edges if source == index} for index in blocks}
-        predecessors = {index: {source for source, target in edges if target == index} for index in blocks}
+        # the executable blocks end only where the flow went, and a call that is no loop goes on past what the
+        # flow saw as its loop's blocks
+        successors = {index: set(ir.successors(block.end)) for index, block in blocks.items()}
+        predecessors: dict[int, set[int]] = {index: set() for index in blocks}
+        for source, targets in successors.items():
+            for target in targets:
+                predecessors[target].add(source)
         ins: dict[int, Known] = {}
         outs: dict[int, Known] = {}
         queue = deque([entry])

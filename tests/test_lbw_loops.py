@@ -18,6 +18,8 @@ compile_source = partial(compile_source, folding=Folding.BUILTINS)
 LENT_IPAIRS = re.compile(r"rt_ipairs_next_borrowed\(")
 COUNTED_IPAIRS = re.compile(r"rt_ipairs_next\(")
 PAIRS_STEP = re.compile(r"rt_pairs_next(_borrowed)?\(")
+# a call of the runtime's foreach, not the entry foreach has as a value
+FOREACH_CALL = re.compile(r"rt_bi_foreach\((?!out, nout)")
 
 
 def lines(source, directory, run_cart):
@@ -390,7 +392,79 @@ def test_foreach_passed_as_a_value_still_calls_its_function(tmp_path, run_cart):
     end
     '''
     generated = compile_source(EVALUATOR, source, test_hooks=True)
-    # the call through a value walks in the runtime, the one by name in the cart
-    assert "rt_bi_foreach(" in generated
+    # only the calls whose results are kept walk in the runtime
+    assert len(FOREACH_CALL.findall(generated)) == 2
     assert "rt_all_next" in generated
     assert lines(source, tmp_path, run_cart) == ['4,5,6,7,', '0', 'g ']
+
+
+@pytest.mark.parametrize("each", ["_ENV.foreach", "fe"])
+def test_foreach_reached_through_a_value_calls_its_function_directly(tmp_path, run_cart, each):
+    source = f'''
+    local fe=foreach
+    function main()
+        local s=0
+        {each}({{1,2,3}}, function(v) s+=v end)
+        {each}("ab", function(c) printh(c) end)
+        printh(s)
+        return 0
+    end
+    '''
+    generated = compile_source(EVALUATOR, source, test_hooks=True)
+    assert not FOREACH_CALL.search(generated)
+    assert "rt_all_next" in generated
+    assert re.search(r"f\d+_anon_direct\(rt_closure_get", generated)
+    assert lines(source, tmp_path, run_cart) == ['a', 'b', '6']
+
+
+def test_foreach_through_an_index_chain_walks_in_the_cart(tmp_path, run_cart):
+    source = '''
+    function main()
+        local o=setmetatable({},{__index=setmetatable({},{__index={each=foreach}})})
+        local seen=""
+        o.each({1,2},function(v) seen=seen..v.."," end)
+        printh(seen)
+        return 0
+    end
+    '''
+    assert not FOREACH_CALL.search(compile_source(EVALUATOR, source, test_hooks=True))
+    assert lines(source, tmp_path, run_cart) == ['1,2,']
+
+
+def test_a_call_that_may_be_foreach_or_another_function_stays_a_call(tmp_path, run_cart):
+    source = '''
+    function pick(n) if n>1 then return foreach end return function(t,f) f(#t) end end
+    function main()
+        local seen=""
+        for n=1,2 do
+            local each=pick(n)
+            each({7,8},function(v) seen=seen..v.."," end)
+        end
+        printh(seen)
+        return 0
+    end
+    '''
+    generated = compile_source(EVALUATOR, source, test_hooks=True)
+    assert not FOREACH_CALL.search(generated)
+    assert "rt_all_next" not in generated
+    assert lines(source, tmp_path, run_cart) == ['2,7,8,']
+
+
+def test_foreach_through_a_value_that_may_be_nil_errors_as_the_call(tmp_path, run_cart):
+    source = '''
+    function main()
+        local each=nil
+        if rnd(1)<2 then each=foreach end
+        each({1},function(v) printh(v) end)
+        each=nil
+        if rnd(1)>2 then each=foreach end
+        each({2},function(v) printh(v) end)
+        return 0
+    end
+    '''
+    generated = compile_source(EVALUATOR, source, test_hooks=True)
+    assert not FOREACH_CALL.search(generated)
+    run = run_cart(source, tmp_path)
+    assert run.returncode != 0
+    assert run.stdout.splitlines()[0] == '1'
+    assert "attempt to call a nil value" in run.stdout + run.stderr
