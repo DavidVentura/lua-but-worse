@@ -89,6 +89,9 @@ def binding_order(binding: Binding) -> tuple:
 class FunctionInfo:
     node: Optional[ast.Function]        # None for the cart's top-level chunk
     parent: Optional["FunctionInfo"]
+    # what the compiler knows the function by: its place among the cart's functions in source order, the main
+    # chunk's 0, so that whatever is ordered by function comes out the same from one compile to the next
+    index: int
     params: list[Var] = field(default_factory=list)
     locals: list[Var] = field(default_factory=list)    # every local declared in the body, params excluded
     # variables of enclosing functions this one needs, in order; includes ones only passed down to nested functions
@@ -117,9 +120,16 @@ class Resolution:
     chunk_env: Optional[Var] = None
     # id(ast.Return) of each `return f(...)` whose f names the function it's in (_self_tail_calls)
     self_tail_calls: frozenset[int] = frozenset()
+    # id(node) -> what the compiler knows the node by: its place in a walk of the chunk in source order, from 1 as
+    # the global table is site 0. An id is an address, which differs from one compile to the next, and anything
+    # ordered by it would then come out in another order each time.
+    ordinals: dict[int, int] = field(default_factory=dict)
 
     def function(self, node: ast.Function) -> FunctionInfo:
         return self.functions[id(node)]
+
+    def ordinal(self, node) -> int:
+        return self.ordinals[id(node)]
 
     def binding(self, name: ast.Name) -> Binding:
         return self.bindings[id(name)]
@@ -158,13 +168,16 @@ class Resolver:
         self.named_tail_calls: list[tuple[FunctionInfo, ast.Return, ast.Name]] = []
 
     def resolve(self, chunk: ast.Block) -> Resolution:
-        main = FunctionInfo(node=None, parent=None)
+        main = FunctionInfo(node=None, parent=None, index=0)
         self.func = main
         self.scopes = [_Scope()]
         self._block_stmts(chunk)
         self._finish_gotos()
+        ordinals: dict[int, int] = {}
+        for node in ast.nodes(chunk):
+            ordinals.setdefault(id(node), len(ordinals) + 1)
         return Resolution(main, self.functions, self.bindings, self.declarations, self.assigned_globals, self.goto_targets,
-                          self_tail_calls=self._self_tail_calls())
+                          self_tail_calls=self._self_tail_calls(), ordinals=ordinals)
 
     def _self_tail_calls(self) -> frozenset[int]:
         """The tail calls of a function through the name it was defined under, which ir.py lowers to a jump back
@@ -411,7 +424,7 @@ class Resolver:
         return self.func.node is not None and self.func.node.is_vararg
 
     def _function(self, node: ast.Function):
-        info = FunctionInfo(node=node, parent=self.func)
+        info = FunctionInfo(node=node, parent=self.func, index=len(self.functions) + 1)
         self.func.children.append(info)
         self.functions[id(node)] = info
 

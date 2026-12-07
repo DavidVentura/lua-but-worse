@@ -42,14 +42,14 @@ def test_resolved_indirect_calls_share_effects_and_preserve_narrowing(tmp_path, 
     tree = parse(source)
     cart = CartGen(tree, resolve(tree), builtins_from(EVALUATOR, []), [], 'mutation.lua', True)
     probe = cart.known_globals['probe']
-    function = cart.lowered_functions[id(probe)]
-    effects = cart.type_summaries.functions[id(probe)].effect
+    function = cart.lowered_functions[probe.index]
+    effects = cart.type_summaries.functions[probe.index].effect
     assert not effects.unknown
     analysis = cart.analyses.body(function.index)
-    assert analysis.type_of(probe.node.body.stmts[-1].values[0].left) == NUM
+    assert analysis.type_of(probe.node.body.stmts[-1].values[0].left, cart.res) == NUM
     call = next(op for block in function.blocks for op in block.operations if isinstance(op, ir.Call))
-    assert not cart.table_writes.of(id(probe), call).anything
-    assert not cart.table_writes.of(id(probe), call).sites()
+    assert not cart.table_writes.of(probe.index, call).anything
+    assert not cart.table_writes.of(probe.index, call).sites()
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['3']

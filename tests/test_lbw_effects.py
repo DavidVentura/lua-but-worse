@@ -16,7 +16,7 @@ def summaries(source: str):
     # these look at calls of the cart's own functions, which on constants would be worked out at compile time instead
     cart = CartGen(tree, res, builtins_from(EVALUATOR, []), [], "test.lua", True, folding=Folding.BUILTINS)
     functions = {info.node.name: info for info, _ in cart.function_bodies() if info.node is not None}
-    effects = {name: cart.type_summaries.functions[id(info)].effect for name, info in functions.items()}
+    effects = {name: cart.type_summaries.functions[info.index].effect for name, info in functions.items()}
     return effects, cart, functions
 
 
@@ -147,9 +147,9 @@ def test_narrowing_survives_harmless_calls_and_unrelated_global_writes():
     function main() probe() end
     """)
     info = functions["probe"]
-    analysis = cart.analyses.body(id(info))
+    analysis = cart.analyses.body(info.index)
     returned = info.node.body.stmts[-1].values[0].left
-    assert analysis.type_of(returned) == NUM
+    assert analysis.type_of(returned, cart.res) == NUM
 
 
 def test_callback_builtins_keep_arguments_owned(tmp_path, run_cart):
@@ -179,8 +179,8 @@ def test_table_mutations_preserve_scalar_binding_facts():
     function main() probe() end
     """)
     info = functions["probe"]
-    analysis = cart.analyses.body(id(info))
-    assert analysis.type_of(info.node.body.stmts[-1].values[0].left) == NUM
+    analysis = cart.analyses.body(info.index)
+    assert analysis.type_of(info.node.body.stmts[-1].values[0].left, cart.res) == NUM
 
 
 def test_effectful_arguments_are_not_hidden_by_a_harmless_callee():
@@ -195,8 +195,8 @@ def test_effectful_arguments_are_not_hidden_by_a_harmless_callee():
     function main() probe() end
     """)
     info = functions["probe"]
-    analysis = cart.analyses.body(id(info))
-    assert analysis.type_of(info.node.body.stmts[-1].values[0]) != NUM
+    analysis = cart.analyses.body(info.index)
+    assert analysis.type_of(info.node.body.stmts[-1].values[0], cart.res) != NUM
 
 
 @pytest.mark.parametrize("operation", [
@@ -217,8 +217,8 @@ def test_global_narrowing_is_invalidated_by_reachable_writes(operation):
     function main() probe() end
     ''')
     info = functions["probe"]
-    analysis = cart.analyses.body(id(info))
-    assert analysis.type_of(info.node.body.stmts[-1].values[0]) != NUM
+    analysis = cart.analyses.body(info.index)
+    assert analysis.type_of(info.node.body.stmts[-1].values[0], cart.res) != NUM
 
 
 def test_all_loops_can_call_eq_and_pairs_loops_can_call_pairs():

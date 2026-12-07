@@ -4,13 +4,13 @@ from test_lbw_types import analysis_of_first
 
 
 def reads(source: str, name: str) -> list[int]:
-    info, analysis = analysis_of_first(source)
+    info, analysis, res = analysis_of_first(source)
 
     def walk(node):
         if isinstance(node, ast.Function):
             return []
         if isinstance(node, ast.Name):
-            return [analysis.type_of(node)] if node.name == name and id(node) in analysis.read_types else []
+            return [analysis.type_of(node, res)] if node.name == name and res.ordinal(node) in analysis.read_types else []
         if isinstance(node, (list, tuple)):
             return [t for item in node for t in walk(item)]
         if hasattr(node, "__dataclass_fields__"):

@@ -63,7 +63,7 @@ class Length:
 
 @dataclass(frozen=True)
 class Fn:
-    """The closures of one of the cart's functions, by id(FunctionInfo)."""
+    """The closures of one of the cart's functions, by FunctionInfo.index."""
     function: int
 
 
@@ -349,7 +349,7 @@ class ValueFlow:
     # what holds them -> its bitset over values; sets are decoded only when asked for, as most never are
     bits: dict[tuple, int]
     values: list
-    # id(FunctionInfo) of the functions some call reaches through a value: by an indirect or method call, as a
+    # FunctionInfo.index of the functions some call reaches through a value: by an indirect or method call, as a
     # metamethod, from a builtin that calls back, or from the engine
     through_values: frozenset[int]
     # site -> the constant string fields its tables have once anything but the code building them can see them,
@@ -357,7 +357,7 @@ class ValueFlow:
     constructed: dict[int, frozenset[bytes]]
     # the globals assigned before anything but the main chunk reads them
     initialized: frozenset[str]
-    # id(FunctionInfo) of the functions some call reaches, the main chunk aside
+    # FunctionInfo.index of the functions some call reaches, the main chunk aside
     invoked: frozenset[int]
     # the carts load() and reload() can name: what a game made of several carts needs installed beside it
     cart_names: "CartNames"
@@ -512,7 +512,7 @@ class ValueFlow:
         return self._get(("elem", site))
 
     def coroutine_bodies(self) -> frozenset[int]:
-        """id(FunctionInfo) of the functions a reached cocreate can be given."""
+        """FunctionInfo.index of the functions a reached cocreate can be given."""
         return frozenset(v.function for (site,) in self.keys("body") for v in self._get(("body", site)) if isinstance(v, Fn))
 
     def metatable(self, site: int) -> frozenset:
@@ -562,7 +562,7 @@ class ValueFlow:
         return frozenset(found), always
 
     def metamethod(self, sites: Iterable[int], name: bytes) -> Optional[int]:
-        """id(FunctionInfo) of the one cart function every table of these sites runs as its metatable's name: each
+        """FunctionInfo.index of the one cart function every table of these sites runs as its metatable's name: each
         table surely has a metatable, and each of those surely holds that function there. None if any may not."""
         fixed = self.fixed_handlers(sites, name)
         if fixed is None or not fixed[1] or len(fixed[0]) != 1:
@@ -637,11 +637,12 @@ class _Solver:
             for op in block.operations if isinstance(op, ir.AppendResults)}
         # the keys of a constructor's own stores, which build its tables rather than change them
         self.construction_stores: set[tuple] = set()
-        # tables a builtin call makes are a site of their own, told apart by an object kept alive for its id
-        self.builtin_sites: dict[tuple, object] = {}
+        # tables a builtin call makes are a site of their own, numbered below GLOBALS in the order the solve meets
+        # them, as the cart's constructors are numbered above it in the source's
+        self.builtin_sites: dict[tuple, int] = {}
         # by cocreate in the cart, the coroutines its contexts made of their own
         self.coroutine_sites: dict[tuple[int, ir.Value], set[int]] = {}
-        # (id(FunctionInfo), Value) of the values that are several values at once
+        # (FunctionInfo.index, Value) of the values that are several values at once
         self.bundles: set[tuple[int, ir.Value]] = set()
         self.iterations: dict[tuple[Context, ir.Value], ir.IteratorKind] = {}
         self.block_definitions: dict[tuple[Context, int], ir.Block] = {}
@@ -663,9 +664,9 @@ class _Solver:
         self.layouts: dict[int, tuple[dict, dict, dict]] = {}
         # the argument bundles of calls of a table, kept until a __call of it can be called
         self.table_calls: dict[tuple[tuple, int], list[list[int]]] = {}
-        # (id(FunctionInfo), the call's result) -> what the call reached, in any context
+        # (FunctionInfo.index, the call's result) -> what the call reached, in any context
         self.callees: dict[tuple[int, ir.Value], set[AbstractValue]] = defaultdict(set)
-        # (id(FunctionInfo), operation_key) -> the metamethods an operator or index ran, in any context
+        # (FunctionInfo.index, operation_key) -> the metamethods an operator or index ran, in any context
         self.handled: dict[tuple[int, ir.Value | int], set[AbstractValue]] = defaultdict(set)
         # the reads of globals taken to be initialized, which gain nil if the start order finds they aren't
         self.start_reads: dict[str, list[int]] = defaultdict(list)
@@ -1931,7 +1932,7 @@ class _Solver:
     def global_input(self, function: Context, name: str, result: int):
         self.edge(self.field(GLOBALS, p8scii.encode(name)), result)
         self.edge(self.strings(GLOBALS), result)
-        if name in self.res.assigned_globals and name in self.facts and function.function == id(self.res.main) \
+        if name in self.res.assigned_globals and name in self.facts and function.function == self.res.main.index \
                 or self.is_builtin(name):
             self.add(result, {Native(name)})
         else:
@@ -1971,7 +1972,7 @@ class _Solver:
                 # a builtin's global starts as the builtin, even one the cart assigns: its top-level code runs before
                 # those assignments do, which is how a cart keeps the builtin before overriding it
                 # (`old_btn=btn function btn() ... end`)
-                if name in self.res.assigned_globals and name in self.facts and (function.function if isinstance(function, Context) else function) == id(self.res.main) \
+                if name in self.res.assigned_globals and name in self.facts and (function.function if isinstance(function, Context) else function) == self.res.main.index \
                         or self.is_builtin(name):
                     self.add(result, {Native(name)})
                 else:
@@ -2707,6 +2708,12 @@ class _Solver:
         for position, node in enumerate(args):
             self.watch(node, lambda new, position=position: react(position, new))
 
+    def builtin_site(self, key: tuple) -> int:
+        found = self.builtin_sites.get(key)
+        if found is None:
+            found = self.builtin_sites[key] = GLOBALS - 1 - len(self.builtin_sites)
+        return found
+
     def builtin(self, name: str, args: list[int], result: tuple, key: tuple, arity: ResultCount = VARYING):
         if self.facts[name].array_writes:
             self.each_table(args[0], lambda s: self.add(self.resized(s), {Primitive.TRUE}))
@@ -2739,7 +2746,7 @@ class _Solver:
             self.add(normal, {Primitive.TRUE})
         # a call in the cart is a site of its own; a builtin the cart's values make run elsewhere (as __index, from
         # foreach) shares one per builtin, so the tables it makes can't make it run somewhere new forever
-        site = id(self.builtin_sites.setdefault(key if key[0] == "call" else ("native", name), object()))
+        site = self.builtin_site(key if key[0] == "call" else ("native", name))
 
         def gives(values, first=0, last=REST):
             for j in range(first, last + 1):
@@ -2881,7 +2888,7 @@ class _Solver:
                 if key[0] == "call":
                     kept = self.coroutine_sites.setdefault((key[1].function, key[2]), set())
                     if site not in kept and len(kept) >= COROUTINE_CONTEXTS:
-                        made = id(self.builtin_sites.setdefault(("cocreate", key[1].function, key[2]), object()))
+                        made = self.builtin_site(("cocreate", key[1].function, key[2]))
                     else:
                         kept.add(site)
                 self.edge(args[0], self.node(("body", made)))
@@ -2990,7 +2997,7 @@ def _infos(res: Resolution) -> dict[int, FunctionInfo]:
     found, pending = {}, [res.main]
     while pending:
         info = pending.pop()
-        found[id(info)] = info
+        found[info.index] = info
         pending.extend(info.children)
     return found
 
@@ -3009,7 +3016,7 @@ def _initialized(res: Resolution, functions: dict[int, ir.Function], facts: dict
     summaries = TypeSummaries(fields=None if metatables else {}, metamethods=frozenset(METAMETHODS) if metatables else frozenset(),
                               facts=facts)
     order = _StartOrder(functions, summaries, set(res.assigned_globals), callees, handled, global_reads)
-    return order.initialized(id(res.main), id(init) if init is not None else None)
+    return order.initialized(res.main.index, init.index if init is not None else None)
 
 
 def solve(res: Resolution, functions: dict[int, ir.Function], is_builtin: Callable[[str], bool],
@@ -3022,10 +3029,10 @@ def solve(res: Resolution, functions: dict[int, ir.Function], is_builtin: Callab
     solver = _Solver(res, functions, infos, is_builtin, direct, facts, set(res.assigned_globals))
     built = Counter(op.source.expression for function in functions.values() for block in function.blocks
                     for op in block.operations if isinstance(op, ir.Allocate))
-    solver.single_sites = {op.source.expression for op in _loop_free_allocations(functions[id(res.main)])
+    solver.single_sites = {op.source.expression for op in _loop_free_allocations(functions[res.main.index])
                            if built[op.source.expression] == 1}
     nothing = solver.values_bundle(("engine",), [])
-    solver.invoke(("main",), Fn(id(res.main)), nothing, ("main result",), through_value=False)
+    solver.invoke(("main",), Fn(res.main.index), nothing, ("main result",), through_value=False)
     entries = tuple(entry_points)
     hosted = tuple(host_calls)
 

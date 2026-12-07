@@ -47,7 +47,7 @@ def test_reachable_ir_preserves_zero_and_unknown_tails():
     function main() prefix() spread() end''')
     # these look at calls of the cart's own functions, which on constants would be worked out at compile time instead
     cart = CartGen(tree, resolve(tree), builtins_from(EVALUATOR, []), [], 'counts.lua', True, folding=Folding.BUILTINS)
-    counts = {name: cart.type_summaries.functions[id(info)].result_count
+    counts = {name: cart.type_summaries.functions[info.index].result_count
               for name, info in cart.known_globals.items()}
     assert counts['prefix'] == ResultCount(1)
     assert counts['spread'] == VARYING

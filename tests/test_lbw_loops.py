@@ -32,7 +32,7 @@ def lowered_domains(source: str) -> list:
     resolution = resolve(tree)
     builtins = {"all", "pairs", "ipairs", "next", "inext", "printh"}
     program = ir.lower(resolution, [(resolution.main, tree)], {}, lambda name: name in builtins, NO_FOLDING)
-    return list(domains(program[id(resolution.main)]))
+    return list(domains(program[resolution.main.index]))
 
 
 def fields_read_as(source: str) -> set[str]:

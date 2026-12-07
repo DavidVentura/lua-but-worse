@@ -199,16 +199,16 @@ class FunctionEmitter:
         self.c_name = c_name
         self.function = executable(function, cart.type_summaries.flow, body)
         self.res = cart.res
-        self.resumable = id(info) in cart.resumable
+        self.resumable = info.index in cart.resumable
         self.c_locals = CLocals("F" if self.resumable else None)
         self.result_storage = "table_storage" if function.result_storage is not None else None
         self.body = body
         # a specialized function's generic body is its closure entry alone; its direct body is the native entry
-        self.specialized = id(info) in cart.specialized
+        self.specialized = info.index in cart.specialized
         if self.specialized and body == Body.GENERIC:
             self.native_entry = None
         else:
-            self.native_entry = cart.native_functions.get(id(info))
+            self.native_entry = cart.native_functions.get(info.index)
         assert (function.result_storage is not None) == (self.native_entry is not None and self.native_entry.storage)
         self.positional_entry = self.native_entry is not None and self.native_entry.layout == ArgumentLayout.POSITIONAL
         # a resumable function's caller can let go of the arguments once it suspends, so its frame keeps its own
@@ -313,7 +313,7 @@ class FunctionEmitter:
     # ---- analysis ----
 
     def analyze(self):
-        self.flow = self.cart.analyses.body(id(self.info), self.body)
+        self.flow = self.cart.analyses.body(self.info.index, self.body)
         self.blocks = {block.index: block for block in self.function.blocks}
         self.walks = self.find_walks()
         self.order = [block.index for block in self.function.blocks]
@@ -509,7 +509,7 @@ class FunctionEmitter:
                 self.kinds[binding] = "num"
             elif only(t, SCALAR):
                 self.kinds[binding] = "scalar"
-            elif var in params and not var.reassigned and id(self.info) not in self.cart.coroutine_bodies:
+            elif var in params and not var.reassigned and self.info.index not in self.cart.coroutine_bodies:
                 # a coroutine's arguments are held only by the coresume that starts it, and its frame outlives that
                 self.kinds[binding] = "param"
             elif self.borrowed_element(binding, stored.get(binding, ())):
@@ -915,7 +915,7 @@ class FunctionEmitter:
         """Why the analyses can't tell what op does to a borrowed value: it calls what the flow can't name, or they
         lose track of it."""
         if self.invokes(op):
-            dispatch = self.cart.dispatches[id(self.info)].get(op.result)
+            dispatch = self.cart.dispatches[self.info.index].get(op.result)
             named = isinstance(op, ir.Call) and isinstance(op.target, (ir.Direct, ir.Builtin)) \
                 or dispatch is not None and not dispatch.guarded
             return Disturbance.UNKNOWN if named else Disturbance.DYNAMIC
@@ -2143,7 +2143,7 @@ class FunctionEmitter:
     def compute(self, op: ir.Compute):
         operator, inputs, result = op.operator.value, op.inputs, op.result
         t = self.flow.get(result)
-        dispatch = self.cart.dispatches[id(self.info)].get(result)
+        dispatch = self.cart.dispatches[self.info.index].get(result)
         # storage was planned only for an operator surely calling its metamethod straight, which the same decision
         # makes here
         assert op.result_storage == ir.HEAP_STORAGE or dispatch is not None and not dispatch.tested
@@ -2581,7 +2581,7 @@ class FunctionEmitter:
             return
         # storage planned for the one result can only be passed through the native entry, and the values past it
         # are nil
-        dispatch = self.cart.dispatches[id(self.info)].get(op.result)
+        dispatch = self.cart.dispatches[self.info.index].get(op.result)
         if dispatch is not None and (wanted <= 1 or op.result_storage != ir.HEAP_STORAGE):
             self.bundle_items[op.result] = self.dispatched_call(op, dispatch, wanted)
             return

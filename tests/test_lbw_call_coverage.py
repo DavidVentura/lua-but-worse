@@ -29,15 +29,15 @@ def test_result_facts_propagate_through_cart_helpers():
     res = resolve(tree)
     cart = CartGen(tree, res, builtins_from(EVALUATOR, [CONSOLE]), [], 'cart.lua', True)
     randomize = cart.known_globals['randomize']
-    assert cart.type_summaries.functions[id(randomize)].result_count == ResultCount(1)
-    assert cart.type_summaries.functions[id(randomize)].result.types == NUM
+    assert cart.type_summaries.functions[randomize.index].result_count == ResultCount(1)
+    assert cart.type_summaries.functions[randomize.index].result.types == NUM
     # print gives where its text ended, right edge and the line below, with coordinates or at the cursor
     for name in ('label', 'cursor_label'):
         info = cart.known_globals[name]
-        assert cart.type_summaries.functions[id(info)].result_count == ResultCount(2)
-        assert cart.type_summaries.functions[id(info)].result.types == NUM
+        assert cart.type_summaries.functions[info.index].result_count == ResultCount(2)
+        assert cart.type_summaries.functions[info.index].result.types == NUM
     # add gives nothing back when there's no table, so a helper returning its results has no fixed count
-    assert cart.type_summaries.functions[id(cart.known_globals['append'])].result_count == VARYING
+    assert cart.type_summaries.functions[cart.known_globals['append'].index].result_count == VARYING
 
 
 def test_rnd_of_a_table_gives_one_result():
@@ -48,9 +48,9 @@ def test_rnd_of_a_table_gives_one_result():
     res = resolve(tree)
     cart = CartGen(tree, res, builtins_from(EVALUATOR, []), [], 'cart.lua', True)
     info = cart.known_globals['pick']
-    assert cart.type_summaries.functions[id(info)].direct.types == (TAB,)
+    assert cart.type_summaries.functions[info.index].direct.types == (TAB,)
     # an empty table gives one nil
-    assert cart.type_summaries.functions[id(info)].result_count == ResultCount(1)
+    assert cart.type_summaries.functions[info.index].result_count == ResultCount(1)
     generated = compile_source(EVALUATOR, '''
     function sample(t) local v = rnd(t) return v end
     function tail(t) return rnd(t) end

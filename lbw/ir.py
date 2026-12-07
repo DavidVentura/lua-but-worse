@@ -436,6 +436,7 @@ class NumericNext:
     state: Value
     value: Value
     valid: Value
+    loop: int
 
 
 Operation = Line | Constant | Load | Store | Variadic | Allocate | LoadIndex | StoreIndex | Compute | ReadMemory | Phi | Alias | Append | AppendResults | Random | SetMetatable | Pick | Closure | Retain | Call | IteratorNext | IteratorState | IteratorControl | NumericState | NumericNext | CallsSelf
@@ -656,7 +657,7 @@ class Lowerer:
         return result
 
     def source(self, e) -> Source:
-        return Source(id(e), self.region, self.repeated)
+        return Source(self.res.ordinal(e), self.region, self.repeated)
 
     def arguments(self, exprs, every: bool = True) -> Arguments:
         if exprs and isinstance(exprs[-1], (ast.Call, ast.MethodCall, ast.Vararg)):
@@ -691,7 +692,7 @@ class Lowerer:
 
     def expression(self, e) -> Value:
         result = self._expression(e)
-        self.expressions[id(e)] = result
+        self.expressions[self.res.ordinal(e)] = result
         return result
 
     def _expression(self, e) -> Value:
@@ -753,7 +754,7 @@ class Lowerer:
                     binding = LocalRef(var) if var.func is self.info else UpvalueRef(var, self.info.upvalues.index(var))
                     captures.append(CaptureCell(binding) if var.boxed else CaptureValue(self.load(binding)))
                 result = self.value()
-                self.emit(Closure(result, tuple(captures), id(self.res.function(e))))
+                self.emit(Closure(result, tuple(captures), self.res.function(e).index))
                 return result
             case ast.Call():
                 return self.call(e)
@@ -762,7 +763,7 @@ class Lowerer:
                 arguments = self.arguments(args)
                 result = self.value()
                 arguments = Arguments((obj,) + arguments.prefix, arguments.tail)
-                self.calls[id(e)] = Invocation(result, Method(p8scii.encode(method)), arguments)
+                self.calls[self.res.ordinal(e)] = Invocation(result, Method(p8scii.encode(method)), arguments)
                 self.emit(Call(result, Method(p8scii.encode(method)), arguments, self.source(e)))
                 return result
             case ast.BinOp(_, op, left, right) if op in ("and", "or"):
@@ -843,8 +844,8 @@ class Lowerer:
         # rnd({}) and add() with no table, which the builtins themselves handle
         if action in (BuiltinAction.RANDOM, BuiltinAction.ADD) and whole_results:
             action = None
-        target = Direct(id(callee)) if callee is not None else Builtin(builtin) if builtin is not None else Indirect(function)
-        self.calls[id(e)] = Invocation(result, target, args)
+        target = Direct(callee.index) if callee is not None else Builtin(builtin) if builtin is not None else Indirect(function)
+        self.calls[self.res.ordinal(e)] = Invocation(result, target, args)
         if action == BuiltinAction.RAW_GET:
             owner = self.pick(args, 0)
             key = self.pick(args, 1)
@@ -1065,7 +1066,7 @@ class Lowerer:
                         self.emit(LoadIndex(current, *prepared, IndexMode.LUA))
                     else:
                         self.emit(Load(current, prepared))
-                    self.expressions[id(target)] = current
+                    self.expressions[self.res.ordinal(target)] = current
                     rhs = self.expr(value)
                     result = self.value()
                     self.emit(Compute(result, Operator(op), (current, rhs), self.source(stmt)))
@@ -1076,13 +1077,13 @@ class Lowerer:
                     self.expr(call)
                 case ast.Return(_, (call,)) if id(stmt) in self.res.self_tail_calls:
                     self.restart_if_self(call)
-                    self.current.end = Return(self.arguments((call,)), id(call))
+                    self.current.end = Return(self.arguments((call,)), self.res.ordinal(call))
                 case ast.Return(_, values):
                     args = self.arguments(values)
                     source = values[0] if len(values) == 1 else None
                     while isinstance(source, ast.Paren):
                         source = source.expr
-                    self.current.end = Return(args, id(source) if source is not None else None)
+                    self.current.end = Return(args, self.res.ordinal(source) if source is not None else None)
                 case ast.Do(_, nested):
                     self.statements(nested)
                 case ast.If(_, clauses, other):
@@ -1113,7 +1114,7 @@ class Lowerer:
                     self.jump(body_block)
                     self.current = body_block
                     region = self.region
-                    self.region += (id(stmt),)
+                    self.region += (self.res.ordinal(stmt),)
                     self.breaks.append(end.index)
                     self.statements(nested)
                     value = self.expr(cond)
@@ -1129,11 +1130,11 @@ class Lowerer:
                     self.jump(header)
                     self.current = header
                     value, valid = self.value(), self.value()
-                    self.emit(NumericNext(state, value, valid))
+                    self.emit(NumericNext(state, value, valid, self.res.ordinal(stmt)))
                     self.current.end = Branch(valid, body_block.index, end.index)
                     self.current = body_block
                     binding = LocalRef(self.res.declarations[id(stmt)][0])
-                    self.regions[binding] = self.region + (id(stmt),)
+                    self.regions[binding] = self.region + (self.res.ordinal(stmt),)
                     self.emit(Store(binding, value, fresh=True))
                     self.loop_body(stmt, nested, body_block, header, end)
                 case ast.GenericFor(_, _, exprs, nested):
@@ -1156,7 +1157,7 @@ class Lowerer:
     def loop_body(self, stmt, nested, body, header, end):
         self.current = body
         region = self.region
-        self.region += (id(stmt),)
+        self.region += (self.res.ordinal(stmt),)
         self.breaks.append(end.index)
         self.statements(nested)
         self.jump(header)
@@ -1216,7 +1217,7 @@ class Lowerer:
         control = self.load(cell)
         result = self.value()
         if kind is not None:
-            self.emit(IteratorNext(result, kind, state, control, kind == IteratorKind.ALL and self.may_equal, id(stmt)))
+            self.emit(IteratorNext(result, kind, state, control, kind == IteratorKind.ALL and self.may_equal, self.res.ordinal(stmt)))
         else:
             first = exprs[0] if exprs else None
             name = self.res.builtin_name(first, self.is_builtin) if first is not None else None
@@ -1228,7 +1229,7 @@ class Lowerer:
         self.current = body
         for i, var in enumerate(self.res.declarations[id(stmt)]):
             binding = LocalRef(var)
-            self.regions[binding] = self.region + (id(stmt),)
+            self.regions[binding] = self.region + (self.res.ordinal(stmt),)
             value = self.value()
             self.emit(IterationPick(value, result, i))
             self.emit(Store(binding, value, fresh=True))
@@ -1257,7 +1258,7 @@ class Lowerer:
             self.restart = self.block()
             self.jump(self.restart)
             self.current = self.restart
-            self.region += (id(self.info.node),)
+            self.region += (self.res.ordinal(self.info.node),)
         self.statements(body)
         self.make_folded_tables()
         reachable, pending = set(), [0]
@@ -1269,7 +1270,7 @@ class Lowerer:
             pending.extend(successors(self.blocks[index].end))
         all_blocks = tuple(Block(b.index, tuple(b.operations), b.end or Return(Arguments(()))) for b in self.blocks)
         blocks = tuple(b for b in all_blocks if b.index in reachable)
-        return Function(id(self.info), tuple(LocalRef(v) for v in self.info.params),
+        return Function(self.info.index, tuple(LocalRef(v) for v in self.info.params),
                         self.info.node is not None and self.info.node.is_vararg, blocks, self.regions, self.has_goto, self.expressions, self.calls,
                         tuple(b for b in all_blocks if b.index not in reachable))
 
@@ -1281,5 +1282,5 @@ def table_keyed_by_table(table: FoldedTable) -> bool:
 
 
 def lower(res, functions, known_globals, is_builtin, folder: Folder, may_equal=True) -> dict[int, Function]:
-    return {id(info): Lowerer(res, info, known_globals, is_builtin, folder, may_equal).lower(body)
+    return {info.index: Lowerer(res, info, known_globals, is_builtin, folder, may_equal).lower(body)
             for info, body in functions}

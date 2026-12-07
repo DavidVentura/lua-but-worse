@@ -14,7 +14,7 @@ def lowered(src: str, name: str = "main", apis=()) -> list:
     res = resolve(tree)
     cart = CartGen(tree, res, builtins_from(EVALUATOR, list(apis)), [], "cart.lua", True)
     info = next(info for info in valueflow._infos(res).values() if info.node is not None and info.node.name == name)
-    return [op for block in cart.lowered_functions[id(info)].blocks for op in block.operations]
+    return [op for block in cart.lowered_functions[info.index].blocks for op in block.operations]
 
 
 def builtin_calls(operations) -> list[str]:

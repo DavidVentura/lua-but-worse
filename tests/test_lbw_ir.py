@@ -52,7 +52,7 @@ def test_indexed_compound_assignment_reuses_evaluated_owner_and_key():
     tree = parse('counts[key()] += value()')
     resolution = resolve(tree)
     program = ir.lower(resolution, [(resolution.main, tree)], {}, lambda name: False, NO_FOLDING)
-    operations = [op for block in program[id(resolution.main)].blocks for op in block.operations]
+    operations = [op for block in program[resolution.main.index].blocks for op in block.operations]
     read = next(op for op in operations if isinstance(op, ir.LoadIndex))
     write = next(op for op in operations if isinstance(op, ir.StoreIndex))
     assert (read.owner, read.key) == (write.owner, write.key)
@@ -63,7 +63,7 @@ def test_rawset_and_assignment_lower_to_key_and_value_stores():
     tree = parse('rawset(t,k,v) t[k]=v')
     resolution = resolve(tree)
     program = ir.lower(resolution, [(resolution.main, tree)], {}, lambda name: name == 'rawset', NO_FOLDING)
-    stores = [op for block in program[id(resolution.main)].blocks for op in block.operations if isinstance(op, ir.StoreIndex)]
+    stores = [op for block in program[resolution.main.index].blocks for op in block.operations if isinstance(op, ir.StoreIndex)]
     assert [op.mode for op in stores] == [ir.IndexMode.RAW, ir.IndexMode.LUA]
 
 
@@ -120,7 +120,7 @@ def test_ir_covers_every_binary_operator(operator):
     tree = parse('local value=1 ' + operator + ' 2')
     resolution = resolve(tree)
     functions = ir.lower(resolution, [(resolution.main, tree)], {}, lambda name: False, NO_FOLDING)
-    assert functions[id(resolution.main)].blocks
+    assert functions[resolution.main.index].blocks
 
 
 @pytest.mark.parametrize('operator', sorted(UNARY_OPS))
@@ -128,7 +128,7 @@ def test_ir_covers_every_unary_operator(operator):
     tree = parse('local value=' + operator + ' 1')
     resolution = resolve(tree)
     functions = ir.lower(resolution, [(resolution.main, tree)], {}, lambda name: False, NO_FOLDING)
-    operations = [op for block in functions[id(resolution.main)].blocks for op in block.operations]
+    operations = [op for block in functions[resolution.main.index].blocks for op in block.operations]
     if operator in ('@', '%', '$'):
         assert len([op for op in operations if isinstance(op, ir.ReadMemory)]) == 1
 
@@ -137,13 +137,13 @@ def lowered_main(source: str, builtins=()) -> tuple[list, object, object]:
     tree = parse(source)
     resolution = resolve(tree)
     program = ir.lower(resolution, [(resolution.main, tree)], {}, lambda name: name in builtins, NO_FOLDING)
-    return [op for block in program[id(resolution.main)].blocks for op in block.operations], resolution, tree
+    return [op for block in program[resolution.main.index].blocks for op in block.operations], resolution, tree
 
 
 def test_closure_names_the_function_it_creates():
     operations, resolution, tree = lowered_main('f = function(x) return x end')
     closure = next(op for op in operations if isinstance(op, ir.Closure))
-    assert closure.function == id(resolution.function(tree.stmts[0].values[0]))
+    assert closure.function == resolution.function(tree.stmts[0].values[0]).index
 
 
 def test_method_call_names_its_method_and_passes_the_receiver_first():

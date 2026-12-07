@@ -13,11 +13,11 @@ from conftest import NO_FOLDING
 
 
 def test_types_follow_ir_values_without_a_source_tree():
-    info = FunctionInfo(None, None)
+    info = FunctionInfo(None, None, 0)
     var = Var('value', info, 1, 0)
     binding = LocalRef(var)
     number, first, text, second = (ir.Value(i) for i in range(1, 5))
-    function = ir.Function(id(info), (), False, (
+    function = ir.Function(info.index, (), False, (
         ir.Block(0, (ir.Constant(number, 65536), ir.Store(binding, number), ir.Load(first, binding),
                      ir.Constant(text, b'later'), ir.Store(binding, text), ir.Load(second, binding)),
                  ir.Return(ir.Arguments((first, second)))),), {binding: ()}, False)
@@ -29,7 +29,7 @@ def test_types_follow_ir_values_without_a_source_tree():
 
 
 def test_reassigned_bindings_do_not_change_saved_values():
-    info, analysis = analysis_of_first('''
+    info, analysis, res = analysis_of_first('''
     function probe()
         local x=1
         local saved=x
@@ -38,7 +38,7 @@ def test_reassigned_bindings_do_not_change_saved_values():
     end
     ''')
     returned = info.node.body.stmts[-1].values
-    assert [analysis.type_of(value) for value in returned] == [NUM, STR]
+    assert [analysis.type_of(value, res) for value in returned] == [NUM, STR]
 
 
 def test_short_circuit_guards_refine_both_operands():
@@ -70,7 +70,7 @@ def test_complete_return_branches_do_not_add_a_nil_result():
     end
     function _update() choose(true) end
     ''')
-    assert summaries.functions[id(known['choose'])].result.types == NUM
+    assert summaries.functions[known['choose'].index].result.types == NUM
 
 
 def test_global_initialization_merges_all_paths():
@@ -99,7 +99,7 @@ def test_startup_callback_keeps_prior_reads_nullable():
 
 @pytest.mark.parametrize('operator', ['@', '%', '$'])
 def test_memory_reads_are_numeric(operator):
-    info, analysis = analysis_of_first(f'function probe() local n={operator}0 return n end')
+    info, analysis, _ = analysis_of_first(f'function probe() local n={operator}0 return n end')
     assert id(info.locals[0]) in analysis.numeric_vars()
 
 
@@ -163,6 +163,6 @@ def test_direct_builtin_calls_take_the_type_of_the_entry_they_reach():
     summaries = replace(found, direct=direct_calls(CONSOLE[0], CONSOLE[3]))
     func = res.main.children[0]
     analysis = analyze_function(res, lambda name: True, summaries, known,
-        ir.lower(res, [(func, func.node.body)], known, lambda name: True, NO_FOLDING)[id(func)])
+        ir.lower(res, [(func, func.node.body)], known, lambda name: True, NO_FOLDING)[func.index])
     returned = func.node.body.stmts[-1].values
-    assert [analysis.type_of(value) for value in returned] == [NUM, BOOL, NUM, NUM, NIL | BOOL | NUM]
+    assert [analysis.type_of(value, res) for value in returned] == [NUM, BOOL, NUM, NUM, NIL | BOOL | NUM]

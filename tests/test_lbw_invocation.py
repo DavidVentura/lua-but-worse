@@ -38,8 +38,8 @@ def test_noninvoking_operators_keep_table_storage_local(expression, tmp_path, ru
     source = f'function main() local t={{x=1}} printh({expression}) return 0 end'
     cart = cart_for(source)
     main = next(info for info in cart.function_infos.values() if info.node is not None and info.node.name == 'main')
-    assert cart.storage.function_id(id(main)).local
-    assert not cart.type_summaries.functions[id(main)].effect.callbacks
+    assert cart.storage.function_id(main.index).local
+    assert not cart.type_summaries.functions[main.index].effect.callbacks
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
 
@@ -51,8 +51,8 @@ def test_unrelated_operator_metamethod_does_not_retain_plain_operands(tmp_path, 
     '''
     cart = cart_for(source)
     main = next(info for info in cart.function_infos.values() if info.node is not None and info.node.name == 'main')
-    assert cart.storage.function_id(id(main)).local
-    assert not cart.type_summaries.functions[id(main)].effect.callbacks
+    assert cart.storage.function_id(main.index).local
+    assert not cart.type_summaries.functions[main.index].effect.callbacks
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['0']
@@ -69,9 +69,9 @@ def test_operator_callback_retains_its_operand(tmp_path, run_cart):
     '''
     cart = cart_for(source)
     main = next(info for info in cart.function_infos.values() if info.node is not None and info.node.name == 'main')
-    effect = cart.type_summaries.functions[id(main)].effect
+    effect = cart.type_summaries.functions[main.index].effect
     assert {binding.name for binding in effect.global_writes} == {"saved"} and not effect.preserves_values
-    function = cart.allocations[id(main)].normal
+    function = cart.allocations[main.index].normal
     assert all(op.storage == ir.HEAP_STORAGE for b in function.blocks for op in b.operations
                if isinstance(op, ir.Allocate))
     run = run_cart(source, tmp_path)
@@ -94,7 +94,7 @@ def test_callable_table_operator_handler_returns_table(tmp_path, run_cart):
     cart = cart_for(source)
     main = next(info for info in cart.function_infos.values() if info.node is not None and info.node.name == 'main')
     # a callable table as the handler is called through its own __call, which the operator's effects don't follow
-    assert cart.type_summaries.functions[id(main)].effect.invalidates_all_bindings
+    assert cart.type_summaries.functions[main.index].effect.invalidates_all_bindings
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['9', '3']
@@ -128,7 +128,7 @@ def test_computed_metatable_key_invokes_handler(tmp_path, run_cart):
     assert cart.type_summaries.may_define('__len')
     invocations = Invocations(cart.type_summaries, lambda _: TAB, lambda _: ANY_SHAPE, {}, {})
     assert invocations.handles(ir.Value(0), ('__len',))
-    effect = cart.type_summaries.functions[id(main)].effect
+    effect = cart.type_summaries.functions[main.index].effect
     assert {binding.name for binding in effect.global_writes} == {"saved"} and not effect.preserves_values
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr

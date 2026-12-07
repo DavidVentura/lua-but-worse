@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING, Mapping, Optional
 from . import ast, ir
 from .lattice import NIL, NONE, NUM, SCALAR, Body, Contents, Shapes, NO_SHAPES, TypeSummaries, constant_type, only
 from .results import ResultCount
-from .resolve import Binding, LocalRef
+from .resolve import Binding, LocalRef, Resolution
 from .table_facts import Access, Indexing
 from .valueflow import REST, Table, kinds
 from .invocation import Invocations
@@ -105,11 +105,11 @@ class FunctionFacts(FlowQueries):
         """ids of the other locals that never hold a reference: booleans, nil, and numbers mixed with those."""
         return {vid for vid, t in self.var_types.items() if only(t, SCALAR) and t != NUM and vid not in self.boxed}
 
-    def type_of(self, expression):
+    def type_of(self, expression, res: Resolution):
         if isinstance(expression, (ast.Nil, ast.Bool, ast.Number, ast.String)):
             return constant_type(None if isinstance(expression, ast.Nil) else expression.bits
                                  if isinstance(expression, ast.Number) else expression.value)
-        return self.expression_types[id(expression)]
+        return self.expression_types[res.ordinal(expression)]
 
 
 def project_body(function: ir.Function, summaries: TypeSummaries, body: Body) -> FunctionFacts:

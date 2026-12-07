@@ -12,7 +12,7 @@ def counts(src: str) -> dict[str, ResultCount | None]:
     res = resolve(tree)
     # these look at calls of the cart's own functions, which on constants would be worked out at compile time instead
     cart = CartGen(tree, res, builtins_from(EVALUATOR, []), [], 'counts.lua', True, folding=Folding.BUILTINS)
-    return {name: cart.type_summaries.functions[id(info)].result_count
+    return {name: cart.type_summaries.functions[info.index].result_count
             for name, info in cart.known_globals.items() if name != 'main'}
 
 

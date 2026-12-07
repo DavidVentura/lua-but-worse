@@ -66,7 +66,7 @@ def test_disabled_escape_analysis_cannot_assign_frame_storage():
 def test_unproven_allocations_remain_on_heap():
     compiler = cart('function f() local p={x=1} saved=p end function main() f() end')
     info = compiler.known_globals['f']
-    assert targets(compiler.allocations[id(info)].normal) == [ir.HEAP_STORAGE]
+    assert targets(compiler.allocations[info.index].normal) == [ir.HEAP_STORAGE]
 
 
 def test_caller_storage_is_explicit_through_multiple_helpers():
@@ -77,12 +77,12 @@ def test_caller_storage_is_explicit_through_multiple_helpers():
     function main() local p=outer(7) printh(p.x) return 0 end
     ''')
     for name in ('make', 'middle', 'outer'):
-        plan = compiler.allocations[id(compiler.known_globals[name])]
+        plan = compiler.allocations[compiler.known_globals[name].index]
         assert targets(plan.normal) == [ir.HEAP_STORAGE]
         assert plan.caller is not None
         assert targets(plan.caller) == [ir.CallerStorage(1)]
         assert not plan.caller.frame_storage
-    main = compiler.allocations[id(next(info for info in compiler.res.functions.values() if info.node.name == 'main'))].normal
+    main = compiler.allocations[next(info for info in compiler.res.functions.values() if info.node.name == 'main').index].normal
     assert targets(main)[0] == ir.FrameStorage(0, 1)
 
 
@@ -91,7 +91,7 @@ def test_callee_stored_table_does_not_use_the_return_storage():
     function make(box) box.item={x=1} return {y=2} end
     function main() local box={} local p=make(box) printh(p.y+box.item.x) end
     ''')
-    plan = compiler.allocations[id(compiler.known_globals['make'])]
+    plan = compiler.allocations[compiler.known_globals['make'].index]
     assert plan.caller is not None
     assert targets(plan.caller) == [ir.HEAP_STORAGE, ir.CallerStorage(1)]
 
@@ -102,7 +102,7 @@ def test_callee_stored_table_does_not_use_the_return_storage():
 ])
 def test_suspended_and_goto_functions_use_heap_targets(body):
     compiler = cart('function f() ' + body + ' end function main() f() end')
-    function = compiler.allocations[id(compiler.known_globals['f'])].normal
+    function = compiler.allocations[compiler.known_globals['f'].index].normal
     assert all(isinstance(target, ir.HeapStorage) for target in targets(function))
     assert not function.frame_storage
 
@@ -112,7 +112,7 @@ def test_generic_result_calls_have_no_storage_argument():
     function make() return {x=1},{y=2} end
     function main() local a,b=make() printh(a.x+b.y) end
     ''')
-    function = compiler.allocations[id(next(info for info in compiler.res.functions.values() if info.node.name == 'main'))].normal
+    function = compiler.allocations[next(info for info in compiler.res.functions.values() if info.node.name == 'main').index].normal
     assert all(isinstance(target, ir.HeapStorage) for target in targets(function))
     assert not function.frame_storage
 
@@ -122,7 +122,7 @@ def test_frame_targets_are_per_call_site():
     function make(n) return {x=n} end
     function main() local a=make(1) local b=make(2) printh(a.x+b.x) end
     ''')
-    function = compiler.allocations[id(next(info for info in compiler.res.functions.values() if info.node.name == 'main'))].normal
+    function = compiler.allocations[next(info for info in compiler.res.functions.values() if info.node.name == 'main').index].normal
     assert targets(function)[:2] == [ir.FrameStorage(0, 1), ir.FrameStorage(1, 1)]
     assert function.frame_storage == (ir.FrameStorage(0, 1), ir.FrameStorage(1, 1))
 
@@ -145,7 +145,7 @@ def test_zero_frame_budget_is_a_planner_decision():
                                            frozenset(fid for fid, entry in compiler.native_functions.items() if entry.storage),
                                            compiler.direct_calls, FrameBudget(limit=0))
     main = next(info for info in compiler.res.functions.values() if info.node is not None and info.node.name == 'main')
-    assert set(targets(compiler.allocations[id(main)].normal)) == {ir.HEAP_STORAGE}
+    assert set(targets(compiler.allocations[main.index].normal)) == {ir.HEAP_STORAGE}
 
 
 def test_positional_constructors_take_frame_and_caller_storage():
@@ -153,7 +153,7 @@ def test_positional_constructors_take_frame_and_caller_storage():
     function plus(a,b) return {a[1]+b[1],a[2]+b[2]} end
     function main() local c=plus({1,2},{3,4}) printh(c[1]+c[2]) end
     ''')
-    function = compiler.allocations[id(next(info for info in compiler.res.functions.values() if info.node.name == 'main'))].normal
+    function = compiler.allocations[next(info for info in compiler.res.functions.values() if info.node.name == 'main').index].normal
     assert targets(function)[:3] == [ir.FrameStorage(0, 2), ir.FrameStorage(1, 2), ir.FrameStorage(2, 2)]
 
 
@@ -162,7 +162,7 @@ def test_a_constructor_expanding_its_last_call_keeps_no_element_slots():
     function two() return 1,2 end
     function main() local c={0,two()} printh(#c) end
     ''')
-    function = compiler.allocations[id(next(info for info in compiler.res.functions.values() if info.node.name == 'main'))].normal
+    function = compiler.allocations[next(info for info in compiler.res.functions.values() if info.node.name == 'main').index].normal
     assert targets(function)[0] == ir.HEAP_STORAGE
 
 
@@ -172,5 +172,5 @@ def test_a_table_only_read_raw_by_a_builtin_stays_in_the_frame(read):
     function first(p) local x={read} return x end
     function main() printh(first({{1,2}})) end
     ''')
-    function = compiler.allocations[id(next(info for info in compiler.res.functions.values() if info.node.name == 'main'))].normal
+    function = compiler.allocations[next(info for info in compiler.res.functions.values() if info.node.name == 'main').index].normal
     assert targets(function)[0] == ir.FrameStorage(0, 2)

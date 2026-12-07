@@ -14,7 +14,7 @@ from . import ir
 
 @dataclass(frozen=True)
 class Domain:
-    # id of the for statement
+    # the for statement's ordinal (Resolution.ordinal)
     loop: int
     header: ir.Block
     visit: ir.Visit
@@ -84,5 +84,5 @@ def domains(function: ir.Function) -> tuple[Domain, ...]:
                     assert isinstance(count, ir.NumericState)
                     body, exit = _body(blocks, header, lambda block: any(
                         value in ir.operands(o) for o in block.operations))
-                    found.append(Domain(id(op), header, ir.Visit.COUNT, op, count, None, value, None, body, exit))
+                    found.append(Domain(op.loop, header, ir.Visit.COUNT, op, count, None, value, None, body, exit))
     return tuple(found)

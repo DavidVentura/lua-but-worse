@@ -51,7 +51,7 @@ def test_methods_called_through_a_field_get_the_tables_their_callers_pass():
     made = sites(flow.variable(variable(infos, "make", "o")))
     update = next(info for info in infos.values() if info.node is not None and info.node.name is None)
     assert sites(flow.parameter(update, 0)) == made and len(made) == 1
-    assert id(update) in flow.through_values
+    assert update.index in flow.through_values
 
 
 def test_a_table_filled_after_an_empty_constructor_keeps_what_each_field_got():
@@ -254,8 +254,8 @@ def test_engine_entry_points_are_called_through_values():
     function helper() end
     function main() helper() return 0 end
     ''')
-    assert id(function(infos, "_update")) in flow.through_values
-    assert id(function(infos, "helper")) not in flow.through_values
+    assert function(infos, "_update").index in flow.through_values
+    assert function(infos, "helper").index not in flow.through_values
 
 
 def test_arithmetic_on_tables_calls_their_metamethod():
@@ -334,7 +334,7 @@ def test_split_gives_a_table_only_of_text_or_a_number():
     assert kinds("maybe") == TAB | NIL
     # pico-8's split gives no result at all of anything but text or a number
     def returned(name):
-        return flow.return_count(id(function(infos, name)), valueflow.Body.GENERIC)
+        return flow.return_count(function(infos, name).index, valueflow.Body.GENERIC)
     assert returned("pieces") == valueflow.ResultCount(1)
     assert returned("nothing") == valueflow.ResultCount(0)
     assert returned("either") == valueflow.VARYING
@@ -486,7 +486,7 @@ def test_context_projections_keep_call_results_separate():
     function main() local a=id(1) local b=id("x") end
     ''')
     info = function(infos, "id")
-    contexts = [context for context in flow.contexts if context.function == id(info)]
+    contexts = [context for context in flow.contexts if context.function == info.index]
     assert len(contexts) == 2
     assert {flow.context_result(context, 0) for context in contexts} == {
         frozenset({Primitive.NUMBER}), frozenset({Str(b"x")})}
@@ -576,10 +576,10 @@ def test_context_return_counts_track_reachable_returns_and_varargs():
     none = function(infos, "none")
     identity = function(infos, "identity")
     forever = function(infos, "forever")
-    assert {flow.context_count(c) for c in flow.contexts if c.function == id(none)} == {valueflow.ResultCount(0)}
-    assert {flow.context_count(c) for c in flow.contexts if c.function == id(identity)} == {
+    assert {flow.context_count(c) for c in flow.contexts if c.function == none.index} == {valueflow.ResultCount(0)}
+    assert {flow.context_count(c) for c in flow.contexts if c.function == identity.index} == {
         valueflow.ResultCount(2), valueflow.ResultCount(3)}
-    assert {flow.context_count(c) for c in flow.contexts if c.function == id(forever)} == {None}
+    assert {flow.context_count(c) for c in flow.contexts if c.function == forever.index} == {None}
 
 
 def test_constant_comparisons_and_not_disable_dead_edges():
@@ -664,9 +664,9 @@ def test_zero_results_and_one_nil_have_distinct_context_counts():
     function main() choice(true) choice(false) end
     ''')
     info = function(infos, "choice")
-    counts = {flow.context_count(context) for context in flow.contexts if context.function == id(info)}
+    counts = {flow.context_count(context) for context in flow.contexts if context.function == info.index}
     assert counts == {valueflow.ResultCount(0), valueflow.ResultCount(1)}
-    assert flow.return_count(id(info), valueflow.Body.GENERIC) == valueflow.VARYING
+    assert flow.return_count(info.index, valueflow.Body.GENERIC) == valueflow.VARYING
 
 
 def test_invalid_metatable_assignment_does_not_continue():
@@ -688,7 +688,7 @@ def test_direct_entry_parameters_exclude_indirect_callers():
       keep("x")
     end
     ''')
-    fid = id(function(infos, "id"))
+    fid = function(infos, "id").index
     direct = flow.body_contexts(fid, valueflow.Body.DIRECT)
     generic = flow.body_contexts(fid, valueflow.Body.GENERIC)
     assert frozenset(value for context in direct for value in flow.context_parameter(context, 0)) == {Primitive.NUMBER}
@@ -701,7 +701,7 @@ def test_context_bundle_exposes_each_variadic_position_and_padding():
     function identity(...) return ... end
     function main() identity(1,"x") end
     ''')
-    fid = id(function(infos, "identity"))
+    fid = function(infos, "identity").index
     context, = flow.body_contexts(fid, valueflow.Body.DIRECT)
     bundle, = (value for owner, value in flow.bundles if owner == context)
     assert flow.context_bundle(context, bundle, 0) == {Primitive.NUMBER}
@@ -788,7 +788,7 @@ def test_calls_that_reach_many_functions_follow_each_function_once():
     reached = [info for info in infos.values() if info.node is not None and info.node.name is None]
     assert len(reached) == count
     for info in reached:
-        assert len(flow.function_contexts[id(info)]) == 1
+        assert len(flow.function_contexts[info.index]) == 1
         assert flow.parameter(info, 0) == {Primitive.NUMBER, Str(b"x")}
 
 
@@ -807,7 +807,7 @@ def test_a_merged_call_of_a_table_calls_its_handler_without_nesting():
     ''')
     handler = next(info for info in infos.values() if info.node is not None and info.node.name is None
                    and [var.name for var in info.params] == ["self", "a"])
-    assert len(flow.function_contexts[id(handler)]) == 1
+    assert len(flow.function_contexts[handler.index]) == 1
 
 
 def test_an_index_function_is_one_call_of_each_access_whatever_tables_it_reads():
@@ -821,7 +821,7 @@ def test_an_index_function_is_one_call_of_each_access_whatever_tables_it_reads()
     end
     ''')
     index = next(info for info in infos.values() if info.node is not None and info.node.name is None)
-    assert len(flow.function_contexts[id(index)]) == 1
+    assert len(flow.function_contexts[index.index]) == 1
     assert len(sites(flow.parameter(index, 0))) == 2
     assert flow.parameter(index, 1) == {Str(b"x")}
 
@@ -856,7 +856,7 @@ def test_a_cocreate_running_in_many_contexts_starts_few_bodies():
     ''')
     body = next(info for info in infos.values() if info.node is not None and info.node.name is None
                 and [var.name for var in info.params] == ["a"])
-    assert len(flow.function_contexts[id(body)]) == valueflow.COROUTINE_CONTEXTS + 1
+    assert len(flow.function_contexts[body.index]) == valueflow.COROUTINE_CONTEXTS + 1
 
 
 def test_operators_whose_tables_answer_with_many_metamethods_call_each_once():
@@ -874,7 +874,7 @@ def test_operators_whose_tables_answer_with_many_metamethods_call_each_once():
     handlers = [info for info in infos.values() if info.node is not None and info.node.name is None]
     assert len(handlers) == count
     for info in handlers:
-        assert len(flow.function_contexts[id(info)]) == 1
+        assert len(flow.function_contexts[info.index]) == 1
 
 
 def test_a_read_along_a_chain_of_more_index_tables_than_megamorphic_finds_the_last():

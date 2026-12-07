@@ -43,7 +43,7 @@ def analyze_function(res, is_builtin, summaries, known, function, parameters=Non
 
 
 def analysis_of_first(src: str, callers: Callers = Callers.REPRESENTATIVE) -> tuple:
-    """The analysis of src's first function."""
+    """src's first function, its analysis and the resolution the analysis knows src's nodes by."""
     if callers == Callers.REPRESENTATIVE:
         initial = resolve(parse(src)).main.children[0]
         arguments = ','.join('__cfe_choice(rnd())' for _ in initial.params)
@@ -66,15 +66,15 @@ def analysis_of_first(src: str, callers: Callers = Callers.REPRESENTATIVE) -> tu
     is_builtin = lambda name: name in found.facts and name not in res.assigned_globals
     bodies = [(res.main, tree)] + [(info, info.node.body) for info in res.functions.values()]
     functions = ir.lower(res, bodies, known, is_builtin, NO_FOLDING)
-    roots = (ExplicitRoot(id(res.main), (), EntryMode.DIRECT, ResultCount(0)),)
+    roots = (ExplicitRoot(res.main.index, (), EntryMode.DIRECT, ResultCount(0)),)
     flow = solve_roots(res, functions, is_builtin, found.direct, found.facts, roots, frozenset())
     summaries = replace(found, flow=flow)
-    analysis = analyze_function(res, is_builtin, summaries, known, functions[id(func)])
-    return func, analysis
+    analysis = analyze_function(res, is_builtin, summaries, known, functions[func.index])
+    return func, analysis, res
 
 
 def numeric_names(src: str) -> set[str]:
-    func, analysis = analysis_of_first(src)
+    func, analysis, _ = analysis_of_first(src)
     numeric = analysis.numeric_vars()
     return {v.name for v in func.locals + func.params if id(v) in numeric}
 
@@ -144,7 +144,7 @@ def test_parameters_hold_what_the_caller_passed():
 
 
 def local_types(src: str, callers: Callers = Callers.REPRESENTATIVE) -> dict[str, int]:
-    func, analysis = analysis_of_first(src, callers)
+    func, analysis, _ = analysis_of_first(src, callers)
     return {v.name: analysis.var_types[id(v)] for v in func.locals}
 
 
@@ -167,7 +167,7 @@ def test_and_or_keep_what_each_side_can_give():
 
 
 def test_scalar_locals_hold_no_references():
-    func, analysis = analysis_of_first("""
+    func, analysis, _ = analysis_of_first("""
     function f(c)
         local done = false
         if c then done = true end
@@ -183,9 +183,9 @@ def test_scalar_locals_hold_no_references():
 def summaries(src: str):
     _, res, found, known, escaping = infer(src)
     from lbw.lattice import Body
-    generic = {n: found.functions[id(i)].parameters(Body.GENERIC) for n, i in known.items()}
+    generic = {n: found.functions[i.index].parameters(Body.GENERIC) for n, i in known.items()}
     return {n: None if p is None else list(p.types) for n, p in generic.items()}, \
-        {n: found.functions[id(i)].result.types for n, i in known.items()}, escaping
+        {n: found.functions[i.index].result.types for n, i in known.items()}, escaping
 
 
 def test_parameters_take_what_every_call_passes():
@@ -444,11 +444,11 @@ def test_summaries_inferred_with_effects_keep_globals_across_calls_that_cant_wri
         show(fmt(1), col)
     end""")
     # without effects, fmt could have changed col, which reads as nil before anything assigns it
-    assert found.functions[id(known["show"])].parameters(Body.GENERIC).types[1] == NUM
+    assert found.functions[known["show"].index].parameters(Body.GENERIC).types[1] == NUM
 
 
 def test_the_falsy_side_of_and_brings_no_shape():
-    func, analysis = analysis_of_first("""
+    func, analysis, _ = analysis_of_first("""
     function f(c)
         local v = c and {x = 1} or {x = 2}
         local n = v.x

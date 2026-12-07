@@ -64,7 +64,7 @@ def nested(info: FunctionInfo) -> set[int]:
     found, pending = set(), [info]
     while pending:
         current = pending.pop()
-        found.add(id(current))
+        found.add(current.index)
         pending.extend(current.children)
     return found
 
@@ -162,7 +162,7 @@ def global_use(res: Resolution, info: FunctionInfo, is_builtin: Callable[[str], 
             continue
         match res.binding(node):
             case LocalRef(var) | UpvalueRef(var):
-                if id(var.func) not in inside:
+                if var.func.index not in inside:
                     return None
             case GlobalRef("_ENV"):
                 if effects != Effects.CONSOLE or id(node) not in env_callees:

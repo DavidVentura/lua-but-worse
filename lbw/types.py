@@ -27,7 +27,7 @@ from .valueflow import EveryGlobal, Fn, GlobalReads, Iterator, Native
 
 class FunctionAnalyses:
     def __init__(self, res: Resolution, functions: dict[int, ir.Function], summaries: TypeSummaries):
-        valid = {id(res.main)} | {id(info) for info in res.functions.values()}
+        valid = {res.main.index} | {info.index for info in res.functions.values()}
         if functions.keys() - valid:
             raise ValueError('function is not part of the resolution')
         self.summaries = summaries

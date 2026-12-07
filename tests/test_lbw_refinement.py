@@ -31,10 +31,10 @@ def test_matched_call_contexts_preserve_each_result(monkeypatch):
     cart = CartGen(tree, resolve(tree), builtins_from(EVALUATOR, []), [], 'refinement.lua', True, folding=Folding.BUILTINS)
     main = next(info for info in cart.function_infos.values() if info.node is not None and info.node.name == 'main')
     identity = cart.known_globals['identity']
-    calls = [op for block in cart.lowered_functions[id(main)].blocks for op in block.operations
-             if isinstance(op, ir.Call) and op.target == ir.Direct(id(identity))]
+    calls = [op for block in cart.lowered_functions[main.index].blocks for op in block.operations
+             if isinstance(op, ir.Call) and op.target == ir.Direct(identity.index)]
     assert len(solves) == 1
-    assert [valueflow.kinds(solves[0].body_value(id(main), Body.GENERIC, op.result)) for op in calls] == [NUM, STR]
+    assert [valueflow.kinds(solves[0].body_value(main.index, Body.GENERIC, op.result)) for op in calls] == [NUM, STR]
 
 
 def test_unexecuted_branch_does_not_publish_a_global_write():

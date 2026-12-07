@@ -15,7 +15,7 @@ def field_reads(source: str, function: str = "f") -> int:
     # these look at calls of the cart's own functions, which on constants would be worked out at compile time instead
     cart = CartGen(tree, res, builtins_from(EVALUATOR, []), [], "fields.lua", True, folding=Folding.BUILTINS)
     info = next(info for info in res.functions.values() if info.node is not None and info.node.name == function)
-    return sum(isinstance(op, ir.LoadIndex) for block in cart.lowered_functions[id(info)].blocks
+    return sum(isinstance(op, ir.LoadIndex) for block in cart.lowered_functions[info.index].blocks
                for op in block.operations)
 
 

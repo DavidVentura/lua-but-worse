@@ -154,7 +154,7 @@ MAX_DISPATCHED = 16
 @dataclass(frozen=True)
 class Dispatch:
     """How a call through a value, or an operator calling its metamethod, reaches what it can call: each of targets
-    straight through its native entry, a cart function by id(FunctionInfo) or a builtin by name, told apart by the
+    straight through its native entry, a cart function by FunctionInfo.index or a builtin by name, told apart by the
     closure's identity when there are several, and the dynamic call, or the runtime's operator, for anything else
     the value can be when guarded."""
     targets: tuple[int | str, ...]
@@ -437,7 +437,7 @@ class CartGen:
             self.uses_env and self.hosted is None)
         self.slot_contents = valueflow.slot_contents(flow, self.type_summaries.shape_keys)
         # functions no call reaches keep only their closures, which can still be stored, compared and printed
-        self.unreached = frozenset(fid for fid in self.lowered_functions if fid != id(res.main) and fid not in flow.invoked)
+        self.unreached = frozenset(fid for fid in self.lowered_functions if fid != res.main.index and fid not in flow.invoked)
         records, self.effects = infer_effects(self.lowered_functions, self.analyses)
         # an operator's metamethod runs through the runtime's call, which can't suspend
         self.resumable = resumable_functions({fid: {op.result: scan.callees[op.result] for op in scan.calls
@@ -454,9 +454,9 @@ class CartGen:
         # get a second body for those calls, typed by what they pass
         self.specialized: set[int] = set()
         for info, _ in self.function_bodies():
-            record = self.type_summaries.functions[id(info)]
+            record = self.type_summaries.functions[info.index]
             count = record.result_count.value if record.result_count is not None else None
-            if info.node is None or id(info) in self.resumable or count not in (0, 1):
+            if info.node is None or info.index in self.resumable or count not in (0, 1):
                 continue
             direct = record.parameters(Body.DIRECT)
             specialize = record.indirect and direct is not None and direct.precise()
@@ -469,12 +469,12 @@ class CartGen:
                 result = ReturnKind.SCALAR
             if argument_layout == ArgumentLayout.PACKED and result == ReturnKind.VALUE:
                 continue
-            self.native_functions[id(info)] = NativeEntry(result, params, bool(info.upvalues), info.node.is_vararg, argument_layout)
+            self.native_functions[info.index] = NativeEntry(result, params, bool(info.upvalues), info.node.is_vararg, argument_layout)
             if specialize:
-                self.specialized.add(id(info))
+                self.specialized.add(info.index)
         invocations = {fid: self.analyses.body(fid) for fid in self.lowered_functions}
         self.chain_sites: dict[frozenset[int], Optional[frozenset[int]]] = {}
-        self.source_order = {id(info): position for position, (info, _) in enumerate(self.function_bodies())}
+        self.source_order = {info.index: position for position, (info, _) in enumerate(self.function_bodies())}
         # what a call through a value or an operator's metamethod can reach, where the flow knows it, is called
         # straight through native entries
         self.dispatches = {fid: {op.result: dispatch for block in function.blocks for op in block.operations
@@ -501,13 +501,13 @@ class CartGen:
         # a function whose one result is always a table it builds takes storage for it from each direct call,
         # which passes its own frame's or none, so one body serves both
         for info, _ in self.function_bodies():
-            summary = self.storage.function_id(id(info))
-            if info.node is None or not summary.result_fields or self.type_summaries.functions[id(info)].result_count != ResultCount(1):
+            summary = self.storage.function_id(info.index)
+            if info.node is None or not summary.result_fields or self.type_summaries.functions[info.index].result_count != ResultCount(1):
                 continue
-            params = self.entry_params(info, self.direct_body(id(info)))
+            params = self.entry_params(info, self.direct_body(info.index))
             layout = native_layout(info, params, STORAGE_PARAMETER)
-            assert id(info) not in self.native_functions or self.native_functions[id(info)].result == ReturnKind.VALUE
-            self.native_functions[id(info)] = NativeEntry(ReturnKind.VALUE, params, bool(info.upvalues), info.node.is_vararg,
+            assert info.index not in self.native_functions or self.native_functions[info.index].result == ReturnKind.VALUE
+            self.native_functions[info.index] = NativeEntry(ReturnKind.VALUE, params, bool(info.upvalues), info.node.is_vararg,
                                                           layout, storage=True)
         summaries = {fid: self.storage.function_id(fid) for fid in self.lowered_functions}
         self.allocations = plan_allocations(self.lowered_functions, summaries, frozenset(
@@ -515,9 +515,9 @@ class CartGen:
         # a table that holds one built in a frame doesn't outlive it, so only the tables some function keeps to itself
         # can, and only their slots and elements need to keep those as values
         self.frame_holders = frozenset().union(*(summary.frame_holders for summary in summaries.values()))
-        self.function_infos = {id(info): info for info, _ in self.function_bodies()}
+        self.function_infos = {info.index: info for info, _ in self.function_bodies()}
         self.captured_functions = frozenset(fid for fid, info in self.function_infos.items() if info.upvalues)
-        self.function_globals = {id(info): name for name, info in self.known_globals.items()}
+        self.function_globals = {info.index: name for name, info in self.known_globals.items()}
         self.unread_globals = self.find_unread_globals(escaping)
 
     def find_unread_globals(self, escaping: set[str]) -> frozenset[str]:
@@ -674,7 +674,7 @@ class CartGen:
         return found
 
     def entry_params(self, info: FunctionInfo, body: Body) -> tuple[int, ...]:
-        parameters = self.type_summaries.functions[id(info)].parameters(body)
+        parameters = self.type_summaries.functions[info.index].parameters(body)
         return parameters.types if parameters is not None else (ANY,) * len(info.params)
 
     def direct_body(self, function: int) -> Body:
@@ -798,7 +798,7 @@ class CartGen:
         return bodies
 
     def function_name(self, info: FunctionInfo) -> str:
-        key = id(info)
+        key = info.index
         if key not in self.function_names:
             base = info.node.name if info.node is not None and info.node.name else "anon"
             self.function_names[key] = f"f{len(self.function_names)}_{self.global_safe(base.replace('.', '_').replace(':', '_'))}"
@@ -809,15 +809,15 @@ class CartGen:
         pending = [self.res.main]
         while pending:
             info = pending.pop()
-            if id(info) in self.unreached:
+            if info.index in self.unreached:
                 # what it nests is only created by its body, so nothing reaches that either
-                assert all(id(child) in self.unreached for child in info.children)
+                assert all(child.index in self.unreached for child in info.children)
                 continue
-            plan = self.allocations[id(info)]
+            plan = self.allocations[info.index]
             # the native entry's body builds its result where the caller says; a specialized function's closure
             # entry has a body of its own, which builds it on the heap
             native = plan.caller or plan.normal
-            if id(info) in self.specialized:
+            if info.index in self.specialized:
                 emitted += [(info, plan.normal, Body.GENERIC), (info, native, Body.DIRECT)]
             else:
                 emitted.append((info, native, Body.GENERIC))
@@ -826,10 +826,10 @@ class CartGen:
 
     def generate(self, entry_c_name: str) -> str:
         main_name = "cart_main"
-        self.function_names[id(self.res.main)] = main_name
+        self.function_names[self.res.main.index] = main_name
         emitted = self.emitted_bodies()
         # a table built in a frame's storage is a pointer, which a table handle can't hold
-        framed = frame_built(((id(info), function) for info, function, _ in emitted), self.direct_calls)
+        framed = frame_built(((info.index, function) for info, function, _ in emitted), self.direct_calls)
         self.framed = framed
         shape_keys = self.type_summaries.shape_keys
         boxed = frozenset((site, name) for site, keys in shape_keys.items() if site in self.frame_holders for name in keys
