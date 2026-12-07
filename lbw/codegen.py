@@ -430,17 +430,19 @@ class CartGen:
         self.lowered_functions = {fid: executable(function, flow, self.facts) for fid, function in self.lowered_functions.items()}
         self.type_summaries = valueflow.type_summaries(flow, res, self.lowered_functions, self.direct, self.facts)
         self.analyses = FunctionAnalyses(res, self.lowered_functions, self.type_summaries)
+        self.flow = flow
         # a grown key starts nil, as an absent one reads, so growing changes no value the flow found and growing
         # again would find nothing more
         grown = grown_keys(self.lowered_functions, self.analyses)
         own = {site: frozenset(keys) | grown.get(site, set()) for site, keys in self.type_summaries.shape_keys.items()}
         for site, keys in merged_keys(named_accesses(self.lowered_functions, self.analyses), own).items():
             grown[site] = grown.get(site, set()) | keys
+        # a key written after construction is a new key to Lua, taking a node, which a slot it always had isn't
+        grown = {site: keys for site, keys in grown.items() if not self.keeps_sizes(site)}
         if grown:
             self.lowered_functions = grow_constructors(self.lowered_functions, grown)
             self.type_summaries = replace(self.type_summaries, shape_keys=constructor_keys(self.lowered_functions))
             self.analyses.grown(self.lowered_functions, self.type_summaries)
-        self.flow = flow
         # a folding cart has only some of the cart's globals, so reading the others takes the _ENV table's lookup
         self.tables = site_tables(flow, self.type_summaries.shape_keys, frozenset(
             op.source.expression for function in self.lowered_functions.values()
@@ -761,6 +763,11 @@ class CartGen:
             return self.arranged[keys].elements
         return self.element_kinds.get(site, Kept.of(SlotKind.BOXED))
 
+    def keeps_sizes(self, site: int) -> bool:
+        """Whether the tables a constructor site builds keep the sizes Lua gives their parts (rt_keep_sizes). A
+        folding cart's all do, as what it gives the compiler can become any site's tables."""
+        return self.hosted is not None or self.flow.keeps_sizes(site)
+
     def array_kind(self, site: int) -> Kept:
         """What the array part of the tables a site builds keeps its elements as in memory (slots.stored)."""
         return stored(self.elements_of(site))
@@ -807,7 +814,8 @@ class CartGen:
             return found
         # a table that comes to hold itself, through others or not, is taken to count until it's worked out
         self.frame_tables[key] = FrameTable.COUNTED
-        found = self.frame_tables[key] = frame_table(self.flow, site, layout_keys, lent, self.releases_nothing)
+        found = self.frame_tables[key] = frame_table(self.flow, site, layout_keys, lent, self.releases_nothing,
+                                                         self.keeps_sizes(site))
         return found
 
     def releases_nothing(self, value: valueflow.AbstractValue) -> bool:

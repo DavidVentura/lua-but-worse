@@ -5,6 +5,7 @@ from lbw import ir
 from lbw.allocation import FrameBudget, plan_allocations
 from lbw.codegen import CartGen
 from lbw.compile import builtins_from
+from lbw.evaluate import LuaSizes
 from lbw.parser import parse
 from lbw.resolve import resolve
 from lbw.storage import FunctionStorage
@@ -13,7 +14,7 @@ from conftest import EVALUATOR
 
 
 def planned_function(fields, budget=FrameBudget(), returned=frozenset(), disabled=False):
-    operations = tuple(ir.Allocate(ir.Value(i + 1), ir.Source(100 + i, ()), n) for i, n in enumerate(fields))
+    operations = tuple(ir.Allocate(ir.Value(i + 1), ir.Source(100 + i, ()), n, sizes=LuaSizes(0, 0)) for i, n in enumerate(fields))
     function = ir.Function(1, (), False, (ir.Block(0, operations, ir.Return(ir.Arguments(()))),), {}, False)
     summary = FunctionStorage(local={op.source.expression: op.fields for op in operations
                                      if op.source.expression not in returned},

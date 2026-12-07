@@ -762,6 +762,7 @@ void rt_bi_split(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nar
     bool convert = rt_arg_opt_bool(args, nargs, 2, true);
     const uint8_t* data = rt_str_data(s);
     uint16_t len = rt_str_len(s);
+    // pico-8 adds the pieces one by one to an empty table
     rt_value t = rt_table_new(0, 0);
     uint16_t n = 0;
     // a number separator splits into pieces of that many characters, and an empty one into single characters

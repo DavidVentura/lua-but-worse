@@ -397,6 +397,8 @@ def test_runtime_reset_after_local_storage_frame_unwinds(tmp_path, runtime):
         rt_table_storage* storage=(rt_table_storage*)rt_arena_take(&arena,RT_STORAGE_BYTES(1));
         rt_value child=rt_table_new(0,0);
         rt_value table=shaped(&shape,&child,checked,1,storage);
+        // its key 3 leaves a hole
+        rt_keep_sizes(table,0,1);
         rt_decref(child);
         rt_rawset(table,RT_INT(1),RT_INT(7));
         rt_rawset(table,RT_INT(3),RT_INT(9));

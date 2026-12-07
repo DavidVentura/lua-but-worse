@@ -4,7 +4,7 @@ from functools import cached_property
 from typing import Callable, Optional
 
 from . import ast, p8scii
-from .evaluate import Folded, FoldedTable
+from .evaluate import Folded, FoldedTable, LuaSizes, constructor_sizes
 from .startfold import StartFold
 from .fix32 import ARITHMETIC, COMPARISON, Fix32, negate
 from .folding import Folder
@@ -252,6 +252,8 @@ class Allocate:
     # that start nil, so those writes and the reads after them use the slot instead of a hash part
     grown: tuple[bytes, ...] = ()
     construction: Construction = Construction.CODE
+    # the sizes Lua gives its parts as it begins it, which a table of a site keeping them starts from
+    sizes: LuaSizes = field(kw_only=True)
 
     @property
     def positional(self) -> bool:
@@ -796,8 +798,11 @@ class Lowerer:
                 elements = 0 < positional == len(fields) <= MAX_ELEMENTS \
                     and not isinstance(fields[-1].value, (ast.Call, ast.MethodCall, ast.Vararg))
                 slotted = len(keys) if layout else positional if elements else 0
+                spreading = positional and fields[-1].key is None \
+                    and isinstance(fields[-1].value, (ast.Call, ast.MethodCall, ast.Vararg))
                 allocate = Allocate(result, self.source(e), slotted, keys=tuple(keys) if layout else (),
-                                    array=0 if layout else positional, hash=0 if layout else len(fields) - positional)
+                                    array=0 if layout else positional, hash=0 if layout else len(fields) - positional,
+                                    sizes=constructor_sizes(positional - spreading, len(fields) - positional))
                 allocated_in, allocated_at = self.current, len(self.current.operations)
                 self.emit(allocate)
                 position = 1
@@ -811,7 +816,10 @@ class Lowerer:
                         if expanded and value in self.spread:
                             for offset, spread in enumerate(self.spread[value]):
                                 self.emit(StoreIndex(result, self.constant((position - 1 + offset) << 16), spread, IndexMode.RAW))
-                            allocated_in.operations[allocated_at] = replace(allocate, array=positional - 1 + len(self.spread[value]))
+                            # SETLIST grows Lua's array part to hold what the call gave
+                            listed = positional - 1 + len(self.spread[value])
+                            sizes = replace(allocate.sizes, array=max(allocate.sizes.array, listed))
+                            allocated_in.operations[allocated_at] = replace(allocate, array=listed, sizes=sizes)
                             continue
                         if expanded:
                             self.emit(AppendResults(result, position - 1, value))
@@ -1077,7 +1085,7 @@ class Lowerer:
         slotted = len(keys) if layout else len(table.array) if elements else 0
         operations.append(Allocate(result, source, slotted, keys=tuple(keys) if layout else (),
                                    array=0 if layout else len(table.array), hash=0 if layout else len(keys),
-                                   construction=construction))
+                                   construction=construction, sizes=table.sizes))
         slots = iter(range(slotted)) if slotted else None
         entries = [((i + 1) << 16, item) for i, item in enumerate(table.array)] + list(table.hash)
         for key, item in entries:

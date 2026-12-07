@@ -1,0 +1,15 @@
+function p(...) local s="" for i=1,select("#",...) do s=s..tostr((select(i,...))).." " end printh(s) end
+function main()
+  local t={} for i=1,8 do t[i]=i end t[3]=nil p("b1", #t) t[9]=9 p("b1b", #t)
+  local u={} for i=1,8 do u[i]=i end u[8]=nil u[7]=nil u[10]=10 p("b2", #u)
+  local v={} v.a=1 v.b=2 v.c=3 v.a=nil v.b=nil v[1]=1 v[2]=2 v[4]=4 p("b3", #v)
+  local w={1,2,3,4} w[5]=nil w[8]=8 p("b4", #w)
+  local x={1,2} x[3]=nil x[4]=4 p("b5", #x)
+  local y={} for i=1,4 do y[i]=i end for i=1,4 do y[i]=nil end y[2]=2 y[4]=4 p("b6", #y)
+  local z={} z[1]=1 z[2]=2 z[4]=4 z[4]=nil z[3]=3 z[5]=5 p("b7", #z)
+  local a={} for i=1,5 do a[i]=i end a[5]=nil a[4]=nil a[6]=6 a[7]=7 p("b8", #a)
+  local b={} b[2]=2 b[2]=nil b[1]=1 b[3]=3 p("b9", #b)
+  local c={} c[5]=nil c[6]=nil c[1]=1 c[2]=2 c[4]=4 p("b10", #c)
+  local d={} d.x=nil d.y=nil d[1]=1 d[2]=2 d[4]=4 p("b11", #d)
+  local e={} for i=1,16 do e[i]=i end for i=9,16 do e[i]=nil end e[20]=20 e[3]=nil p("b12", #e)
+end

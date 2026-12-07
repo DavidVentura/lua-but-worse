@@ -377,7 +377,8 @@ def test_writes_and_all_loops_on_arrays_of_a_known_kind_take_their_kind_s_path(t
         assert access in generated, access
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
-    assert run.stdout.splitlines() == ['1 20 3 40 |zc|x3|truefalsefalse 4 60']
+    # pico-8's # finds 6 past the hole at 5, as Lua's sizes put the border
+    assert run.stdout.splitlines() == ['1 20 3 40 60 |zc|x3|truefalsefalse 6 60']
 
 
 def test_a_value_that_can_be_nil_goes_into_its_unboxed_slot_through_the_checked_conversion(tmp_path, run_cart):

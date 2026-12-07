@@ -176,7 +176,7 @@ METAMETHODS_MEGAMORPHIC = 8
 COROUTINE_CONTEXTS = 16
 # the nodes of a table site's sets the solved flow keeps by site, which a context's site gives its constructor's
 SITE_NODES = frozenset({"field", "fields", "elem", "strings", "others", "keys", "entries", "meta", "resized", "lengths",
-                        "lookup"})
+                        "lookup", "scattered"})
 # the key of the call every megamorphic call is merged into
 MERGED = ("megamorphic",)
 # how the keys of the calls builtins make start: what they compare by __eq, the coroutines they start, and the calls
@@ -268,6 +268,71 @@ def loop_free_blocks(function: ir.Function) -> frozenset[int]:
         if block.index not in seen:
             found.add(block.index)
     return frozenset(found)
+
+
+# what can run between the # of t[#t] = v or t[#t+1] = v and its store without changing t: the value's own making
+_LENGTH_STORE_QUIET = (ir.Constant, ir.Load, ir.Alias, ir.Allocate, ir.Closure, ir.Line)
+
+
+def length_stores(function: ir.Function) -> frozenset[int]:
+    """id() of the stores t[#t] = v and t[#t+1] = v whose v is made without anything that can change t, so the key
+    is the last of t or just past it when written, and neither a value nor a nil there leaves a hole. The table is
+    the same value, or read from one variable nothing assigns in between."""
+    found: set[int] = set()
+    one = 1 << 16
+
+    def length_at(at: dict, value: ir.Value) -> Optional[tuple[int, ir.Compute]]:
+        q, measured = at.get(value, (None, None))
+        return (q, measured) if isinstance(measured, ir.Compute) and measured.operator == ir.Operator.LENGTH else None
+
+    for block in function.blocks:
+        operations = block.operations
+        at = {op.result: (i, op) for i, op in enumerate(operations) if isinstance(getattr(op, "result", None), ir.Value)}
+        for p, op in enumerate(operations):
+            if not isinstance(op, ir.StoreIndex) or op.slot is not None:
+                continue
+            length, plus = length_at(at, op.key), None
+            if length is None:
+                _, plus = at.get(op.key, (None, None))
+                if not isinstance(plus, ir.Compute) or plus.operator != ir.Operator.ADD:
+                    continue
+                length = next((length_at(at, v) for v, other in (plus.inputs, plus.inputs[::-1])
+                               if function.constants.get(other) == one and length_at(at, v) is not None), None)
+            if length is None:
+                continue
+            q, measured = length
+            start = q
+            if measured.inputs[0] != op.owner:
+                _, measured_load = at.get(measured.inputs[0], (None, None))
+                owner_at, owner_load = at.get(op.owner, (None, None))
+                if not isinstance(measured_load, ir.Load) or not isinstance(owner_load, ir.Load) \
+                        or measured_load.binding != owner_load.binding:
+                    continue
+                start = min(q, owner_at)
+            fresh: set[ir.Value] = set()
+            quiet = True
+            for between in operations[start + 1:p]:
+                if between is plus or between is measured or isinstance(between, _LENGTH_STORE_QUIET):
+                    if isinstance(between, ir.Allocate):
+                        fresh.add(between.result)
+                    continue
+                # a constructor filling the table it just made
+                if isinstance(between, (ir.StoreIndex, ir.AppendResults)) and between.owner in fresh:
+                    continue
+                quiet = False
+                break
+            if quiet:
+                found.add(id(op))
+    return frozenset(found)
+
+
+def trailing_elements(function: ir.Function) -> frozenset[int]:
+    """id() of the stores of the last element of constructors of only positional values: a nil there makes no hole,
+    as the table ends before it."""
+    last = {op.result: op.fields - 1 for block in function.blocks for op in block.operations
+            if isinstance(op, ir.Allocate) and op.positional}
+    return frozenset(id(op) for block in function.blocks for op in block.operations
+                     if isinstance(op, ir.StoreIndex) and op.slot is not None and last.get(op.owner) == op.slot)
 
 
 def loop_free_allocations(function: ir.Function) -> list[ir.Allocate]:
@@ -480,6 +545,9 @@ class ValueFlow:
     metatabled: frozenset[int] = frozenset()
     # sites whose tables are built at a known length with no holes, unless an element can be nil
     dense_sites: frozenset[int] = frozenset()
+    # constructors with keys other than positional ones and constant strings, which can give a table holes as it's
+    # built
+    keyed_sites: frozenset[int] = frozenset()
 
     def __post_init__(self):
         self.decoded: dict[tuple, frozenset] = {}
@@ -667,6 +735,19 @@ class ValueFlow:
         elements."""
         return bool(self.bits.get(("resized", site), 0))
 
+    def keeps_sizes(self, site: int) -> bool:
+        """Whether site's tables must keep the sizes Lua gives their parts, as # finds a border from them: those that
+        can have a hole, which a table gets from a write past #t+1 or of nil before #t, a keyed constructor, or a
+        write at #t or #t+1 whose # a __len gives. A table that never has one has a single border, the end of its
+        elements."""
+        return site in self.keyed_sites or self.scattered(site) or bool(self.site_handlers(site, "__len"))
+
+    def scattered(self, site: int) -> bool:
+        """Whether a write can leave a hole in site's tables: one of a key no bound keeps within their elements but
+        for #t+1, one of nil but at #t, #t+1 or a positional constructor's last element, an add at a position, or a
+        builtin writing elements other than del and deli."""
+        return bool(self.bits.get(("scattered", site), 0))
+
     def handlers(self, sites: frozenset[int], names: tuple[str, ...]) -> frozenset:
         """What the metatables of sites' tables hold under any of names."""
         # every operation of the cart's tables asks, mostly of the same tables
@@ -801,6 +882,7 @@ class _Solver:
         # sites whose tables are built at a known length with no holes, unless an element can be nil: split calls
         # and constructors of only positional values
         self.dense_sites: set[int] = set()
+        self.keyed_sites: set[int] = set()
         # constructors whose trailing call's results are their last elements, by function and table, whose length
         # waits on how many results that call gives
         self.appended: set[tuple[int, ir.Value]] = {
@@ -808,6 +890,10 @@ class _Solver:
             for op in block.operations if isinstance(op, ir.AppendResults)}
         # the keys of a constructor's own stores, which build its tables rather than change them
         self.construction_stores: set[tuple] = set()
+        # the keys of the stores t[#t] = v and t[#t+1] = v, which write at the end of t, and of a positional
+        # constructor's last element, neither of which can leave a hole
+        self.end_stores: set[tuple] = set()
+        self.end_store_ops: dict[int, frozenset[int]] = {}
         # tables a builtin call makes are a site of their own, numbered below GLOBALS in the order the solve meets
         # them, as the cart's constructors are numbered above it in the source's
         self.builtin_sites: dict[tuple, int] = {}
@@ -2143,12 +2229,12 @@ class _Solver:
         can have: a value written there replaces one, and if it's nil the elements can be nil, which within() sees."""
         bound = self.bounded.get(key)
         if bound is None or key in self.lapsed or site not in self.dense_sites:
-            self.add(self.resized(site), {Primitive.TRUE})
+            self.resize(key, site)
             return
         self.kept_lengths[key].add(site)
         def check(_new):
             if not all(bound.within(length.n) for length in self.held(self.node(("lengths", site)))):
-                self.add(self.resized(site), {Primitive.TRUE})
+                self.resize(key, site)
         self.watch(self.node(("lengths", site)), check)
         check(frozenset())
 
@@ -2156,6 +2242,27 @@ class _Solver:
         """Whether anything writes number keys to site's tables after they're built, or a builtin changes their
         elements."""
         return self.node(("resized", site))
+
+    def scattered(self, site: int) -> int:
+        """ValueFlow.scattered"""
+        return self.node(("scattered", site))
+
+    def stores_at_end(self, function: int, op: ir.StoreIndex) -> bool:
+        found = self.end_store_ops.get(function)
+        if found is None:
+            lowered = self.functions[function]
+            found = self.end_store_ops[function] = length_stores(lowered) | trailing_elements(lowered)
+        return id(op) in found
+
+    def resize(self, key: tuple, site: int):
+        """A write that may change the length of site's tables: past their end unless it's at the end."""
+        self.add(self.resized(site), {Primitive.TRUE})
+        if key not in self.end_stores:
+            self.add(self.scattered(site), {Primitive.TRUE})
+
+    def holes_with_nil(self, node: int, site: int):
+        """What node holds is written to elements of site's tables anywhere but at their end: a nil leaves a hole."""
+        self.watch(node, lambda new: self.add(self.scattered(site), {Primitive.TRUE}) if Primitive.NIL in new else None)
 
     def write(self, key: tuple, owner: int, field_key: int, value: int, mode: ir.IndexMode):
         def first(site):
@@ -2222,11 +2329,15 @@ class _Solver:
             return node
         self.edge(node, self.elements(site))
         self.add(self.table_keys(site), NUMBER)
+        if key not in self.end_stores:
+            self.holes_with_nil(node, site)
         if key not in self.construction_stores:
             self.resize_unless_within(key, site)
         if mode == ir.IndexMode.LUA:
-            self.metamethod(("newindex", site, Primitive.NUMBER), site, b"__newindex", lambda handler: self.edge(
-                node, self.stored(key, handler.site, mode)) if isinstance(handler, Table) else None)
+            # #t+1 is past the end of t, not of the table its __newindex takes the write to
+            self.metamethod(("newindex", site, Primitive.NUMBER), site, b"__newindex", lambda handler: (
+                self.add(self.scattered(handler.site), {Primitive.TRUE}),
+                self.edge(node, self.stored(key, handler.site, mode))) if isinstance(handler, Table) else None)
             self.add(self.node(("written keys", key)), NUMBER)
             self.watch(self.handlers(site, b"__newindex"), lambda new: self.newindex_call(
                 key, site, self.node(("written keys", key)), node) if any(_functions(f) for f in new) else None)
@@ -2598,6 +2709,8 @@ class _Solver:
                 self.edge(self.pos(("b", function, result), 0), self.v(function, result))
             case ir.Allocate(result, source, _):
                 site = self.context_site(source.expression, function)
+                if op.hash:
+                    self.keyed_sites.add(site)
                 if not op.keys and not op.hash and op.array:
                     # every entry positional: the length is the count, or waits on the trailing call's results
                     self.dense_sites.add(site)
@@ -2613,12 +2726,14 @@ class _Solver:
                     access, self.v(function, owner), self.v(function, key), self.v(function, result), mode))
                 self.read(access, self.v(function, owner), self.v(function, key), self.v(function, result), mode)
             case ir.StoreIndex(owner, key, value, mode, slot):
+                if self.stores_at_end(function.function, op):
+                    self.end_stores.add(("store", function, id(op)))
                 if slot is not None:
                     self.construction_stores.add(("store", function, id(op)))
                 else:
                     access = ("store", function, id(op))
                     self.take_bound(function, id(op), access, lambda: [
-                        self.add(self.resized(site), {Primitive.TRUE}) for site in self.kept_lengths[access]])
+                        self.resize(access, site) for site in self.kept_lengths[access]])
                 self.write(("store", function, id(op)), self.v(function, owner), self.v(function, key), self.v(function, value), mode)
             case ir.Compute():
                 self.compute(function, op)
@@ -2629,10 +2744,12 @@ class _Solver:
                     self.edge(self.v(function, value), self.v(function, result))
             case ir.Alias(result, value):
                 self.edge(self.v(function, value), self.v(function, result))
-            case ir.Append(owner, value, _, _):
-                self.each_table(self.v(function, owner), lambda site, value=value: (
+            case ir.Append(owner, value, position, _):
+                # add at a position past #t+1 leaves a hole
+                self.each_table(self.v(function, owner), lambda site, value=value, position=position: (
                     self.edge(self.v(function, value), self.elements(site)), self.add(self.table_keys(site), NUMBER),
-                    self.add(self.resized(site), {Primitive.TRUE})))
+                    self.add(self.resized(site), {Primitive.TRUE}),
+                    self.add(self.scattered(site), {Primitive.TRUE}) if position is not None else None))
             case ir.AppendResults(owner, start, bundle):
                 # a constructor's trailing call results too, from key start on: as many as the call gives, and so a
                 # known length only when that count is
@@ -2646,6 +2763,7 @@ class _Solver:
                         given = REST + 1 if count.value is None else min(count.value, REST + 1)
                         for j in range(given):
                             self.edge(self.bundled(function, bundle, j), self.elements(site))
+                            self.holes_with_nil(self.bundled(function, bundle, j), site)
                         self.add(self.node(("lengths", site)), {Length(None if count.value is None else start - 1 + count.value)})
                         if count.value is None:
                             self.add(self.resized(site), {Primitive.TRUE})
@@ -3171,6 +3289,9 @@ class _Solver:
     def builtin(self, name: str, args: list[int], result: tuple, key: tuple, arity: ResultCount = VARYING):
         if self.facts[name].array_writes:
             self.each_table(args[0], lambda s: self.add(self.resized(s), {Primitive.TRUE}))
+            # del and deli move the elements after the one they remove down, and leave no hole
+            if name not in ("del", "deli"):
+                self.each_table(args[0], lambda s: self.add(self.scattered(s), {Primitive.TRUE}))
         out = self.positions(result)
         normal = self.node(("normal", result))
         builtin_count = self.facts[name].results
@@ -3651,7 +3772,8 @@ def _finish(solver: _Solver) -> ValueFlow:
                      frozenset(key[1] for key in solver.done if key[0] == "function"),
                      frozenset((key[1], key[2], key[3]) for key in solver.done if key[0] == "taken edge"),
                      frozenset(solver.points), solver.counts, frozenset(solver.bundles), _metatabled(solver),
-                     frozenset(constructors.get(site, site) for site in solver.dense_sites))
+                     frozenset(constructors.get(site, site) for site in solver.dense_sites),
+                     frozenset(constructors.get(site, site) for site in solver.keyed_sites))
     # the reactions close over the solver, so it would wait for a collection, which compile_cart pauses, to free all
     # it built: without them it goes as soon as it's done
     solver.watchers = solver.count_watchers = None

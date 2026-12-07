@@ -72,6 +72,8 @@ def test_a_layout_table_iterates_its_array_then_its_slots_then_its_hash_while_ke
     const rt_layout* layouts[] = {NULL, &layout};
     rt_register_tables(&view, layouts, 2, 0);
     rt_value t = shaped(&layout, NULL, RT_INT(5));
+    // its key 2 comes before 1
+    rt_keep_sizes(t, 0, 4);
     rt_rawset(t, RT_CONST_STR(RT_CHAR_STRS + 3), RT_INT(30));
     rt_rawset(t, RT_INT(2), RT_INT(2));
     rt_rawset(t, RT_INT(1), RT_INT(1));
@@ -105,6 +107,8 @@ def test_release_bits_cover_the_layouts_references_and_then_the_hash_slots(tmp_p
     rt_register_tables(&view, layouts, 2, 0);
     rt_value child = rt_table_new(0, 0);
     rt_value t = shaped(&layout, NULL, child);
+    // its integer keys leave holes
+    rt_keep_sizes(t, 0, 64);
     for (uint16_t i = 0; i < HASHED; i++) rt_rawset(t, RT_INT(1000 + i), child);
     assert(table_refs[child.idx] == 1 + SLOTS + HASHED);
     rt_decref(t);

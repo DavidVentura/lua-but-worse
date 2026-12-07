@@ -21,16 +21,17 @@ class FrameTable(Enum):
 
 
 def frame_table(flow: ValueFlow, site: int, layout_keys: Optional[frozenset[bytes]], lent: frozenset[bytes],
-                releases_nothing: Callable[[AbstractValue], bool]) -> FrameTable:
+                releases_nothing: Callable[[AbstractValue], bool], keeps_sizes: bool) -> FrameTable:
     """How a table of site, built in a frame's storage with its layout's keys or, for a constructor of positional
     values, its elements there, counts references: PLAIN when nothing can make it hold anything to release. The
-    lent keys hold what the table doesn't own, which it never releases."""
+    lent keys hold what the table doesn't own, which it never releases. A table keeping Lua's sizes (rt_keep_sizes)
+    can have holes, past which its elements are in a hash part."""
     if not all(releases_nothing(value) for value in flow.metatable(site)):
         return FrameTable.COUNTED
     keys = flow.table_keys(site)
     if layout_keys is None:
         # elements past those it was built with take an array from the pool, and any other key a hash part
-        if keys - {Primitive.NUMBER} or flow.resized(site):
+        if keys - {Primitive.NUMBER} or flow.resized(site) or keeps_sizes:
             return FrameTable.COUNTED
         held = flow.elements(site)
     else:

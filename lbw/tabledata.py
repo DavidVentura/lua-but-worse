@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from enum import IntEnum
 from typing import Optional, Union
 
+from .evaluate import LuaSizes
 from .slots import Handle, Kept, Layout, Repr, SlotKind
 
 
@@ -58,6 +59,8 @@ class TableData:
     storage: Optional[int]
     # set after it begins, in order, as rawset sets them
     entries: tuple[tuple[Item, Item], ...]
+    # Lua's sizes, which it keeps from when it begins (rt_keep_sizes), or None for a table that keeps none
+    sizes: Optional[LuaSizes]
 
 
 @dataclass(frozen=True)
@@ -196,6 +199,7 @@ def table(data: TableData) -> bytes:
                 + b"".join(kept(elements.kind, value) for value in items)
         case _:
             raise AssertionError(data.begin)
+    out += count(0) if data.sizes is None else count(data.sizes.array + 1) + count(data.sizes.nodes)
     if not data.entries:
         return out
     return out + count(len(data.entries)) + b"".join(item(key) + item(value) for key, value in data.entries)

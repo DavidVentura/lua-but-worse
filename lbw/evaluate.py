@@ -19,11 +19,42 @@ COMPILE = ("gcc", "-std=gnu11", "-O1", "-fPIC", "-shared", f"-I{ROOT / 'rt'}", f
 
 
 @dataclass(frozen=True)
+class LuaSizes:
+    """The sizes Lua 5.2 gives a table's parts, which pico-8's # depends on once the table has holes: its array part's
+    and its hash part's nodes, 0 for none (rt_keep_sizes)."""
+    array: int
+    nodes: int
+
+
+def _floating_byte(n: int) -> int:
+    """n rounded up to what Lua's luaO_int2fb keeps of a size in a byte, as luaO_fb2int gives it back."""
+    shift = 0
+    if n < 8:
+        return n
+    while n >= 0x10:
+        n = (n + 1) >> 1
+        shift += 1
+    return n << shift
+
+
+def _node_count(n: int) -> int:
+    """The nodes Lua's hash part has for n keys: the power of two at least n, none for none."""
+    return 0 if n == 0 else 1 << (n - 1).bit_length()
+
+
+def constructor_sizes(listed: int, keyed: int) -> LuaSizes:
+    """The sizes Lua's OP_NEWTABLE gives a constructor of `listed` positional values, not counting a trailing call
+    or ... that gives several, and `keyed` others."""
+    return LuaSizes(_floating_byte(listed), _node_count(_floating_byte(keyed)))
+
+
+@dataclass(frozen=True)
 class FoldedTable:
     """A table a builtin gave, by value: its elements from 1 up to the first nil, then its other entries in the order
-    the runtime iterates them."""
+    the runtime iterates them, and Lua's sizes for it."""
     array: tuple["Folded", ...]
     hash: tuple[tuple["Folded", "Folded"], ...]
+    sizes: LuaSizes
 
 
 # nil, a boolean, a number's fix32 bits, a string's bytes, or a table of those
@@ -129,6 +160,10 @@ class Evaluator:
         library.rt_array_new.restype = ctypes.POINTER(_Value)
         library.rt_array_new.argtypes = [ctypes.c_uint16, ctypes.c_int, ctypes.c_int, ctypes.POINTER(_Value)]
         library.rt_setindex.argtypes = [_Value, _Value, _Value]
+        library.rt_keep_sizes.argtypes = [_Value, ctypes.c_uint16, ctypes.c_uint16]
+        library.rt_table_sizes.restype = ctypes.c_bool
+        library.rt_table_sizes.argtypes = [_Value, ctypes.POINTER(ctypes.c_bool), ctypes.POINTER(ctypes.c_uint16),
+                                           ctypes.POINTER(ctypes.c_uint16)]
         library.rt_num_slow.restype = ctypes.c_int32
         library.rt_num_slow.argtypes = [_Value, ctypes.c_int32]
         # strings and closures start with a cart's, here those of a cart that has none
@@ -287,6 +322,7 @@ class Evaluator:
         # the table takes the references made for its elements
         for i, element in enumerate(folded.array):
             elements[i] = self.make(element, made, tables)
+        self.lib.rt_keep_sizes(value, folded.sizes.array, folded.sizes.nodes)
         for key, item in folded.hash:
             k, v = self.make(key, made, tables), self.make(item, made, tables)
             self.lib.rt_setindex(value, k, v)
@@ -335,13 +371,20 @@ class Evaluator:
             for k, v in entries:
                 self.lib.lbw_drop(k)
                 self.lib.lbw_drop(v)
+        clean, array_size, nodes = ctypes.c_bool(), ctypes.c_uint16(), ctypes.c_uint16()
+        kept = self.lib.rt_table_sizes(table, ctypes.byref(clean), ctypes.byref(array_size), ctypes.byref(nodes))
+        # the evaluator builds every table keeping Lua's sizes
+        assert kept, "a table the evaluator built keeping no sizes of Lua's"
+        if not clean.value:
+            # its dead keys would take nodes in pico-8 that a table built of what it holds doesn't
+            raise _Unreadable("a table with keys set to nil since Lua last sized it")
         positions = {k: v for k, v in pairs if type(k) is int}
         length = 0
         while (length + 1) << 16 in positions:
             length += 1
         array = tuple(positions[(i + 1) << 16] for i in range(length))
         rest = tuple((k, v) for k, v in pairs if not (type(k) is int and 0 < k <= length << 16 and k & 0xFFFF == 0))
-        found = FoldedTable(array, rest)
+        found = FoldedTable(array, rest, LuaSizes(array_size.value, nodes.value))
         reading.open.discard(handle)
         if handle in reading.given:
             original, changes = reading.given[handle]
@@ -376,7 +419,7 @@ def same(left: Folded, right: Folded) -> bool:
         return same_item(left, right)
     if left is right:
         return True
-    if len(left.array) != len(right.array) or len(left.hash) != len(right.hash):
+    if len(left.array) != len(right.array) or len(left.hash) != len(right.hash) or left.sizes != right.sizes:
         return False
     if not all(same_item(item, other) for item, other in zip(left.array, right.array)):
         return False

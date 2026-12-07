@@ -1,0 +1,22 @@
+function p(...) local s="" for i=1,select("#",...) do s=s..tostr((select(i,...))).." " end printh(s) end
+function holey() local t={} t[1]=1 t[2]=2 t[4]=4 return t end
+function main()
+  local t=holey() add(t,5) p("f1", #t, t[3], t[5], t[6])
+  local u={1,2,nil,4} add(u,5) p("f1b", #u, u[3], u[5])
+  local v=holey() p("f2", deli(v), #v, v[1], v[2], v[3], v[4])
+  local w={1,2,nil,4} p("f2b", deli(w,1), #w, w[1], w[2], w[3], w[4])
+  local x=holey() p("f3", count(x), count(x,4), count({1,nil,3}), count({1,nil,3},3))
+  local s="" for e in all(holey()) do s=s..e.."," end p("f4", s)
+  s="" for e in all({1,nil,3,nil,5}) do s=s..e.."," end p("f4b", s)
+  s="" foreach(holey(), function(e) s=s..e.."," end) p("f5", s)
+  p("f6", select("#", unpack(holey())), select("#", unpack({1,nil,3})), select("#", unpack({f=1,1,2})))
+  s="" for i,e in ipairs(holey()) do s=s..e.."," end p("f7", s)
+  local y=holey() del(y,2) p("f8", #y, y[1], y[2], y[3], y[4])
+  local z=holey() add(z,9,2) p("f9", #z, z[1], z[2], z[3], z[4], z[5])
+  local a={1,2,nil,4} del(a,4) p("f10", #a, a[1], a[2], a[3], a[4])
+  local b=holey() b[#b+1]=7 p("f11", #b, b[5])
+  local c=holey() local s2=split("1,2,3,4,5") s2[7]=7 p("f12", #s2)
+  local d=split("1,2,3,4,5") d[5]=nil d[4]=nil d[8]=8 p("f13", #d)
+  local e2={1,2,3} deli(e2,2) e2[5]=5 p("f14", #e2)
+  local g={} add(g,1) add(g,2) add(g,3) add(g,4) add(g,5) g[5]=nil g[4]=nil g[8]=8 p("f15", #g)
+end

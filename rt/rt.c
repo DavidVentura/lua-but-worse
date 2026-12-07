@@ -672,6 +672,13 @@ static rt_arena* frame_arena;
 #ifdef RT_CHECK_LOCAL_LIFETIMES
 static rt_table_storage** live_tables;
 static uint16_t live_count, live_cap;
+// a storage's place among the live tables, live_count for none: found by searching, as the storage header has no
+// room for it beside the counts every build keeps there
+static uint16_t live_place(const rt_table_storage* storage) {
+    uint16_t i = 0;
+    while (i < live_count && live_tables[i] != storage) i++;
+    return i;
+}
 #endif
 // The tables in frame storage whose parts came from the pool, which they free when they die; an error leaves them
 // to rt_reset, which no table handle leads to them
@@ -795,22 +802,21 @@ static void storage_shrunk(rt_table_storage* storage) {
 static rt_value storage_begin(rt_table_storage* storage, rt_frame_table kind, uint8_t flags) {
 #ifdef RT_CHECK_LOCAL_LIFETIMES
     // by the live set rather than the count, as a cart built without checking lifetimes doesn't zero what it takes
-    if (storage->live < live_count && live_tables[storage->live] == storage) {
-        rt_error("a table in frame storage outlived its storage");
-    }
+    if (live_place(storage) < live_count) rt_error("a table in frame storage outlived its storage");
     if (live_count == live_cap) {
         live_cap = live_cap ? live_cap * 2 : 8;
         live_tables = realloc(live_tables, live_cap * sizeof(*live_tables));
         if (live_tables == NULL) rt_error("out of memory for the frame arena");
     }
-    storage->live = live_count;
     live_tables[live_count++] = storage;
     if (kind == RT_FRAME_PLAIN) flags |= RT_TABLE_PLAIN;
 #endif
     storage->refs = 1;
     storage->grown = 0;
+    storage->counts = (rt_table_counts){0, 0};
     memset(&storage->header, 0, sizeof(storage->header));
     storage->header.flags = RT_TABLE_LOCAL | flags;
+    storage->header.lua_array = RT_LUA_UNKEPT;
     return (rt_value){.tag = kind == RT_FRAME_PLAIN ? RT_LOCAL_TAB_PLAIN : RT_LOCAL_TAB, .local = storage};
 }
 
@@ -855,6 +861,9 @@ static rt_table* tab(rt_value t) {
 static uint16_t* table_refs;
 static uint16_t* table_shape;       // the layout id of a shaped table, 0 for any other
 static uint16_t table_hot_cap;
+// what a heap table counts beside its struct, by handle; only its hash part's new keys read them, so they needn't
+// be in internal RAM
+static rt_table_counts* table_counts;
 // the running cart's copy of where these are, which its compiled accesses read
 static rt_tables_view* cart_view;
 static void view_publish(void) {
@@ -882,7 +891,8 @@ static inline __attribute__((always_inline)) void table_hot_grow(void) {
     if (table_hot_cap >= tables.slots.cap) return;
     table_refs = hot_realloc(table_refs, tables.slots.cap * sizeof(uint16_t));
     table_shape = hot_realloc(table_shape, tables.slots.cap * sizeof(uint16_t));
-    if (table_refs == NULL || table_shape == NULL) rt_error("out of memory for tables");
+    table_counts = realloc(table_counts, tables.slots.cap * sizeof(rt_table_counts));
+    if (table_refs == NULL || table_shape == NULL || table_counts == NULL) rt_error("out of memory for tables");
     table_hot_cap = tables.slots.cap;
     // tables.items grew with them
     view_publish();
@@ -1245,9 +1255,11 @@ static rt_value table_new(uint16_t narr, uint16_t nhash, uint16_t inline_bytes, 
     memset(t, 0, sizeof(*t));
     t->elements = elements;
     t->flags = counting_flags(counting);
+    t->lua_array = RT_LUA_UNKEPT;
     table_hot_grow();
     table_refs[idx] = 1;
     table_shape[idx] = 0;
+    table_counts[idx] = (rt_table_counts){0, 0};
     rt_table_parts* parts = &t->parts;
     // nothing reads an array part past its length, and what grows the length writes the elements it covers, so
     // the buffer is left as the pool had it
@@ -1266,7 +1278,11 @@ static rt_value table_new(uint16_t narr, uint16_t nhash, uint16_t inline_bytes, 
 }
 
 rt_value rt_table_new(uint16_t narr, uint16_t nhash) {
-    return table_new(narr, nhash, 0, RT_SLOT_BOXED, RT_COUNTING_MAYBE);
+    rt_value t = table_new(narr, nhash, 0, RT_SLOT_BOXED, RT_COUNTING_MAYBE);
+    uint32_t nodes = nhash ? 1 : 0;
+    while (nodes < nhash) nodes *= 2;
+    rt_keep_sizes(t, narr, (uint16_t)nodes);
+    return t;
 }
 
 rt_value rt_table_new_typed(uint16_t narr, uint16_t nhash, rt_slot_kind elements, rt_slot_counting counting) {
@@ -1460,6 +1476,9 @@ void rt_tables_from_data(const uint8_t* data, rt_table_storage* const* storages,
                 rt_error("invalid table data");
         }
         refs[i] = tv;
+        // Lua's sizes, plus one, or 0 for a table that keeps none
+        uint32_t array = data_count(&at);
+        if (array) rt_keep_sizes(tv, (uint16_t)(array - 1), (uint16_t)data_count(&at));
         if (!(first & DATA_WITH_ENTRIES)) continue;
         for (uint32_t entries = data_count(&at); entries; entries--) {
             rt_value key = data_item(&at, refs);
@@ -1577,10 +1596,8 @@ static void table_destroy(rt_table* t) {
     const char* held = t->flags & RT_TABLE_PLAIN ? plain_holding(t) : NULL;
     if (held) rt_error("a table in frame storage proven to hold nothing to release holds %s", held);
     if (t->flags & RT_TABLE_LOCAL) {
-        rt_table_storage* storage = table_storage(t);
-        rt_table_storage* last = live_tables[--live_count];
-        live_tables[storage->live] = last;
-        last->live = storage->live;
+        uint16_t place = live_place(table_storage(t));
+        live_tables[place] = live_tables[--live_count];
     }
 #endif
     if (layout) refs_free(t, layout, refs);
@@ -1601,6 +1618,7 @@ void rt_pin_table(rt_value* table, uint16_t handle) {
     if (to != from) *to = *from;
     tables.items[handle] = to;
     table_shape[handle] = table_shape[t.idx];
+    table_counts[handle] = table_counts[t.idx];
     arena_free(&tables, t.idx);
     table_shape[t.idx] = 0;
     *table = (rt_value){.tag = RT_TAB_PINNED, .idx = handle};
@@ -1770,7 +1788,16 @@ static rt_entry* hash_find(rt_table* t, rt_value key) {
     }
 }
 
-static void hash_grow(rt_table* t);
+// whether a table keeps Lua's sizes (rt_keep_sizes)
+static inline __attribute__((always_inline)) bool lua_kept(const rt_table* t) {
+    return t->lua_array != RT_LUA_UNKEPT;
+}
+
+static rt_table_counts* counts_of(rt_value tv) {
+    return tv.tag & RT_LOCAL ? &tv.local->counts : &table_counts[tv.idx];
+}
+
+static void hash_grow(rt_table* t, rt_table_counts* counts);
 
 // a hash slot's release bit, after those of the table's layout's references
 static void hash_mark(rt_table* t, uint16_t slot, rt_value key, rt_value value) {
@@ -1778,42 +1805,45 @@ static void hash_mark(rt_table* t, uint16_t slot, rt_value key, rt_value value) 
 }
 
 // takes ownership of the references in key and value
-static void hash_insert_owned(rt_table* t, rt_value key, rt_value value) {
-    if ((uint32_t)(t->hash_filled + 1) * 4 > (uint32_t)hash_cap(t) * 3) hash_grow(t);
+static void hash_insert_owned(rt_table* t, rt_table_counts* counts, rt_value key, rt_value value) {
+    if ((uint32_t)(counts->hash_filled + 1) * 4 > (uint32_t)hash_cap(t) * 3) hash_grow(t, counts);
     rt_table_parts* parts = &t->parts;
     uint16_t mask = hash_cap(t) - 1;
     uint16_t i = hash_home(key, hash_cap(t));
     while (parts->hash[i].key.tag != RT_NIL && parts->hash[i].key.tag != RT_DEAD) i = (i + 1) & mask;
-    if (parts->hash[i].key.tag == RT_NIL) t->hash_filled++;
+    if (parts->hash[i].key.tag == RT_NIL) counts->hash_filled++;
     parts->hash[i].key = key;
     parts->hash[i].value = value;
     hash_mark(t, i, key, value);
 }
 
-static void hash_grow(rt_table* t) {
+// A cleared entry is a key Lua still holds when the table keeps its sizes: Lua drops it only when it rehashes, until
+// when writing the key again takes no new node. Another table's go now.
+static void hash_grow(rt_table* t, rt_table_counts* counts) {
     rt_table_parts* parts = &t->parts;
     uint16_t old_cap = hash_cap(t);
     rt_entry* old = parts->hash;
-    uint16_t live = 0;
+    bool kept = lua_kept(t);
+    uint16_t held = 0;
     for (uint16_t i = 0; i < old_cap; i++) {
-        if (old[i].key.tag != RT_NIL && old[i].key.tag != RT_DEAD && old[i].value.tag != RT_NIL) live++;
+        if (old[i].key.tag != RT_NIL && old[i].key.tag != RT_DEAD && (kept || old[i].value.tag != RT_NIL)) held++;
     }
     uint32_t cap = HASH_MIN_CAP;
-    while (cap * 3 <= (uint32_t)(live + 1) * 4) cap *= 2;
+    while (cap * 3 <= (uint32_t)(held + 1) * 4) cap *= 2;
     if (cap > 0x8000) rt_error("table too large");
     parts->hash = pool_alloc(cap * sizeof(rt_entry));
     storage_grown(t);
     set_hash_cap(t, (uint16_t)cap);
-    t->hash_filled = 0;
+    counts->hash_filled = 0;
     // reinserting marks the slots in their new places
     t->release &= low_bits(release_refs(table_layout(t)));
     for (uint16_t i = 0; i < old_cap; i++) {
         if (old[i].key.tag == RT_NIL || old[i].key.tag == RT_DEAD) continue;
-        if (old[i].value.tag == RT_NIL) {
+        if (!kept && old[i].value.tag == RT_NIL) {
             rt_decref(old[i].key);
             continue;
         }
-        hash_insert_owned(t, old[i].key, old[i].value);
+        hash_insert_owned(t, counts, old[i].key, old[i].value);
     }
     pool_release(old, old_cap * sizeof(rt_entry));
 }
@@ -1880,6 +1910,248 @@ static void array_absorb_from_hash(rt_table* t) {
     }
 }
 
+static rt_value rawget_borrowed(rt_table* t, rt_value key);
+
+// ---- Lua 5.2's sizes (ltable.c) ----
+// pico-8's # searches for a border from the size Lua gives the array part, so with holes it gives the border Lua's
+// search finds first. That size follows from the order the keys came in: Lua sizes both parts again only when a key
+// it doesn't hold finds no free node in its hash part. A table that keeps the sizes (rt_keep_sizes) follows them
+// beside its own parts: Lua's array part holds the integer keys up to its size, nil or not, and its hash part's
+// nodes every other key the table holds or has held since the last resize, as a key set to nil keeps its node until
+// Lua's next resize drops it. The table's own array part past Lua's holds only nodes, a nil there a dead one, and
+// may end in nils for them; a dead node of any other key is a hash entry holding nil. A dead node stays where its
+// key was, as next() continues from where the key is.
+//
+// Lua reuses a dead node for a new key whose main position it is, which depends on Lua's hashing of the key, so a
+// new key always takes a free node here.
+
+// nums[i] counts the integer keys in (2^(i-1), 2^i], which are at most 32767
+#define LUA_SLICES 17
+
+static uint8_t lua_slice(uint16_t k) {
+    return k <= 1 ? 0 : (uint8_t)(32 - __builtin_clz((uint32_t)k - 1u));
+}
+
+// computesizes: the largest power of two n for which more than half of 1..n are keys, and how many keys are in 1..n
+static uint32_t lua_array_size(const uint32_t nums[LUA_SLICES], uint32_t keys, uint32_t* in_array) {
+    uint32_t below = 0, n = 0;
+    *in_array = 0;
+    for (uint32_t i = 0, twotoi = 1; i < LUA_SLICES && twotoi / 2 < keys; i++, twotoi *= 2) {
+        if (nums[i] > 0) {
+            below += nums[i];
+            if (below > twotoi / 2) {
+                n = twotoi;
+                *in_array = below;
+            }
+        }
+        if (below == keys) break;
+    }
+    return n;
+}
+
+static uint16_t live_slots(rt_table* t) {
+    const rt_layout* layout = table_layout(t);
+    if (layout == NULL) return 0;
+    uint16_t live = 0;
+    for (uint16_t slot = 0; slot < layout->n; slot++) {
+        live += slot_load(table_values(t), place_of(layout, slot)).tag != RT_NIL;
+    }
+    return live;
+}
+
+// the nodes Lua's hash part has taken: its keys outside the array part, and the dead ones
+static uint32_t lua_used(rt_table* t) {
+    const rt_table_parts* parts = &t->parts;
+    uint32_t used = live_slots(t);
+    if (parts->arr_len > t->lua_array) used += parts->arr_len - t->lua_array;
+    for (uint16_t i = 0, cap = hash_cap(t); i < cap; i++) {
+        const rt_entry* e = &parts->hash[i];
+        if (e->key.tag == RT_NIL || e->key.tag == RT_DEAD) continue;
+        uint16_t k = array_key(e->key);
+        // an integer key within Lua's array part is in that part, whatever part of the table's own holds it
+        if (!k || k > t->lua_array) used++;
+    }
+    return used;
+}
+
+// the dead nodes go, as Lua's resize leaves them behind
+static void lua_purge(rt_table* t) {
+    rt_table_parts* parts = &t->parts;
+    for (uint16_t i = 0, cap = hash_cap(t); i < cap; i++) {
+        rt_entry* e = &parts->hash[i];
+        if (e->key.tag == RT_NIL || e->key.tag == RT_DEAD || e->value.tag != RT_NIL) continue;
+        rt_decref(e->key);
+        e->key.tag = RT_DEAD;
+    }
+}
+
+// Lua's resize dropped its dead nodes: the array part's elements past Lua's must all be there, so it ends before
+// the first that isn't, and the elements after go to the hash part, each with the reference the array held
+static void lua_cut(rt_value tv, rt_table* t) {
+    rt_table_parts* parts = &t->parts;
+    uint16_t hole = t->lua_array + 1u;
+    while (hole <= parts->arr_len && element_load(t, hole - 1).tag != RT_NIL) hole++;
+    if (hole > parts->arr_len) return;
+    uint16_t len = parts->arr_len;
+    parts->arr_len = hole - 1;
+    rt_table_counts* counts = counts_of(tv);
+    for (uint16_t k = hole + 1u; k <= len; k++) {
+        rt_value value = element_load(t, k - 1);
+        if (value.tag != RT_NIL) hash_insert_owned(t, counts, RT_INT(k), value);
+    }
+    while (parts->arr_len > 0 && element_load(t, parts->arr_len - 1).tag == RT_NIL) parts->arr_len--;
+}
+
+// rehash: both parts sized again for the keys the table holds and the new one, as pico-8 does it
+static void lua_rehash(rt_value tv, rt_table* t, rt_value key) {
+    uint32_t nums[LUA_SLICES] = {0};
+    uint32_t keys = 0;
+    const rt_table_parts* parts = &t->parts;
+    for (uint16_t i = 1; i <= parts->arr_len; i++) {
+        if (element_load(t, i - 1).tag == RT_NIL) continue;
+        nums[lua_slice(i)]++;
+        keys++;
+    }
+    uint32_t total = keys + live_slots(t);
+    for (uint16_t i = 0, cap = hash_cap(t); i < cap; i++) {
+        const rt_entry* e = &parts->hash[i];
+        if (e->key.tag == RT_NIL || e->key.tag == RT_DEAD || e->value.tag == RT_NIL) continue;
+        total++;
+        uint16_t k = array_key(e->key);
+        if (!k) continue;
+        nums[lua_slice(k)]++;
+        keys++;
+    }
+    uint16_t k = array_key(key);
+    if (k) {
+        nums[lua_slice(k)]++;
+        keys++;
+    }
+    total++;
+    uint32_t in_array;
+    uint32_t array = lua_array_size(nums, keys, &in_array);
+    // pico-8's array part never shrinks, the keys past the size Lua would give it staying there, while its hash part
+    // is sized for them all the same
+    if (array > t->lua_array) t->lua_array = (uint16_t)array;
+    uint32_t nodes = total - in_array;
+    lua_purge(t);
+    lua_cut(tv, t);
+    if (!nodes) {
+        counts_of(tv)->lua_free = RT_LUA_NO_NODES;
+        return;
+    }
+    uint32_t cap = 1;
+    while (cap < nodes) cap *= 2;
+    // the new key takes a node unless the array part holds it
+    uint32_t used = lua_used(t) + (k == 0 || k > t->lua_array);
+    counts_of(tv)->lua_free = (uint16_t)(cap - used);
+}
+
+// a key Lua doesn't hold takes a free node, or Lua sizes the table again for it
+static void lua_new_key(rt_value tv, rt_table* t, rt_value key) {
+    rt_table_counts* counts = counts_of(tv);
+    if (counts->lua_free != RT_LUA_NO_NODES && counts->lua_free > 0) {
+        counts->lua_free--;
+        return;
+    }
+    lua_rehash(tv, t, key);
+}
+
+// whether Lua holds the key: in its array part, or in a node, live or dead
+static bool lua_holds(rt_table* t, rt_value key) {
+    uint16_t k = array_key(key);
+    if (k && (k <= t->lua_array || k <= t->parts.arr_len)) return true;
+    if (shape_find(table_layout(t), key) != UINT16_MAX) return true;
+    return hash_find(t, key) != NULL;
+}
+
+// whether t[k] isn't nil, for a border search: a key past 32767 is no integer to pico-8's numbers
+static bool lua_present(rt_table* t, uint32_t k) {
+    const rt_table_parts* parts = &t->parts;
+    if (k <= parts->arr_len) return element_load(t, k - 1).tag != RT_NIL;
+    if (!hash_cap(t) || k > 32767) return false;
+    const rt_entry* e = hash_find(t, RT_INT(k));
+    return e != NULL && e->value.tag != RT_NIL;
+}
+
+// luaH_getn: Lua's array part ends in nil, so a border is in it, found by halving; or there is no hash part, and the
+// array part's end is the border; or one is searched for past it by doubling
+static uint16_t lua_border(rt_value tv, rt_table* t) {
+    uint32_t j = t->lua_array;
+    uint32_t i = 0;
+    if (j > 0 && !lua_present(t, j)) {
+        while (j - i > 1) {
+            uint32_t m = (i + j) / 2;
+            if (lua_present(t, m)) i = m;
+            else j = m;
+        }
+        return (uint16_t)i;
+    }
+    if (counts_of(tv)->lua_free == RT_LUA_NO_NODES) return (uint16_t)j;
+    // unbound_search, which ends below 65536 as no key reaches 32768
+    i = j;
+    j++;
+    while (lua_present(t, j)) {
+        i = j;
+        j *= 2;
+    }
+    while (j - i > 1) {
+        uint32_t m = (i + j) / 2;
+        if (lua_present(t, m)) i = m;
+        else j = m;
+    }
+    return (uint16_t)i;
+}
+
+// #t without __len: a table without holes has one border, the end of its array part
+static inline __attribute__((always_inline)) uint16_t table_length(rt_value tv, rt_table* t) {
+    return lua_kept(t) ? lua_border(tv, t) : t->parts.arr_len;
+}
+
+void rt_keep_sizes(rt_value tv, uint16_t array, uint16_t nodes) {
+    rt_table* t = tab(tv);
+    t->lua_array = array;
+    uint32_t used = lua_used(t);
+    if (used > nodes) rt_error("a table holding more than its sizes leave room for");
+    counts_of(tv)->lua_free = nodes ? (uint16_t)(nodes - used) : RT_LUA_NO_NODES;
+}
+
+bool rt_table_sizes(rt_value tv, bool* clean, uint16_t* array, uint16_t* nodes) {
+    rt_table* t = tab(tv);
+    if (!lua_kept(t)) return false;
+    *array = t->lua_array;
+    rt_table_counts* counts = counts_of(tv);
+    *nodes = counts->lua_free == RT_LUA_NO_NODES ? 0 : (uint16_t)(lua_used(t) + counts->lua_free);
+    *clean = true;
+    const rt_table_parts* parts = &t->parts;
+    for (uint16_t k = t->lua_array + 1u; k <= parts->arr_len; k++) {
+        if (element_load(t, k - 1).tag == RT_NIL) *clean = false;
+    }
+    for (uint16_t i = 0, cap = hash_cap(t); i < cap; i++) {
+        const rt_entry* e = &parts->hash[i];
+        if (e->key.tag == RT_NIL || e->key.tag == RT_DEAD || e->value.tag != RT_NIL) continue;
+        uint16_t k = array_key(e->key);
+        if (!k || k > t->lua_array) *clean = false;
+    }
+    return true;
+}
+
+// luaH_resizearray, as SETLIST does it: the array part grows to `array`, and the hash part keeps its size, its dead
+// nodes dropped and the keys the array part now holds gone from it
+static void lua_resize_array(rt_value tv, rt_table* t, uint16_t array) {
+    rt_table_counts* counts = counts_of(tv);
+    uint32_t nodes = counts->lua_free == RT_LUA_NO_NODES ? 0 : lua_used(t) + counts->lua_free;
+    lua_purge(t);
+    t->lua_array = array;
+    lua_cut(tv, t);
+    counts->lua_free = nodes ? (uint16_t)(nodes - lua_used(t)) : RT_LUA_NO_NODES;
+}
+
+void rt_table_listed(rt_value tv, uint16_t last) {
+    rt_table* t = tab(tv);
+    if (lua_kept(t) && last > t->lua_array) lua_resize_array(tv, t, last);
+}
+
 void rt_rawget(rt_value* out, rt_value tv, rt_value key) {
     rt_table* t = tab(tv);
     const rt_table_parts* parts = &t->parts;
@@ -1914,9 +2186,13 @@ rt_value rt_all_next_borrowed(rt_value t, int32_t* cursor) {
     rt_table* table = tab(t);
     int16_t i = (int16_t)*cursor;
     rt_value next = rawget_borrowed(table, RT_INT(i));
-    while (next.tag == RT_NIL && i <= table->parts.arr_len) {
-        i++;
-        next = rawget_borrowed(table, RT_INT(i));
+    if (next.tag == RT_NIL) {
+        // pico-8 skips nils up to #t as it is at this step
+        uint16_t len = table_length(t, table);
+        while (next.tag == RT_NIL && i <= len) {
+            i++;
+            next = rawget_borrowed(table, RT_INT(i));
+        }
     }
     *cursor = i + 1;
     return next;
@@ -1950,11 +2226,13 @@ rt_value rt_all_next(rt_value t, int32_t* cursor, rt_value* last) {
         if (rt_eq(cur, *last)) i++;
     }
     table = tab(t);
-    uint16_t len = table->parts.arr_len;
     rt_value next = rawget_borrowed(table, RT_INT(i));
-    while (next.tag == RT_NIL && i <= len) {
-        i++;
-        next = rawget_borrowed(table, RT_INT(i));
+    if (next.tag == RT_NIL) {
+        uint16_t len = table_length(t, table);
+        while (next.tag == RT_NIL && i <= len) {
+            i++;
+            next = rawget_borrowed(table, RT_INT(i));
+        }
     }
     rt_incref(next);
     rt_move(last, next);
@@ -1962,9 +2240,8 @@ rt_value rt_all_next(rt_value t, int32_t* cursor, rt_value* last) {
     return next;
 }
 
-void rt_rawset(rt_value tv, rt_value key, rt_value value) {
-    if (key.tag == RT_NIL) rt_raise("table index is nil");
-    rt_table* t = tab(tv);
+// t[key] = value into the table's parts, Lua's sizes already made room for the key
+static void raw_store(rt_value tv, rt_table* t, rt_value key, rt_value value) {
     uint16_t field = shape_find(table_layout(t), key);
     if (field != UINT16_MAX) {
         slot_store(t, table_values(t), place_of(table_layout(t), field), value, VALUE_LENT);
@@ -1978,11 +2255,19 @@ void rt_rawset(rt_value tv, rt_value key, rt_value value) {
             element_store(t, ak - 1, value);
             return;
         }
+        if (!lua_kept(t) && ak < parts->arr_len) rt_error("a hole in a table the compiler proved has none");
         element_clear(t, ak - 1);
-        if (ak == parts->arr_len) array_shrink(t);
+        // past Lua's array part it leaves a dead node, which the array part keeps
+        if (ak == parts->arr_len && ak <= t->lua_array) array_shrink(t);
         return;
     }
     if (ak && ak == read->arr_len + 1 && value.tag != RT_NIL) {
+        // the dead node of a key the array part now holds goes
+        rt_entry* dead = lua_kept(t) ? hash_find(t, key) : NULL;
+        if (dead) {
+            dead->key.tag = RT_DEAD;
+            dead->value = RT_NIL_V;
+        }
         // a key equal to the array length + 1 can't also be in the hash part
         array_reserve(t, ak);
         rt_table_parts* parts = &t->parts;
@@ -1998,14 +2283,30 @@ void rt_rawset(rt_value tv, rt_value key, rt_value value) {
         hash_mark(t, e - t->parts.hash, e->key, value);
         return;
     }
-    if (value.tag == RT_NIL) return;
+    if (ak && value.tag != RT_NIL && !lua_kept(t)) {
+        rt_error("an integer key past the end of a table the compiler proved has no holes");
+    }
+    if (value.tag == RT_NIL) {
+        // a nil written to a key Lua doesn't hold takes a node all the same, a dead one
+        if (!lua_kept(t) || (ak && ak <= t->lua_array)) return;
+        rt_incref(key);
+        hash_insert_owned(t, counts_of(tv), key, RT_NIL_V);
+        return;
+    }
     rt_incref(key);
     rt_incref(value);
-    hash_insert_owned(t, key, value);
+    hash_insert_owned(t, counts_of(tv), key, value);
+}
+
+void rt_rawset(rt_value tv, rt_value key, rt_value value) {
+    if (key.tag == RT_NIL) rt_raise("table index is nil");
+    rt_table* t = tab(tv);
+    if (lua_kept(t) && !lua_holds(t, key)) lua_new_key(tv, t, key);
+    raw_store(tv, t, key, value);
 }
 
 uint16_t rt_rawlen(rt_value tv) {
-    return tab(tv)->parts.arr_len;
+    return table_length(tv, tab(tv));
 }
 
 // A pairs loop's walk, which must keep rt_next's order and its handling of keys the body cleared; rt_next keeps its
@@ -2185,6 +2486,7 @@ rt_value rt_ipairs_next_borrowed(rt_value tv, int32_t* cursor, rt_value* value) 
 }
 
 void rt_table_setlist(rt_value tv, uint16_t first, const rt_value* values, uint16_t n) {
+    if (n) rt_table_listed(tv, first + n - 1);
     for (uint16_t i = 0; i < n; i++) {
         rt_rawset(tv, RT_INT(first + i), values[i]);
     }
@@ -3204,7 +3506,8 @@ static inline __attribute__((always_inline)) rt_table* read_table(rt_value obj, 
 static inline __attribute__((always_inline)) bool append_element(rt_table* t, rt_slot_kind kind, rt_value value,
                                                                  value_hand hand) {
     const rt_table_parts* read = &t->parts;
-    if (read->arr_len >= read->arr_cap) return false;
+    // past Lua's array part the key is a node of Lua's, which rt_rawset counts
+    if (read->arr_len >= read->arr_cap || read->arr_len >= t->lua_array) return false;
     rt_table_parts* parts = &t->parts;
     uint16_t i = parts->arr_len++;
     switch (rt_kind_repr(kind)) {
@@ -3296,11 +3599,27 @@ void rt_set_element_truth(rt_value obj, int32_t key, rt_value value) {
     rt_setindex(obj, RT_NUM_BITS(key), value);
 }
 
+// add(t, v) writes at #t + 1, the end of the array part in a table without holes; one that keeps Lua's sizes finds
+// its border as # does
+static inline __attribute__((always_inline)) bool add_element(rt_table* t, rt_slot_kind kind, rt_value value,
+                                                              value_hand hand) {
+    return !lua_kept(t) && append_element(t, kind, value, hand);
+}
+
+// add(t, nil) adds nothing, but for the key it writes, which takes a node in Lua as any write does
+static void add_nil(rt_value t) {
+    if (lua_kept(tab(t))) (void)rt_std_add(t, RT_NIL_V);
+}
+
 // add(t, v) is raw in pico-8, so no __newindex takes it. A nil v adds nothing, as nothing is at that key to clear, and
 // a nil t is quietly ignored, as rt_std_add does; growing the array is left to it.
 void rt_append_boxed(rt_value t, rt_value value) {
-    if (t.tag == RT_NIL || value.tag == RT_NIL) return;
-    if (!append_element(typed_table(t, RT_SLOT_BOXED), RT_SLOT_BOXED, value, VALUE_LENT)) (void)rt_std_add(t, value);
+    if (t.tag == RT_NIL) return;
+    if (value.tag == RT_NIL) {
+        add_nil(t);
+        return;
+    }
+    if (!add_element(typed_table(t, RT_SLOT_BOXED), RT_SLOT_BOXED, value, VALUE_LENT)) (void)rt_std_add(t, value);
 }
 
 void rt_append_boxed_owned(rt_value t, rt_value owned) {
@@ -3308,20 +3627,27 @@ void rt_append_boxed_owned(rt_value t, rt_value owned) {
         rt_decref(owned);
         return;
     }
-    if (owned.tag == RT_NIL) return;
-    if (append_element(typed_table(t, RT_SLOT_BOXED), RT_SLOT_BOXED, owned, VALUE_GIVEN)) return;
+    if (owned.tag == RT_NIL) {
+        add_nil(t);
+        return;
+    }
+    if (add_element(typed_table(t, RT_SLOT_BOXED), RT_SLOT_BOXED, owned, VALUE_GIVEN)) return;
     (void)rt_std_add(t, owned);
     rt_decref(owned);
 }
 
 void rt_append_number(rt_value t, int32_t bits) {
     if (t.tag == RT_NIL) return;
-    if (!append_element(typed_table(t, RT_SLOT_NUMBER), RT_SLOT_NUMBER, RT_NUM_BITS(bits), VALUE_LENT)) (void)rt_std_add(t, RT_NUM_BITS(bits));
+    if (!add_element(typed_table(t, RT_SLOT_NUMBER), RT_SLOT_NUMBER, RT_NUM_BITS(bits), VALUE_LENT)) (void)rt_std_add(t, RT_NUM_BITS(bits));
 }
 
 void rt_append_handle(rt_value t, rt_slot_kind kind, rt_value value) {
-    if (t.tag == RT_NIL || value.tag == RT_NIL) return;
-    if (!append_element(typed_table(t, kind), kind, value, VALUE_LENT)) (void)rt_std_add(t, value);
+    if (t.tag == RT_NIL) return;
+    if (value.tag == RT_NIL) {
+        add_nil(t);
+        return;
+    }
+    if (!add_element(typed_table(t, kind), kind, value, VALUE_LENT)) (void)rt_std_add(t, value);
 }
 
 void rt_append_handle_owned(rt_value t, rt_slot_kind kind, rt_value owned) {
@@ -3329,15 +3655,22 @@ void rt_append_handle_owned(rt_value t, rt_slot_kind kind, rt_value owned) {
         rt_decref(owned);
         return;
     }
-    if (owned.tag == RT_NIL) return;
-    if (append_element(typed_table(t, kind), kind, owned, VALUE_GIVEN)) return;
+    if (owned.tag == RT_NIL) {
+        add_nil(t);
+        return;
+    }
+    if (add_element(typed_table(t, kind), kind, owned, VALUE_GIVEN)) return;
     (void)rt_std_add(t, owned);
     rt_decref(owned);
 }
 
 void rt_append_truth(rt_value t, rt_value value) {
-    if (t.tag == RT_NIL || value.tag == RT_NIL) return;
-    if (!append_element(typed_table(t, RT_SLOT_TRUTH), RT_SLOT_TRUTH, value, VALUE_LENT)) (void)rt_std_add(t, value);
+    if (t.tag == RT_NIL) return;
+    if (value.tag == RT_NIL) {
+        add_nil(t);
+        return;
+    }
+    if (!add_element(typed_table(t, RT_SLOT_TRUTH), RT_SLOT_TRUTH, value, VALUE_LENT)) (void)rt_std_add(t, value);
 }
 
 // t[i] for an all() step over an array of a kind every caller passes as a constant, so only its case is compiled
@@ -3374,9 +3707,12 @@ static inline __attribute__((always_inline)) rt_value all_next_borrowed_of(rt_va
     rt_table* table = read_table(t, kind, counting);
     int16_t i = (int16_t)*cursor;
     rt_value next = all_element(table, i, kind, counting);
-    while (next.tag == RT_NIL && i <= table->parts.arr_len) {
-        i++;
-        next = all_element(table, i, kind, counting);
+    if (next.tag == RT_NIL) {
+        uint16_t len = table_length(t, table);
+        while (next.tag == RT_NIL && i <= len) {
+            i++;
+            next = all_element(table, i, kind, counting);
+        }
     }
     *cursor = i + 1;
     return next;
@@ -3396,11 +3732,13 @@ static inline __attribute__((always_inline)) rt_value all_next_of(rt_value t, in
     }
     // __eq can run anything, the table's kind changing included
     table = read_table(t, kind, counting);
-    uint16_t len = table->parts.arr_len;
     rt_value next = all_element(table, i, kind, counting);
-    while (next.tag == RT_NIL && i <= len) {
-        i++;
-        next = all_element(table, i, kind, counting);
+    if (next.tag == RT_NIL) {
+        uint16_t len = table_length(t, table);
+        while (next.tag == RT_NIL && i <= len) {
+            i++;
+            next = all_element(table, i, kind, counting);
+        }
     }
     rt_incref(next);
     rt_move(last, next);
@@ -3508,7 +3846,15 @@ bool rt_array_values(rt_value tv, int16_t first, int16_t last, rt_value* out) {
 void rt_array_remove(rt_value tv, uint16_t at) {
     rt_table* t = tab(tv);
     rt_table_parts* parts = &t->parts;
-    if (at < 1 || at > parts->arr_len) rt_error("array removal outside the array part");
+    uint16_t len = table_length(tv, t);
+    if (at < 1 || at > len) rt_error("removal outside 1..#t");
+    // pico-8 moves t[at + 1..#t] down one and sets t[#t] to nil, which past the array part's end, or Lua's, is key by
+    // key
+    if (len != parts->arr_len || len > t->lua_array) {
+        for (uint16_t i = at; i < len; i++) rt_rawset(tv, RT_INT(i), rawget_borrowed(t, RT_INT(i + 1)));
+        rt_rawset(tv, RT_INT(len), RT_NIL_V);
+        return;
+    }
     rt_decref(element_load(t, at - 1));
     size_t size = element_size(t->elements);
     uint8_t* arr = parts->arr;
@@ -4307,7 +4653,9 @@ void rt_reset(void) {
     intern_cap = intern_filled = 0;
     free(table_refs);
     free(table_shape);
+    free(table_counts);
     table_refs = table_shape = NULL;
+    table_counts = NULL;
     table_hot_cap = 0;
     cart_view = NULL;
     env_table = RT_NIL_V;

@@ -1539,12 +1539,11 @@ class FunctionEmitter:
                     # only slots that start nil: nothing to wait for
                     self.pending_constructors[result] = []
                     self.construct(result)
-                elif (elements := self.cart.array_kind(op.source.expression)).kind == SlotKind.BOXED:
-                    self.define_owned(result, f"rt_table_new({array}, {hash})")
-                    self.pin(result)
                 else:
+                    elements = self.cart.array_kind(op.source.expression)
                     self.define_owned(result, f"rt_table_new_typed({array}, {hash}, {elements.kind.c}, "
                                               f"{elements.counting.c})")
+                    self.keep_sizes(op, self.value_c(result))
                     self.pin(result)
             case ir.LoadIndex(result, owner, key, mode):
                 self.load_index(result, owner, key, mode)
@@ -2039,7 +2038,8 @@ class FunctionEmitter:
                     elements.append(item(store.value))
                 entries = entries[len(elements):]
                 begin = Dictionary(self.cart.array_kind(site), allocate.array, allocate.hash, tuple(elements))
-            tables.append(TableData(begin, storage, tuple((item(store.key), item(store.value)) for store in entries)))
+            tables.append(TableData(begin, storage, tuple((item(store.key), item(store.value)) for store in entries),
+                                    allocate.sizes if self.cart.keeps_sizes(site) else None))
         outputs = tuple(i for i, table in enumerate(run.tables) if table.result in self.uses)
         data = self.cart.static_data("uint8_t", tuple(map(str, encode(Run(tuple(tables), len(run.inputs), outputs)))))
         storages_c = "NULL"
@@ -2139,8 +2139,15 @@ class FunctionEmitter:
         if given:
             self.emit(f"rt_shape_given({target}, {given_refs}, {len(given)});")
         self.give_up_all(given.values())
+        self.keep_sizes(allocate, target)
         self.values[result] = Emitted(Repr.VALUE, target, owned=slot)
         self.pin(result)
+
+    def keep_sizes(self, allocate: ir.Allocate, table: str):
+        """A table of a site that keeps Lua's sizes starts keeping them once begun, before anything stores into it
+        through rt_rawset."""
+        if self.cart.keeps_sizes(allocate.source.expression):
+            self.emit(f"rt_keep_sizes({table}, {allocate.sizes.array}, {allocate.sizes.nodes});")
 
     def pin(self, table: ir.Value):
         """Moves a table just built to its pinned handle, when its site is pinned (pinning.py)."""
@@ -2269,6 +2276,7 @@ class FunctionEmitter:
         last = self.flow.get(values[-1])
         if last == NONE or last & NIL:
             self.emit(f"rt_array_trim({target});")
+        self.keep_sizes(allocate, target)
         self.values[result] = Emitted(Repr.VALUE, target, owned=slot)
         self.pin(result)
 
@@ -2482,7 +2490,10 @@ class FunctionEmitter:
             self.emit(f"rt_table_setlist({self.value_c(owner)}, {start}, {array}, {count});")
             self.end_expansion(bundle)
             return
-        for i, item in enumerate(self.items(bundle)):
+        items = self.items(bundle)
+        if items and self.cart.keeps_sizes(self.definitions_of(owner).source.expression):
+            self.emit(f"rt_table_listed({self.value_c(owner)}, {start + len(items) - 1});")
+        for i, item in enumerate(items):
             self.emit(f"rt_rawset({self.value_c(owner)}, RT_INT({start + i}), {self.value_of(item)});")
 
     def random(self, result: ir.Value, owner: ir.Value):

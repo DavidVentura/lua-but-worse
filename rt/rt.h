@@ -281,6 +281,7 @@ const uint8_t* rt_str_data(rt_value s);
 uint16_t rt_str_len(rt_value s);
 
 // ---- tables ----
+// a table as Lua's lua_createtable(narr, nhash) makes it, keeping Lua's sizes from there (rt_keep_sizes)
 rt_value rt_table_new(uint16_t narr, uint16_t nhash);
 
 #include "slot_kinds.h"
@@ -387,22 +388,34 @@ typedef struct {
     // number array holds no nil, which lets it drop the presence bits a maybe-number field needs
     uint8_t elements;
     uint8_t flags;
-    uint16_t hash_filled;    // live + dead entries
+    // The size Lua 5.2 would give the table's array part, which pico-8's # starts its search for a border from, so a
+    // table with holes has the length pico-8 gives it; that size follows from the order its keys came in, which
+    // rt_keep_sizes starts keeping. RT_LUA_UNKEPT for a table the compiler proved never has a hole or an integer key
+    // past its array part, whose one border is its array part's length.
+    uint16_t lua_array;
     // Which of the first 32 places that can hold a reference may hold one to release when the table dies: from bit
     // 0 its layout's references (its boxed slots, then its handles), then its hash slots. The rest hold numbers and
     // pinned constants, which freeing then never reads (see table_destroy).
     uint32_t release;
     rt_table_parts parts;
 } rt_table;
+#define RT_LUA_UNKEPT 0xFFFF
+// What a table counts beside its struct, which keeps the struct at six words: a heap table's are kept by its handle,
+// a table in frame storage's in its storage
+typedef struct {
+    // its hash part's live and dead entries
+    uint16_t hash_filled;
+    // how many of the nodes Lua 5.2 would give its hash part no key has taken yet, RT_LUA_NO_NODES when Lua would
+    // give it none at all (the dummy node, which # tells apart from a full hash part)
+    uint16_t lua_free;
+} rt_table_counts;
+#define RT_LUA_NO_NODES 0xFFFF
 struct rt_table_storage {
     // counted by an RT_FRAME_COUNTED table, and by every one when checking lifetimes
     uint16_t refs;
     // its place plus one among the tables in frame storage whose parts came from the pool, 0 if they didn't
     uint16_t grown;
-#ifdef RT_CHECK_LOCAL_LIFETIMES
-    // its place among the live tables in frame storage, which a rewind checks none is in what it gives back
-    uint16_t live;
-#endif
+    rt_table_counts counts;
     // aligned past the counts, so the storage is the size the compiler's frame budget counts on every 32-bit
     // target, checking lifetimes or not, and its values follow the header as a heap table's do
     _Alignas(8) rt_table header;
@@ -482,8 +495,16 @@ void* rt_array_begin(uint16_t n, rt_slot_kind elements, rt_slot_counting countin
 // how a table in it counts references
 rt_value* rt_shape_new(const rt_layout* layout, rt_value* table);
 void* rt_array_new(uint16_t n, rt_slot_kind elements, rt_slot_counting counting, rt_value* table);
-// a table whose array part keeps its elements as `elements`, counting as rt_array_begin's; rt_table_new's keeps values
+// a table whose array part keeps its elements as `elements`, counting as rt_array_begin's, keeping no sizes of Lua's
 rt_value rt_table_new_typed(uint16_t narr, uint16_t nhash, rt_slot_kind elements, rt_slot_counting counting);
+// A table of a site whose tables can get holes keeps the sizes Lua 5.2 gives its parts from here on: `array` its
+// array part's and `nodes` its hash part's (0 for none). Called once what the table was begun with is written and
+// before any store through rt_rawset, as what it holds then outside Lua's array part already takes nodes and every
+// later store takes them as Lua's.
+void rt_keep_sizes(rt_value t, uint16_t array, uint16_t nodes);
+// what a table keeps of Lua's sizes: false for one that keeps none, else whether no key Lua holds is a dead one, and
+// its sizes as rt_keep_sizes takes them
+bool rt_table_sizes(rt_value t, bool* clean, uint16_t* array, uint16_t* nodes);
 // Tables whose every entry the compiler worked out, built from the bytes it wrote for them (lbw/tabledata.py):
 // the storages they are built in and the tables they hold that the cart had already, as the data names them, and
 // the layouts of their shapes by the ids the cart registered; the tables it names as handed out go to outputs, each owned
@@ -600,6 +621,9 @@ void rt_setmetatable(rt_value t, rt_value meta);
 rt_value rt_getmetatable(rt_value t);   // borrowed
 // appends values[0..n) at positions 1..n of a table being constructed
 void rt_table_setlist(rt_value t, uint16_t first, const rt_value* values, uint16_t n);
+// a table being constructed has its positional values up to `last`, before they are written: Lua's SETLIST grows
+// its array part to hold them first
+void rt_table_listed(rt_value t, uint16_t last);
 
 // ---- closures and calls ----
 rt_value rt_closure_new(rt_fn fn, uint8_t nup, const uint32_t* boxed);   // owned; caller fills up[]
@@ -1237,7 +1261,7 @@ static inline int32_t rt_std_bnot(rt_value a) {
 
 // Bumped whenever what carts and the firmware pass between them changes without changing the names below (a
 // value's layout, how it's passed): carts built for another number would load and then misbehave.
-#define RT_ABI 19
+#define RT_ABI 20
 
 // Every out-of-line symbol compiled carts may reference: the ELF loader resolves carts against this list,
 // so a function added above but missing here fails to load instead of linking against garbage.
@@ -1247,7 +1271,7 @@ static inline int32_t rt_std_bnot(rt_value a) {
     X(rt_register_cart_strs) X(rt_register_closures) X(rt_str_new) X(rt_str_data) X(rt_str_len) \
     X(rt_register_arena) X(rt_arena_next) X(rt_arena_rewound) X(rt_arena_check_free) \
     X(rt_table_new) X(rt_table_new_typed) X(rt_tables_from_data) X(rt_shape_begin) X(rt_array_begin) X(rt_shape_new) X(rt_array_new) X(rt_values_from_nums) X(rt_values_from_strs) X(rt_array_trim) X(rt_get_num) X(rt_set_num) X(rt_checked_elements) X(rt_checked_element) X(rt_check_elements) X(rt_set_element_boxed) X(rt_set_element_number) X(rt_set_element_handle) X(rt_set_element_truth) X(rt_append_boxed) X(rt_append_number) X(rt_append_handle) X(rt_append_truth) X(rt_append_boxed_owned) X(rt_append_handle_owned) X(rt_all_next_borrowed_boxed) X(rt_all_next_borrowed_number) X(rt_all_next_borrowed_handle) X(rt_all_next_borrowed_truth) X(rt_all_next_boxed) X(rt_all_next_number) X(rt_all_next_handle) X(rt_all_next_truth) X(rt_array_values) X(rt_array_remove) X(rt_reserve_appends) X(rt_reserve_elements) X(rt_shape_refs) X(rt_shape_given) X(rt_checked_values) X(rt_checked_place) X(rt_checked_meta) X(rt_inherit) X(rt_put) X(rt_put_owned) X(rt_register_tables) X(rt_pin_table) X(rt_register_env) X(rt_index_fail) X(rt_call_method) X(rt_rawget) X(rt_rawset) X(rt_rawlen) X(rt_next) X(rt_pairs_next) X(rt_pairs_next_borrowed) X(rt_ipairs_next) X(rt_ipairs_next_borrowed) X(rt_setmetatable) X(rt_getmetatable) \
-    X(rt_table_setlist) X(rt_closure_new) X(rt_closure_get) X(rt_closure_static) X(rt_call) X(rt_method_call) \
+    X(rt_table_setlist) X(rt_table_listed) X(rt_keep_sizes) X(rt_table_sizes) X(rt_closure_new) X(rt_closure_get) X(rt_closure_static) X(rt_call) X(rt_method_call) \
     X(rt_return) X(rt_index) X(rt_get) X(rt_setindex) X(rt_arith) X(rt_unm_slow) X(rt_len) X(rt_concat) X(rt_builder_set) X(rt_builder_append) X(rt_builder_byte) X(rt_builder_string) X(rt_builder_clear) X(rt_builder_free) X(rt_eq) X(rt_lt) \
     X(rt_le) X(rt_tonumber_arith_slow) X(rt_arith_fail) X(rt_for_number_slow) X(rt_bitop) X(rt_bnot) X(rt_tostring) X(rt_peek_op) \
     X(rt_arg_int_slow) X(rt_arg_opt_int_slow) X(rt_arg_opt_bool) \

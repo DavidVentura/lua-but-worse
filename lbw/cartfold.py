@@ -19,7 +19,7 @@ from typing import Callable, Optional
 
 from . import ast
 from .builtin_facts import BUILTINS
-from .evaluate import COMPILE, Evaluation, Evaluator, Folded, FoldedTable, item_key
+from .evaluate import COMPILE, Evaluation, Evaluator, Folded, FoldedTable, constructor_sizes, item_key
 from .resolve import EnvRef, FunctionInfo, GlobalRef, LocalRef, Resolution, UpvalueRef, is_constant_glyph
 
 # builtins with their own state or whose values can't be read back as constants: coroutines and metatables
@@ -323,13 +323,14 @@ def literal_table(fields) -> Folded:
             array.append(value)
             continue
         key = literal(item.key)
-        if key is NOT_LITERAL or key is None or isinstance(key, FoldedTable) or type(key) is int and key & 0xFFFF == 0:
+        # a key given nil takes a node in Lua all the same, which a table of what it holds wouldn't
+        if key is NOT_LITERAL or key is None or isinstance(key, FoldedTable) or type(key) is int and key & 0xFFFF == 0 \
+                or value is None:
             return NOT_LITERAL
-        if value is not None:
-            entries.append((key, value))
+        entries.append((key, value))
     if len({item_key(key) for key, _ in entries}) != len(entries):
         return NOT_LITERAL
-    return FoldedTable(tuple(array), tuple(entries))
+    return FoldedTable(tuple(array), tuple(entries), constructor_sizes(len(array), len(entries)))
 
 
 def invariant_values(candidates: tuple[Candidate, ...],

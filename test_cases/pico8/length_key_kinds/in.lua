@@ -1,0 +1,16 @@
+function p(...) local s="" for i=1,select("#",...) do s=s..tostr((select(i,...))).." " end printh(s) end
+function main()
+  local a={1,nil,3} a[5]=5 a[6]=6 p("s1", #a)
+  local b={1,nil,3} b.x=1 b[5]=5 p("s2", #b)
+  local c={1,nil,3} c.x=1 c.y=1 c.z=1 c.w=1 c.v=1 c.u=1 c.a=1 c.b=1 c.c=1 p("s3", #c)
+  local d={1,nil,3} d[1.5]=1 d[2.5]=2 p("s4", #d)
+  local e={1,nil,3} e[true]=1 e[false]=1 p("s5", #e)
+  local f={1,nil,3} f[0]=1 f[-1]=1 p("s6", #f)
+  local g={} g[1]=1 g[3]=3 p("s7", #g)
+  local h={1,nil,3} h[5]=5 h[7]=7 p("s8", #h)
+  local i={1,nil,3} i[5]=5 i[5]=nil i[6]=6 p("s9", #i)
+  local j={1,nil,3} j[1.5]=1 p("s10", #j)
+  local k={1,nil,3} k[0]=1 p("s11", #k)
+  local l={1,nil,3} l[true]=1 p("s12", #l)
+  local m={1,nil,3} m.x=1 m[0]=1 p("s13", #m)
+end

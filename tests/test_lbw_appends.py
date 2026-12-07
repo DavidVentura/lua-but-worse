@@ -109,8 +109,7 @@ end
 '''
 
 
-# what pico-8 0.2.7 prints for it, but for the keys in the hash part: its # finds the border Lua's tables find, past
-# those keys, where the runtime appends at the end of its array part and takes them in after it
+# what pico-8 0.2.7 prints for it
 EXPECTED = [
     '#13: 1 2 3 4 5 6 -1 -2 -3 -4 -5 -6 -7 [nil]',
     '#13: {1} {2} {3} {4} {5} {6} {-1} {-2} {-3} {-4} {-5} {-6} {-7} [nil]',
@@ -122,7 +121,7 @@ EXPECTED = [
     '[nil]',
     '#2: 1 2 [nil]',
     '#1: {2} [nil] [nil]',
-    '#6: 1 2 3 4 5 6 [nil]',
+    '#7: 1 2 [nil] 4 5 3 6',
     '#4: 1 [nil] 3 9 [nil]',
     '#4: {1} [nil] {8} {9} [nil]',
     'ni3 ni4 ',
