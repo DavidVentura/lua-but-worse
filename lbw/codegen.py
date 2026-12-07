@@ -475,6 +475,7 @@ class CartGen:
                                   if isinstance(op, ir.Compute) and (call := self.metamethod_call(invocations[fid], op))
                                   is not None and not call.guarded}
                                  for fid, function in self.lowered_functions.items()}
+        self.chain_sites: dict[frozenset[int], Optional[frozenset[int]]] = {}
         self.source_order = {id(info): position for position, (info, _) in enumerate(self.function_bodies())}
         # what a call through a value can reach, where the flow knows it, is called straight through native entries
         self.dispatches = {fid: {op.result: dispatch for block in function.blocks for op in block.operations
@@ -636,6 +637,34 @@ class CartGen:
             if missing and i < len(entry.params) - len(entry.defaults) or not missing and types[i] != NUM:
                 return False
         return True
+
+    def read_sites(self, sites: frozenset[int]) -> Optional[frozenset[int]]:
+        """The sites of the tables a read of these sites' tables can find its value in: theirs, their metatables'
+        and those along their chains of __index tables. None when one of those can be what isn't a constructor's
+        table, or an __index function gives what no table holds."""
+        found = self.chain_sites.get(sites)
+        if found is not None or sites in self.chain_sites:
+            return found
+        seen, pending = set(sites), list(sites)
+        while pending:
+            site = pending.pop()
+            for meta in self.flow.metatable(site):
+                if meta == valueflow.Primitive.NIL:
+                    continue
+                if not isinstance(meta, valueflow.Table):
+                    self.chain_sites[sites] = None
+                    return None
+                for handler in self.flow.site_handlers(site, "__index") | {meta}:
+                    if handler == valueflow.Primitive.NIL or handler in (valueflow.Primitive.NUMBER, valueflow.Primitive.STRING):
+                        continue
+                    if not isinstance(handler, valueflow.Table):
+                        self.chain_sites[sites] = None
+                        return None
+                    if handler.site not in seen:
+                        seen.add(handler.site)
+                        pending.append(handler.site)
+        found = self.chain_sites[sites] = frozenset(seen)
+        return found
 
     def entry_params(self, info: FunctionInfo, body: Body) -> tuple[int, ...]:
         parameters = self.type_summaries.functions[id(info)].parameters(body)

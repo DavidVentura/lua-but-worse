@@ -28,6 +28,8 @@ class KeyClass(Enum):
     NUMBERS = "number keys"
     STRINGS = "string keys"
     ANY = "any key"
+    # which table a table's metatable is, which decides what reads that miss go on to
+    METATABLE = "the metatable"
 
 
 Key = bytes | int | KeyClass
@@ -37,6 +39,7 @@ SiteKeys = Mapping[int, Keys]
 
 NUMBER_KEYS: Keys = frozenset({KeyClass.NUMBERS})
 ANY_KEY: Keys = frozenset({KeyClass.ANY})
+METATABLE_KEYS: Keys = frozenset({KeyClass.METATABLE})
 
 
 def overlaps(left: Keys, right: Keys) -> bool:
@@ -193,7 +196,9 @@ class TableWrites:
             case ir.Call(_, _, arguments, _):
                 callees = resolve_callees(fid, op, self.flow)
                 return Writes(anything=scan.flow.operation_facts[operation_key(op)].lookup).join(self.through(fid, callees, arguments))
-        # setmetatable changes no field, and tables that ever get a metatable aren't ones fields are known of
+            case ir.SetMetatable(_, owner, _):
+                # setmetatable changes no field, but what the table's reads find past its own fields
+                return Writes(anything=scan.runs_code(op), writes=(self.written(fid, owner, METATABLE_KEYS),))
         return Writes(anything=scan.runs_code(op))
 
     def through(self, fid: int, callees: Callees, arguments: ir.Arguments) -> Writes:

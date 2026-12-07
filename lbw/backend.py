@@ -20,6 +20,7 @@ from .ownership import Lifetime, Ownership, classify, lifetime_of
 from .fix32 import reads_as_number
 from .flow_facts import operation_key
 from .presize import Growth
+from .table_writes import METATABLE_KEYS, Keys
 from .controlflow import executable
 from .valueflow import kind as value_kind
 from .slots import Placement, SlotKind
@@ -82,6 +83,34 @@ class Validity(Enum):
     MUTABLE = auto()    # valid until any code that could free it runs
 
 
+@dataclass(frozen=True)
+class FieldSource:
+    """Where a MUTABLE value was read: keys of the tables owner can be, or of those along their __index chains, which
+    `sites` are all of; None when a read can find what no table holds, an __index function's result."""
+    owner: ir.Value
+    keys: "Keys"
+    sites: Optional[frozenset[int]]
+
+
+@dataclass(frozen=True)
+class GlobalSource:
+    binding: GlobalRef
+
+
+class Disturbance(Enum):
+    """Why an operation can free a value borrowed across it, so the value takes a reference of its own."""
+    # it calls what the flow can't name, a function or a metamethod
+    DYNAMIC = "dynamic callee"
+    # the analyses can't place what it writes, or the value lives on past its block
+    UNKNOWN = "analysis imprecision"
+    # it may write the key the value was read by to a table the value can have been read from
+    WRITE = "write to the same key of the same sites"
+    # it may assign the global the value, or the table it was read from, was read from
+    GLOBAL = "global write"
+    # it stores to the local the table the value was read from was in
+    BINDING = "store to the owner's local"
+
+
 # reading these has no effect, so a value can stay as the expression itself; anything else runs once, where defined
 @dataclass(frozen=True)
 class CReference:
@@ -99,7 +128,7 @@ class Emitted:
     c: str
     owned: Optional[int] = None          # the r[] slot holding its reference
     validity: Validity = Validity.ALWAYS
-    source: Optional[object] = None      # the binding a BINDING value was read from
+    source: Optional[object] = None      # the binding a BINDING value was read from, where a MUTABLE one was
     pinned: bool = False                 # a cart constant: no reference to count
 
 
@@ -823,28 +852,89 @@ class FunctionEmitter:
         return False
 
     def needs_snapshot(self, value: ir.Value, validity: Validity, source) -> bool:
-        # a load must keep what it observed when later operations can change or free its source
+        return self.snapshot_reason(value, validity, source) is not None
+
+    def snapshot_reason(self, value: ir.Value, validity: Validity, source) -> Optional[Disturbance]:
+        """Why a load must keep what it observed: later operations, before its last use or the one it's passed to,
+        can change or free its source."""
         if validity == Validity.ALWAYS:
-            return False
+            return None
         block_index, position, _ = self.definitions[value]
         uses = self.storage_uses.get(value, [])
         if any(b != block_index for b, _ in uses):
-            return True
+            return Disturbance.UNKNOWN
         if not uses:
-            return False
+            return None
         block = self.blocks[block_index]
         last = max(p for _, p in uses)
         for i in range(position + 1, min(last, len(block.operations) - 1) + 1):
             op = block.operations[i]
             if validity == Validity.BINDING and isinstance(op, ir.Store) and op.binding == source and i < last:
-                return True
-            if validity == Validity.MUTABLE and self.frees(op) and (i < last or self.runs_code(op)):
-                return True
+                return Disturbance.BINDING
+            if validity == Validity.MUTABLE and (i < last or self.runs_code(op)):
+                reason = self.disturbs(op, source)
+                if reason is not None:
+                    return reason
             if validity == Validity.MUTABLE and source in self.bundles and op is self.bundles[source].consumer and i < last:
-                return True
+                return Disturbance.UNKNOWN
             if validity == Validity.BINDING and self.runs_code(op) and isinstance(source, LocalRef) and source.var.boxed:
-                return True
-        return False
+                return Disturbance.BINDING
+        return None
+
+    def disturbs(self, op, source) -> Optional[Disturbance]:
+        """Why op can free a value read from source, if it can: a field's by writing that key of a table it can have
+        been read from, or by freeing that table; a global's by assigning it. What the table writes and effects
+        analyses can't place is freed by any operation that frees anything."""
+        match source:
+            case FieldSource(owner, keys, sites) if sites is not None:
+                writes = self.cart.table_writes.of(self.function.index, op)
+                if writes.anything:
+                    return self.unfollowed(op)
+                if writes.affects(sites, keys):
+                    return Disturbance.WRITE
+                return self.owner_disturbed(op, owner)
+            case GlobalSource(binding):
+                if isinstance(op, ir.Store):
+                    return Disturbance.GLOBAL if op.binding == binding else None
+                if not isinstance(op, ir.Call):
+                    return self.unfollowed(op) if self.runs_code(op) else None
+                effect = self.call_effect(op)
+                if effect.invalidates_all_bindings:
+                    return self.unfollowed(op)
+                return Disturbance.GLOBAL if binding in effect.global_writes else None
+        return self.unfollowed(op) if self.frees(op) else None
+
+    def unfollowed(self, op) -> Disturbance:
+        """Why the analyses can't tell what op does to a borrowed value: it calls what the flow can't name, or they
+        lose track of it."""
+        if isinstance(op, ir.Call):
+            dispatch = self.cart.dispatches[id(self.info)].get(op.result)
+            named = isinstance(op.target, (ir.Direct, ir.Builtin)) or dispatch is not None and not dispatch.guarded
+            return Disturbance.UNKNOWN if named else Disturbance.DYNAMIC
+        return Disturbance.DYNAMIC if self.runs_code(op) else Disturbance.UNKNOWN
+
+    def owner_disturbed(self, op, owner: ir.Value) -> Optional[Disturbance]:
+        """Why op can free the table a value was read from: what holds it is overwritten. A value borrowed from it
+        keeps it live (with_sources), so only where it was itself borrowed from matters."""
+        e = self.values[owner]
+        if e.pinned or e.validity == Validity.ALWAYS:
+            return None
+        if e.validity == Validity.BINDING:
+            if isinstance(op, ir.Store) and op.binding == e.source:
+                return Disturbance.BINDING
+            if isinstance(e.source, LocalRef) and e.source.var.boxed and self.runs_code(op):
+                return Disturbance.BINDING
+            return None
+        return self.disturbs(op, e.source)
+
+    def field_source(self, owner: ir.Value, key: ir.Value, result: ir.Value) -> Optional[FieldSource]:
+        """Where a read of a table's key finds its value, when that's only fields of known tables."""
+        if not only(self.flow.get(owner), TAB | NIL) or self.flow.operation_facts[result].invokes:
+            return None
+        writes = self.cart.table_writes
+        sites = self.cart.read_sites(writes.sites(self.function.index, owner))
+        keys = writes.keys(self.function.index, key)
+        return FieldSource(owner, keys | METATABLE_KEYS | {b"__index"}, sites)
 
     # ---- reading values ----
 
@@ -1528,14 +1618,16 @@ class FunctionEmitter:
             case GlobalRef("_ENV"):
                 self.define(result, Repr.VALUE, CReference("ENV"))
             case GlobalRef(name) if name in self.cart.type_summaries.globals:
-                self.define(result, Repr.VALUE, CReference(f"G[{self.cart.global_index(name)}]"), Validity.MUTABLE)
+                self.define(result, Repr.VALUE, CReference(f"G[{self.cart.global_index(name)}]"), Validity.MUTABLE,
+                            GlobalSource(binding))
             case GlobalRef(name) if self.cart.is_builtin(name):
                 slot = self.slot()
                 wrapper = self.cart.builtin_wrapper(name)
                 self.emit(f"rt_closure_static(&{self.slot_ref(slot)}, {wrapper}, {self.cart.closure_handle(wrapper)});")
                 self.values[result] = Emitted(Repr.VALUE, self.slot_ref(slot), owned=slot)
             case GlobalRef(name):
-                self.define(result, Repr.VALUE, CReference(f"G[{self.cart.global_index(name)}]"), Validity.MUTABLE)
+                self.define(result, Repr.VALUE, CReference(f"G[{self.cart.global_index(name)}]"), Validity.MUTABLE,
+                            GlobalSource(binding))
             case _:
                 raise AssertionError(f"unhandled binding {binding!r}")
 
@@ -1635,10 +1727,11 @@ class FunctionEmitter:
         if mode == ir.IndexMode.RAW:
             self.define_owned(result, f"rt_std_rawget({o}, {k})")
             return
+        source = self.field_source(owner, key, result)
         named = self.named_read(owner, self.flow.constants.get(key))
         if named is not None:
             repr = Repr.NUMBER if named.form == Form.NUMBER else Repr.VALUE
-            self.define(result, repr, CExpression(named.code), Validity.MUTABLE)
+            self.define(result, repr, CExpression(named.code), Validity.MUTABLE, source)
             return
         if self.is_num(key):
             match self.indexed_elements(owner):
@@ -1654,7 +1747,7 @@ class FunctionEmitter:
                     read = f"rt_get_element_handle({o}, {self.number_c(key)}, {HANDLE_SLOTS[handle]})"
         else:
             read = f"rt_get({o}, {k})"
-        self.define(result, Repr.VALUE, CExpression(read), Validity.MUTABLE)
+        self.define(result, Repr.VALUE, CExpression(read), Validity.MUTABLE, source)
 
     def elements(self, owner: ir.Value) -> Optional[SlotKind]:
         """What the array parts of the tables owner can be keep their elements as, if every one keeps the same kind;
@@ -2518,7 +2611,7 @@ class FunctionEmitter:
         callee = self.dispatched_callee(op, dispatch)
         captures = any(isinstance(target, int) and self.res_function(target).upvalues for target in dispatch.targets)
         held = None
-        if captures and isinstance(op.target, ir.Method):
+        if captures and isinstance(op.target, ir.Method) and self.method_disturbed(op) is not None:
             # the method may replace itself in its receiver while it runs, and its captures are its closure's
             held = self.new_label("m")
             self.declare(CType.VALUE, held, callee)
@@ -2564,6 +2657,13 @@ class FunctionEmitter:
         if held is not None:
             self.emit(f"rt_decref({held});")
         self.bundle_items[op.result] = [out] if out is not None else []
+
+    def method_disturbed(self, op: ir.Call) -> Optional[Disturbance]:
+        """Why a method call can free the closure it found before the method returns, if it can."""
+        receiver = op.arguments.prefix[0]
+        writes = self.cart.table_writes
+        sites = self.cart.read_sites(writes.sites(self.function.index, receiver))
+        return self.disturbs(op, FieldSource(receiver, frozenset({op.target.name}) | METATABLE_KEYS | {b"__index"}, sites))
 
     def dispatched_callee(self, op: ir.Call, dispatch) -> Optional[str]:
         """The C of the closure a dispatched call is through, when it tests it or passes a target its captures; a
