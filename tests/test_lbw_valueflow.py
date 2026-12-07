@@ -1210,3 +1210,23 @@ def test_a_bounded_read_follows_every_index_table_and_function_a_table_can_have(
     v, w = (flow.variable(variable(infos, "main", name)) for name in "vw")
     assert Primitive.NUMBER in v and {Primitive.STRING, Str(b"a")} & v, v
     assert Primitive.NUMBER in w and Primitive.TRUE in w, w
+
+
+def test_an_access_calls_the_index_and_newindex_functions_of_every_table_it_reaches():
+    flow, infos = solved('''
+    read,written={},{}
+    a=setmetatable({},{__index=function(t,k) return 1 end,__newindex=function(t,k,v) written[1]=v end})
+    b=setmetatable({},{__index=function(t,k) return "s" end})
+    c={x=true}
+    function main()
+      local r=rnd(3)
+      local o=r<1 and a or r<2 and b or c
+      local x=o.x
+      o.y=false
+      local w=written[1]
+      return x,w
+    end
+    ''')
+    x = flow.variable(variable(infos, "main", "x"))
+    assert Primitive.NUMBER in x and {Primitive.STRING, Str(b"s")} & x and Primitive.TRUE in x, x
+    assert Primitive.FALSE in flow.variable(variable(infos, "main", "w"))

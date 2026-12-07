@@ -1872,24 +1872,27 @@ class _Solver:
             return frozenset(Primitive.STRING if isinstance(k, Str) else k for k in new)
         return new
 
-    def tables_and_keys(self, owner: int, field_key: int, first: Callable[[int], None],
+    def tables_and_keys(self, owner: int, field_key: int, first: Callable[[tuple[int, ...]], None],
                         react: Callable[[int, frozenset], None], project: Callable[[AbstractValue], AbstractValue]):
         """Calls react with each site whose tables owner can hold and the keys field_key gains, as project tells
-        them apart, once for each pair, and first with each site once it has a key. An access can reach hundreds of
-        tables with as many keys, so what it keeps is what it has seen of each rather than a reaction for every
-        table."""
+        them apart, once for each pair, and first with the sites as they come in once it has a key. An access can
+        reach hundreds of tables with as many keys, so what it keeps is what it has seen of each rather than a
+        reaction for every table."""
         sites: list[int] = []
         seen: set[AbstractValue] = set()
         # every site has had these: one that came later had all seen keys then, as keys_of gave them
         sent: set[AbstractValue] = set()
 
         def tables(new):
-            for o in new:
-                if isinstance(o, Table):
-                    sites.append(o.site)
-                    if seen:
-                        first(o.site)
-                        react(o.site, frozenset(map(project, self.keys_of(field_key, frozenset(seen)))))
+            found = tuple(o.site for o in new if isinstance(o, Table))
+            if not found:
+                return
+            sites.extend(found)
+            if not seen:
+                return
+            first(found)
+            for site in found:
+                react(site, frozenset(map(project, self.keys_of(field_key, frozenset(seen)))))
 
         def keys(new):
             fresh = not seen
@@ -1897,28 +1900,29 @@ class _Solver:
             # most keys an access gains past MEGAMORPHIC, or that aren't strings or numbers, are one to the tables
             projected = frozenset(map(project, self.keys_of(field_key, new))) - sent
             sent.update(projected)
+            if fresh and sites:
+                first(tuple(sites))
+            if not projected:
+                return
             for site in tuple(sites):
-                if fresh:
-                    first(site)
-                if projected:
-                    react(site, projected)
+                react(site, projected)
         self.watch(owner, tables)
         self.watch(field_key, keys)
 
     def read(self, key: tuple, owner: int, field_key: int, result: int, mode: ir.IndexMode):
         bounded = key in self.bounded
 
-        def first(site):
-            # a bounded read asks __index for an element only of the tables it can miss one of (lookup)
+        def first(sites):
+            # a bounded read asks __index for an element only of the tables it can miss one of (bounded_read)
             if mode == ir.IndexMode.LUA and not bounded:
-                self.chain_calls(b"__index", key, site, field_key, result)
+                self.chain_calls(b"__index", key, sites, field_key, result)
 
         def react(site, keys):
             for k in keys:
                 self.read_site(key, site, k, result, mode)
             if bounded and mode == ir.IndexMode.LUA and any(k != Primitive.NUMBER for k in keys) \
                     and self.once(("unbounded keys", key, site)):
-                self.chain_calls(b"__index", key, site, field_key, result)
+                self.chain_calls(b"__index", key, (site,), field_key, result)
         self.tables_and_keys(owner, field_key, first, react, _layout_key)
         if mode != ir.IndexMode.LUA:
             return
@@ -1957,8 +1961,8 @@ class _Solver:
             return
         self.edge(self.site_lookup(site, k, mode), result)
 
-    def chain_calls(self, name: bytes, key: tuple, site: int, field_key: int, target: int):
-        """Calls, for the read (__index) or write (__newindex) of key with site's tables, the functions name holds
+    def chain_calls(self, name: bytes, key: tuple, sites: tuple[int, ...], field_key: int, target: int):
+        """Calls, for the read (__index) or write (__newindex) of key with sites' tables, the functions name holds
         in the metatables along their chain of name tables. Only these calls are the access's own: what the
         tables and those along their chain hold is read and written the same by every access (site_lookup,
         site_stored), which spares each pair of access and table all but this entry. target is what the read
@@ -1969,7 +1973,8 @@ class _Solver:
         functions = self.node(("access chain functions", name, key))
         if self.once(("access chain functions", name, key)):
             self.each_table(functions, lambda c: self.chain_call(name, key, c, field_key, target))
-        self.edge(self.chain_functions(site, name), functions)
+        self.edge(self.batch_union(("chains functions", name), frozenset(sites),
+                                   lambda site: self.chain_functions(site, name)), functions)
 
     def chain_call(self, name: bytes, key: tuple, site: int, field_key: int, target: int):
         if name == b"__index":
@@ -2309,9 +2314,9 @@ class _Solver:
     def lapse_read(self, key: tuple, owner: int, field_key: int, result: int, mode: ir.IndexMode):
         """What a read whose bound lapsed does without it: asks __index, and finds nil past the end of its tables
         and of strings."""
-        def first(site):
+        def first(sites):
             if mode == ir.IndexMode.LUA:
-                self.chain_calls(b"__index", key, site, field_key, result)
+                self.chain_calls(b"__index", key, sites, field_key, result)
 
         def react(site, keys):
             if Primitive.NUMBER in keys:
@@ -2362,9 +2367,9 @@ class _Solver:
         self.watch(node, lambda new: self.add(self.scattered(site), {Primitive.TRUE}) if Primitive.NIL in new else None)
 
     def write(self, key: tuple, owner: int, field_key: int, value: int, mode: ir.IndexMode):
-        def first(site):
+        def first(sites):
             if mode == ir.IndexMode.LUA:
-                self.chain_calls(b"__newindex", key, site, field_key, value)
+                self.chain_calls(b"__newindex", key, sites, field_key, value)
         self.tables_and_keys(owner, field_key, first,
                              lambda site, keys: [self.store_site(key, site, k, value, mode) for k in keys],
                              lambda k: k)
