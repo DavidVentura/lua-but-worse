@@ -174,6 +174,9 @@ CYCLE_SEARCH_WORK = 32
 METAMETHODS_MEGAMORPHIC = 8
 # coroutines one cocreate makes, one per context it runs in, before the rest share one (_Solver.builtin)
 COROUTINE_CONTEXTS = 16
+# the nodes of a table site's sets the solved flow keeps by site, which a context's site gives its constructor's
+SITE_NODES = frozenset({"field", "fields", "elem", "strings", "others", "keys", "entries", "meta", "resized", "lengths",
+                        "lookup"})
 # the key of the call every megamorphic call is merged into
 MERGED = ("megamorphic",)
 # how the keys of the calls builtins make start: what they compare by __eq, the coroutines they start, and the calls
@@ -768,8 +771,10 @@ class _Solver:
         # sites whose tables have a metatable from when anything but the code building them can see them
         self.metatabled: set[int] = constructed.metatabled
         # sites that build one table at most: a constructor of the main chunk, which runs once, that no path there
-        # comes back to, so a table of one is the same table wherever it's found (solve sets them)
+        # comes back to, so a table of one is the same table wherever it's found
         self.single_sites: set[int] = set()
+        # the constructors whose sites are single ones (solve sets them)
+        self.single_constructors: frozenset[int] = frozenset()
         # index reads and writes whose key's range is known (bounds.py), by function and result or id(operation),
         # and by their key here once reached: a read finds no nil where within() holds of the tables it reads, and a
         # write keeps their length where every key it can write is within it
@@ -804,6 +809,15 @@ class _Solver:
         self.first_builtin_site = min([GLOBALS, *(op.source.expression for lowered in self.functions.values()
                                                   for block in lowered.blocks for op in block.operations
                                                   if isinstance(op, ir.Allocate))]) - 1
+        # a constructor's tables are a site of their own in each context of its function, so what one context puts
+        # in them doesn't reach what another reads; numbered above the constructors, in the order the solve meets
+        # them, and given back as the constructor's own site once solved (_finish), as one body builds them all
+        self.context_sites: dict[tuple[int, Context], int] = {}
+        # by such a site, its constructor's
+        self.constructors: dict[int, int] = {}
+        self.first_context_site = max([GLOBALS, *(op.source.expression for lowered in self.functions.values()
+                                                  for block in lowered.blocks for op in block.operations
+                                                  if isinstance(op, ir.Allocate))]) + 1
         # by cocreate in the cart, the coroutines its contexts made of their own
         self.coroutine_sites: dict[tuple[int, ir.Value], set[int]] = {}
         # (FunctionInfo.index, Value) of the values that are several values at once
@@ -1429,7 +1443,7 @@ class _Solver:
             nonlocal merged
             if merged:
                 return
-            callees.update(new)
+            callees.update(map(self.syntactic_value, new))
             if len(callees) > MEGAMORPHIC:
                 merged = True
                 self.megamorphic(key, method, args, result, lambda value: True)
@@ -1469,13 +1483,12 @@ class _Solver:
         """Calls each value callee holds that accept takes, merged with the other megamorphic calls past
         megamorphic of them."""
         # what callee holds that can't be called, the tables an __index holds say, doesn't make a call megamorphic
-        reached = 0
+        reached: set[AbstractValue] = set()
 
         def react(new):
-            nonlocal reached
             accepted = [c for c in new if accept(c)]
-            reached += len(accepted)
-            if reached > megamorphic:
+            reached.update(map(self.syntactic_value, accepted))
+            if len(reached) > megamorphic:
                 self.megamorphic(key, callee, args, result, accept)
                 return
             for c in accepted:
@@ -1893,15 +1906,14 @@ class _Solver:
         table's metatable answering name with every other table, and the accesses of each key of each of them
         following each would grow with the cube of the cart's tables."""
         chain = self.chain(site, name)
-        count = 0
+        constructors: set[int] = set()
 
         def tables(new):
-            nonlocal count
-            if count > MEGAMORPHIC:
+            if len(constructors) > MEGAMORPHIC:
                 return
             found = [t.site for t in new if isinstance(t, Table)]
-            count += len(found)
-            if count > MEGAMORPHIC:
+            constructors.update(self.constructors.get(c, c) for c in found)
+            if len(constructors) > MEGAMORPHIC:
                 self.edge(chain, self.node(("merged chain", name)))
                 merged()
                 return
@@ -2526,12 +2538,13 @@ class _Solver:
                     self.edge(self.pos(("va", function), j), self.pos(("b", function, result), j))
                 self.edge(self.pos(("b", function, result), 0), self.v(function, result))
             case ir.Allocate(result, source, _):
+                site = self.context_site(source.expression, function)
                 if not op.keys and not op.hash and op.array:
                     # every entry positional: the length is the count, or waits on the trailing call's results
-                    self.dense_sites.add(source.expression)
+                    self.dense_sites.add(site)
                     if (function.function, result) not in self.appended:
-                        self.add(self.node(("lengths", source.expression)), {Length(op.array)})
-                self.add(self.v(function, result), {Table(source.expression)})
+                        self.add(self.node(("lengths", site)), {Length(op.array)})
+                self.add(self.v(function, result), {Table(site)})
             case ir.LoadIndex(result, owner, key, mode):
                 name = self.functions[function].constants.get(key)
                 if mode == ir.IndexMode.LUA and isinstance(name, bytes):
@@ -3068,6 +3081,27 @@ class _Solver:
         for position, node in enumerate(args):
             self.watch(node, lambda new, position=position: react(position, new))
 
+    def syntactic_value(self, value: AbstractValue) -> AbstractValue:
+        """A value as the source has it: a context's table as its constructor's. How many values a call or a chain
+        reaches before it's merged counts these, as the tables of more contexts are no more for it to follow apart."""
+        if isinstance(value, Table) and value.site in self.constructors:
+            return Table(self.constructors[value.site])
+        return value
+
+    def context_site(self, constructor: int, context: Context) -> int:
+        found = self.context_sites.get((constructor, context))
+        if found is not None:
+            return found
+        found = self.context_sites[constructor, context] = self.first_context_site + len(self.context_sites)
+        self.constructors[found] = constructor
+        if constructor in self.constructed:
+            self.constructed[found] = set(self.constructed[constructor])
+        if constructor in self.metatabled:
+            self.metatabled.add(found)
+        if constructor in self.single_constructors:
+            self.single_sites.add(found)
+        return found
+
     def builtin_site(self, key: tuple) -> int:
         found = self.builtin_sites.get(key)
         if found is None:
@@ -3402,8 +3436,8 @@ def solve(res: Resolution, functions: dict[int, ir.Function], is_builtin: Callab
     solver = _Solver(res, functions, infos, is_builtin, direct, facts, set(res.assigned_globals))
     built = Counter(op.source.expression for function in functions.values() for block in function.blocks
                     for op in block.operations if isinstance(op, ir.Allocate))
-    solver.single_sites = {op.source.expression for op in loop_free_allocations(functions[res.main.index])
-                           if built[op.source.expression] == 1}
+    solver.single_constructors = frozenset(op.source.expression for op in loop_free_allocations(functions[res.main.index])
+                                           if built[op.source.expression] == 1)
     nothing = solver.values_bundle(("engine",), [])
     solver.invoke(("main",), Fn(res.main.index), nothing, ("main result",), through_value=False)
     entries = tuple(entry_points)
@@ -3533,16 +3567,31 @@ def _finish(solver: _Solver) -> ValueFlow:
         for name, gave in found.items():
             if gave:
                 lookups[("lookup", site, Str(name), ir.IndexMode.LUA)] = gave
-    bits = {key: held for key, index in solver.ids.items() if (held := solver.bits_held(index))}
+    constructors = solver.constructors
+    bits: dict[tuple, int] = {}
+    for key, index in solver.ids.items():
+        held = solver.bits_held(index)
+        if not held:
+            continue
+        if key[0] in SITE_NODES and key[1] in constructors:
+            key = (key[0], constructors[key[1]]) + key[2:]
+        bits[key] = bits.get(key, 0) | held
     for key, found_bits in lookups.items():
+        if key[1] in constructors:
+            key = (key[0], constructors[key[1]]) + key[2:]
         bits[key] = bits.get(key, 0) | found_bits
-    flow = ValueFlow(bits, solver.values, frozenset(solver.through_values),
-                     {site: frozenset(names) for site, names in solver.constructed.items()}, frozenset(solver.initialized),
+    # a set's bits stay as the solve left them: a context's site decodes to its constructor's, so the sets of
+    # several contexts' sites decode to the one site
+    values = [Table(constructors[value.site]) if isinstance(value, Table) and value.site in constructors else value
+              for value in solver.values]
+    flow = ValueFlow(bits, values, frozenset(solver.through_values),
+                     {site: frozenset(names) for site, names in solver.constructed.items() if site not in constructors},
+                     frozenset(solver.initialized),
                      frozenset(solver.invoked), CartNames(frozenset(solver.cart_names), solver.cart_names_unknown),
                      frozenset(key[1] for key in solver.done if key[0] == "function"),
                      frozenset((key[1], key[2], key[3]) for key in solver.done if key[0] == "taken edge"),
                      frozenset(solver.points), solver.counts, frozenset(solver.bundles), _metatabled(solver),
-                     frozenset(solver.dense_sites))
+                     frozenset(constructors.get(site, site) for site in solver.dense_sites))
     # the reactions close over the solver, so it would wait for a collection, which compile_cart pauses, to free all
     # it built: without them it goes as soon as it's done
     solver.watchers = solver.count_watchers = None
