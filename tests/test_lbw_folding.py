@@ -527,3 +527,31 @@ def test_a_key_written_after_a_folded_table_built_from_data_and_before_anything_
     run = run_cart(src, tmp_path, Runner.INIT)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ["3.25", "2.25"]
+
+
+def test_the_tables_of_builtin_calls_are_sites_apart_from_the_constructors_folded_inside_others(monkeypatch):
+    # both are numbered below the global table, and a builtin's tables sharing a folded constructor's number would
+    # take on what that constructor's tables hold
+    solvers = []
+    init = valueflow._Solver.__init__
+
+    def capture(self, *arguments):
+        solvers.append(self)
+        init(self, *arguments)
+    monkeypatch.setattr(valueflow._Solver, "__init__", capture)
+    src = '''
+    function loaddata() rows = {{1, 2}, {3, 4, 5}, {"a"}} end
+    function _init() loaddata() end
+    function main()
+      local pieces = split(tostr(rnd(10)) .. ",x")
+      printh(#rows[1] .. #pieces .. pieces[2])
+      return 0
+    end
+    '''
+    compile_source(EVALUATOR, src, test_hooks=True)
+    solver = solvers[-1]
+    constructors = {op.source.expression for lowered in solver.functions.values() for block in lowered.blocks
+                    for op in block.operations if isinstance(op, ir.Allocate)}
+    assert any(site < 0 for site in constructors)
+    assert solver.builtin_sites
+    assert not constructors & set(solver.builtin_sites.values())

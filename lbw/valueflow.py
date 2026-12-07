@@ -644,6 +644,11 @@ class _Solver:
         # tables a builtin call makes are a site of their own, numbered below GLOBALS in the order the solve meets
         # them, as the cart's constructors are numbered above it in the source's
         self.builtin_sites: dict[tuple, int] = {}
+        # constructors folded inside others are numbered below GLOBALS too, so a builtin's sites start below them:
+        # sharing a number, a builtin's tables and a folded constructor's would be one site to the solve
+        self.first_builtin_site = min([GLOBALS, *(op.source.expression for lowered in self.functions.values()
+                                                  for block in lowered.blocks for op in block.operations
+                                                  if isinstance(op, ir.Allocate))]) - 1
         # by cocreate in the cart, the coroutines its contexts made of their own
         self.coroutine_sites: dict[tuple[int, ir.Value], set[int]] = {}
         # (FunctionInfo.index, Value) of the values that are several values at once
@@ -2715,7 +2720,7 @@ class _Solver:
     def builtin_site(self, key: tuple) -> int:
         found = self.builtin_sites.get(key)
         if found is None:
-            found = self.builtin_sites[key] = GLOBALS - 1 - len(self.builtin_sites)
+            found = self.builtin_sites[key] = self.first_builtin_site - len(self.builtin_sites)
         return found
 
     def builtin(self, name: str, args: list[int], result: tuple, key: tuple, arity: ResultCount = VARYING):
