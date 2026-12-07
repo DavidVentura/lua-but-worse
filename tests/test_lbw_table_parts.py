@@ -124,7 +124,7 @@ def test_a_local_array_moves_to_the_pool_when_it_outgrows_its_storage(tmp_path, 
     rt_arena mark = ARENA;
     rt_table_storage* storage = frame_storage(2);
     rt_value t = RT_NIL_V;
-    rt_value* elements = rt_array_begin(2, RT_SLOT_BOXED, storage, RT_FRAME_COUNTED, &t);
+    rt_value* elements = rt_array_begin(2, RT_SLOT_BOXED, RT_COUNTING_MAYBE, storage, RT_FRAME_COUNTED, &t);
     elements[0] = RT_INT(7);
     elements[1] = child;
     rt_incref(child);
@@ -159,7 +159,7 @@ def test_a_table_in_frame_storage_is_a_table_by_its_type_and_reaches_its_storage
     rt_arena mark = ARENA;
     rt_table_storage* storage = frame_storage(2);
     rt_value local = RT_NIL_V;
-    rt_value* elements = rt_array_begin(2, RT_SLOT_BOXED, storage, RT_FRAME_PLAIN, &local);
+    rt_value* elements = rt_array_begin(2, RT_SLOT_BOXED, RT_COUNTING_MAYBE, storage, RT_FRAME_PLAIN, &local);
     elements[0] = RT_INT(1);
     elements[1] = RT_INT(2);
     rt_value heap = rt_table_new(0, 0);
@@ -226,7 +226,7 @@ def test_a_checked_build_stops_at_a_plain_frame_table_holding_something_to_relea
     if (frame_arena == NULL) rt_register_arena(&ARENA);
     rt_arena mark = ARENA;
     rt_value t = RT_NIL_V;
-    rt_value* elements = rt_array_begin(1, RT_SLOT_BOXED, frame_storage(1), RT_FRAME_PLAIN, &t);
+    rt_value* elements = rt_array_begin(1, RT_SLOT_BOXED, RT_COUNTING_MAYBE, frame_storage(1), RT_FRAME_PLAIN, &t);
     elements[0] = RT_INT(1);
     rt_value child = rt_table_new(0, 0);
     rt_rawset(t, RT_INT(1), child);

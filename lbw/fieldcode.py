@@ -7,7 +7,7 @@ from typing import Callable, Mapping, Optional
 
 from .access import Absence, Exact, Global, Inherit, Metatables, Missing, Read, Rows, Through
 from .c import KindChecks
-from .slots import Holds, Layout, Repr, SlotKind, read_as
+from .slots import Counting, Holds, Kept, Layout, Repr, SlotKind, read_as, written_as
 
 
 class Guard(Enum):
@@ -115,9 +115,9 @@ class CRead:
 
 @dataclass(frozen=True)
 class Slot:
-    """Where a write goes: a slot's kind when every layout the access reaches keeps the key as one, the C of the
-    table's values when it has one layout, and the C of the place."""
-    kind: Optional[SlotKind]
+    """Where a write goes: how its slot keeps it when every layout the access reaches keeps the key as one kind, the
+    C of the table's values when it has one layout, and the C of the place."""
+    kind: Optional[Kept]
     values: Optional[str]
     place: str
     # complete: every layout the access reaches has the key
@@ -133,6 +133,14 @@ def exact_read(values: str, layout: Layout, slot: int, tables: str, checks: Kind
     place = layout.place(slot)
     offset = constant(Param.OFFSET, str(place.offset))
     match place.kind:
+        # what the slot says of its handles' counting, which a checking build verifies; otherwise each kind's reader,
+        # one function per kind, as a call at each read is smaller than what it does
+        case kind if kind.facts.repr == Repr.HANDLE and place.kept.holds != Holds.TAG_SAYS:
+            if checks == KindChecks.CHECKED:
+                return CRead(Form.VALUE, f"rt_checked_handle_at(&TV, {values}, {offset}, {kind.c}, "
+                                         f"{place.kept.counting.c})")
+            pinned = "pinned_" if place.kept.counting == Counting.NEVER else ""
+            return CRead(Form.VALUE, f"rt_{pinned}{kind.name.lower()}_at(&TV, {values}, {offset})")
         case SlotKind.NUMBER:
             return CRead(Form.NUMBER, f"rt_number_at({values}, {offset})")
         case SlotKind.BOXED:
@@ -144,12 +152,6 @@ def exact_read(values: str, layout: Layout, slot: int, tables: str, checks: Kind
             return CRead(Form.VALUE, f"rt_truth_at({values}, {offset})")
         case SlotKind.TABLE:
             return CRead(Form.VALUE, f"{tables}{values}, {offset})")
-        # what the kind says of its handles' counting, which a checking build verifies; otherwise each kind's reader,
-        # one function per kind, as a call at each read is smaller than what it does
-        case kind if kind.facts.repr == Repr.HANDLE and kind.facts.holds != Holds.TAG_SAYS:
-            if checks == KindChecks.CHECKED:
-                return CRead(Form.VALUE, f"rt_checked_handle_at(&TV, {values}, {offset}, {kind.c})")
-            return CRead(Form.VALUE, f"rt_{kind.name.lower()}_at(&TV, {values}, {offset})")
         case SlotKind.STRING:
             return CRead(Form.VALUE, f"rt_string_at(&TV, {values}, {offset})")
         case SlotKind.FUNCTION:
@@ -194,11 +196,11 @@ class FieldCode:
             return f"rt_table_values(&TV, {o})" if local else f"rt_heap_table_values(&TV, {o})"
         return f"rt_values_of(&TV, {o})" if local else f"rt_heap_values(&TV, {o})"
 
-    def row(self, key: bytes, sites: tuple[int, ...]) -> tuple[str, set[SlotKind], bool]:
-        """The row of where key is, with the kinds of its slots in these sites' layouts and whether all have it; a site
+    def row(self, key: bytes, sites: tuple[int, ...]) -> tuple[str, list[Kept], bool]:
+        """The row of where key is, with how its slots in these sites' layouts keep it and whether all have it; a site
         of no keys builds tables of no layout, whose entry is the row's first."""
         entries = self.rows.setdefault(key, {})
-        kinds: set[SlotKind] = set()
+        kinds: list[Kept] = []
         complete = True
         for site in sites:
             if not self.keys.get(site):
@@ -209,7 +211,7 @@ class FieldCode:
             entries[n + 1] = None if slot is None else place_c(layout, slot)
             complete &= slot is not None
             if slot is not None:
-                kinds.add(layout.kinds[slot])
+                kinds.append(layout.kinds[slot])
         return f"ROW{self.const_str(key)}", kinds, complete
 
     def place_of(self, o: str, row: str, guard: Guard, constant: Constant = written) -> str:
@@ -236,7 +238,7 @@ class FieldCode:
             case Rows(members):
                 row, kinds, complete = self.row(read.key, members)
                 place = self.place_of(o, row, inner, constant)
-                if kinds == {SlotKind.NUMBER} and complete:
+                if {kept.kind for kept in kinds} == {SlotKind.NUMBER} and complete:
                     found = CRead(Form.NUMBER, f"rt_place_number(&TV, {o}, {place})")
                 elif (kind := read_as(kinds)) is not None:
                     found = CRead(Form.VALUE, f"rt_place_get_as(&TV, {o}, {place}, {kind.c})")
@@ -274,26 +276,27 @@ class FieldCode:
                 return CRead(Form.VALUE, self.chain(absent).call(code, o, constant))
         raise AssertionError(absent)
 
-    def element_table(self, o: str, sites: frozenset[int], kind: SlotKind, guard: Guard, reach: Reach,
+    def element_table(self, o: str, sites: frozenset[int], kept: Kept, guard: Guard, reach: Reach,
                       key: ElementKey) -> str:
-        """The C of the struct of the table an element access of a kind reaches, guard NONE or ERROR; a checking
-        build verifies the kind, and for a read proven to find its element, that it does."""
+        """The C of the struct of the table an element access reaches, of elements kept so, guard NONE or ERROR; a
+        checking build verifies them, and for a read proven to find its element, that it does."""
         assert guard != Guard.LOOKUP
         if self.checks == KindChecks.CHECKED:
             if reach == Reach.WITHIN:
-                return f"rt_checked_element({o}, {key.bits}, {kind.c})"
-            return f"rt_checked_elements({o}, {kind.c})"
+                return f"rt_checked_element({o}, {key.bits}, {kept.kind.c}, {kept.counting.c})"
+            return f"rt_checked_elements({o}, {kept.kind.c}, {kept.counting.c})"
         heap = not any(site in self.framed for site in sites)
         if guard == Guard.ERROR:
             return f"rt_heap_indexed_table(&TV, {o})" if heap else f"rt_indexed_table(&TV, {o})"
         return f"rt_heap_table_of(&TV, {o})" if heap else f"rt_table_of(&TV, {o})"
 
-    def element_read(self, o: str, sites: frozenset[int], kind: SlotKind, guard: Guard, reach: Reach,
+    def element_read(self, o: str, sites: frozenset[int], kept: Kept, guard: Guard, reach: Reach,
                      key: ElementKey) -> CRead:
-        """The C of a read by a number key of tables whose array parts all keep elements of one kind: a load where
-        it is proven to find one, else a test of the key against the array part before it, which a miss or a nil
-        takes to the generic lookup; what isn't a table goes there too where guard LOOKUP lets the owner be one."""
-        table = self.element_table(o, sites, kind, Guard.NONE if guard == Guard.LOOKUP else guard, reach, key)
+        """The C of a read by a number key of tables whose array parts all read as one kind: a load where it is
+        proven to find one, else a test of the key against the array part before it, which a miss or a nil takes to
+        the generic lookup; what isn't a table goes there too where guard LOOKUP lets the owner be one."""
+        table = self.element_table(o, sites, kept, Guard.NONE if guard == Guard.LOOKUP else guard, reach, key)
+        kind, counting = kept.kind, kept.counting.c
         if reach == Reach.WITHIN:
             index = key.index()
             match kind:
@@ -305,14 +308,15 @@ class FieldCode:
                     found = CRead(Form.VALUE, f"rt_truth_element({table}, {index})")
                 case handle:
                     assert handle.facts.repr == Repr.HANDLE, handle
-                    found = CRead(Form.VALUE, f"rt_handle_element(&TV, {table}, {index}, {handle.c})")
+                    found = CRead(Form.VALUE, f"rt_handle_element(&TV, {table}, {index}, {handle.c}, {counting})")
         else:
             match kind:
                 case SlotKind.NUMBER | SlotKind.BOXED | SlotKind.TRUTH:
                     found = CRead(Form.VALUE, f"rt_{kind.name.lower()}_element_or_get({table}, {o}, {key.bits})")
                 case handle:
                     assert handle.facts.repr == Repr.HANDLE, handle
-                    found = CRead(Form.VALUE, f"rt_handle_element_or_get(&TV, {table}, {o}, {key.bits}, {handle.c})")
+                    found = CRead(Form.VALUE, f"rt_handle_element_or_get(&TV, {table}, {o}, {key.bits}, {handle.c}, "
+                                              f"{counting})")
         if guard != Guard.LOOKUP:
             return found
         code = f"RT_NUM_BITS({found.code})" if found.form == Form.NUMBER else found.code
@@ -374,10 +378,10 @@ class FieldCode:
                 values = f"rt_checked_values({o}, &LAYOUT{n})" if self.checks == KindChecks.CHECKED \
                     else self.values_c(o, sites, guard)
                 place = layout.place(slot)
-                return Slot(place.kind, values, place_c(layout, slot), True, place.offset, place.bit % 32)
+                return Slot(place.kept, values, place_c(layout, slot), True, place.offset, place.bit % 32)
             case Rows(members):
                 row, kinds, complete = self.row(key, members)
-                return Slot(next(iter(kinds)) if len(kinds) == 1 else None, None, self.place_of(o, row, guard), complete)
+                return Slot(written_as(kinds), None, self.place_of(o, row, guard), complete)
         raise AssertionError(placement)
 
     def declarations(self) -> list[str]:

@@ -26,7 +26,7 @@ from .calls import Invocation, passed
 from .controlflow import executable
 from .construction import first_metatables
 from .valueflow import kind as value_kind
-from .slots import Handle, Holds, Placement, Repr as SlotRepr, SlotKind
+from .slots import Bound, Counting, Handle, Holds, Kept, Placement, Repr as SlotRepr, SlotKind, joined, written_as
 from . import access
 from .fieldcode import CRead, ElementKey, Form, Guard, Reach
 from .tabledata import Dictionary, Item, Positional, Run, Shaped, StringConstant, TableData, TableRef, encode
@@ -45,6 +45,13 @@ class Repr(Enum):
 
 # how many of a table's references its release bits cover (rt.c)
 RELEASE_SLOTS = 32
+
+
+def shape_handle(kept: Kept, value: str) -> str:
+    """The C of a value as a handle slot or element kept so keeps it, which the runtime checks it may hold."""
+    if kept.counting == Counting.MAYBE:
+        return f"rt_shape_handle({value}, {kept.kind.c})"
+    return f"rt_shape_kept_handle({value}, {kept.kind.c}, {kept.counting.c})"
 
 
 def storage_bytes(storages: Iterable[ir.FrameStorage]) -> str:
@@ -1532,11 +1539,12 @@ class FunctionEmitter:
                     # only slots that start nil: nothing to wait for
                     self.pending_constructors[result] = []
                     self.construct(result)
-                elif (elements := self.cart.elements_of(op.source.expression)) == SlotKind.BOXED:
+                elif (elements := self.cart.array_kind(op.source.expression)).kind == SlotKind.BOXED:
                     self.define_owned(result, f"rt_table_new({array}, {hash})")
                     self.pin(result)
                 else:
-                    self.define_owned(result, f"rt_table_new_typed({array}, {hash}, {elements.c})")
+                    self.define_owned(result, f"rt_table_new_typed({array}, {hash}, {elements.kind.c}, "
+                                              f"{elements.counting.c})")
                     self.pin(result)
             case ir.LoadIndex(result, owner, key, mode):
                 self.load_index(result, owner, key, mode)
@@ -1765,7 +1773,7 @@ class FunctionEmitter:
         if not self.is_num(key):
             self.define(result, Repr.VALUE, CExpression(f"rt_get({o}, {k})"), Validity.MUTABLE, source)
             return
-        kind = self.indexed_elements(owner)
+        kind = self.read_elements(owner)
         if kind is None:
             self.define(result, Repr.VALUE, CExpression(f"rt_get_num({o}, {self.number_c(key)})"), Validity.MUTABLE,
                         source)
@@ -1782,35 +1790,53 @@ class FunctionEmitter:
             else None
         return ElementKey(self.number_c(key), integer)
 
-    def elements(self, owner: ir.Value) -> Optional[SlotKind]:
-        """What the array parts of the tables owner can be keep their elements as, if every one keeps the same kind;
-        None, for the generic access, when they differ or owner can be what isn't a table."""
+    def walked_elements(self, owner: ir.Value) -> Optional[Kept]:
+        """read_elements() for a walk of all(owner), whose typed steps take only a table or nil."""
         if not only(self.flow.get(owner), TAB | NIL):
             return None
-        return self.indexed_elements(owner)
+        return self.read_elements(owner)
 
-    def indexed_elements(self, owner: ir.Value) -> Optional[SlotKind]:
-        """elements() for an index read or write, whose typed versions hand anything that isn't a table to the
-        generic access just as it would go, so owner can be anything else too."""
+    def read_elements(self, owner: ir.Value) -> Optional[Kept]:
+        """What a read of an element of the tables owner can be reads the array parts of every one as (slots.join);
+        None, for the generic access, when no one kind reads them all. Its typed versions hand anything that isn't a
+        table to the generic access just as it would go, so owner can be anything else too."""
         shapes = self.flow.shape(owner)
         if shapes.unknown or not shapes.sites or not self.flow.get(owner) & TAB:
             return None
-        kinds = {self.cart.elements_of(site) for site in shapes.sites}
-        return kinds.pop() if len(kinds) == 1 else None
+        found = joined([self.cart.elements_of(site) for site in shapes.sites])
+        match found:
+            case Bound.MIXED:
+                return None
+            # no table of these sites ever has an element, so every read misses whatever it reads them as
+            case Bound.EMPTY:
+                return Kept.of(SlotKind.BOXED)
+        return found
+
+    def written_elements(self, owner: ir.Value, values: Optional[int] = None) -> Optional[Kept]:
+        """What a write of an element to the tables owner can be writes as, when every one's array part keeps one kind
+        (slots.written_as); None for the generic access. A write of add() takes only a table or nil, as values says
+        then: the other writes hand anything else to the generic access."""
+        if values is not None and not only(self.flow.get(owner), values):
+            return None
+        shapes = self.flow.shape(owner)
+        if shapes.unknown or not shapes.sites or not self.flow.get(owner) & TAB:
+            return None
+        return written_as([self.cart.array_kind(site) for site in shapes.sites])
 
     def set_index(self, owner: ir.Value, key: ir.Value, value: ir.Value, reach: Reach):
         if self.named_write(owner, key, value):
             return
         if self.is_num(key):
             o, k = self.value_c(owner), self.number_c(key)
-            kind = self.indexed_elements(owner)
-            if kind is not None and reach == Reach.WITHIN and self.element_write(owner, key, value, kind):
+            kept = self.written_elements(owner)
+            if kept is not None and reach == Reach.WITHIN and self.element_write(owner, key, value, kept):
                 return
-            if kind is not None and self.cart.kind_checks == KindChecks.CHECKED:
-                self.emit(f"rt_check_elements({o}, {kind.c});")
-            match kind:
-                case None:
-                    self.emit(f"rt_set_num({o}, {k}, {self.value_c(value)});")
+            if kept is None:
+                self.emit(f"rt_set_num({o}, {k}, {self.value_c(value)});")
+                return
+            if self.cart.kind_checks == KindChecks.CHECKED:
+                self.emit(f"rt_check_elements({o}, {kept.kind.c});")
+            match kept.kind:
                 case SlotKind.BOXED:
                     self.emit(f"rt_set_element_boxed({o}, {k}, {self.value_c(value)});")
                 case SlotKind.NUMBER:
@@ -1823,13 +1849,14 @@ class FunctionEmitter:
         else:
             self.emit(f"rt_setindex({self.value_c(owner)}, {self.value_c(key)}, {self.value_c(value)});")
 
-    def element_write(self, owner: ir.Value, key: ir.Value, value: ir.Value, kind: SlotKind) -> bool:
-        """Writes over an element proven there, where the kind keeps what it replaces without a reference or as a
+    def element_write(self, owner: ir.Value, key: ir.Value, value: ir.Value, kept: Kept) -> bool:
+        """Writes over an element proven there, where the array keeps what it replaces without a reference or as a
         value: the store itself, as nothing asks __newindex of a present key."""
         guard = self.guard(owner)
         if guard == Guard.LOOKUP:
             return False
-        table = self.cart.fields.element_table(self.value_c(owner), self.flow.shape(owner).sites, kind, guard,
+        kind = kept.kind
+        table = self.cart.fields.element_table(self.value_c(owner), self.flow.shape(owner).sites, kept, guard,
                                                Reach.WITHIN, self.element_key(key))
         index = self.element_key(key).index()
         element = f"RT_ELEMENT({table}, {kind.facts.repr.c_type}, {index})"
@@ -1840,13 +1867,13 @@ class FunctionEmitter:
             case SlotKind.BOXED:
                 self.store_slot(element, value)
             case SlotKind.TRUTH:
-                proof, c = self.proof(SlotKind.TRUTH, value)
+                proof, c = self.proof(kept, value)
                 assert proof != Proof.ABSENT, "a nil written over an element proven there"
                 self.emit(f"{element} = {c if proof == Proof.PRESENT else f'rt_shape_truth({c})'};")
-            case handle if handle.facts.repr == SlotRepr.HANDLE and handle.facts.holds == Holds.NEVER_COUNTED:
-                proof, c = self.proof(handle, value)
+            case handle if handle.facts.repr == SlotRepr.HANDLE and kept.holds == Holds.NEVER_COUNTED:
+                proof, c = self.proof(kept, value)
                 assert proof != Proof.ABSENT, "a nil written over an element proven there"
-                self.emit(f"{element} = {c if proof == Proof.PRESENT else f'rt_shape_handle({c}, {handle.c})'};")
+                self.emit(f"{element} = {c if proof == Proof.PRESENT else shape_handle(kept, c)};")
             case _:
                 return False
         return True
@@ -1873,13 +1900,13 @@ class FunctionEmitter:
             self.give_up(taken)
 
         if slot.values is None:
-            if slot.kind == SlotKind.NUMBER and slot.complete:
+            if slot.kind is not None and slot.kind.kind == SlotKind.NUMBER and slot.complete:
                 self.emit(f"rt_place_set_number(&TV, {o}, {slot.place}, {self.stored_number(value)});")
             else:
                 put()
             return True
         offset, bit = slot.offset, slot.bit
-        match slot.kind:
+        match slot.kind.kind:
             # a number slot is never nil, so no write over it asks __newindex
             case SlotKind.NUMBER:
                 self.emit(f"rt_put_number({slot.values}, {offset}, {self.stored_number(value)});")
@@ -1888,20 +1915,20 @@ class FunctionEmitter:
                     self.emit(f"(void){slot.values};")
                 put()
             case SlotKind.MAYBE_NUMBER:
-                proof, c = self.proof(SlotKind.MAYBE_NUMBER, value)
+                proof, c = self.proof(slot.kind, value)
                 if proof == Proof.PRESENT:
                     self.emit(f"rt_put_maybe_bits({slot.values}, {offset}, {bit}, {c});")
                 else:
                     self.emit(f"rt_put_maybe_number({slot.values}, {offset}, {bit}, {self.value_c(value)});")
             case SlotKind.TRUTH:
-                proof, c = self.proof(SlotKind.TRUTH, value)
+                proof, c = self.proof(slot.kind, value)
                 stored = c if proof == Proof.PRESENT else "0" if proof == Proof.ABSENT else f"rt_shape_truth({self.value_c(value)})"
                 self.emit(f"rt_put_truth({slot.values}, {offset}, {stored});")
-            # a handle of a kind that never counts has no reference to take or release, so no call into the runtime
-            case kind if kind.facts.repr == SlotRepr.HANDLE and kind.facts.holds == Holds.NEVER_COUNTED:
-                proof, c = self.proof(kind, value)
+            # a handle into a slot that never counts has no reference to take or release, so no call into the runtime
+            case kind if kind.facts.repr == SlotRepr.HANDLE and slot.kind.holds == Holds.NEVER_COUNTED:
+                proof, c = self.proof(slot.kind, value)
                 stored = c if proof == Proof.PRESENT else "0" if proof == Proof.ABSENT \
-                    else f"rt_shape_handle({self.value_c(value)}, {kind.c})"
+                    else shape_handle(slot.kind, self.value_c(value))
                 self.emit(f"rt_put_handle({slot.values}, {offset}, {stored});")
             case _:
                 if self.cart.kind_checks == KindChecks.CHECKED:
@@ -1909,12 +1936,13 @@ class FunctionEmitter:
                 put()
         return True
 
-    def proof(self, kind: SlotKind, value: ir.Value) -> tuple[Proof, str]:
-        """How a value goes into an unboxed slot or element of a kind: its stored form when the compiler proved it
+    def proof(self, kept: Kept, value: ir.Value) -> tuple[Proof, str]:
+        """How a value goes into an unboxed slot or element kept so: its stored form when the compiler proved it
         has that kind, or the value itself for the runtime to convert."""
         e, t = self.values[value], self.flow.get(value)
         if t == NIL:
             return Proof.ABSENT, ""
+        kind = kept.kind
         match kind:
             case SlotKind.NUMBER | SlotKind.MAYBE_NUMBER if self.is_num(value):
                 return Proof.PRESENT, self.number_c(value)
@@ -1925,10 +1953,10 @@ class FunctionEmitter:
             case SlotKind.TRUTH if only(t, BOOL):
                 return Proof.PRESENT, f"(uint8_t)({self.value_c(value)}.b + 1)"
             # a table built in a frame's storage never reaches a handle slot (codegen.frame_built), so a table
-            # here is the heap's and its handle is its index; the slot's kind holds what its values can be, so
-            # one of them counts references as the kind says, which a checking build has the runtime verify
+            # here is the heap's and its handle is its index; the slot holds what its values can be, so one of
+            # them counts references as the slot says, which a checking build has the runtime verify
             case _ if kind.facts.handle is not None and only(t, kind.facts.handle.bit) \
-                    and (kind.facts.holds == Holds.TAG_SAYS or self.cart.kind_checks != KindChecks.CHECKED):
+                    and (kept.holds == Holds.TAG_SAYS or self.cart.kind_checks != KindChecks.CHECKED):
                 return Proof.PRESENT, f"(uint16_t)({self.value_c(value)}.idx + 1)"
         return Proof.UNPROVEN, self.value_c(value)
 
@@ -1939,7 +1967,7 @@ class FunctionEmitter:
         if place.kind == SlotKind.NUMBER:
             self.emit(f"{slot} = {self.stored_number(value)};")
             return Proof.PRESENT
-        proof, c = self.proof(place.kind, value)
+        proof, c = self.proof(place.kept, value)
         match proof, place.kind:
             case Proof.ABSENT, SlotKind.MAYBE_NUMBER:
                 pass
@@ -1953,12 +1981,12 @@ class FunctionEmitter:
                 self.emit(f"{slot} = rt_shape_truth({c});")
             case Proof.UNPROVEN, handle:
                 assert handle.facts.repr == SlotRepr.HANDLE, handle
-                self.emit(f"{slot} = rt_shape_handle({c}, {handle.c});")
+                self.emit(f"{slot} = {shape_handle(place.kept, c)};")
         return proof
 
     def stored_number(self, value: ir.Value) -> str:
         """The fix32 a slot or element that keeps only numbers stores for a value, checked unless proven."""
-        proof, c = self.proof(SlotKind.NUMBER, value)
+        proof, c = self.proof(Kept.of(SlotKind.NUMBER), value)
         assert proof != Proof.ABSENT, "a nil going where only numbers are kept"
         return c if proof == Proof.PRESENT else f"rt_shape_number({c})"
 
@@ -1990,13 +2018,13 @@ class FunctionEmitter:
             entries = [store for store in stores if store.slot is None]
             if allocate.positional:
                 assert not entries and sorted(slotted) == list(range(allocate.fields))
-                begin = Positional(self.cart.elements_of(site), tuple(item(slotted[i]) for i in range(allocate.fields)))
+                begin = Positional(self.cart.array_kind(site), tuple(item(slotted[i]) for i in range(allocate.fields)))
             elif allocate.keys or allocate.grown:
                 n, arranged = self.cart.layout(allocate.keys + allocate.grown)
                 assert sorted(slotted) == list(range(len(allocate.keys)))
                 # a grown key's slot starts nil, but for one that keeps only numbers: the key is then written after
                 # the run and before anything can read it, so it starts 0, as construct leaves it
-                values: list[Item] = [0 if kind == SlotKind.NUMBER else None for kind in arranged.kinds]
+                values: list[Item] = [0 if kept.kind == SlotKind.NUMBER else None for kept in arranged.kinds]
                 for i, value in slotted.items():
                     values[arranged.slots[i]] = item(value)
                 begin = Shaped(n + 1, arranged, tuple(values))
@@ -2010,7 +2038,7 @@ class FunctionEmitter:
                         break
                     elements.append(item(store.value))
                 entries = entries[len(elements):]
-                begin = Dictionary(self.cart.elements_of(site), allocate.array, allocate.hash, tuple(elements))
+                begin = Dictionary(self.cart.array_kind(site), allocate.array, allocate.hash, tuple(elements))
             tables.append(TableData(begin, storage, tuple((item(store.key), item(store.value)) for store in entries)))
         outputs = tuple(i for i, table in enumerate(run.tables) if table.result in self.uses)
         data = self.cart.static_data("uint8_t", tuple(map(str, encode(Run(tuple(tables), len(run.inputs), outputs)))))
@@ -2094,7 +2122,7 @@ class FunctionEmitter:
             if place.kind != SlotKind.MAYBE_NUMBER:
                 continue
             value = by_slot[field]
-            present = value is not None and self.proof(place.kind, value)[0] == Proof.PRESENT
+            present = value is not None and self.proof(place.kept, value)[0] == Proof.PRESENT
             named, mask = presence.get(place.bit // 32, (place, 0))
             presence[place.bit // 32] = (named, mask | (1 << place.bit % 32 if present else 0))
         for named, mask in presence.values():
@@ -2181,9 +2209,10 @@ class FunctionEmitter:
         data = self.cart.static_data("rt_value", tuple(self.value_c(value) for value in values))
         self.emit(f"memcpy({fields}, {data}, sizeof({data}));")
 
-    def write_elements(self, elements: str, kind: SlotKind, values: list[ir.Value], converted: dict[int, str]):
+    def write_elements(self, elements: str, kept: Kept, values: list[ir.Value], converted: dict[int, str]):
         """Writes a positional constructor's values as an array part of an unboxed kind keeps them, constants all
         copied from the cart's data, and those in converted as the C there gives them."""
+        kind = kept.kind
         constants = [self.flow.constants[value] for value in values if value in self.flow.constants]
         if len(values) >= CONSTANT_DATA_LEAST and len(constants) == len(values):
             if kind == SlotKind.NUMBER:
@@ -2200,7 +2229,7 @@ class FunctionEmitter:
             if i in converted:
                 self.emit(f"RT_SLOT({elements}, {kind.facts.repr.c_type}, {kind.facts.repr.size * i}) = {converted[i]};")
                 continue
-            self.store_unboxed(elements, Placement(kind, str(kind.facts.repr.size * i), 0), value)
+            self.store_unboxed(elements, Placement(kept, str(kind.facts.repr.size * i), 0), value)
 
     def construct_array(self, result: ir.Value, allocate: ir.Allocate, values: list[ir.Value], checked: list[int]):
         storage = self.storage_target(allocate.storage)
@@ -2208,23 +2237,24 @@ class FunctionEmitter:
         target = self.slot_ref(slot)
         self.expect_empty(target)
         elements = self.new_label("f")
-        kind = self.cart.elements_of(allocate.source.expression)
+        kept = self.cart.array_kind(allocate.source.expression)
+        kind = kept.kind
         # rt_array_begin's length covers every element, which hold what the memory held before until written: an
         # error converting a handle among them would leave the table to be freed over handles never written and
         # without the references taken after them, so those conversions come first
         converted: dict[int, str] = {}
-        if kind.facts.repr == SlotRepr.HANDLE and kind.facts.is_reference:
+        if kind.facts.repr == SlotRepr.HANDLE and kept.is_reference:
             for i, value in enumerate(values):
-                proof, c = self.proof(kind, value)
+                proof, c = self.proof(kept, value)
                 if proof != Proof.UNPROVEN:
                     continue
                 converted[i] = self.new_label("h")
-                self.declare(CType.HANDLE, converted[i], f"rt_shape_handle({c}, {kind.c})")
+                self.declare(CType.HANDLE, converted[i], shape_handle(kept, c))
         if storage is None:
-            begin = f"rt_array_new({len(values)}, {kind.c}, &{target})"
+            begin = f"rt_array_new({len(values)}, {kind.c}, {kept.counting.c}, &{target})"
         else:
             held = self.cart.frame_table(allocate.source.expression, None, frozenset())
-            begin = f"rt_array_begin({len(values)}, {kind.c}, {storage}, {held.value}, &{target})"
+            begin = f"rt_array_begin({len(values)}, {kind.c}, {kept.counting.c}, {storage}, {held.value}, &{target})"
         if kind == SlotKind.BOXED:
             self.declare(CType.VALUES, elements, f"(rt_value*){begin}")
             self.write_fields(elements, values)
@@ -2232,8 +2262,8 @@ class FunctionEmitter:
                 self.emit(f"rt_incref({elements}[{i}]);")
         else:
             self.declare(CType.ELEMENTS, elements, begin)
-            self.write_elements(elements, kind, values, converted)
-            if kind.facts.is_reference:
+            self.write_elements(elements, kept, values, converted)
+            if kept.is_reference:
                 for i in checked:
                     self.emit(f"rt_incref({self.value_c(values[i])});")
         last = self.flow.get(values[-1])
@@ -2422,10 +2452,10 @@ class FunctionEmitter:
     def append_value(self, owner: ir.Value, value: ir.Value):
         """add(owner, value), straight into the array part when every table owner can be keeps one kind there."""
         o = self.value_c(owner)
-        kind = self.elements(owner)
+        kept = self.written_elements(owner, TAB | NIL)
         # a value nothing reads after gives the array its reference rather than lending it one to copy
-        taken = self.take(value) if kind is not None and kind.facts.is_reference else None
-        match kind:
+        taken = self.take(value) if kept is not None and kept.is_reference else None
+        match None if kept is None else kept.kind:
             case None:
                 self.emit(f"(void)rt_std_add({o}, {self.value_c(value)});")
             case SlotKind.BOXED if taken is not None:
@@ -3308,16 +3338,16 @@ class FunctionEmitter:
     # ---- loops over iterators ----
 
     @staticmethod
-    def all_step(step: str, elements: Optional[SlotKind], args: tuple[str, ...]) -> str:
-        """An all() step: the generic one, or the one for an array of the kind every table iterated keeps."""
-        match elements:
+    def all_step(step: str, elements: Optional[Kept], args: tuple[str, ...]) -> str:
+        """An all() step: the generic one, or the one for arrays of the kind every table iterated reads as."""
+        match None if elements is None else elements.kind:
             case None:
                 return f"{step}({', '.join(args)})"
-            case SlotKind.BOXED | SlotKind.NUMBER | SlotKind.TRUTH:
-                return f"{step}_{elements.name.lower()}({', '.join(args)})"
+            case SlotKind.BOXED | SlotKind.NUMBER | SlotKind.TRUTH as kind:
+                return f"{step}_{kind.name.lower()}({', '.join(args)})"
             case handle:
                 assert handle.facts.repr == SlotRepr.HANDLE, handle
-                return f"{step}_handle({', '.join(args + (handle.c,))})"
+                return f"{step}_handle({', '.join(args + (handle.c, elements.counting.c))})"
 
     def borrowed_loop(self, state: ir.Value) -> bool:
         step = next((op for block in self.function.blocks for op in block.operations
@@ -3352,7 +3382,7 @@ class FunctionEmitter:
             cursor = self.new_label("cursor", persistent=True)
             self.declare(CType.NUMBER, cursor, "1")
             state.update(table=table, cursor=cursor, walked=walked,
-                         borrowed=walked == Walked.TABLES and self.borrowed_loop(op.result), elements=self.elements(op.table))
+                         borrowed=walked == Walked.TABLES and self.borrowed_loop(op.result), elements=self.walked_elements(op.table))
             if not state["borrowed"] and walked != Walked.STRINGS:
                 last = self.slot()
                 self.permanent.add(last)

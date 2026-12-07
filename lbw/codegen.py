@@ -46,7 +46,7 @@ from .fieldcode import FieldCode, HeldTables
 from .ownership import counts
 from .frame_tables import (FrameTable, calling_into_arena, frame_table, lendable, own_frame_sites,
                            written_after_building)
-from .slots import Counts, Held, Layout, SlotKind, arrangements, element_kind
+from .slots import Counts, Elements, Held, Kept, Layout, SlotKind, arrangements, element_kind, stored
 from .resumable import resumable_functions
 from .results import ResultCount, VARYING
 from .resolve import EnvRef, FunctionInfo, GlobalRef, Resolution, resolve
@@ -745,19 +745,25 @@ class CartGen:
                 f"static const uint16_t LK{n}[] = {{{', '.join(map(str, kidx))}}};",
                 f"static const uint8_t LI{n}[] = {{{', '.join(map(str, index))}}};",
                 f"static const rt_layout LAYOUT{n} = {{{cap}, {n + 1}, {len(keys)}, {arranged.references()}, "
-                f"{arranged.elements.c}, {{{', '.join(str(arranged.count(kind)) for kind in SlotKind)}}}, "
+                f"{stored(arranged.elements).kind.c}, {stored(arranged.elements).counting.c}, "
+                f"{{{', '.join(str(arranged.count(kind)) for kind in SlotKind)}}}, "
+                f"{{{', '.join(str(arranged.uncounted(kind)) for kind in SlotKind)}}}, "
                 f"{arranged.size_c()}, {arranged.handles_c()}, LK{n}, LI{n}}};",
             ]
         return self.shapes[names], arranged
 
-    def elements_of(self, site: int) -> SlotKind:
-        """What the array part of the tables a site builds keeps its elements as, as the runtime has it: a keyed
+    def elements_of(self, site: int) -> Elements:
+        """What the array part of the tables a site builds keeps its elements as, in the lattice reads join: a keyed
         constructor's layout says, another constructor's own kind, and a table the runtime builds keeps values."""
         # a constructor without keys builds a table of no layout, so the keys it shares with every other says nothing
         keys = self.type_summaries.shape_keys.get(site, ())
         if keys:
             return self.arranged[keys].elements
-        return self.element_kinds.get(site, SlotKind.BOXED)
+        return self.element_kinds.get(site, Kept.of(SlotKind.BOXED))
+
+    def array_kind(self, site: int) -> Kept:
+        """What the array part of the tables a site builds keeps its elements as in memory (slots.stored)."""
+        return stored(self.elements_of(site))
 
     def const_str(self, value: bytes) -> int:
         if len(value) == 1:
@@ -908,7 +914,7 @@ class CartGen:
         # only the tables compiled constructors build keep elements unboxed: the runtime builds its own boxed
         built = {op.source.expression for _, function, _ in emitted for block in function.blocks
                  for op in block.operations if isinstance(op, ir.Allocate)}
-        self.element_kinds = {site: SlotKind.BOXED if site in boxed_elements
+        self.element_kinds = {site: Kept.of(SlotKind.BOXED) if site in boxed_elements
                               else element_kind(elements.get(site, self.held(frozenset())))
                               for site in built}
         bodies = [FunctionEmitter(self, info, self.function_name(info), function, role).generate()

@@ -204,7 +204,7 @@ def test_only_a_table_its_frame_keeps_holds_tables_the_frame_built_as_values(tmp
     # len2 builds its vec in its frame and main its box's in the arena, but a table in stars outlives any frame,
     # so stars keeps table handles while box, on the heap only as nothing tells its size, keeps values
     generated = compile_source(EVALUATOR, source, test_hooks=True)
-    assert generated.count("rt_table_new_typed(0, 0, RT_SLOT_COUNTED_TABLE)") == 1
+    assert generated.count("rt_table_new_typed(0, 0, RT_SLOT_COUNTED_TABLE, RT_COUNTING_MAYBE)") == 1
     assert "rt_all_next_borrowed_handle(" in generated and "rt_all_next_borrowed_boxed(" in generated
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr

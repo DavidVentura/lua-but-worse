@@ -15,15 +15,15 @@ def test_an_array_part_is_not_cleared_when_it_is_made_or_grown(tmp_path, runtime
     const rt_layout* layouts[] = {NULL};
     rt_register_tables(&view, layouts, 1, 0);
     rt_value first = RT_NIL_V;
-    int32_t* written = rt_array_new(8, RT_SLOT_NUMBER, &first);
+    int32_t* written = rt_array_new(8, RT_SLOT_NUMBER, RT_COUNTING_NEVER, &first);
     for (int i = 0; i < 8; i++) written[i] = 0x55555555;
     rt_decref(first);
     // the next array of that size gets the same buffer back from the pool, with what it held
     rt_value next = RT_NIL_V;
-    int32_t* again = rt_array_new(8, RT_SLOT_NUMBER, &next);
+    int32_t* again = rt_array_new(8, RT_SLOT_NUMBER, RT_COUNTING_NEVER, &next);
     assert(again == written && again[7] == 0x55555555);
     rt_decref(next);
-    rt_value typed = rt_table_new_typed(8, 0, RT_SLOT_NUMBER);
+    rt_value typed = rt_table_new_typed(8, 0, RT_SLOT_NUMBER, RT_COUNTING_NEVER);
     assert(tab(typed)->parts.arr == written && written[7] == 0x55555555 && tab(typed)->parts.arr_len == 0);
     // growing copies the elements there are, and leaves the rest of the new buffer as it was
     rt_set_element_number(typed, 1 << 16, 7 << 16);

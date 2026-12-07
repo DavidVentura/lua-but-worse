@@ -74,12 +74,12 @@ def test_an_element_read_that_can_miss_tests_its_key_and_asks_index_for_a_miss_o
 # here the access claims its array keeps truths, which the table, an array of numbers, doesn't
 def test_a_checking_build_stops_at_an_element_access_of_an_array_of_another_kind(tmp_path, runtime):
     generated = compile_source(EVALUATOR, VECTORS, test_hooks=True, kind_checks=KindChecks.CHECKED)
-    proven = re.compile(r"rt_checked_element\((\w+(?:\[\d+\])?), ([^,]+), RT_SLOT_NUMBER\)")
+    proven = re.compile(r"rt_checked_element\((\w+(?:\[\d+\])?), ([^,]+), RT_SLOT_NUMBER, (RT_COUNTING_\w+)\)")
     assert proven.search(function_body(generated, "dot"))
     trusted = compile_source(EVALUATOR, VECTORS, test_hooks=True)
     assert "rt_checked_element" not in trusted
     for name, c, error in (("right", generated, None),
-                           ("wrong", proven.sub(r"rt_checked_element(\1, \2, RT_SLOT_TRUTH)", generated, count=1),
+                           ("wrong", proven.sub(r"rt_checked_element(\1, \2, RT_SLOT_TRUTH, \3)", generated, count=1),
                             "element access to an array of another kind")):
         (tmp_path / name).mkdir()
         source = tmp_path / name / "cart.c"

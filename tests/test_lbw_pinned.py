@@ -282,7 +282,7 @@ def test_a_pinned_table_in_an_array_kept_for_tables_stops_the_cart(tmp_path, run
     rt_value kept = rt_table_new(0, 0);
     rt_pin_table(&kept, 0);
     rt_value list = RT_NIL_V;
-    rt_array_begin(0, RT_SLOT_COUNTED_TABLE, NULL, RT_FRAME_COUNTED, &list);
+    rt_array_begin(0, RT_SLOT_COUNTED_TABLE, RT_COUNTING_MAYBE, NULL, RT_FRAME_COUNTED, &list);
     rt_set_element_handle(list, 1 << 16, RT_SLOT_COUNTED_TABLE, kept);
     """, tmp_path, runtime)
     assert run.returncode != 0
@@ -334,14 +334,14 @@ def test_slots_and_elements_of_pinned_objects_store_without_counting(tmp_path, r
     generated = compile_source(EVALUATOR, PINNED_FIELDS, test_hooks=True)
     assert pinned_tables(generated) == 1
     main = function_body(generated, "main")
-    for kind in ("STRING", "FUNCTION", "TABLE"):
-        assert f"RT_SLOT_PINNED_{kind}" in generated, kind
     assert main.count("rt_put_handle(") == 3 and "rt_put(" not in main, main
-    # the layout of make's table: four slots, of which none is a reference
-    assert re.search(r"static const rt_layout LAYOUT\d+ = \{\d+, \d+, 4, 0, ", generated)
-    assert "rt_table_new_typed(0, 0, RT_SLOT_PINNED_STRING)" not in generated
+    # the layout of make's table: four slots, of which none is a reference, each handle among its kind's uncounted
+    layout = re.search(r"static const rt_layout LAYOUT\d+ = \{\d+, \d+, 4, 0, RT_SLOT_BOXED, RT_COUNTING_MAYBE, "
+                       r"\{([\d, ]+)\}, \{([\d, ]+)\}", generated)
+    assert layout and layout.group(1) == layout.group(2) == "0, 0, 1, 1, 1, 0, 1, 0", generated
+    assert "rt_table_new_typed(0, 0, RT_SLOT_STRING, RT_COUNTING_NEVER)" not in generated
     for kind in ("STRING", "FUNCTION", "TABLE"):
-        assert re.search(rf"rt_array_begin\(\d, RT_SLOT_PINNED_{kind},", generated), kind
+        assert re.search(rf"rt_array_begin\(\d, RT_SLOT_{kind}, RT_COUNTING_NEVER,", generated), kind
     writes = [line for line in main.splitlines() if "rt_put_handle(" in line]
     assert not any(REFCOUNTING.findall(line) or "rt_mark" in line for line in writes), writes
     assert run_lua(PINNED_FIELDS, tmp_path, run_cart) == ["byotrue1", "b4yotrue22"]
@@ -349,15 +349,16 @@ def test_slots_and_elements_of_pinned_objects_store_without_counting(tmp_path, r
 
 # freeing a table reads none of an array part whose elements never count: this one's buffer is missing, which a
 # read of its elements would find
-@pytest.mark.parametrize("kind", ["NUMBER", "TRUTH", "PINNED_STRING", "PINNED_TABLE", "PINNED_FUNCTION"])
-def test_an_array_of_what_never_counts_is_not_read_when_its_table_is_freed(tmp_path, runtime, kind):
+@pytest.mark.parametrize("kind, counting", [("NUMBER", "MAYBE"), ("TRUTH", "MAYBE"), ("STRING", "NEVER"),
+                                            ("TABLE", "NEVER"), ("FUNCTION", "NEVER")])
+def test_an_array_of_what_never_counts_is_not_read_when_its_table_is_freed(tmp_path, runtime, kind, counting):
     run_probe(tmp_path, runtime, r"""
     strings(1);
     const rt_layout* layouts[] = {NULL};
     rt_register_tables(&view, layouts, 1, 0);
-    rt_value t = rt_table_new_typed(0, 0, RT_SLOT_KIND);
+    rt_value t = rt_table_new_typed(0, 0, RT_SLOT_KIND, RT_COUNTING_HOW);
     assert(tab(t)->parts.arr == NULL);
     tab(t)->parts.arr_len = 3;
     rt_decref(t);
     assert(rt_debug_tables_used() == 0);
-    """.replace("KIND", kind))
+    """.replace("KIND", kind).replace("HOW", counting))

@@ -294,7 +294,7 @@ LOCAL_ARRAYS = '''
 static void local_arrays_frame(rt_value child, unsigned grow) {
     rt_table_storage* storage=frame_storage(2);
     rt_value table=RT_NIL_V;
-    rt_value* slots=rt_array_begin(2,RT_SLOT_BOXED,storage,RT_FRAME_COUNTED,&table);
+    rt_value* slots=rt_array_begin(2,RT_SLOT_BOXED,RT_COUNTING_MAYBE,storage,RT_FRAME_COUNTED,&table);
     slots[0]=RT_INT(7);
     slots[1]=child;
     rt_incref(child);

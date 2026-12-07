@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from enum import IntEnum
 from typing import Optional, Union
 
-from .slots import Handle, Layout, Repr, SlotKind
+from .slots import Handle, Kept, Layout, Repr, SlotKind
 
 
 @dataclass(frozen=True)
@@ -37,7 +37,7 @@ class Shaped:
 @dataclass(frozen=True)
 class Positional:
     """A table of only positional elements."""
-    elements: SlotKind
+    elements: Kept
     items: tuple[Item, ...]
 
 
@@ -45,7 +45,7 @@ class Positional:
 class Dictionary:
     """A table of no layout, made with room for `array` elements and `hash` other entries, its elements from 1 up
     those `items`."""
-    elements: SlotKind
+    elements: Kept
     array: int
     hash: int
     items: tuple[Item, ...]
@@ -69,7 +69,7 @@ class Run:
 
 
 # a table's first byte: what it begins as in its low bits, then whether it is built in a storage it is given and
-# whether entries follow, then the kind its array part keeps, as rt.c's DATA_* has them
+# whether entries follow, then the kind its array part keeps and its counting, as rt.c's DATA_* has them
 class Begin(IntEnum):
     SHAPED = 0
     POSITIONAL = 1
@@ -79,6 +79,7 @@ class Begin(IntEnum):
 IN_STORAGE = 1 << 2
 WITH_ENTRIES = 1 << 3
 ELEMENTS_SHIFT = 4
+COUNTING_SHIFT = 7
 
 
 class Tag(IntEnum):
@@ -168,9 +169,10 @@ def kept(kind: SlotKind, value: Item) -> bytes:
     raise AssertionError(kind)
 
 
-def first(begin: Begin, kind: SlotKind, data: TableData) -> bytes:
+def first(begin: Begin, elements: Kept, data: TableData) -> bytes:
+    assert elements.kind.facts.number < 1 << COUNTING_SHIFT - ELEMENTS_SHIFT
     return bytes([begin | (IN_STORAGE if data.storage is not None else 0) | (WITH_ENTRIES if data.entries else 0)
-                  | kind.facts.number << ELEMENTS_SHIFT])
+                  | elements.kind.facts.number << ELEMENTS_SHIFT | elements.counting.number << COUNTING_SHIFT])
 
 
 def table(data: TableData) -> bytes:
@@ -178,20 +180,20 @@ def table(data: TableData) -> bytes:
     match data.begin:
         case Shaped(layout, arranged, values):
             # a layout's slots are in the order of their kinds, as the runtime reads them
-            out = first(Begin.SHAPED, SlotKind.BOXED, data) + count(layout) + storage \
-                + b"".join(kept(kind, value) for kind, value in zip(arranged.kinds, values, strict=True))
-        case Positional(kind, items):
-            assert kind != SlotKind.MAYBE_NUMBER
+            out = first(Begin.SHAPED, Kept.of(SlotKind.BOXED), data) + count(layout) + storage \
+                + b"".join(kept(slot.kind, value) for slot, value in zip(arranged.kinds, values, strict=True))
+        case Positional(elements, items):
+            assert elements.kind != SlotKind.MAYBE_NUMBER
             # the runtime trims nothing: a folded array ends at its first nil
             assert items and items[-1] is not None
-            out = first(Begin.POSITIONAL, kind, data) + count(len(items)) + storage \
-                + b"".join(kept(kind, value) for value in items)
-        case Dictionary(kind, array, hash, items):
-            assert kind != SlotKind.MAYBE_NUMBER
+            out = first(Begin.POSITIONAL, elements, data) + count(len(items)) + storage \
+                + b"".join(kept(elements.kind, value) for value in items)
+        case Dictionary(elements, array, hash, items):
+            assert elements.kind != SlotKind.MAYBE_NUMBER
             assert data.storage is None, "a table of no layout is built on the heap"
             assert len(items) <= array and None not in items
-            out = first(Begin.DICTIONARY, kind, data) + count(array) + count(hash) + count(len(items)) \
-                + b"".join(kept(kind, value) for value in items)
+            out = first(Begin.DICTIONARY, elements, data) + count(array) + count(hash) + count(len(items)) \
+                + b"".join(kept(elements.kind, value) for value in items)
         case _:
             raise AssertionError(data.begin)
     if not data.entries:

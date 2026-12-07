@@ -29,7 +29,7 @@ def test_constructors_of_constant_numbers_copy_their_fix32_words_from_data(tmp_p
     assert len(re.findall(r"rt_array_(?:begin|new)\(\d+, RT_SLOT_NUMBER, ", generated)) == 2
     assert len(re.findall(r"memcpy\(\w+, D\d+, sizeof\(D\d+\)\);", generated)) == 2
     # past what frame storage holds, the table is the heap's, still written in place
-    assert "rt_array_new(300, RT_SLOT_NUMBER, &" in generated and "rt_rawset" not in generated
+    assert "rt_array_new(300, RT_SLOT_NUMBER, RT_COUNTING_NEVER, &" in generated and "rt_rawset" not in generated
     run = run_cart(src, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ["599", "1.5"]
@@ -57,7 +57,7 @@ def test_constructors_of_constant_strings_copy_their_handles_from_data(tmp_path,
     generated = compile_source(EVALUATOR, src, test_hooks=True)
     # an array of strings keeps their handles, each a string's index plus one, of pinned ones as they are constants
     assert re.search(r"static const uint16_t D\d+\[4\] = \{\d+, \d+, \d+, \d+\};", generated)
-    assert re.search(r"rt_array_begin\(4, RT_SLOT_PINNED_STRING, (?:\w+|\(rt_table_storage\*\)\(L\d+_frame \+ [^,]+\)), RT_FRAME_\w+, &r\[\d+\]\);\n *memcpy\(", generated)
+    assert re.search(r"rt_array_begin\(4, RT_SLOT_STRING, RT_COUNTING_NEVER, (?:\w+|\(rt_table_storage\*\)\(L\d+_frame \+ [^,]+\)), RT_FRAME_\w+, &r\[\d+\]\);\n *memcpy\(", generated)
     run = run_cart(src, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ["4abcd"]

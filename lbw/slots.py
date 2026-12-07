@@ -6,7 +6,8 @@ sorted order only where it writes C.
 from collections import Counter
 from dataclasses import dataclass, replace
 from enum import Enum, Flag, auto
-from typing import Optional
+from functools import reduce
+from typing import Optional, Union
 
 from .lattice import BOOL, FUN, NIL, NUM, STR, TAB
 
@@ -54,18 +55,12 @@ class KindFacts:
     handle: Optional[Handle]
     holds: Holds
 
-    @property
-    def is_reference(self) -> bool:
-        """Whether a slot of the kind is among a table's references, which its release bits and rt_shape_refs
-        number."""
-        return self.holds != Holds.NEVER_COUNTED
-
 
 class SlotKind(Enum):
     """Every fact the compiler and the runtime know of a kind comes from here: the runtime's own copy is
     rt/slot_kinds.h, which runtime_header() writes. Slots are laid out in this order: widest first, so no slot needs
     padding to be aligned, and the handles that are references before the others, so a reference's number follows
-    from its offset."""
+    from its offset; within a kind, those that may hold a counted value come before those that never do (Kept)."""
     BOXED = KindFacts(0, Repr.BOXED, None, Holds.TAG_SAYS)
     # with a bit in the table's presence bitmap saying whether it holds one or nil
     MAYBE_NUMBER = KindFacts(1, Repr.WORD, None, Holds.NEVER_COUNTED)
@@ -75,12 +70,7 @@ class SlotKind(Enum):
     # an array part's tables, which are never pinned, so the runtime's loops over one read a handle without testing it
     COUNTED_TABLE = KindFacts(5, Repr.HANDLE, Handle.TAB, Holds.ALWAYS_COUNTED)
     FUNCTION = KindFacts(6, Repr.HANDLE, Handle.FUN, Holds.TAG_SAYS)
-    # what holds only pinned objects, the cart's constant strings, closures without upvalues and pinned tables, takes
-    # no reference when it is stored, and a table freed never reads it
-    PINNED_STRING = KindFacts(7, Repr.HANDLE, Handle.STR, Holds.NEVER_COUNTED)
-    PINNED_TABLE = KindFacts(8, Repr.HANDLE, Handle.TAB, Holds.NEVER_COUNTED)
-    PINNED_FUNCTION = KindFacts(9, Repr.HANDLE, Handle.FUN, Holds.NEVER_COUNTED)
-    TRUTH = KindFacts(10, Repr.BYTE, None, Holds.NEVER_COUNTED)
+    TRUTH = KindFacts(7, Repr.BYTE, None, Holds.NEVER_COUNTED)
 
     @property
     def facts(self) -> KindFacts:
@@ -111,6 +101,93 @@ class Held:
 NOTHING = Held(0, Counts(0))
 
 
+class Counting(Enum):
+    """Whether a slot or an array part may hold a value that counts references. One that never does holds only the
+    cart's constant strings, closures without upvalues and pinned tables: storing into it takes and releases no
+    reference and marks no release bit, it takes no reference number in its layout, and freeing its table never
+    reads it. What it is, and so how it is read, is its kind's alone."""
+    # first, so a layout or table zeroed keeps what may count
+    MAYBE = auto()
+    NEVER = auto()
+
+    @property
+    def c(self) -> str:
+        return f"RT_COUNTING_{self.name}"
+
+    @property
+    def number(self) -> int:
+        """Its value in C."""
+        return list(Counting).index(self)
+
+    def join(self, other: "Counting") -> "Counting":
+        return Counting.MAYBE if Counting.MAYBE in (self, other) else Counting.NEVER
+
+
+@dataclass(frozen=True)
+class Kept:
+    """How a slot or an array part keeps its values: their kind, and whether any of them may count references."""
+    kind: SlotKind
+    counting: Counting
+
+    @staticmethod
+    def of(kind: SlotKind) -> "Kept":
+        """A kind kept with nothing known of its values' counting but what the kind itself says."""
+        return Kept(kind, Counting.NEVER if kind.facts.holds == Holds.NEVER_COUNTED else Counting.MAYBE)
+
+    @property
+    def holds(self) -> Holds:
+        if self.counting == Counting.NEVER:
+            return Holds.NEVER_COUNTED
+        return self.kind.facts.holds
+
+    @property
+    def is_reference(self) -> bool:
+        """Whether a slot kept so is among a table's references, which its release bits and rt_shape_refs number."""
+        return self.holds != Holds.NEVER_COUNTED
+
+
+class Bound(Enum):
+    """The ends of the lattice of what array parts keep, which a read of the tables of several sites joins."""
+    # an array part nothing ever stores into: a read of one always misses, so it reads as any kind
+    EMPTY = auto()
+    # kinds of other representations or handle types, which no one typed read reads
+    MIXED = auto()
+
+
+Elements = Union[Kept, Bound]
+
+
+def join(a: Elements, b: Elements) -> Elements:
+    """What a read of array parts kept as a or as b reads them as: one kind kept as either, or for handles of one
+    type the kind that tests each handle's tag, which reads those of the others too."""
+    if a == Bound.EMPTY:
+        return b
+    if b == Bound.EMPTY:
+        return a
+    if a == Bound.MIXED or b == Bound.MIXED:
+        return Bound.MIXED
+    if a.kind == b.kind:
+        return Kept(a.kind, a.counting.join(b.counting))
+    handle = a.kind.facts.handle
+    if handle is None or handle != b.kind.facts.handle:
+        return Bound.MIXED
+    return Kept(next(kind for kind in SlotKind if kind.facts.handle == handle and kind.facts.holds == Holds.TAG_SAYS),
+                Counting.MAYBE)
+
+
+def joined(kept: list[Elements]) -> Elements:
+    return reduce(join, kept, Bound.EMPTY)
+
+
+def written_as(kept: list[Kept]) -> Optional[Kept]:
+    """What a write into array parts kept so writes as: their one kind, as a write stores in an array's own
+    representation, which a write of handles that may count serves whatever each array counts."""
+    kinds = {each.kind for each in kept}
+    if len(kinds) != 1:
+        return None
+    return Kept(kinds.pop(), reduce(Counting.join, (each.counting for each in kept)))
+
+
 def admits(holds: Holds, counts: Counts) -> bool:
     match holds:
         case Holds.NEVER_COUNTED:
@@ -122,80 +199,93 @@ def admits(holds: Holds, counts: Counts) -> bool:
     raise AssertionError(holds)
 
 
-# the handle kinds a slot and an array part's elements are kept as: an array of tables only as all counted or all
-# pinned ones, as one that may hold either or a frame-built one keeps it boxed
-SLOT_HANDLES = (SlotKind.STRING, SlotKind.TABLE, SlotKind.FUNCTION, SlotKind.PINNED_STRING, SlotKind.PINNED_TABLE,
-                SlotKind.PINNED_FUNCTION)
-ELEMENT_HANDLES = (SlotKind.STRING, SlotKind.COUNTED_TABLE, SlotKind.FUNCTION, SlotKind.PINNED_STRING,
-                   SlotKind.PINNED_TABLE, SlotKind.PINNED_FUNCTION)
+# how a slot and an array part's elements keep handles: an array of tables only as all counted or all pinned ones, as
+# one that may hold either or a frame-built one keeps it boxed
+SLOT_HANDLES = tuple(Kept(kind, counting) for kind in (SlotKind.STRING, SlotKind.TABLE, SlotKind.FUNCTION)
+                     for counting in Counting)
+ELEMENT_HANDLES = (Kept(SlotKind.STRING, Counting.NEVER), Kept(SlotKind.STRING, Counting.MAYBE),
+                   Kept(SlotKind.TABLE, Counting.NEVER), Kept(SlotKind.COUNTED_TABLE, Counting.MAYBE),
+                   Kept(SlotKind.FUNCTION, Counting.NEVER), Kept(SlotKind.FUNCTION, Counting.MAYBE))
 
 
-def unboxed(held: Held, handles: tuple[SlotKind, ...]) -> Optional[SlotKind]:
-    """The kind of the ones given that keeps these values unboxed, the one whose holds says the most of them, as its
+def unboxed(held: Held, handles: tuple[Kept, ...]) -> Optional[Kept]:
+    """How of the ways given these values are kept unboxed, the one whose holds says the most of them, as its
     handles then need the least testing."""
     if held.kinds == NUM:
-        return SlotKind.NUMBER
+        return Kept.of(SlotKind.NUMBER)
     if held.kinds == NUM | NIL:
-        return SlotKind.MAYBE_NUMBER
+        return Kept.of(SlotKind.MAYBE_NUMBER)
     for handle in Handle:
         if held.kinds not in (handle.bit, handle.bit | NIL):
             continue
-        fitting = [kind for kind in handles if kind.facts.handle == handle and admits(kind.facts.holds, held.counts)]
-        return min(fitting, key=lambda kind: kind.facts.holds == Holds.TAG_SAYS, default=None)
+        fitting = [kept for kept in handles if kept.kind.facts.handle == handle and admits(kept.holds, held.counts)]
+        return min(fitting, key=lambda kept: kept.holds == Holds.TAG_SAYS, default=None)
     # a slot nothing ever writes a value to holds nil alone, which a byte keeps
     if held.kinds and not held.kinds & ~(BOOL | NIL):
-        return SlotKind.TRUTH
+        return Kept.of(SlotKind.TRUTH)
     return None
 
 
-def read_as(kinds: set[SlotKind]) -> Optional[SlotKind]:
-    """The one kind a read of slots of these kinds reads them all as: theirs when they are of one, or for handles of
-    one type the kind that tests each handle's tag, which reads those of the others too."""
-    if len(kinds) == 1:
-        return next(iter(kinds))
-    handles = {kind.facts.handle for kind in kinds}
-    if len(handles) != 1 or None in handles:
-        return None
-    return next(kind for kind in SLOT_HANDLES if kind.facts.handle in handles and kind.facts.holds == Holds.TAG_SAYS)
+def read_as(kept: list[Kept]) -> Optional[SlotKind]:
+    """The one kind a read of slots kept so reads them all as (join)."""
+    found = joined(kept)
+    return found.kind if isinstance(found, Kept) else None
 
 
-def slot_kind(held: Held) -> SlotKind:
-    """The kind of a slot that holds these values."""
+def slot_kind(held: Held) -> Kept:
+    """How a slot keeps these values."""
     # no kind at all is a slot only code nothing runs writes
-    return unboxed(held, SLOT_HANDLES) or SlotKind.BOXED
+    return unboxed(held, SLOT_HANDLES) or Kept.of(SlotKind.BOXED)
 
 
-def element_kind(held: Held) -> SlotKind:
-    """The kind an array part keeps elements of these values as: a field's, except that a number array has no
-    presence bits, so numbers that can be nil stay boxed."""
-    kind = unboxed(held, ELEMENT_HANDLES) or SlotKind.BOXED
-    return SlotKind.BOXED if kind == SlotKind.MAYBE_NUMBER else kind
+def element_kind(held: Held) -> Elements:
+    """How an array part keeps elements of these values: as a field's, except that a number array has no presence
+    bits, so numbers that can be nil stay boxed; and one that never holds any is the bottom of the lattice."""
+    if not held.kinds:
+        return Bound.EMPTY
+    kept = unboxed(held, ELEMENT_HANDLES) or Kept.of(SlotKind.BOXED)
+    return Kept.of(SlotKind.BOXED) if kept.kind == SlotKind.MAYBE_NUMBER else kept
+
+
+def stored(elements: Elements) -> Kept:
+    """How the array parts of a site's tables keep their elements in memory: one that never holds any keeps the
+    generic representation, as what it is kept as is never read."""
+    assert elements != Bound.MIXED, "the elements of one site are of one kind"
+    return Kept.of(SlotKind.BOXED) if elements == Bound.EMPTY else elements
 
 
 @dataclass(frozen=True)
 class Placement:
-    kind: SlotKind
+    kept: Kept
     # a C expression: for a boxed slot its index among the table's values, for any other its offset in bytes
     offset: str
     # a maybe-number slot's bit in the presence bitmap
     bit: int
+
+    @property
+    def kind(self) -> SlotKind:
+        return self.kept.kind
 
 
 @dataclass(frozen=True)
 class Layout:
     # in slot order
     keys: tuple[bytes, ...]
-    kinds: tuple[SlotKind, ...]
+    kinds: tuple[Kept, ...]
     # the slot of each key, by its index in the constructor's keys
     slots: tuple[int, ...]
     # what the array parts of its tables keep their elements as
-    elements: SlotKind
+    elements: Elements
 
     def count(self, kind: SlotKind) -> int:
-        return Counter(self.kinds)[kind]
+        return Counter(kept.kind for kept in self.kinds)[kind]
+
+    def uncounted(self, kind: SlotKind) -> int:
+        """How many of the kind's slots take no reference number, which come after the others of the kind."""
+        return sum(kept.kind == kind and not kept.is_reference for kept in self.kinds)
 
     def typed(self) -> bool:
-        return any(kind != SlotKind.BOXED for kind in self.kinds)
+        return any(kept.kind != SlotKind.BOXED for kept in self.kinds)
 
     def unboxed_from(self, kind: Optional[SlotKind]) -> int:
         """Where the slots of an unboxed kind start, in bytes from the end of the boxed ones, or with None where the
@@ -219,35 +309,37 @@ class Layout:
         return self.offset_c(self.unboxed_from(None))
 
     def handles_c(self) -> str:
-        """Where the handles start, the references among them first."""
+        """Where the handles start, those of each kind that may hold a reference before its others."""
         return self.offset_c(self.unboxed_from(next(kind for kind in SlotKind if kind.facts.repr == Repr.HANDLE)))
 
     def references(self) -> int:
-        return sum(kind.facts.is_reference for kind in self.kinds)
+        return sum(kept.is_reference for kept in self.kinds)
 
     def reference(self, slot: int) -> int:
         """A slot's number among the table's references, the boxed slots and then the handles that may hold one, as
         rt_shape_refs and the table's release bits count them."""
-        assert self.kinds[slot].facts.is_reference, self.kinds[slot]
-        return sum(kind.facts.is_reference for kind in self.kinds[:slot])
+        assert self.kinds[slot].is_reference, self.kinds[slot]
+        return sum(kept.is_reference for kept in self.kinds[:slot])
 
     def place(self, slot: int) -> Placement:
-        kind = self.kinds[slot]
-        nth = slot - self.kinds.index(kind)
+        kept = self.kinds[slot]
+        kind = kept.kind
+        nth = slot - next(i for i, other in enumerate(self.kinds) if other.kind == kind)
         if kind == SlotKind.BOXED:
-            return Placement(kind, str(slot), 0)
+            return Placement(kept, str(slot), 0)
         if kind == SlotKind.MAYBE_NUMBER:
             # each group of 32 follows the word of its presence bits, so a slot's word is found from its offset
             # and bit alone (rt.h RT_PRESENCE)
             extra = (nth // 32) * 33 * 4 + 4 + (nth % 32) * 4
         else:
             extra = self.unboxed_from(kind) + kind.facts.repr.size * nth
-        return Placement(kind, self.offset_c(extra), nth)
+        return Placement(kept, self.offset_c(extra), nth)
 
 
-def arrange(keys: tuple[bytes, ...], kinds: tuple[SlotKind, ...], elements: SlotKind) -> Layout:
-    """The constructor's keys, with each one's slot kind, sorted into slots; keys of one kind keep their order."""
-    order = sorted(range(len(keys)), key=lambda i: kinds[i].facts.number)
+def arrange(keys: tuple[bytes, ...], kinds: tuple[Kept, ...], elements: Elements) -> Layout:
+    """The constructor's keys, with how each one's slot keeps it, sorted into slots; keys kept alike keep their
+    order."""
+    order = sorted(range(len(keys)), key=lambda i: (kinds[i].kind.facts.number, not kinds[i].is_reference))
     slots = [0] * len(keys)
     for slot, i in enumerate(order):
         slots[i] = slot
@@ -263,7 +355,7 @@ def arrangements(shape_keys: dict[int, tuple[bytes, ...]], contents: dict[int, t
     kind keep the order of the first of those constructors."""
     first: dict[frozenset[bytes], tuple[bytes, ...]] = {}
     joined: dict[frozenset[bytes], dict[bytes, Held]] = {}
-    joined_elements: dict[frozenset[bytes], Held] = {}
+    elements_held: dict[frozenset[bytes], Held] = {}
     kept: set[tuple[frozenset[bytes], bytes]] = set()
     kept_elements: set[frozenset[bytes]] = set()
     for site, keys in shape_keys.items():
@@ -273,12 +365,12 @@ def arrangements(shape_keys: dict[int, tuple[bytes, ...]], contents: dict[int, t
         for name, values in zip(keys, contents[site], strict=True):
             held[name] |= values
         kept |= {(names, name) for name in keys if (site, name) in boxed}
-        joined_elements[names] = joined_elements.get(names, NOTHING) | elements.get(site, NOTHING)
+        elements_held[names] = elements_held.get(names, NOTHING) | elements.get(site, NOTHING)
         if site in boxed_elements:
             kept_elements.add(names)
-    shared = {names: arrange(keys, tuple(SlotKind.BOXED if (names, name) in kept else slot_kind(joined[names][name])
-                                         for name in keys),
-                             SlotKind.BOXED if names in kept_elements else element_kind(joined_elements[names]))
+    shared = {names: arrange(keys, tuple(Kept.of(SlotKind.BOXED) if (names, name) in kept
+                                         else slot_kind(joined[names][name]) for name in keys),
+                             Kept.of(SlotKind.BOXED) if names in kept_elements else element_kind(elements_held[names]))
               for names, keys in first.items()}
     layouts = {}
     for keys in shape_keys.values():
@@ -293,8 +385,12 @@ def runtime_header() -> str:
     kinds = list(SlotKind)
     assert [kind.facts.number for kind in kinds] == list(range(len(kinds)))
 
-    def mask(chosen) -> str:
-        return " \\\n    | ".join(f"1u << {kind.c}" for kind in kinds if chosen(kind)) or "0u"
+    def kept_holds(counting: Counting) -> str:
+        holds = {Kept(kind, counting).holds for kind in kinds}
+        if len(holds) == 1:
+            return f"RT_HOLDS_{holds.pop().name}"
+        assert all(Kept(kind, counting).holds == kind.facts.holds for kind in kinds), counting
+        return "rt_kind_holds(kind)"
 
     def fact(name: str, result: str, value) -> list[str]:
         # forced, so that a kind passed as a constant always folds to its fact
@@ -316,12 +412,19 @@ def runtime_header() -> str:
         f"typedef enum {{ {', '.join(f'RT_REPR_{repr.name}' for repr in Repr)} }} rt_slot_repr;",
         "// whether the values a kind holds count references: never, as each one's tag says, or always",
         f"typedef enum {{ {', '.join(f'RT_HOLDS_{holds.name}' for holds in Holds)} }} rt_slot_holds;",
-        "// the kinds whose values may hold a reference, which a table's release bits and destroy then look at",
-        f"#define RT_KINDS_RELEASED ({mask(lambda kind: kind.facts.is_reference)})",
-        "// the kinds kept as handles",
-        f"#define RT_KINDS_HANDLE ({mask(lambda kind: kind.facts.repr == Repr.HANDLE)})",
+        "// whether a slot or an array part may hold a value that counts references, which one that never does",
+        "// takes none, numbers none in its layout and leaves unread when its table is freed",
+        f"typedef enum {{ {', '.join(f'RT_COUNTING_{counting.name}' for counting in Counting)} }} rt_slot_counting;",
         *fact("rt_kind_repr", "rt_slot_repr", lambda kind: f"RT_REPR_{kind.facts.repr.name}"),
         *fact("rt_kind_holds", "rt_slot_holds", lambda kind: f"RT_HOLDS_{kind.facts.holds.name}"),
+        "// what the values of a kind kept with a counting count",
+        "static inline __attribute__((always_inline)) rt_slot_holds rt_kept_holds(rt_slot_kind kind,",
+        "                                                                       rt_slot_counting counting) {",
+        "    switch (counting) {",
+        *(f"        case RT_COUNTING_{counting.name}: return {kept_holds(counting)};" for counting in Counting),
+        "    }",
+        '    rt_error("not a counting: %u", (unsigned)counting);',
+        "}",
         "// the type of a handle kind's values, nil for the kinds that keep no handle",
         *fact("rt_kind_type", "rt_type",
               lambda kind: kind.facts.handle.c_type if kind.facts.handle is not None else "RT_TYPE_NIL"),

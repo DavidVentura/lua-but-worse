@@ -9,7 +9,7 @@ from enum import Enum, IntEnum, auto
 from pathlib import Path
 from typing import Optional, Union
 
-from .slots import SlotKind
+from .slots import Kept, SlotKind
 
 ROOT = Path(__file__).resolve().parent.parent
 SOURCES = (ROOT / "rt" / "rt.c", ROOT / "rt" / "builtins.c", ROOT / "fix32.c", Path(__file__).with_name("evaluate.c"))
@@ -127,7 +127,7 @@ class Evaluator:
         library.rt_str_len.restype = ctypes.c_uint16
         library.rt_str_len.argtypes = [_Value]
         library.rt_array_new.restype = ctypes.POINTER(_Value)
-        library.rt_array_new.argtypes = [ctypes.c_uint16, ctypes.c_int, ctypes.POINTER(_Value)]
+        library.rt_array_new.argtypes = [ctypes.c_uint16, ctypes.c_int, ctypes.c_int, ctypes.POINTER(_Value)]
         library.rt_setindex.argtypes = [_Value, _Value, _Value]
         library.rt_num_slow.restype = ctypes.c_int32
         library.rt_num_slow.argtypes = [_Value, ctypes.c_int32]
@@ -278,7 +278,9 @@ class Evaluator:
             ctypes.memmove(ctypes.byref(value), ctypes.byref(made[id(folded)]), ctypes.sizeof(_Value))
             self.lib.lbw_hold(value)
             return value
-        elements = self.lib.rt_array_new(len(folded.array), SlotKind.BOXED.facts.number, ctypes.byref(value))
+        boxed = Kept.of(SlotKind.BOXED)
+        elements = self.lib.rt_array_new(len(folded.array), boxed.kind.facts.number, boxed.counting.number,
+                                         ctypes.byref(value))
         if made is not None:
             made[id(folded)] = value
             tables[id(folded)] = folded

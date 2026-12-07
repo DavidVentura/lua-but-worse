@@ -937,7 +937,21 @@ static inline void mark_release(uint32_t* slots, uint16_t slot, rt_value key, rt
     if (releasable && slot < RELEASE_SLOTS) *slots |= 1u << slot;
 }
 
-static rt_value table_new(uint16_t narr, uint16_t nhash, uint16_t inline_bytes, rt_slot_kind elements);
+static rt_value table_new(uint16_t narr, uint16_t nhash, uint16_t inline_bytes, rt_slot_kind elements,
+                          rt_slot_counting counting);
+
+// what an array part's elements count, which the table keeps in its flags
+static inline rt_slot_counting elements_counting(const rt_table* t) {
+    return t->flags & RT_TABLE_UNCOUNTED_ELEMENTS ? RT_COUNTING_NEVER : RT_COUNTING_MAYBE;
+}
+
+static inline uint8_t counting_flags(rt_slot_counting counting) {
+    switch (counting) {
+        case RT_COUNTING_NEVER: return RT_TABLE_UNCOUNTED_ELEMENTS;
+        case RT_COUNTING_MAYBE: return 0;
+    }
+    rt_error("not a counting: %u", (unsigned)counting);
+}
 
 
 // rt_handle_value and rt_shape_handle for a kind known only at run time: one dispatch, after which each kind's facts
@@ -950,9 +964,6 @@ static inline __attribute__((always_inline)) rt_value handle_value(rt_slot_kind 
         case RT_SLOT_TABLE: return rt_handle_value(pinned, RT_SLOT_TABLE, idx);
         case RT_SLOT_COUNTED_TABLE: return rt_handle_value(pinned, RT_SLOT_COUNTED_TABLE, idx);
         case RT_SLOT_FUNCTION: return rt_handle_value(pinned, RT_SLOT_FUNCTION, idx);
-        case RT_SLOT_PINNED_STRING: return rt_handle_value(pinned, RT_SLOT_PINNED_STRING, idx);
-        case RT_SLOT_PINNED_TABLE: return rt_handle_value(pinned, RT_SLOT_PINNED_TABLE, idx);
-        case RT_SLOT_PINNED_FUNCTION: return rt_handle_value(pinned, RT_SLOT_PINNED_FUNCTION, idx);
         case RT_SLOT_BOXED:
         case RT_SLOT_MAYBE_NUMBER:
         case RT_SLOT_NUMBER:
@@ -962,15 +973,13 @@ static inline __attribute__((always_inline)) rt_value handle_value(rt_slot_kind 
     rt_error("not a handle kind: %u", (unsigned)kind);
 }
 
-static inline __attribute__((always_inline)) uint16_t value_handle(rt_value value, rt_slot_kind kind) {
+static inline __attribute__((always_inline)) uint16_t value_handle(rt_value value, rt_slot_kind kind,
+                                                                  rt_slot_counting counting) {
     switch (kind) {
-        case RT_SLOT_STRING: return rt_shape_handle(value, RT_SLOT_STRING);
-        case RT_SLOT_TABLE: return rt_shape_handle(value, RT_SLOT_TABLE);
-        case RT_SLOT_COUNTED_TABLE: return rt_shape_handle(value, RT_SLOT_COUNTED_TABLE);
-        case RT_SLOT_FUNCTION: return rt_shape_handle(value, RT_SLOT_FUNCTION);
-        case RT_SLOT_PINNED_STRING: return rt_shape_handle(value, RT_SLOT_PINNED_STRING);
-        case RT_SLOT_PINNED_TABLE: return rt_shape_handle(value, RT_SLOT_PINNED_TABLE);
-        case RT_SLOT_PINNED_FUNCTION: return rt_shape_handle(value, RT_SLOT_PINNED_FUNCTION);
+        case RT_SLOT_STRING: return rt_shape_kept_handle(value, RT_SLOT_STRING, counting);
+        case RT_SLOT_TABLE: return rt_shape_kept_handle(value, RT_SLOT_TABLE, counting);
+        case RT_SLOT_COUNTED_TABLE: return rt_shape_kept_handle(value, RT_SLOT_COUNTED_TABLE, counting);
+        case RT_SLOT_FUNCTION: return rt_shape_kept_handle(value, RT_SLOT_FUNCTION, counting);
         case RT_SLOT_BOXED:
         case RT_SLOT_MAYBE_NUMBER:
         case RT_SLOT_NUMBER:
@@ -978,29 +987,25 @@ static inline __attribute__((always_inline)) uint16_t value_handle(rt_value valu
             break;
     }
     rt_error("not a handle kind: %u", (unsigned)kind);
-}
-
-// a value going into or out of a place of a kind: one that never counts takes and gives no reference
-static inline void kind_incref(rt_slot_kind kind, rt_value value) {
-    if (RT_KINDS_RELEASED >> kind & 1u) rt_incref(value);
-}
-
-static inline void kind_decref(rt_slot_kind kind, rt_value value) {
-    if (RT_KINDS_RELEASED >> kind & 1u) rt_decref(value);
 }
 
 // an array part's handle element as a value, for a kind every caller passes as a constant
-static inline rt_value handle_element(rt_slot_kind kind, const rt_table_parts* parts, uint16_t i) {
-    uint16_t handle = ((const uint16_t*)parts->arr)[i];
-    return handle ? rt_handle_value(pinned, kind, handle - 1u) : RT_NIL_V;
+// an array part that never counts holds pinned objects only, so its handles are read without testing their tags
+static inline __attribute__((always_inline)) rt_value handle_element(const rt_table* t, rt_slot_kind kind, uint16_t i) {
+    uint16_t handle = ((const uint16_t*)t->parts.arr)[i];
+    if (!handle) return RT_NIL_V;
+    if (t->flags & RT_TABLE_UNCOUNTED_ELEMENTS) return rt_kept_handle_value(pinned, kind, RT_COUNTING_NEVER, handle - 1u);
+    return rt_kept_handle_value(pinned, kind, RT_COUNTING_MAYBE, handle - 1u);
 }
 
 // an array part's element as a value, a handle borrowed
-static rt_value element_load(rt_slot_kind elements, const rt_table_parts* parts, uint16_t i) {
+static rt_value element_load(const rt_table* t, uint16_t i) {
+    rt_slot_kind elements = t->elements;
+    const rt_table_parts* parts = &t->parts;
     // the generic paths serve what the compiler couldn't type, mostly boxed arrays, so those skip the dispatch
     if (__builtin_expect(elements == RT_SLOT_BOXED, 1)) return ((const rt_value*)parts->arr)[i];
     // and arrays of tables are the handle arrays most read, which a dispatch over every handle kind would jump to
-    if (elements == RT_SLOT_COUNTED_TABLE) return handle_element(RT_SLOT_COUNTED_TABLE, parts, i);
+    if (elements == RT_SLOT_COUNTED_TABLE) return handle_element(t, RT_SLOT_COUNTED_TABLE, i);
     switch (elements) {
         case RT_SLOT_BOXED:
             return ((const rt_value*)parts->arr)[i];
@@ -1010,13 +1015,10 @@ static rt_value element_load(rt_slot_kind elements, const rt_table_parts* parts,
             uint8_t truth = ((const uint8_t*)parts->arr)[i];
             return truth ? (rt_value){.tag = RT_BOOL, .b = truth - 1u} : RT_NIL_V;
         }
-        case RT_SLOT_STRING: return handle_element(RT_SLOT_STRING, parts, i);
-        case RT_SLOT_TABLE: return handle_element(RT_SLOT_TABLE, parts, i);
-        case RT_SLOT_COUNTED_TABLE: return handle_element(RT_SLOT_COUNTED_TABLE, parts, i);
-        case RT_SLOT_FUNCTION: return handle_element(RT_SLOT_FUNCTION, parts, i);
-        case RT_SLOT_PINNED_STRING: return handle_element(RT_SLOT_PINNED_STRING, parts, i);
-        case RT_SLOT_PINNED_TABLE: return handle_element(RT_SLOT_PINNED_TABLE, parts, i);
-        case RT_SLOT_PINNED_FUNCTION: return handle_element(RT_SLOT_PINNED_FUNCTION, parts, i);
+        case RT_SLOT_STRING: return handle_element(t, RT_SLOT_STRING, i);
+        case RT_SLOT_TABLE: return handle_element(t, RT_SLOT_TABLE, i);
+        case RT_SLOT_COUNTED_TABLE: return handle_element(t, RT_SLOT_COUNTED_TABLE, i);
+        case RT_SLOT_FUNCTION: return handle_element(t, RT_SLOT_FUNCTION, i);
         case RT_SLOT_MAYBE_NUMBER:
             break;
     }
@@ -1024,8 +1026,10 @@ static rt_value element_load(rt_slot_kind elements, const rt_table_parts* parts,
 }
 
 // writes a borrowed value into an element that holds nothing to release, taking its reference; a value of a kind
-// the array doesn't keep means the compiler's proof was wrong
-static void element_init(rt_slot_kind elements, rt_table_parts* parts, uint16_t i, rt_value value) {
+// the array doesn't keep, or one that counts in an array that never holds one, means the compiler's proof was wrong
+static void element_init(rt_table* t, uint16_t i, rt_value value) {
+    rt_slot_kind elements = t->elements;
+    rt_table_parts* parts = &t->parts;
     if (__builtin_expect(elements == RT_SLOT_BOXED, 1)) {
         rt_incref(value);
         ((rt_value*)parts->arr)[i] = value;
@@ -1044,21 +1048,23 @@ static void element_init(rt_slot_kind elements, rt_table_parts* parts, uint16_t 
             ((uint8_t*)parts->arr)[i] = rt_shape_truth(value);
             return;
         case RT_REPR_HANDLE:
-            ((uint16_t*)parts->arr)[i] = value_handle(value, elements);
-            kind_incref(elements, value);
+            ((uint16_t*)parts->arr)[i] = value_handle(value, elements, elements_counting(t));
+            rt_incref(value);
             return;
     }
 }
 
-static void element_store(rt_slot_kind elements, rt_table_parts* parts, uint16_t i, rt_value value) {
-    rt_value old = element_load(elements, parts, i);
-    element_init(elements, parts, i, value);
-    kind_decref(elements, old);
+static void element_store(rt_table* t, uint16_t i, rt_value value) {
+    rt_value old = element_load(t, i);
+    element_init(t, i, value);
+    rt_decref(old);
 }
 
 // a nil written over an element: only the last of a number array can take one, as that shrinks the array
-static void element_clear(rt_slot_kind elements, rt_table_parts* parts, uint16_t i) {
-    rt_value old = element_load(elements, parts, i);
+static void element_clear(rt_table* t, uint16_t i) {
+    rt_slot_kind elements = t->elements;
+    rt_table_parts* parts = &t->parts;
+    rt_value old = element_load(t, i);
     switch (rt_kind_repr(elements)) {
         case RT_REPR_BOXED:
             ((rt_value*)parts->arr)[i] = RT_NIL_V;
@@ -1073,32 +1079,61 @@ static void element_clear(rt_slot_kind elements, rt_table_parts* parts, uint16_t
             ((uint16_t*)parts->arr)[i] = 0;
             break;
     }
-    kind_decref(elements, old);
+    rt_decref(old);
 }
 
 // after the element at the end was cleared, so # stays a border
-static void array_shrink(rt_slot_kind elements, rt_table_parts* parts) {
+static void array_shrink(rt_table* t) {
+    rt_table_parts* parts = &t->parts;
     parts->arr_len--;
-    while (parts->arr_len > 0 && element_load(elements, parts, parts->arr_len - 1).tag == RT_NIL) parts->arr_len--;
+    while (parts->arr_len > 0 && element_load(t, parts->arr_len - 1).tag == RT_NIL) parts->arr_len--;
 }
 
-// A shaped table's references are its boxed slots and then the handles of kinds that may hold one, which a layout
-// keeps before its other handles, numbered in that order, so the low bits of its release mask say which of the
-// first 32 hold one whatever their kind.
+// A shaped table's references are its boxed slots and then of each handle kind the slots but its uncounted ones,
+// which a layout keeps after the kind's others, numbered in that order, so the low bits of its release mask say
+// which of the first 32 hold one whatever their kind.
 static rt_value ref_load(const rt_layout* layout, rt_value* values, uint16_t ref) {
     uint16_t boxed = layout->counts[RT_SLOT_BOXED];
     if (ref < boxed) return values[ref];
     uint16_t nth = ref - boxed;
-    uint16_t handle = RT_SLOT(values, uint16_t, layout->handles + nth * 2u);
-    if (!handle) return RT_NIL_V;
+    uint16_t at = layout->handles;
     // unrolled, so each kind's facts are constants
 #pragma GCC unroll 16
     for (rt_slot_kind kind = RT_SLOT_BOXED + 1; kind < RT_SLOT_KINDS; kind++) {
-        if (!(RT_KINDS_RELEASED & RT_KINDS_HANDLE & 1u << kind)) continue;
-        if (nth < layout->counts[kind]) return handle_value(kind, handle - 1u);
-        nth -= layout->counts[kind];
+        if (rt_kind_repr(kind) != RT_REPR_HANDLE) continue;
+        uint8_t counted = layout->counts[kind] - layout->uncounted[kind];
+        if (nth < counted) {
+            uint16_t handle = RT_SLOT(values, uint16_t, at + nth * 2u);
+            return handle ? handle_value(kind, handle - 1u) : RT_NIL_V;
+        }
+        nth -= counted;
+        at += layout->counts[kind] * 2u;
     }
     rt_error("reference %u past its layout's", ref);
+}
+
+// the reference number of a handle slot of a kind, at an offset among the kind's slots that may hold one
+static uint16_t handle_ref(const rt_layout* layout, rt_slot_kind slot_kind, uint16_t offset) {
+    uint16_t ref = layout->counts[RT_SLOT_BOXED];
+    uint16_t at = layout->handles;
+#pragma GCC unroll 16
+    for (rt_slot_kind kind = RT_SLOT_BOXED + 1; kind < slot_kind; kind++) {
+        if (rt_kind_repr(kind) != RT_REPR_HANDLE) continue;
+        ref += layout->counts[kind] - layout->uncounted[kind];
+        at += layout->counts[kind] * 2u;
+    }
+    return ref + (offset - at) / 2u;
+}
+
+// whether the handle slot of a kind at an offset may hold what counts: the kind's uncounted slots come after its
+// others
+static bool handle_counted(const rt_layout* layout, rt_slot_kind slot_kind, uint16_t offset) {
+    uint16_t at = layout->handles;
+#pragma GCC unroll 16
+    for (rt_slot_kind kind = RT_SLOT_BOXED + 1; kind < slot_kind; kind++) {
+        if (rt_kind_repr(kind) == RT_REPR_HANDLE) at += layout->counts[kind] * 2u;
+    }
+    return (offset - at) / 2u < (uint16_t)(layout->counts[slot_kind] - layout->uncounted[slot_kind]);
 }
 
 // how many of a table's release bits its layout's references take, before its hash slots'
@@ -1118,7 +1153,9 @@ static uint32_t bits_from(uint32_t mask, uint16_t n) {
 
 
 rt_value* rt_shape_begin(const rt_layout* layout, rt_table_storage* storage, rt_frame_table kind, rt_value* table) {
-    rt_value tv = storage ? storage_begin(storage, kind, 0) : table_new(0, 0, layout->bytes, layout->elements);
+    rt_slot_counting counting = layout->element_counting;
+    rt_value tv = storage ? storage_begin(storage, kind, counting_flags(counting))
+                          : table_new(0, 0, layout->bytes, layout->elements, counting);
     rt_table* t = tab(tv);
     t->elements = layout->elements;
     // Shared keys need no per-instance clearing; the cart writes every value slot next.
@@ -1131,13 +1168,13 @@ rt_value* rt_shape_begin(const rt_layout* layout, rt_table_storage* storage, rt_
 }
 
 // rt_array_begin's table, its array part with room for n elements and none in it yet
-static rt_table_parts* array_begin(uint16_t n, rt_slot_kind elements, rt_table_storage* storage, rt_frame_table kind,
-                                   rt_value* table) {
+static rt_table_parts* array_begin(uint16_t n, rt_slot_kind elements, rt_slot_counting counting,
+                                   rt_table_storage* storage, rt_frame_table kind, rt_value* table) {
     if (storage == NULL) {
-        *table = table_new(n, 0, 0, elements);
+        *table = table_new(n, 0, 0, elements, counting);
         return &tab(*table)->parts;
     }
-    *table = storage_begin(storage, kind, RT_TABLE_STORAGE_ARRAY);
+    *table = storage_begin(storage, kind, RT_TABLE_STORAGE_ARRAY | counting_flags(counting));
     rt_table* t = &storage->header;
     t->elements = elements;
     t->parts.arr = storage_fields(storage);
@@ -1147,8 +1184,9 @@ static rt_table_parts* array_begin(uint16_t n, rt_slot_kind elements, rt_table_s
 
 // the cart works out every element before it begins the table, converting first those whose conversion could fail
 // where freeing the table reads them, so the length covers them from the start
-void* rt_array_begin(uint16_t n, rt_slot_kind elements, rt_table_storage* storage, rt_frame_table kind, rt_value* table) {
-    rt_table_parts* parts = array_begin(n, elements, storage, kind, table);
+void* rt_array_begin(uint16_t n, rt_slot_kind elements, rt_slot_counting counting, rt_table_storage* storage,
+                     rt_frame_table kind, rt_value* table) {
+    rt_table_parts* parts = array_begin(n, elements, counting, storage, kind, table);
     parts->arr_len = n;
     return parts->arr;
 }
@@ -1157,8 +1195,8 @@ rt_value* rt_shape_new(const rt_layout* layout, rt_value* table) {
     return rt_shape_begin(layout, NULL, RT_FRAME_COUNTED, table);
 }
 
-void* rt_array_new(uint16_t n, rt_slot_kind elements, rt_value* table) {
-    return rt_array_begin(n, elements, NULL, RT_FRAME_COUNTED, table);
+void* rt_array_new(uint16_t n, rt_slot_kind elements, rt_slot_counting counting, rt_value* table) {
+    return rt_array_begin(n, elements, counting, NULL, RT_FRAME_COUNTED, table);
 }
 
 void rt_values_from_nums(rt_value* values, const int32_t* nums, uint16_t n) {
@@ -1173,7 +1211,7 @@ void rt_array_trim(rt_value tv) {
     rt_table* t = tab(tv);
     rt_table_parts* parts = &t->parts;
     // a nil at the end shrinks the sequence, so # stays a border
-    while (parts->arr_len > 0 && element_load(t->elements, parts, parts->arr_len - 1).tag == RT_NIL) parts->arr_len--;
+    while (parts->arr_len > 0 && element_load(t, parts->arr_len - 1).tag == RT_NIL) parts->arr_len--;
 }
 
 static inline __attribute__((always_inline)) void shape_refs(rt_value tv, const uint8_t* refs, uint8_t n,
@@ -1199,12 +1237,14 @@ void rt_shape_given(rt_value tv, const uint8_t* given_refs, uint8_t ngiven) {
     shape_refs(tv, given_refs, ngiven, VALUE_GIVEN);
 }
 
-static rt_value table_new(uint16_t narr, uint16_t nhash, uint16_t inline_bytes, rt_slot_kind elements) {
+static rt_value table_new(uint16_t narr, uint16_t nhash, uint16_t inline_bytes, rt_slot_kind elements,
+                          rt_slot_counting counting) {
     uint16_t idx = arena_alloc(&tables, NULL);
     rt_table* t = inline_bytes ? pool_take(sizeof(rt_table) + inline_bytes) : table_slot(idx);
     tables.items[idx] = t;
     memset(t, 0, sizeof(*t));
     t->elements = elements;
+    t->flags = counting_flags(counting);
     table_hot_grow();
     table_refs[idx] = 1;
     table_shape[idx] = 0;
@@ -1226,11 +1266,11 @@ static rt_value table_new(uint16_t narr, uint16_t nhash, uint16_t inline_bytes, 
 }
 
 rt_value rt_table_new(uint16_t narr, uint16_t nhash) {
-    return table_new(narr, nhash, 0, RT_SLOT_BOXED);
+    return table_new(narr, nhash, 0, RT_SLOT_BOXED, RT_COUNTING_MAYBE);
 }
 
-rt_value rt_table_new_typed(uint16_t narr, uint16_t nhash, rt_slot_kind elements) {
-    return table_new(narr, nhash, 0, elements);
+rt_value rt_table_new_typed(uint16_t narr, uint16_t nhash, rt_slot_kind elements, rt_slot_counting counting) {
+    return table_new(narr, nhash, 0, elements, counting);
 }
 
 // ---- tables from the cart's data (lbw/tabledata.py) ----
@@ -1239,6 +1279,9 @@ enum { DATA_SHAPED, DATA_POSITIONAL, DATA_DICTIONARY };
 #define DATA_IN_STORAGE (1 << 2)
 #define DATA_WITH_ENTRIES (1 << 3)
 #define DATA_ELEMENTS_SHIFT 4
+#define DATA_ELEMENTS_KIND 7
+#define DATA_ELEMENTS_COUNTING_SHIFT 7
+_Static_assert(RT_SLOT_KINDS <= DATA_ELEMENTS_KIND + 1, "a table's first byte has room for every element kind");
 enum { DATA_NIL, DATA_FALSE, DATA_TRUE, DATA_NUMBER, DATA_STRING, DATA_TABLE };
 
 static uint64_t data_count64(const uint8_t** at) {
@@ -1291,7 +1334,8 @@ static rt_value data_handle(const uint8_t** at, rt_slot_kind kind, const rt_valu
 }
 
 // n elements kept as `elements` into an array part that holds nothing yet, each with its reference
-static void data_elements(const uint8_t** at, rt_slot_kind elements, void* arr, uint16_t n, const rt_value* refs) {
+static void data_elements(const uint8_t** at, rt_slot_kind elements, rt_slot_counting counting, void* arr, uint16_t n,
+                          const rt_value* refs) {
     for (uint16_t i = 0; i < n; i++) {
         switch (rt_kind_repr(elements)) {
             case RT_REPR_BOXED: {
@@ -1307,7 +1351,7 @@ static void data_elements(const uint8_t** at, rt_slot_kind elements, void* arr, 
                 ((uint8_t*)arr)[i] = *(*at)++;
                 break;
             case RT_REPR_HANDLE:
-                ((uint16_t*)arr)[i] = value_handle(data_handle(at, elements, refs), elements);
+                ((uint16_t*)arr)[i] = value_handle(data_handle(at, elements, refs), elements, counting);
                 break;
         }
     }
@@ -1353,8 +1397,11 @@ static void data_slots(const uint8_t** at, rt_value tv, rt_value* fields, const 
             case RT_REPR_HANDLE:
                 for (uint8_t i = 0; i < count; i++, unboxed += 2) {
                     rt_value value = data_handle(at, kind, refs);
-                    RT_SLOT(unboxed, uint16_t, 0) = value_handle(value, kind);
-                    if (!(RT_KINDS_RELEASED >> kind & 1u)) continue;
+                    // the kind's slots that never count come after its others
+                    bool counted = i < count - layout->uncounted[kind];
+                    RT_SLOT(unboxed, uint16_t, 0) =
+                        value_handle(value, kind, counted ? RT_COUNTING_MAYBE : RT_COUNTING_NEVER);
+                    if (!counted) continue;
                     mark_release(&t->release, ref, RT_NIL_V, value);
                     ref++;
                 }
@@ -1380,7 +1427,8 @@ void rt_tables_from_data(const uint8_t* data, rt_table_storage* const* storages,
     if (ninputs) memcpy(refs + ntables, inputs, ninputs * sizeof(rt_value));
     for (uint32_t i = 0; i < ntables; i++) {
         uint8_t first = *at++;
-        rt_slot_kind elements = first >> DATA_ELEMENTS_SHIFT;
+        rt_slot_kind elements = first >> DATA_ELEMENTS_SHIFT & DATA_ELEMENTS_KIND;
+        rt_slot_counting counting = first >> DATA_ELEMENTS_COUNTING_SHIFT;
         rt_value tv;
         switch (first & DATA_BEGIN) {
             case DATA_SHAPED: {
@@ -1394,17 +1442,17 @@ void rt_tables_from_data(const uint8_t* data, rt_table_storage* const* storages,
                 uint16_t n = (uint16_t)data_count(&at);
                 rt_table_storage* storage = first & DATA_IN_STORAGE ? storages[data_count(&at)] : NULL;
                 // data that can't be read stops it partway, so the length covers the elements once they are written
-                rt_table_parts* parts = array_begin(n, elements, storage, RT_FRAME_COUNTED, &tv);
-                data_elements(&at, elements, parts->arr, n, refs);
+                rt_table_parts* parts = array_begin(n, elements, counting, storage, RT_FRAME_COUNTED, &tv);
+                data_elements(&at, elements, counting, parts->arr, n, refs);
                 parts->arr_len = n;
                 break;
             }
             case DATA_DICTIONARY: {
                 uint16_t narr = (uint16_t)data_count(&at), nhash = (uint16_t)data_count(&at);
                 uint16_t n = (uint16_t)data_count(&at);
-                tv = table_new(narr, nhash, 0, elements);
+                tv = table_new(narr, nhash, 0, elements, counting);
                 rt_table_parts* parts = &tab(tv)->parts;
-                data_elements(&at, elements, parts->arr, n, refs);
+                data_elements(&at, elements, counting, parts->arr, n, refs);
                 parts->arr_len = n;
                 break;
             }
@@ -1441,13 +1489,15 @@ static void refs_free(rt_table* t, const rt_layout* layout, uint16_t refs) {
     }
 }
 
-// numbers, truths and the handles of kinds that never count hold no references
+// parts_free walks only the arrays that may count
 static inline __attribute__((always_inline)) void handles_free(rt_slot_kind kind, const rt_table_parts* parts) {
-    if (!(RT_KINDS_RELEASED >> kind & 1u)) return;
-    for (uint16_t i = 0; i < parts->arr_len; i++) rt_decref(handle_element(kind, parts, i));
+    for (uint16_t i = 0; i < parts->arr_len; i++) {
+        uint16_t handle = ((const uint16_t*)parts->arr)[i];
+        if (handle) rt_decref(rt_kept_handle_value(pinned, kind, RT_COUNTING_MAYBE, handle - 1u));
+    }
 }
 
-// one loop for the array part's kind, rather than a kind test per element
+// one loop for the array part's kind, rather than a kind test per element; numbers and truths hold no references
 static void elements_free(rt_slot_kind elements, const rt_table_parts* parts) {
     switch (elements) {
         case RT_SLOT_BOXED:
@@ -1457,9 +1507,6 @@ static void elements_free(rt_slot_kind elements, const rt_table_parts* parts) {
         case RT_SLOT_TABLE: handles_free(RT_SLOT_TABLE, parts); return;
         case RT_SLOT_COUNTED_TABLE: handles_free(RT_SLOT_COUNTED_TABLE, parts); return;
         case RT_SLOT_FUNCTION: handles_free(RT_SLOT_FUNCTION, parts); return;
-        case RT_SLOT_PINNED_STRING: handles_free(RT_SLOT_PINNED_STRING, parts); return;
-        case RT_SLOT_PINNED_TABLE: handles_free(RT_SLOT_PINNED_TABLE, parts); return;
-        case RT_SLOT_PINNED_FUNCTION: handles_free(RT_SLOT_PINNED_FUNCTION, parts); return;
         case RT_SLOT_NUMBER:
         case RT_SLOT_TRUTH:
             return;
@@ -1473,7 +1520,8 @@ static void elements_free(rt_slot_kind elements, const rt_table_parts* parts) {
 static void parts_free(rt_table* t, uint16_t refs) {
     const rt_table_parts* parts = &t->parts;
     uint16_t cap = hash_cap(t);
-    elements_free(t->elements, parts);
+    // nor does an array part that never holds what counts
+    if (!(t->flags & RT_TABLE_UNCOUNTED_ELEMENTS)) elements_free(t->elements, parts);
     if (refs + cap > RELEASE_SLOTS) {
         for (uint16_t i = 0; i < cap; i++) {
             if (parts->hash[i].key.tag == RT_NIL || parts->hash[i].key.tag == RT_DEAD) continue;
@@ -1513,9 +1561,9 @@ static const char* plain_holding(rt_table* t) {
     if (t->meta && t->meta - 1u >= pinned.tabs) return "a counted metatable";
     if (t->parts.hash) return "a hash part";
     if (!(t->flags & RT_TABLE_STORAGE_ARRAY) && t->parts.arr) return "an array from the pool";
-    if (RT_KINDS_RELEASED >> t->elements & 1u) {
+    if (!(t->flags & RT_TABLE_UNCOUNTED_ELEMENTS)) {
         for (uint16_t i = 0; i < t->parts.arr_len; i++) {
-            if (!plain_value(element_load(t->elements, &t->parts, i))) return "a counted element";
+            if (!plain_value(element_load(t, i))) return "a counted element";
         }
     }
     return NULL;
@@ -1643,9 +1691,6 @@ static rt_value slot_load(rt_value* values, slot_place place) {
         case RT_SLOT_TABLE: return rt_handle_at(pinned, values, place.offset, RT_SLOT_TABLE);
         case RT_SLOT_COUNTED_TABLE: return rt_handle_at(pinned, values, place.offset, RT_SLOT_COUNTED_TABLE);
         case RT_SLOT_FUNCTION: return rt_handle_at(pinned, values, place.offset, RT_SLOT_FUNCTION);
-        case RT_SLOT_PINNED_STRING: return rt_handle_at(pinned, values, place.offset, RT_SLOT_PINNED_STRING);
-        case RT_SLOT_PINNED_TABLE: return rt_handle_at(pinned, values, place.offset, RT_SLOT_PINNED_TABLE);
-        case RT_SLOT_PINNED_FUNCTION: return rt_handle_at(pinned, values, place.offset, RT_SLOT_PINNED_FUNCTION);
     }
     rt_error("not a slot kind: %u", (unsigned)place.kind);
 }
@@ -1654,16 +1699,16 @@ static rt_value slot_load(rt_value* values, slot_place place) {
 static inline __attribute__((always_inline)) void handle_store(rt_table* t, rt_value* values, slot_place place,
                                                                rt_value value, value_hand hand) {
     uint16_t* slot = &RT_SLOT(values, uint16_t, place.offset);
-    rt_value old = rt_handle_at(pinned, values, place.offset, place.kind);
-    *slot = rt_shape_handle(value, place.kind);
-    if (!(RT_KINDS_RELEASED >> place.kind & 1u)) {
-        // the slot keeps no reference, so one given goes back
-        if (hand == VALUE_GIVEN) rt_decref(value);
+    const rt_layout* layout = table_layout(t);
+    if (!handle_counted(layout, place.kind, place.offset)) {
+        // pinned, so neither it nor what it replaces has a reference to take or release
+        *slot = rt_shape_kept_handle(value, place.kind, RT_COUNTING_NEVER);
         return;
     }
+    rt_value old = rt_handle_at(pinned, values, place.offset, place.kind);
+    *slot = rt_shape_handle(value, place.kind);
     if (hand == VALUE_LENT) rt_incref(value);
-    const rt_layout* layout = table_layout(t);
-    mark_release(&t->release, layout->counts[RT_SLOT_BOXED] + (place.offset - layout->handles) / 2u, RT_NIL_V, value);
+    mark_release(&t->release, handle_ref(layout, place.kind, place.offset), RT_NIL_V, value);
     rt_decref(old);
 }
 
@@ -1701,15 +1746,6 @@ static void slot_store(rt_table* t, rt_value* values, slot_place place, rt_value
             return;
         case RT_SLOT_FUNCTION:
             handle_store(t, values, (slot_place){RT_SLOT_FUNCTION, 0, place.offset}, value, hand);
-            return;
-        case RT_SLOT_PINNED_STRING:
-            handle_store(t, values, (slot_place){RT_SLOT_PINNED_STRING, 0, place.offset}, value, hand);
-            return;
-        case RT_SLOT_PINNED_TABLE:
-            handle_store(t, values, (slot_place){RT_SLOT_PINNED_TABLE, 0, place.offset}, value, hand);
-            return;
-        case RT_SLOT_PINNED_FUNCTION:
-            handle_store(t, values, (slot_place){RT_SLOT_PINNED_FUNCTION, 0, place.offset}, value, hand);
             return;
     }
     // the slot keeps no reference, so one given goes back
@@ -1836,7 +1872,7 @@ static void array_absorb_from_hash(rt_table* t) {
         if (e == NULL || e->value.tag == RT_NIL) return;
         array_reserve(t, t->parts.arr_len + 1);
         rt_table_parts* parts = &t->parts;
-        element_init(t->elements, parts, parts->arr_len++, e->value);
+        element_init(t, parts->arr_len++, e->value);
         rt_decref(e->key);
         rt_decref(e->value);
         e->key.tag = RT_DEAD;
@@ -1849,7 +1885,7 @@ void rt_rawget(rt_value* out, rt_value tv, rt_value key) {
     const rt_table_parts* parts = &t->parts;
     uint16_t ak = array_key(key);
     if (ak && ak <= parts->arr_len) {
-        rt_store(out, element_load(t->elements, parts, ak - 1));
+        rt_store(out, element_load(t, ak - 1));
         return;
     }
     uint16_t field = shape_find(table_layout(t), key);
@@ -1864,7 +1900,7 @@ void rt_rawget(rt_value* out, rt_value tv, rt_value key) {
 static rt_value rawget_borrowed(rt_table* t, rt_value key) {
     const rt_table_parts* parts = &t->parts;
     uint16_t ak = array_key(key);
-    if (ak && ak <= parts->arr_len) return element_load(t->elements, parts, ak - 1);
+    if (ak && ak <= parts->arr_len) return element_load(t, ak - 1);
     uint16_t field = shape_find(table_layout(t), key);
     if (field != UINT16_MAX) return slot_load(table_values(t), place_of(table_layout(t), field));
     rt_entry* e = hash_find(t, key);
@@ -1939,18 +1975,18 @@ void rt_rawset(rt_value tv, rt_value key, rt_value value) {
     if (ak && ak <= read->arr_len) {
         rt_table_parts* parts = &t->parts;
         if (value.tag != RT_NIL) {
-            element_store(t->elements, parts, ak - 1, value);
+            element_store(t, ak - 1, value);
             return;
         }
-        element_clear(t->elements, parts, ak - 1);
-        if (ak == parts->arr_len) array_shrink(t->elements, parts);
+        element_clear(t, ak - 1);
+        if (ak == parts->arr_len) array_shrink(t);
         return;
     }
     if (ak && ak == read->arr_len + 1 && value.tag != RT_NIL) {
         // a key equal to the array length + 1 can't also be in the hash part
         array_reserve(t, ak);
         rt_table_parts* parts = &t->parts;
-        element_init(t->elements, parts, parts->arr_len++, value);
+        element_init(t, parts->arr_len++, value);
         if (hash_cap(t)) array_absorb_from_hash(t);
         return;
     }
@@ -1997,7 +2033,7 @@ static inline __attribute__((always_inline)) bool entry_from(rt_table* t, const 
     uint16_t nfields = layout ? layout->n : 0;
     uint32_t at = *pos;
     for (; at < parts->arr_len; at++) {
-        rt_value v = element_load(t->elements, parts, at);
+        rt_value v = element_load(t, at);
         if (v.tag == RT_NIL) continue;
         *pos = at + 1;
         *key = RT_INT(at + 1);
@@ -2065,7 +2101,7 @@ bool rt_next(rt_value tv, rt_value key, rt_value* out_key, rt_value* out_value) 
         }
     }
     for (; pos < parts->arr_len; pos++) {
-        rt_value value = element_load(t->elements, parts, pos);
+        rt_value value = element_load(t, pos);
         if (value.tag == RT_NIL) continue;
         rt_store(out_key, RT_INT(pos + 1));
         rt_store(out_value, value);
@@ -3080,13 +3116,13 @@ static rt_value present_element(const rt_table* t, int32_t key) {
     const rt_table_parts* parts = &t->parts;
     uint16_t i;
     if (!rt_element_index(parts, key, &i)) return RT_NIL_V;
-    return element_load(t->elements, parts, i);
+    return element_load(t, i);
 }
 
 // out of rt_get_num, which then keeps no value across a call on its paths for boxed and number arrays
 static __attribute__((noinline)) rt_value element_or_get(rt_value obj, int32_t key, uint16_t i) {
     const rt_table* t = tab(obj);
-    rt_value element = element_load(t->elements, &t->parts, i);
+    rt_value element = element_load(t, i);
     return element.tag != RT_NIL ? element : rt_get(obj, RT_NUM_BITS(key));
 }
 
@@ -3107,30 +3143,58 @@ rt_value rt_get_num(rt_value obj, int32_t key) {
     return rt_get(obj, RT_NUM_BITS(key));
 }
 
-rt_table* rt_checked_elements(rt_value t, rt_slot_kind kind) {
+// Whether a read of elements as `kind` reads a table's array part, as lbw/slots.py joins the kinds of the tables a
+// read can reach: one kept as that kind; one of handles of its type, for a kind that tests each handle's tag; and an
+// empty one, which every read misses, as the array part of a site nothing ever stores an element into is. The
+// first is the one a walk meets at every step, so it is tested where the walk is and the others out of line.
+static bool reads_as_another(const rt_table* t, rt_slot_kind kind) {
+    if (t->parts.arr_len == 0) return true;
+    return rt_kind_repr(kind) == RT_REPR_HANDLE && rt_kind_holds(kind) == RT_HOLDS_TAG_SAYS
+           && rt_kind_repr(t->elements) == RT_REPR_HANDLE && rt_kind_type(t->elements) == rt_kind_type(kind);
+}
+
+static inline __attribute__((always_inline)) bool reads_as(const rt_table* t, rt_slot_kind kind) {
+    return t->elements == kind || reads_as_another(t, kind);
+}
+
+rt_table* rt_checked_elements(rt_value t, rt_slot_kind kind, rt_slot_counting counting) {
     if (!rt_is_table(t)) rt_index_fail(t);
     rt_table* table = tab(t);
-    if (table->elements != kind) rt_error("element access to an array of another kind");
+    if (!reads_as(table, kind)) rt_error("element access to an array of another kind");
+    if (counting == RT_COUNTING_NEVER && elements_counting(table) != RT_COUNTING_NEVER && table->parts.arr_len) {
+        rt_error("an element read as never counting from an array that may hold what counts");
+    }
     return table;
 }
 
-rt_table* rt_checked_element(rt_value t, int32_t key, rt_slot_kind kind) {
-    rt_table* table = rt_checked_elements(t, kind);
+rt_table* rt_checked_element(rt_value t, int32_t key, rt_slot_kind kind, rt_slot_counting counting) {
+    rt_table* table = rt_checked_elements(t, kind, counting);
     uint16_t i;
-    if (!rt_element_index(&table->parts, key, &i) || element_load(kind, &table->parts, i).tag == RT_NIL) {
+    if (!rt_element_index(&table->parts, key, &i) || element_load(table, i).tag == RT_NIL) {
         rt_error("no element at a key the compiler proved has one");
     }
     return table;
 }
 
-void rt_check_elements(rt_value t, rt_slot_kind kind) {
-    if (rt_is_table(t)) (void)rt_checked_elements(t, kind);
-}
-
-// the table an access the compiler typed reads, checked: a wrong proof would read the elements as another kind
+// the table an access the compiler typed writes, checked: a wrong proof would write the elements as another kind
 static rt_table* typed_table(rt_value obj, rt_slot_kind elements) {
     rt_table* t = tab(obj);
     if (t->elements != elements) rt_error("element access to an array of another kind");
+    return t;
+}
+
+void rt_check_elements(rt_value t, rt_slot_kind kind) {
+    if (rt_is_table(t)) (void)typed_table(t, kind);
+}
+
+// the table a typed read walks, checked as rt_checked_elements checks it
+static inline __attribute__((always_inline)) rt_table* read_table(rt_value obj, rt_slot_kind kind,
+                                                                  rt_slot_counting counting) {
+    rt_table* t = tab(obj);
+    if (!reads_as(t, kind)) rt_error("element access to an array of another kind");
+    if (counting == RT_COUNTING_NEVER && !(t->flags & RT_TABLE_UNCOUNTED_ELEMENTS) && t->parts.arr_len) {
+        rt_error("an element read as never counting from an array that may hold what counts");
+    }
     return t;
 }
 
@@ -3155,10 +3219,8 @@ static inline __attribute__((always_inline)) bool append_element(rt_table* t, rt
             ((uint8_t*)parts->arr)[i] = rt_shape_truth(value);
             break;
         case RT_REPR_HANDLE:
-            ((uint16_t*)parts->arr)[i] = value_handle(value, kind);
-            if (hand == VALUE_LENT) kind_incref(kind, value);
-            // the array keeps no reference, so one given goes back
-            if (hand == VALUE_GIVEN && !(RT_KINDS_RELEASED >> kind & 1u)) rt_decref(value);
+            ((uint16_t*)parts->arr)[i] = value_handle(value, kind, elements_counting(t));
+            if (hand == VALUE_LENT) rt_incref(value);
             break;
     }
     if (hash_cap(t)) array_absorb_from_hash(t);
@@ -3210,9 +3272,9 @@ void rt_set_element_handle(rt_value obj, int32_t key, rt_slot_kind kind, rt_valu
         if (rt_element_index(parts, key, &i) && ((uint16_t*)parts->arr)[i]) {
             uint16_t* slot = &((uint16_t*)parts->arr)[i];
             rt_value old = handle_value(kind, *slot - 1u);
-            *slot = value_handle(value, kind);
-            kind_incref(kind, value);
-            kind_decref(kind, old);
+            *slot = value_handle(value, kind, elements_counting(t));
+            rt_incref(value);
+            rt_decref(old);
             return;
         }
         if (appends_at(t, key) && append_element(t, kind, value, VALUE_LENT)) return;
@@ -3279,7 +3341,8 @@ void rt_append_truth(rt_value t, rt_value value) {
 }
 
 // t[i] for an all() step over an array of a kind every caller passes as a constant, so only its case is compiled
-static inline __attribute__((always_inline)) rt_value all_element(rt_table* table, int16_t i, rt_slot_kind kind) {
+static inline __attribute__((always_inline)) rt_value all_element(rt_table* table, int16_t i, rt_slot_kind kind,
+                                                                   rt_slot_counting counting) {
     const rt_table_parts* parts = &table->parts;
     if (i < 1 || i > parts->arr_len) return rawget_borrowed(table, RT_INT(i));
     switch (kind) {
@@ -3294,12 +3357,9 @@ static inline __attribute__((always_inline)) rt_value all_element(rt_table* tabl
         case RT_SLOT_STRING:
         case RT_SLOT_TABLE:
         case RT_SLOT_COUNTED_TABLE:
-        case RT_SLOT_FUNCTION:
-        case RT_SLOT_PINNED_STRING:
-        case RT_SLOT_PINNED_TABLE:
-        case RT_SLOT_PINNED_FUNCTION: {
+        case RT_SLOT_FUNCTION: {
             uint16_t handle = ((const uint16_t*)parts->arr)[i - 1];
-            return handle ? rt_handle_value(pinned, kind, handle - 1u) : RT_NIL_V;
+            return handle ? rt_kept_handle_value(pinned, kind, counting, handle - 1u) : RT_NIL_V;
         }
         case RT_SLOT_MAYBE_NUMBER:
             break;
@@ -3308,24 +3368,26 @@ static inline __attribute__((always_inline)) rt_value all_element(rt_table* tabl
 }
 
 // rt_all_next_borrowed and rt_all_next, reading elements as all_element does
-static inline __attribute__((always_inline)) rt_value all_next_borrowed_of(rt_value t, int32_t* cursor, rt_slot_kind kind) {
+static inline __attribute__((always_inline)) rt_value all_next_borrowed_of(rt_value t, int32_t* cursor, rt_slot_kind kind,
+                                                                            rt_slot_counting counting) {
     if (t.tag == RT_NIL) return RT_NIL_V;
-    rt_table* table = typed_table(t, kind);
+    rt_table* table = read_table(t, kind, counting);
     int16_t i = (int16_t)*cursor;
-    rt_value next = all_element(table, i, kind);
+    rt_value next = all_element(table, i, kind, counting);
     while (next.tag == RT_NIL && i <= table->parts.arr_len) {
         i++;
-        next = all_element(table, i, kind);
+        next = all_element(table, i, kind, counting);
     }
     *cursor = i + 1;
     return next;
 }
 
-static inline __attribute__((always_inline)) rt_value all_next_of(rt_value t, int32_t* cursor, rt_value* last, rt_slot_kind kind) {
+static inline __attribute__((always_inline)) rt_value all_next_of(rt_value t, int32_t* cursor, rt_value* last, rt_slot_kind kind,
+                                                                   rt_slot_counting counting) {
     if (t.tag == RT_NIL) return RT_NIL_V;
     int16_t i = (int16_t)*cursor;
-    rt_table* table = typed_table(t, kind);
-    rt_value cur = all_element(table, i, kind);
+    rt_table* table = read_table(t, kind, counting);
+    rt_value cur = all_element(table, i, kind, counting);
     if (key_eq(cur, *last)) {
         i++;
     } else {
@@ -3333,12 +3395,12 @@ static inline __attribute__((always_inline)) rt_value all_next_of(rt_value t, in
         if (rt_eq(cur, *last)) i++;
     }
     // __eq can run anything, the table's kind changing included
-    table = typed_table(t, kind);
+    table = read_table(t, kind, counting);
     uint16_t len = table->parts.arr_len;
-    rt_value next = all_element(table, i, kind);
+    rt_value next = all_element(table, i, kind, counting);
     while (next.tag == RT_NIL && i <= len) {
         i++;
-        next = all_element(table, i, kind);
+        next = all_element(table, i, kind, counting);
     }
     rt_incref(next);
     rt_move(last, next);
@@ -3347,26 +3409,32 @@ static inline __attribute__((always_inline)) rt_value all_next_of(rt_value t, in
 }
 
 rt_value rt_all_next_borrowed_boxed(rt_value t, int32_t* cursor) {
-    return all_next_borrowed_of(t, cursor, RT_SLOT_BOXED);
+    return all_next_borrowed_of(t, cursor, RT_SLOT_BOXED, RT_COUNTING_MAYBE);
 }
 
 rt_value rt_all_next_borrowed_number(rt_value t, int32_t* cursor) {
-    return all_next_borrowed_of(t, cursor, RT_SLOT_NUMBER);
+    return all_next_borrowed_of(t, cursor, RT_SLOT_NUMBER, RT_COUNTING_MAYBE);
 }
 
 rt_value rt_all_next_borrowed_truth(rt_value t, int32_t* cursor) {
-    return all_next_borrowed_of(t, cursor, RT_SLOT_TRUTH);
+    return all_next_borrowed_of(t, cursor, RT_SLOT_TRUTH, RT_COUNTING_MAYBE);
 }
 
-rt_value rt_all_next_borrowed_handle(rt_value t, int32_t* cursor, rt_slot_kind kind) {
+// one step for each kind and counting, so each one's facts fold
+#define BORROWED_STEP(kind, counting) \
+    (counting == RT_COUNTING_NEVER ? all_next_borrowed_of(t, cursor, kind, RT_COUNTING_NEVER) \
+                                   : all_next_borrowed_of(t, cursor, kind, RT_COUNTING_MAYBE))
+#define STEP(kind, counting) \
+    (counting == RT_COUNTING_NEVER ? all_next_of(t, cursor, last, kind, RT_COUNTING_NEVER) \
+                                   : all_next_of(t, cursor, last, kind, RT_COUNTING_MAYBE))
+
+rt_value rt_all_next_borrowed_handle(rt_value t, int32_t* cursor, rt_slot_kind kind, rt_slot_counting counting) {
     switch (kind) {
-        case RT_SLOT_STRING: return all_next_borrowed_of(t, cursor, RT_SLOT_STRING);
-        case RT_SLOT_TABLE: return all_next_borrowed_of(t, cursor, RT_SLOT_TABLE);
-        case RT_SLOT_COUNTED_TABLE: return all_next_borrowed_of(t, cursor, RT_SLOT_COUNTED_TABLE);
-        case RT_SLOT_FUNCTION: return all_next_borrowed_of(t, cursor, RT_SLOT_FUNCTION);
-        case RT_SLOT_PINNED_STRING: return all_next_borrowed_of(t, cursor, RT_SLOT_PINNED_STRING);
-        case RT_SLOT_PINNED_TABLE: return all_next_borrowed_of(t, cursor, RT_SLOT_PINNED_TABLE);
-        case RT_SLOT_PINNED_FUNCTION: return all_next_borrowed_of(t, cursor, RT_SLOT_PINNED_FUNCTION);
+        case RT_SLOT_STRING: return BORROWED_STEP(RT_SLOT_STRING, counting);
+        case RT_SLOT_TABLE: return BORROWED_STEP(RT_SLOT_TABLE, counting);
+        // an array of tables that may be pinned keeps them as RT_SLOT_TABLE
+        case RT_SLOT_COUNTED_TABLE: return all_next_borrowed_of(t, cursor, RT_SLOT_COUNTED_TABLE, RT_COUNTING_MAYBE);
+        case RT_SLOT_FUNCTION: return BORROWED_STEP(RT_SLOT_FUNCTION, counting);
         case RT_SLOT_BOXED:
         case RT_SLOT_MAYBE_NUMBER:
         case RT_SLOT_NUMBER:
@@ -3377,28 +3445,26 @@ rt_value rt_all_next_borrowed_handle(rt_value t, int32_t* cursor, rt_slot_kind k
 }
 
 rt_value rt_all_next_boxed(rt_value t, int32_t* cursor, rt_value* last) {
-    return all_next_of(t, cursor, last, RT_SLOT_BOXED);
+    return all_next_of(t, cursor, last, RT_SLOT_BOXED, RT_COUNTING_MAYBE);
 }
 
 rt_value rt_all_next_number(rt_value t, int32_t* cursor, rt_value* last) {
-    return all_next_of(t, cursor, last, RT_SLOT_NUMBER);
+    return all_next_of(t, cursor, last, RT_SLOT_NUMBER, RT_COUNTING_MAYBE);
 }
 
 rt_value rt_all_next_truth(rt_value t, int32_t* cursor, rt_value* last) {
-    return all_next_of(t, cursor, last, RT_SLOT_TRUTH);
+    return all_next_of(t, cursor, last, RT_SLOT_TRUTH, RT_COUNTING_MAYBE);
 }
 
-rt_value rt_all_next_handle(rt_value t, int32_t* cursor, rt_value* last, rt_slot_kind kind) {
+rt_value rt_all_next_handle(rt_value t, int32_t* cursor, rt_value* last, rt_slot_kind kind,
+                            rt_slot_counting counting) {
     // as handle_value tests it
-    if (kind == RT_SLOT_COUNTED_TABLE) return all_next_of(t, cursor, last, RT_SLOT_COUNTED_TABLE);
+    if (kind == RT_SLOT_COUNTED_TABLE) return all_next_of(t, cursor, last, RT_SLOT_COUNTED_TABLE, RT_COUNTING_MAYBE);
     switch (kind) {
-        case RT_SLOT_STRING: return all_next_of(t, cursor, last, RT_SLOT_STRING);
-        case RT_SLOT_TABLE: return all_next_of(t, cursor, last, RT_SLOT_TABLE);
-        case RT_SLOT_COUNTED_TABLE: return all_next_of(t, cursor, last, RT_SLOT_COUNTED_TABLE);
-        case RT_SLOT_FUNCTION: return all_next_of(t, cursor, last, RT_SLOT_FUNCTION);
-        case RT_SLOT_PINNED_STRING: return all_next_of(t, cursor, last, RT_SLOT_PINNED_STRING);
-        case RT_SLOT_PINNED_TABLE: return all_next_of(t, cursor, last, RT_SLOT_PINNED_TABLE);
-        case RT_SLOT_PINNED_FUNCTION: return all_next_of(t, cursor, last, RT_SLOT_PINNED_FUNCTION);
+        case RT_SLOT_STRING: return STEP(RT_SLOT_STRING, counting);
+        case RT_SLOT_TABLE: return STEP(RT_SLOT_TABLE, counting);
+        case RT_SLOT_COUNTED_TABLE: return all_next_of(t, cursor, last, RT_SLOT_COUNTED_TABLE, RT_COUNTING_MAYBE);
+        case RT_SLOT_FUNCTION: return STEP(RT_SLOT_FUNCTION, counting);
         case RT_SLOT_BOXED:
         case RT_SLOT_MAYBE_NUMBER:
         case RT_SLOT_NUMBER:
@@ -3407,10 +3473,12 @@ rt_value rt_all_next_handle(rt_value t, int32_t* cursor, rt_value* last, rt_slot
     }
     rt_error("not a handle kind: %u", (unsigned)kind);
 }
+#undef BORROWED_STEP
+#undef STEP
 
-static inline __attribute__((always_inline)) void handles_from(const rt_table_parts* parts, rt_slot_kind kind,
+static inline __attribute__((always_inline)) void handles_from(const rt_table* t, rt_slot_kind kind,
                                                                int16_t first, int16_t last, rt_value* out) {
-    for (int16_t i = first; i <= last; i++) out[i - first] = handle_element(kind, parts, i - 1);
+    for (int16_t i = first; i <= last; i++) out[i - first] = handle_element(t, kind, i - 1);
 }
 
 bool rt_array_values(rt_value tv, int16_t first, int16_t last, rt_value* out) {
@@ -3425,15 +3493,12 @@ bool rt_array_values(rt_value tv, int16_t first, int16_t last, rt_value* out) {
         case RT_SLOT_NUMBER:
             for (int16_t i = first; i <= last; i++) out[i - first] = RT_NUM_BITS(((const int32_t*)parts->arr)[i - 1]);
             break;
-        case RT_SLOT_STRING: handles_from(parts, RT_SLOT_STRING, first, last, out); break;
-        case RT_SLOT_TABLE: handles_from(parts, RT_SLOT_TABLE, first, last, out); break;
-        case RT_SLOT_COUNTED_TABLE: handles_from(parts, RT_SLOT_COUNTED_TABLE, first, last, out); break;
-        case RT_SLOT_FUNCTION: handles_from(parts, RT_SLOT_FUNCTION, first, last, out); break;
-        case RT_SLOT_PINNED_STRING: handles_from(parts, RT_SLOT_PINNED_STRING, first, last, out); break;
-        case RT_SLOT_PINNED_TABLE: handles_from(parts, RT_SLOT_PINNED_TABLE, first, last, out); break;
-        case RT_SLOT_PINNED_FUNCTION: handles_from(parts, RT_SLOT_PINNED_FUNCTION, first, last, out); break;
+        case RT_SLOT_STRING: handles_from(t, RT_SLOT_STRING, first, last, out); break;
+        case RT_SLOT_TABLE: handles_from(t, RT_SLOT_TABLE, first, last, out); break;
+        case RT_SLOT_COUNTED_TABLE: handles_from(t, RT_SLOT_COUNTED_TABLE, first, last, out); break;
+        case RT_SLOT_FUNCTION: handles_from(t, RT_SLOT_FUNCTION, first, last, out); break;
         case RT_SLOT_TRUTH:
-            for (int16_t i = first; i <= last; i++) out[i - first] = element_load(RT_SLOT_TRUTH, parts, i - 1);
+            for (int16_t i = first; i <= last; i++) out[i - first] = element_load(t, i - 1);
             break;
         case RT_SLOT_MAYBE_NUMBER: rt_error("an array part kept as slot kind %u", (unsigned)t->elements);
     }
@@ -3444,13 +3509,13 @@ void rt_array_remove(rt_value tv, uint16_t at) {
     rt_table* t = tab(tv);
     rt_table_parts* parts = &t->parts;
     if (at < 1 || at > parts->arr_len) rt_error("array removal outside the array part");
-    rt_decref(element_load(t->elements, parts, at - 1));
+    rt_decref(element_load(t, at - 1));
     size_t size = element_size(t->elements);
     uint8_t* arr = parts->arr;
     memmove(arr + (at - 1) * size, arr + at * size, (parts->arr_len - at) * size);
     // the last element moved down, so dropping it needs no release; nils it uncovers at the end go too
     parts->arr_len--;
-    while (parts->arr_len > 0 && element_load(t->elements, parts, parts->arr_len - 1).tag == RT_NIL) parts->arr_len--;
+    while (parts->arr_len > 0 && element_load(t, parts->arr_len - 1).tag == RT_NIL) parts->arr_len--;
 }
 
 void rt_set_num(rt_value obj, int32_t key, rt_value value) {
@@ -3459,7 +3524,7 @@ void rt_set_num(rt_value obj, int32_t key, rt_value value) {
         rt_table* t = tab(obj);
         // a present element never asks __newindex
         if (present_element(t, key).tag != RT_NIL) {
-            element_store(t->elements, &t->parts, ((uint32_t)key >> 16) - 1, value);
+            element_store(t, ((uint32_t)key >> 16) - 1, value);
             return;
         }
     }
