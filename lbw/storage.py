@@ -183,8 +183,10 @@ class FunctionStorage:
 class StorageAnalysis:
     def __init__(self, functions: dict[int, ir.Function], resumable: set[int], invocations: dict[int, FunctionFacts],
                  callees: dict[int, dict[ir.Value, Callees]], facts: dict[str, Builtin],
-                 metamethod_calls: dict[int, dict[ir.Value, int]]):
+                 metamethod_calls: dict[int, dict[ir.Value, int]], direct_calls: dict[int, dict[ir.Value, int]]):
         self.functions = functions
+        # calls through a value that surely reach one cart function, by their result
+        self.direct_calls = direct_calls
         # operators that surely call one cart function as their metamethod, by their result
         self.metamethod_calls = metamethod_calls
         self.facts = facts
@@ -574,7 +576,8 @@ class _Function:
             if table is not None:
                 self.put(op.result, self.read(self.get(table), None))
         for function in callees.functions:
-            self.call_function(op.result, op.arguments, op.source, isinstance(op.target, ir.Direct), function)
+            direct = isinstance(op.target, ir.Direct) or op.result in self.analysis.direct_calls[self.function.index]
+            self.call_function(op.result, op.arguments, op.source, direct, function)
 
     def call_function(self, result_value: ir.Value, arguments: ir.Arguments, source: ir.Source, direct: bool,
                       function: int):

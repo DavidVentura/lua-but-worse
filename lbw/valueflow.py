@@ -1530,11 +1530,39 @@ class _Solver:
             self.edge(self.site_slots(site, k), node)
             return node
         # what each table along the chain holds itself, rather than what reading it gives: when every table's
-        # __index can be every other table, the chains are one cycle, which each value would go around
-        self.chain_tables(site, b"__index", lambda c: (self.edge(self.site_slots(c, k), node),
+        # __index can be every other table, the chains are one cycle, which each value would go around. A table
+        # missing k gives nil only where the chain can end at it: past it, the read goes on to its __index table.
+        self.chain_tables(site, b"__index", lambda c: (self.edge_without(self.site_slots(c, k), node, NIL_VALUE),
+                                                       self.missing_ends(c, k, node),
                                                        self.site_lookup(c, k, mode)),
                           lambda: self.edge(self.merged_lookup(k, mode), node))
         return node
+
+    def missing_ends(self, site: int, k: AbstractValue, node: int):
+        """Adds nil to node once site's tables can miss k and a read of them can stop there: when a table can be
+        without a metatable, or have one whose __index is nil. An __index function gives what the access calls it
+        for, and an __index table is read on along the chain."""
+        def ends():
+            if self.once(("missing ends", site, k, node)):
+                self.add(node, NIL_VALUE)
+
+        def metatables(found):
+            for meta in found:
+                if meta == Primitive.NIL:
+                    ends()
+                elif isinstance(meta, Table):
+                    self.watch(self.site_slots(meta.site, Str(b"__index")),
+                               lambda handlers: ends() if Primitive.NIL in handlers else None)
+
+        def missed(new):
+            if Primitive.NIL not in new or not self.once(("missed", site, k, node)):
+                return
+            if site not in self.metatabled:
+                ends()
+                return
+            self.watch(self.metatable(site), metatables)
+        if self.once(("missing", site, k, node)):
+            self.watch(self.site_slots(site, k), missed)
 
     def merged_lookup(self, k: AbstractValue, mode: ir.IndexMode) -> int:
         """What reading k from the tables of every merged chain of __index tables (chain_tables) gives."""
@@ -1588,7 +1616,9 @@ class _Solver:
             case Str(name):
                 self.edge(self.field(site, name), node)
                 self.edge(self.strings(site), node)
-                if name not in self.constructed.get(site, ()):
+                # a builtin is in its global from the start, so the global is nil only where the cart puts nil
+                builtin = site == GLOBALS and self.is_builtin(name.decode("latin1"))
+                if name not in self.constructed.get(site, ()) and not builtin:
                     self.add(node, NIL_VALUE)
             case Primitive.NUMBER:
                 self.edge(self.elements(site), node)

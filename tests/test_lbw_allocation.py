@@ -19,7 +19,7 @@ def planned_function(fields, budget=FrameBudget(), returned=frozenset(), disable
                                      if op.source.expression not in returned},
                               returned=returned, result_fields=max(fields) if returned else 0, disabled=disabled)
     entries = frozenset({1}) if returned else frozenset()
-    return function, plan_allocations({1: function}, {1: summary}, entries, {1: {}}, budget)[1]
+    return function, plan_allocations({1: function}, {1: summary}, entries, {1: {}}, {1: {}}, budget)[1]
 
 
 def targets(function):
@@ -143,7 +143,7 @@ def test_zero_frame_budget_is_a_planner_decision():
     compiler = cart('function main() local p={x=1} printh(p.x) end')
     compiler.allocations = plan_allocations(compiler.lowered_functions, compiler.storage.summaries,
                                            frozenset(fid for fid, entry in compiler.native_functions.items() if entry.storage),
-                                           compiler.metamethod_calls, FrameBudget(limit=0))
+                                           compiler.metamethod_calls, compiler.direct_calls, FrameBudget(limit=0))
     main = next(info for info in compiler.res.functions.values() if info.node is not None and info.node.name == 'main')
     assert set(targets(compiler.allocations[id(main)].normal)) == {ir.HEAP_STORAGE}
 

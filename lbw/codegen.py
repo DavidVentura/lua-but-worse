@@ -38,7 +38,7 @@ from .ir import lower as lower_functions
 from . import valueflow
 from .backend import ARITH_C, FunctionEmitter
 from .layout import CHAR_STRS, layout
-from .access import Tables, merged_keys
+from .access import Tables, merged_keys, read as planned_read
 from .fieldcode import FieldCode
 from .slots import Layout, SlotKind, arrangements, element_kind
 from .resumable import resumable_functions
@@ -156,6 +156,26 @@ class MetamethodCall:
     # which can also be something else, which the runtime's generic arithmetic
     # handles, maybe through the other operand's metamethod
     guarded: bool
+
+
+# a call reaching more functions than these goes through the closure's own entry: the identity tests that pick one
+# run one after another
+MAX_DISPATCHED = 16
+
+
+@dataclass(frozen=True)
+class Dispatch:
+    """How a call through a value reaches what it can call: each of targets straight through its native entry, a
+    cart function by id(FunctionInfo) or a builtin by name, told apart by the closure's identity when there are
+    several, and the dynamic call for anything else the value can be when guarded."""
+    targets: tuple[int | str, ...]
+    guarded: bool
+    # the value is nothing else than one of targets or nil, which calling errors for
+    nil_otherwise: bool = False
+
+    @property
+    def tested(self) -> bool:
+        return self.guarded or len(self.targets) > 1
 
 
 @dataclass(frozen=True)
@@ -317,14 +337,15 @@ def site_tables(flow: valueflow.ValueFlow, shape_keys: dict[int, tuple[bytes, ..
                   lambda sites, name: tables_of(flow.handlers(sites, (name.decode('latin1'),))))
 
 
-def frame_built(functions: Iterable[tuple[int, ir.Function]], metamethod_calls: dict[int, dict[ir.Value, int]]) -> frozenset[int]:
+def frame_built(functions: Iterable[tuple[int, ir.Function]], metamethod_calls: dict[int, dict[ir.Value, int]],
+                direct_calls: dict[int, dict[ir.Value, int]]) -> frozenset[int]:
     """The constructor sites whose tables can be built in a frame's storage: those whose own frame keeps them, and
     those built where the caller says when some call, or operator calling its metamethod, passes a frame's."""
     functions = list(functions)
-    framing = {op.target.function if isinstance(op, ir.Call) else metamethod_calls[fid][op.result]
+    framing = {op.target.function if isinstance(op, ir.Call) and isinstance(op.target, ir.Direct)
+               else direct_calls[fid][op.result] if isinstance(op, ir.Call) else metamethod_calls[fid][op.result]
                for fid, function in functions for block in function.blocks for op in block.operations
-               if (isinstance(op, ir.Call) and isinstance(op.target, ir.Direct) or isinstance(op, ir.Compute))
-               and not isinstance(op.result_storage, ir.HeapStorage)}
+               if isinstance(op, (ir.Call, ir.Compute)) and not isinstance(op.result_storage, ir.HeapStorage)}
     return frozenset(op.source.expression for fid, function in functions for block in function.blocks
                      for op in block.operations
                      if isinstance(op, ir.Allocate) and (isinstance(op.storage, (ir.FrameStorage, ir.ArenaStorage))
@@ -454,9 +475,20 @@ class CartGen:
                                   if isinstance(op, ir.Compute) and (call := self.metamethod_call(invocations[fid], op))
                                   is not None and not call.guarded}
                                  for fid, function in self.lowered_functions.items()}
+        self.source_order = {id(info): position for position, (info, _) in enumerate(self.function_bodies())}
+        # what a call through a value can reach, where the flow knows it, is called straight through native entries
+        self.dispatches = {fid: {op.result: dispatch for block in function.blocks for op in block.operations
+                                 if isinstance(op, ir.Call) and (dispatch := self.call_dispatch(fid, invocations[fid], op))
+                                 is not None}
+                           for fid, function in self.lowered_functions.items()}
+        # a call surely reaching one cart function is a call of it to the storage analysis, as an operator calling
+        # its metamethod is
+        self.direct_calls = {fid: {result: dispatch.targets[0] for result, dispatch in dispatches.items()
+                                   if not dispatch.tested and isinstance(dispatch.targets[0], int)}
+                             for fid, dispatches in self.dispatches.items()}
         self.storage = StorageAnalysis(self.lowered_functions, self.resumable, invocations,
                                        {fid: scan.callees for fid, scan in self.effects.scans.items()}, self.facts,
-                                       self.metamethod_calls)
+                                       self.metamethod_calls, self.direct_calls)
         self.borrowed_loops = frozenset().union(*(
             borrowed_loops(self.table_writes, function)
             for fid, function in self.lowered_functions.items()))
@@ -477,7 +509,8 @@ class CartGen:
                                                           layout, storage=True)
         summaries = {fid: self.storage.function_id(fid) for fid in self.lowered_functions}
         self.allocations = plan_allocations(self.lowered_functions, summaries, frozenset(
-            fid for fid, entry in self.native_functions.items() if entry.storage), self.metamethod_calls)
+            fid for fid, entry in self.native_functions.items() if entry.storage), self.metamethod_calls,
+            self.direct_calls)
         # a table that holds one built in a frame doesn't outlive it, so only the tables some function keeps to itself
         # can, and only their slots and elements need to keep those as values
         self.frame_holders = frozenset().union(*(summary.frame_holders for summary in summaries.values()))
@@ -524,6 +557,85 @@ class CartGen:
         if any(t == NUM and not only(facts.get(value), NUM) for t, value in zip(entry.params, operands)):
             return None
         return MetamethodCall(function, operands, source, facts.get(source) != TAB)
+
+    def call_dispatch(self, function: int, facts, op: ir.Call) -> Optional[Dispatch]:
+        """How a call through a value or a method call reaches what the flow shows it can call, when some of that
+        can be called straight through a native entry: a resumable function's calls stay the runtime's, which can
+        resume them."""
+        if function in self.resumable or function in self.unreached:
+            return None
+        match op.target:
+            case ir.Indirect(value):
+                values, closure = self.flow.value(function, value), True
+            case ir.Method(name):
+                receiver = op.arguments.prefix[0]
+                shapes = facts.shape(receiver)
+                # the closure is what the planned read of the method gives
+                closure = not shapes.unknown and bool(facts.get(receiver) & TAB) \
+                    and planned_read(shapes.sites, name, self.tables) is not None
+                values = self.flow.method(function, op.result)
+            case _:
+                return None
+        if not values:
+            return None
+        # in the order the functions are in the source, as ids would differ from one compile to the next
+        targets = sorted((target for value in values
+                          if (target := self.direct_target(value, op.arguments, facts, closure)) is not None),
+                         key=lambda target: (0, self.source_order[target], "") if isinstance(target, int)
+                         else (1, 0, target))
+        if not targets or len(targets) > MAX_DISPATCHED:
+            return None
+        if len(targets) < len(values) or len(targets) > 1:
+            # a builtin's generic entry is what the dynamic call reaches anyway, which a test of the value would
+            # only add to: only its typed entries are worth telling it apart for
+            targets = [target for target in targets if isinstance(target, int) or self.native_builtin(target, op.arguments, facts)]
+            if not targets:
+                return None
+        others = len(values) - len(targets)
+        dispatch = Dispatch(tuple(targets), others > 0, others == 1 and valueflow.Primitive.NIL in values)
+        # the branches telling targets apart each pass the arguments, which a trailing call's values can't be twice
+        if dispatch.tested and (not closure or op.arguments.tail is not None):
+            return None
+        # a method found by the runtime's lookup, which an __index function can take, is still looked up
+        if isinstance(op.target, ir.Method) and not closure and facts.operation_facts[op.result].lookup:
+            return None
+        return dispatch
+
+    def direct_target(self, value, arguments: ir.Arguments, facts, closure: bool) -> Optional[int | str]:
+        """What a call through value calls directly: a cart function by its native entry, when the arguments fit it
+        and its captures can be read from the closure, or a builtin."""
+        match value:
+            case valueflow.Native(name) if name != "yield" and name in self.builtins:
+                return name
+            case valueflow.Fn(function):
+                entry = self.native_functions.get(function)
+                if entry is None or function in self.specialized or function in self.resumable \
+                        or entry.captures and not closure or not self.numbers_fit(entry, arguments, facts):
+                    return None
+                return function
+        return None
+
+    def native_builtin(self, name: str, arguments: ir.Arguments, facts) -> bool:
+        """Whether a call of the builtin with these arguments has an entry of its own, rather than the generic one."""
+        if name in self.direct:
+            return facts.direct_entry(name, arguments) is not None
+        return name in NATIVE_BUILTINS and facts.fitting_entry(NATIVE_BUILTINS[name], arguments) is not None
+
+    @staticmethod
+    def numbers_fit(entry: "NativeEntry", arguments: ir.Arguments, facts) -> bool:
+        """Whether every numeric parameter of a positional entry surely gets a number or its default."""
+        if entry.layout != ArgumentLayout.POSITIONAL:
+            return True
+        count = facts.count(arguments.tail) if arguments.tail is not None else ResultCount(0)
+        known = len(arguments.prefix) + (count.value or 0)
+        types = facts.arguments(arguments, max(len(entry.params), len(arguments.prefix)))
+        for i, t in enumerate(entry.params):
+            if t != NUM:
+                continue
+            missing = i >= known if count.value is not None else i >= len(arguments.prefix)
+            if missing and i < len(entry.params) - len(entry.defaults) or not missing and types[i] != NUM:
+                return False
+        return True
 
     def entry_params(self, info: FunctionInfo, body: Body) -> tuple[int, ...]:
         parameters = self.type_summaries.functions[id(info)].parameters(body)
@@ -675,7 +787,8 @@ class CartGen:
         self.function_names[id(self.res.main)] = main_name
         emitted = self.emitted_bodies()
         # a table built in a frame's storage is a pointer, which a table handle can't hold
-        framed = frame_built(((id(info), function) for info, function, _ in emitted), self.metamethod_calls)
+        framed = frame_built(((id(info), function) for info, function, _ in emitted), self.metamethod_calls,
+                             self.direct_calls)
         shape_keys = self.type_summaries.shape_keys
         boxed = frozenset((site, name) for site, keys in shape_keys.items() if site in self.frame_holders for name in keys
                           if any(isinstance(value, valueflow.Table) and value.site in framed

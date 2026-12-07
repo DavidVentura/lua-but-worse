@@ -80,7 +80,9 @@ def test_absent_keys_and_nil_slots_follow_index_tables(tmp_path, run_cart, kind_
     '''
     generated = compile_source(EVALUATOR, source, test_hooks=True)
     main = function_body(generated, "main")
-    assert "INHERIT" in main and "rt_call_method(" in main and "rt_method_call(" not in main
+    # o:go() reaches base.go or what replaces it, told apart by the closure the method read gives
+    assert "INHERIT" in main and "rt_call_method(" not in main and "rt_method_call(" not in main
+    assert re.search(r"idx == CL_f\d+_(base_go|anon)\)", main)
     check(source, tmp_path, run_cart, kind_checks, ['6 3 k [nil]', '10 5', '-1', '[nil]'])
 
 

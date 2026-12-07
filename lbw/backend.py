@@ -2337,6 +2337,10 @@ class FunctionEmitter:
             return
         # storage planned for the one result can only be passed through the native entry, and the values past it
         # are nil
+        dispatch = self.cart.dispatches[id(self.info)].get(op.result)
+        if dispatch is not None and (wanted <= 1 or op.result_storage != ir.HEAP_STORAGE):
+            self.dispatched_call(op, dispatch, wanted)
+            return
         if wanted <= 1 or op.result_storage != ir.HEAP_STORAGE:
             native = self.native_call(op)
             if native is not None:
@@ -2354,6 +2358,116 @@ class FunctionEmitter:
         self.nslots += wanted
         self.call_into(op, f"&{self.slot_ref(base)}", str(wanted))
         self.bundle_items[op.result] = [Emitted(Repr.VALUE, self.slot_ref(base + i), owned=base + i) for i in range(wanted)]
+
+    def dispatched_call(self, op: ir.Call, dispatch, wanted: int):
+        """A call through a value made straight to what it can reach (codegen's Dispatch): to its one target, or
+        to the one of several whose closure the value is, and through the dynamic call when it's none of them."""
+        callee = self.dispatched_callee(op, dispatch)
+        captures = any(isinstance(target, int) and self.res_function(target).upvalues for target in dispatch.targets)
+        held = None
+        if captures and isinstance(op.target, ir.Method):
+            # the method may replace itself in its receiver while it runs, and its captures are its closure's
+            held = self.new_label("m")
+            self.declare(CType.VALUE, held, callee)
+            self.emit(f"rt_incref({held});")
+            callee = held
+        if not dispatch.tested:
+            closure = f"rt_closure_get({callee})" if callee is not None else None
+            item = self.dispatch_target(op, dispatch.targets[0], closure, wanted)
+            if held is not None:
+                self.emit(f"rt_decref({held});")
+            self.bundle_items[op.result] = [item] if wanted >= 1 or item.owned is not None else []
+            return
+        assert op.arguments.tail is None, "a call telling its targets apart has no trailing values"
+        out = self.result_slot_item() if wanted >= 1 else None
+        value = self.new_label("f")
+        self.declare(CType.VALUE, value, callee)
+        closure = None
+        if captures:
+            closure = self.new_label("cl")
+            self.declare(CType.CLOSURE, closure, f"{value}.tag == RT_FUN_COUNTED ? rt_closure_get({value}) : NULL")
+        for i, target in enumerate(dispatch.targets):
+            last = i == len(dispatch.targets) - 1 and not dispatch.guarded
+            lead = "" if i == 0 else "else "
+            self.emit(f"{lead}{{" if last else f"{lead}if ({self.identity_test(target, value, closure)}) {{")
+            item = self.dispatch_target(op, target, closure, wanted)
+            if out is not None:
+                self.take_item(out.c, item)
+            elif item.owned is not None:
+                # a result nothing wants, which the branches can't each hand on
+                self.emit(f"rt_release(&{item.c});")
+                self.free_slots.append(item.owned)
+            self.emit("}")
+        if dispatch.nil_otherwise:
+            # calling nil errors before the arguments are looked at, with the message the dynamic call gives
+            if isinstance(op.target, ir.Method):
+                self.emit(f"else rt_call_method(NULL, 0, {value}, {self.cart.const_str(op.target.name)}, NULL, 0);")
+            else:
+                self.emit(f"else rt_call(NULL, 0, {value}, NULL, 0);")
+        elif dispatch.guarded:
+            self.emit("else {")
+            self.call_into(op, f"&{out.c}" if out is not None else "NULL", "1" if out is not None else "0")
+            self.emit("}")
+        if held is not None:
+            self.emit(f"rt_decref({held});")
+        self.bundle_items[op.result] = [out] if out is not None else []
+
+    def dispatched_callee(self, op: ir.Call, dispatch) -> Optional[str]:
+        """The C of the closure a dispatched call is through, when it tests it or passes a target its captures; a
+        method's is what the planned read of it gives."""
+        if not dispatch.tested and not any(isinstance(target, int) and self.res_function(target).upvalues
+                                           for target in dispatch.targets):
+            return None
+        match op.target:
+            case ir.Indirect(value):
+                return self.value_c(value)
+            case ir.Method(name):
+                method = self.named_read(op.arguments.prefix[0], name)
+                assert method is not None and method.form == Form.VALUE, "a dispatched method has a planned read"
+                return method.code
+        raise AssertionError(op.target)
+
+    def identity_test(self, target: int | str, value: str, closure: Optional[str]) -> str:
+        """Whether value is the closure of target: the one pinned closure a function without captures or a builtin
+        has, at its handle, or one of a capturing function's, whose entry is the function's."""
+        if isinstance(target, str):
+            handle = self.cart.closure_handle(self.cart.builtin_wrapper(target))
+            return f"{value}.tag == RT_FUN_PINNED && {value}.idx == {handle}"
+        info = self.res_function(target)
+        name = self.cart.function_name(info)
+        if info.upvalues:
+            return f"{closure} != NULL && {closure}->fn == {name}"
+        return f"{value}.tag == RT_FUN_PINNED && {value}.idx == {self.cart.closure_handle(name)}"
+
+    def dispatch_target(self, op: ir.Call, target: int | str, closure: Optional[str], wanted: int) -> Emitted:
+        """One target of a dispatched call called with its arguments: a cart function through its native entry,
+        a builtin through the entry a call naming it would take."""
+        if isinstance(target, int):
+            item = self.native_call(op, ir.Direct(target), closure)
+            assert item is not None, "a dispatched function's native entry fits the call"
+            return item
+        item = self.native_call(op, ir.Builtin(target))
+        if item is not None:
+            return item
+        args, n = self.arguments_array(op.arguments), self.arguments_count(op.arguments)
+        symbol = self.cart.builtin_symbol(target)
+        if wanted == 0:
+            self.emit(f"{symbol}(NULL, 0, {args}, {n});")
+            item = Emitted(Repr.SCALAR, "RT_NIL_V")
+        else:
+            item = self.result_slot_item()
+            self.emit(f"{symbol}(&{item.c}, 1, {args}, {n});")
+        self.finish_tail(op, op.arguments)
+        return item
+
+    def take_item(self, target: str, item: Emitted):
+        """Moves what a branch's call gave into the slot every branch gives its result in."""
+        if item.owned is not None:
+            self.emit(f"{target} = {item.c}; {item.c} = RT_NIL_V;")
+            self.free_slots.append(item.owned)
+            item.owned = None
+            return
+        self.emit(f"{target} = {self.value_of(item)};")
 
     def joined_number(self, op: ir.Call, wanted: Optional[int]):
         from .codegen import ReturnKind
@@ -2556,16 +2670,18 @@ class FunctionEmitter:
         self.lines.append(f"resume_{k}:;")
         self.emit(f"if ({call}) {{ F->base.resume_at = {k}; return; }}")
 
-    def native_call(self, op: ir.Call) -> Optional[Emitted]:
+    def native_call(self, op: ir.Call, target=None, closure: Optional[str] = None) -> Optional[Emitted]:
         """The call made through a native entry or straight to numeric code, if it has one: its single result
-        (an empty item for calls that give none)."""
+        (an empty item for calls that give none). A call through a value names the target it reaches, and the C of
+        the closure whose captures that takes."""
         from .codegen import NATIVE_BUILTINS, ArgumentLayout
         arguments = op.arguments
+        target = op.target if target is None else target
         numeric = self.numeric_call(op)
         if numeric is not None:
             return numeric
         storage = None
-        match op.target:
+        match target:
             case ir.Direct(function):
                 storage = self.storage_target(op.result_storage)
                 entry = self.cart.native_functions.get(function)
@@ -2604,7 +2720,8 @@ class FunctionEmitter:
                     return None
         args = [storage or "NULL"] if entry.storage else []
         if entry.captures:
-            args.append(f"rt_closure_get(G[{self.cart.global_index(self.cart.function_globals[op.target.function])}])")
+            args.append(closure if closure is not None else
+                        f"rt_closure_get(G[{self.cart.global_index(self.cart.function_globals[target.function])}])")
         if entry.layout == ArgumentLayout.PACKED or (count.value is None and not forward_varargs):
             if tail is not None and count.value is None and tail not in self.expanded:
                 if isinstance(tail_source, ir.Variadic):
