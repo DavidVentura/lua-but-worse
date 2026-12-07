@@ -684,6 +684,12 @@ static inline __attribute__((always_inline)) rt_table* rt_heap_indexed_table(con
     if (!rt_is_table(t)) rt_index_fail(t);
     return view->items[t.idx];
 }
+// What setting a table's metatable writes: its handle, with the reference the table takes. rt_setmetatable does this
+// after its checks, and a cart does only this for a table it just built, which has no metatable to release.
+static inline void rt_meta_put(rt_table* t, rt_value meta) {
+    rt_incref(meta);
+    t->meta = meta.tag == RT_NIL ? 0 : (uint16_t)(meta.idx + 1u);
+}
 // A checking cart's table for an element access, verified to be a table whose array part keeps `kind`, indexing what
 // isn't one erroring as it would; and for a read the compiler proved finds an element at key, that it does
 rt_table* rt_checked_elements(rt_value t, rt_slot_kind kind);

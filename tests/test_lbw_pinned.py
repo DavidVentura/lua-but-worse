@@ -168,8 +168,8 @@ def test_a_pinned_global_tables_reads_and_passes_count_no_references(tmp_path, r
     generated = compile_source(EVALUATOR, source, test_hooks=True)
     assert pinned_tables(generated) == 1 and "rt_pin_table(" in generated
     hold = function_body(generated, "hold")
-    assert "rt_setmetatable" in hold
-    assert not REFCOUNTING.findall(hold.split("rt_setmetatable")[0]), hold
+    assert "rt_meta_put" in hold
+    assert not REFCOUNTING.findall(hold.split("rt_meta_put")[0]), hold
     assert run_lua(source, tmp_path, run_cart) == ["true", "3", "true"]
 
 

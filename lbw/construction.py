@@ -30,6 +30,8 @@ class _Fresh:
     # whether code that runs later could find it: a path stored it in a global or a captured local, or a closure
     # captured it
     exposed: bool = False
+    # whether some path so far gave it a metatable
+    metatabled: bool = False
 
     def but(self, **changes) -> "_Fresh":
         return replace(self, **changes)
@@ -67,8 +69,9 @@ def _given_by(op: ir.Call, state: _Fresh, given: Given) -> bool:
 
 def _transfer(state: _State, block: ir.Block, allocation: Optional[ir.Allocate], position: Optional[int],
               constants: dict, uses: dict[int, tuple[ir.Value, ...]], escape: Callable[[_Fresh], None],
-              given: Given = _nothing_given) -> _State:
-    """`position` is where the constructor is in the block, if it's there."""
+              given: Given = _nothing_given, first: Callable[[ir.SetMetatable], None] = lambda _op: None) -> _State:
+    """`position` is where the constructor is in the block, if it's there; first is told of each setmetatable that
+    gives the table its first metatable on every path."""
     operations = block.operations
     at = 0
     while at < len(operations):
@@ -99,8 +102,10 @@ def _transfer(state: _State, block: ir.Block, allocation: Optional[ir.Allocate],
                     state = state.but(keys=state.keys | {named})
                 continue
             case ir.SetMetatable(result, owner, metatable) if owner in state.values and metatable not in state.values:
+                if not state.metatabled:
+                    first(op)
                 # setmetatable gives back the table it was given
-                state = state.but(values=state.values | {result}, metatable=True)
+                state = state.but(values=state.values | {result}, metatable=True, metatabled=True)
                 continue
             case ir.Store(LocalRef(var), value) if not var.boxed:
                 holders = state.holders | {var} if value in state.values else state.holders - {var}
@@ -145,13 +150,15 @@ def _met(states: list[_Fresh]) -> _Fresh:
                   frozenset.intersection(*(state.values for state in states)),
                   all(state.metatable for state in states),
                   frozenset.intersection(*(state.shared for state in states)),
-                  any(state.exposed for state in states))
+                  any(state.exposed for state in states), any(state.metatabled for state in states))
 
 
 def _escapes(function: ir.Function, allocation: ir.Allocate, at: int, position: int,
-             uses: dict[int, tuple[ir.Value, ...]], given: Given = _nothing_given) -> list[_Fresh]:
+             uses: dict[int, tuple[ir.Value, ...]], given: Given = _nothing_given,
+             first: Callable[[ir.SetMetatable], None] = lambda _op: None) -> list[_Fresh]:
     """What was done to the table the constructor at `position` in block `at` builds at each point where it can
-    escape, given the values each operation and block end of the function uses by its id."""
+    escape, given the values each operation and block end of the function uses by its id; first is told of each
+    setmetatable giving it its first metatable."""
     blocks = {block.index: block for block in function.blocks}
     predecessors: dict[int, list[int]] = {index: [] for index in blocks}
     for block in function.blocks:
@@ -182,9 +189,10 @@ def _escapes(function: ir.Function, allocation: ir.Allocate, at: int, position: 
     def ignore(_state):
         pass
 
-    def transfer(state: _State, index: int, escape: Callable[[_Fresh], None]) -> _State:
+    def transfer(state: _State, index: int, escape: Callable[[_Fresh], None],
+                 told: Callable[[ir.SetMetatable], None] = lambda _op: None) -> _State:
         return _transfer(state, blocks[index], allocation, position if index == at else None, function.constants,
-                         uses, escape, given)
+                         uses, escape, given, told)
 
     pending = [at]
     while pending:
@@ -200,7 +208,7 @@ def _escapes(function: ir.Function, allocation: ir.Allocate, at: int, position: 
         if state is _ESCAPED:
             # a path still holding a fresh table meets one where it escaped or was never built
             found.extend(out[p] for p in predecessors[index] if out.get(p) is not None)
-        transfer(state, index, found.append)
+        transfer(state, index, found.append, first)
     return found
 
 
@@ -284,6 +292,20 @@ def metatable_givers(functions: dict[int, ir.Function],
                 found[fid] |= gives
                 changed = True
     return found
+
+
+def first_metatables(function: ir.Function) -> frozenset[int]:
+    """The setmetatable calls, by id, that give a table its first metatable while nothing but the code that built it
+    can see it, so it has none to release and nothing else can have given it one."""
+    if not any(isinstance(op, ir.SetMetatable) for block in function.blocks for op in block.operations):
+        return frozenset()
+    uses = {id(item): ir.operands(item) for block in function.blocks for item in (*block.operations, block.end)}
+    found: set[int] = set()
+    for block in function.blocks:
+        for position, op in enumerate(block.operations):
+            if isinstance(op, ir.Allocate):
+                _escapes(function, op, block.index, position, uses, first=lambda told: found.add(id(told)))
+    return frozenset(found)
 
 
 @dataclass(frozen=True)

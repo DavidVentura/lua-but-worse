@@ -2142,8 +2142,7 @@ void rt_setmetatable(rt_value tv, rt_value meta) {
     if (rt_type_of(meta) != RT_TYPE_TAB && meta.tag != RT_NIL) rt_error("metatable must be a table or nil");
     rt_table* t = tab(tv);
     rt_value old = t->meta ? rt_handle_value(pinned, RT_SLOT_TABLE, t->meta - 1u) : RT_NIL_V;
-    rt_incref(meta);
-    t->meta = meta.tag == RT_NIL ? 0 : meta.idx + 1;
+    rt_meta_put(t, meta);
     rt_decref(old);
 }
 

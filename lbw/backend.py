@@ -24,6 +24,7 @@ from .presize import Growth
 from .table_writes import METATABLE_KEYS, Keys
 from .calls import Invocation, passed
 from .controlflow import executable
+from .construction import first_metatables
 from .valueflow import kind as value_kind
 from .slots import Handle, Holds, Placement, Repr as SlotRepr, SlotKind
 from . import access
@@ -201,6 +202,7 @@ class FunctionEmitter:
         self.info = info
         self.c_name = c_name
         self.function = executable(function, cart.type_summaries.flow, body)
+        self.first_metatables = first_metatables(self.function)
         self.res = cart.res
         self.resumable = info.index in cart.resumable
         self.c_locals = CLocals("F" if self.resumable else None)
@@ -1561,7 +1563,7 @@ class FunctionEmitter:
             case ir.Random(result, owner):
                 self.random(result, owner)
             case ir.SetMetatable(result, owner, metatable):
-                self.set_metatable(result, owner, metatable)
+                self.set_metatable(op)
             case ir.Pick(result, bundle, index):
                 self.pick(result, bundle, index)
             case ir.Closure(result, captures, function):
@@ -2355,20 +2357,43 @@ class FunctionEmitter:
             item.owned = None
         return truth
 
-    def set_metatable(self, result: ir.Value, owner: ir.Value, metatable: ir.Value):
+    def set_metatable(self, op: ir.SetMetatable):
+        result, owner, metatable = op.result, op.owner, op.metatable
         # setmetatable gives back the table it was given, so only a result something reads takes a reference
         if result not in self.uses:
-            self.emit(f"rt_setmetatable({self.value_c(owner)}, {self.value_c(metatable)});")
+            self.store_metatable(op, self.value_c(owner))
             return
         taken = self.take(owner)
-        if taken is None:
+        if taken is None and not self.puts_metatable(op):
             self.define_owned(result, f"rt_std_setmetatable({self.value_c(owner)}, {self.value_c(metatable)})")
             return
-        self.emit(f"rt_setmetatable({taken.c}, {self.value_c(metatable)});")
+        if taken is None:
+            self.store_metatable(op, self.value_c(owner))
+            slot = self.slot()
+            self.fill_copy(self.slot_ref(slot), self.value_c(owner), self.ownership[owner])
+            self.values[result] = Emitted(Repr.VALUE, self.slot_ref(slot), owned=slot)
+            return
+        self.store_metatable(op, taken.c)
         slot = self.slot()
         self.fill(self.slot_ref(slot), taken.c)
         self.give_up(taken)
         self.values[result] = Emitted(Repr.VALUE, self.slot_ref(slot), owned=slot)
+
+    def puts_metatable(self, op: ir.SetMetatable) -> bool:
+        """Whether a setmetatable gives a table just built, which has none, a metatable that is a table of the heap
+        or nil: nothing it checks can fail and there is nothing to release, so the metatable goes straight in."""
+        meta = self.flow.shape(op.metatable)
+        return id(op) in self.first_metatables and only(self.flow.get(op.metatable), TAB | NIL) \
+            and not meta.unknown and not any(site in self.cart.fields.framed for site in meta.sites)
+
+    def store_metatable(self, op: ir.SetMetatable, table: str):
+        """Sets the metatable of a table, given as its C, as rt_setmetatable puts it there where puts_metatable."""
+        if not self.puts_metatable(op):
+            self.emit(f"rt_setmetatable({table}, {self.value_c(op.metatable)});")
+            return
+        heap = not any(site in self.cart.fields.framed for site in self.flow.shape(op.owner).sites)
+        struct = f"rt_heap_table_of(&TV, {table})" if heap else f"rt_table_of(&TV, {table})"
+        self.emit(f"rt_meta_put({struct}, {self.value_c(op.metatable)});")
 
     def append(self, op: ir.Append):
         # add() picks its form by how many arguments it really gets, which a trailing call decides
