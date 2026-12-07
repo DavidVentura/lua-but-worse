@@ -2167,19 +2167,22 @@ typedef struct {
 
 static void coroutine_free(uint16_t idx);
 
+// A heap table's count is the one most taken and released, so its tag is tested first; the rest switch on the tag
+// without its local bit, which keeps the cases as close together as the types
 void rt_incref_obj(rt_value v) {
-    switch (v.tag) {
+    if (v.tag == RT_TAB) {
+        if (table_refs[v.idx] == UINT16_MAX) rt_error("table reference count overflow");
+        table_refs[v.idx]++;
+        return;
+    }
+    switch (v.tag & (RT_TYPE_MASK | RT_COUNTED)) {
         case RT_STR_COUNTED:
             if (strs[v.idx].refs == UINT16_MAX) rt_error("string reference count overflow");
             strs[v.idx].refs++;
             return;
-        case RT_LOCAL_TAB:
+        case RT_TAB:
             if (v.local->refs == UINT16_MAX) rt_error("table reference count overflow");
             v.local->refs++;
-            return;
-        case RT_TAB:
-            if (table_refs[v.idx] == UINT16_MAX) rt_error("table reference count overflow");
-            table_refs[v.idx]++;
             return;
         case RT_FUN_COUNTED: {
             rt_closure* c = closures.items[v.idx];
@@ -2199,17 +2202,18 @@ void rt_incref_obj(rt_value v) {
 }
 
 void rt_decref_obj(rt_value v) {
-    switch (v.tag) {
+    if (v.tag == RT_TAB) {
+        if (table_refs[v.idx] == 0) rt_error("table released more times than referenced");
+        if (--table_refs[v.idx] == 0) table_free(v.idx);
+        return;
+    }
+    switch (v.tag & (RT_TYPE_MASK | RT_COUNTED)) {
         case RT_STR_COUNTED:
             str_decref(v.idx);
             return;
-        case RT_LOCAL_TAB:
+        case RT_TAB:
             if (v.local->refs == 0) rt_error("table released more times than referenced");
             if (--v.local->refs == 0) table_destroy(&v.local->header);
-            return;
-        case RT_TAB:
-            if (table_refs[v.idx] == 0) rt_error("table released more times than referenced");
-            if (--table_refs[v.idx] == 0) table_free(v.idx);
             return;
         case RT_FUN_COUNTED: {
             rt_closure* c = closures.items[v.idx];
