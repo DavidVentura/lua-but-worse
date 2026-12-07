@@ -264,3 +264,75 @@ def test_a_reference_moves_on_the_path_where_it_dies_and_is_released_on_the_othe
     end
     '''
     assert run_lines(source, tmp_path, run_cart) == ["2", "1", "true", "0"]
+
+
+def test_an_element_lent_by_the_step_outlives_its_removal_and_a_store_elsewhere_keeps_its_own(tmp_path, run_cart):
+    # the bodies remove what they were given, and call code the compiler can't see into, so no element is lent from
+    # the table: the step's own reference keeps each alive until the next step
+    source = '''
+    function make(n)
+        local t={}
+        for i=1,n do add(t,{n=i,tag="e"..i}) end
+        return t
+    end
+    function main()
+        local before=__internal_debug_tables_used()
+        local hook=function(t,e) if e.n%2==0 then del(t,e) end end
+        local t=make(6)
+        local kept,last={}
+        for e in all(t) do
+            hook(t,e)
+            del(t,e)
+            if e.n%3==0 then add(kept,e) end
+            last=e
+            printh(e.tag)
+        end
+        printh(#t..","..#kept..","..last.n)
+        local u=make(4)
+        foreach(u,function(e) del(u,e) printh(e.n) end)
+        local w={a={n=1},b={n=2},c={n=3}}
+        local seen=0
+        for k,v in pairs(w) do
+            w[k]=nil
+            seen+=v.n
+        end
+        printh(seen..","..tostr(next(w)==nil))
+        t,kept,last,u,w=nil,nil,nil,nil,nil
+        printh(__internal_debug_tables_used()-before)
+        return 0
+    end
+    '''
+    generated = compile_source(EVALUATOR, source, test_hooks=True)
+    main = function_body(generated, "main")
+    assert re.search(r"\bL\d+_e = rt_all_next_handle\(", main), main
+    assert re.search(r"\bL\d+_k = rt_pairs_next\(", main), main
+    assert run_lines(source, tmp_path, run_cart) == ["e1", "e2", "e3", "e4", "e5", "e6", "0,2,6",
+                                                     "1", "2", "3", "4", "6,true", "0"]
+
+
+def test_an_element_lent_by_the_step_survives_a_yield_inside_the_loop(tmp_path, run_cart):
+    source = '''
+    function worker(t)
+        for e in all(t) do
+            del(t,e)
+            yield(e)
+            printh(e.n)
+        end
+    end
+    function main()
+        local before=__internal_debug_tables_used()
+        local t={}
+        for i=1,3 do add(t,{n=i}) end
+        local co=cocreate(worker)
+        local ok,e=coresume(co,t)
+        while e do
+            t=nil
+            printh("got "..e.n)
+            ok,e=coresume(co)
+        end
+        co=nil
+        printh(__internal_debug_tables_used()-before)
+        return 0
+    end
+    '''
+    assert run_lines(source, tmp_path, run_cart) == ["got 1", "1", "got 2", "2", "got 3", "3", "0"]

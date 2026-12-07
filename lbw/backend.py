@@ -3090,16 +3090,16 @@ class FunctionEmitter:
                 self.fill(self.slot_ref(slot), f"rt_all_next_string({table}, &{state['cursor']})")
                 self.bundle_items[op.result] = [Emitted(Repr.VALUE, self.slot_ref(slot), owned=slot)]
                 return
+            element = self.new_label("e", op.result)
             if state["borrowed"]:
-                element = self.new_label("e", op.result)
-                self.declare(CType.VALUE, element, self.all_step("rt_all_next_borrowed", state["elements"],
-                                                                  (table, f"&{state['cursor']}")))
-                self.bundle_items[op.result] = [Emitted(Repr.VALUE, element)]
-                return
-            slot = self.slot()
-            self.fill(self.slot_ref(slot), self.all_step("rt_all_next", state["elements"],
-                                                         (table, f"&{state['cursor']}", f"&{self.slot_ref(state['last'])}")))
-            self.bundle_items[op.result] = [Emitted(Repr.VALUE, self.slot_ref(slot), owned=slot)]
+                step = self.all_step("rt_all_next_borrowed", state["elements"], (table, f"&{state['cursor']}"))
+            else:
+                # lent from the reference the step keeps of it to find its place again, which keeps it alive
+                # through a body removing it from the table until the next step
+                step = self.all_step("rt_all_next", state["elements"],
+                                     (table, f"&{state['cursor']}", f"&{self.slot_ref(state['last'])}"))
+            self.declare(CType.VALUE, element, step)
+            self.bundle_items[op.result] = [Emitted(Repr.VALUE, element)]
             return
         if op.state in self.walks and op.kind.visit == ir.Visit.SEQUENCE:
             self.ipairs_next(op, state, wanted)
@@ -3124,17 +3124,16 @@ class FunctionEmitter:
             self.declare(CType.VALUE, key, f"rt_pairs_next_borrowed({table}, {cursor}, &{value})")
             self.bundle_items[op.result] = [Emitted(Repr.VALUE, key), Emitted(Repr.VALUE, value)][:wanted]
             return
+        # the key is lent from the reference the step keeps of it to find its place again
         last = f"&{self.slot_ref(state['last'])}"
-        slot = self.slot()
         if wanted == 1:
-            self.fill(self.slot_ref(slot), f"rt_pairs_next({table}, {cursor}, {last}, NULL)")
-            self.bundle_items[op.result] = [Emitted(Repr.VALUE, self.slot_ref(slot), owned=slot)]
+            self.declare(CType.VALUE, key, f"rt_pairs_next({table}, {cursor}, {last}, NULL)")
+            self.bundle_items[op.result] = [Emitted(Repr.VALUE, key)]
             return
         value = self.slot()
         self.expect_empty(self.slot_ref(value))
-        self.fill(self.slot_ref(slot), f"rt_pairs_next({table}, {cursor}, {last}, &{self.slot_ref(value)})")
-        self.bundle_items[op.result] = [Emitted(Repr.VALUE, self.slot_ref(slot), owned=slot),
-                                        Emitted(Repr.VALUE, self.slot_ref(value), owned=value)]
+        self.declare(CType.VALUE, key, f"rt_pairs_next({table}, {cursor}, {last}, &{self.slot_ref(value)})")
+        self.bundle_items[op.result] = [Emitted(Repr.VALUE, key), Emitted(Repr.VALUE, self.slot_ref(value), owned=value)]
 
     def ipairs_next(self, op: ir.IteratorNext, state: dict, wanted: int):
         table, cursor = self.slot_ref(state["table"]), f"&{state['cursor']}"

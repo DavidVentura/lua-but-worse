@@ -441,8 +441,8 @@ uint16_t rt_rawlen(rt_value t);
 // iteration: writes the next key/value after `key` (nil to start); returns false at the end
 bool rt_next(rt_value t, rt_value key, rt_value* out_key, rt_value* out_value);
 // A pairs loop's step over a table or nil, giving what next(t, *last) would: *cursor is where the entry *last came
-// from, found again by next's own lookup only when the loop's body moved it. The key comes back owned and is kept
-// in *last too, the value goes to *value, owned, unless value is NULL; the key is nil at the end.
+// from, found again by next's own lookup only when the loop's body moved it. The key comes back lent: it is kept
+// in *last, which keeps it alive, and the value goes to *value, owned, unless value is NULL; the key is nil at the end.
 rt_value rt_pairs_next(rt_value t, int32_t* cursor, rt_value* last, rt_value* value);
 // borrowed, for a loop whose body can't write the table, so no entry can move or go
 rt_value rt_pairs_next_borrowed(rt_value t, int32_t* cursor, rt_value* value);
@@ -837,6 +837,7 @@ void rt_pairs_check(rt_value t);
 void rt_ipairs_check(rt_value t);
 void rt_next_check(rt_value t);
 void rt_inext_check(rt_value t);
+// the next element, lent from *last, which keeps it to find its place again should the loop's body move it
 rt_value rt_all_next(rt_value t, int32_t* cursor, rt_value* last);
 // borrowed; for a loop that can't write the table's integer keys, so no element can move or go
 rt_value rt_all_next_borrowed(rt_value t, int32_t* cursor);
@@ -949,7 +950,7 @@ static inline int32_t rt_std_bnot(rt_value a) {
 
 // Bumped whenever what carts and the firmware pass between them changes without changing the names below (a
 // value's layout, how it's passed): carts built for another number would load and then misbehave.
-#define RT_ABI 9
+#define RT_ABI 10
 
 // Every out-of-line symbol compiled carts may reference: the ELF loader resolves carts against this list,
 // so a function added above but missing here fails to load instead of linking against garbage.

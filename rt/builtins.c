@@ -382,7 +382,6 @@ void rt_bi_foreach(rt_value* out, uint8_t nout, const rt_value* args, uint16_t n
         rt_value v = all_step(t, &i, &last);
         if (v.tag == RT_NIL) break;
         rt_call(NULL, 0, f, &v, 1);
-        rt_decref(v);
     }
     rt_release(&last);
     rt_decref(f);
@@ -395,7 +394,7 @@ static void all_iter(rt_closure* self, rt_value* out, uint8_t nout, const rt_val
     int16_t i = self->up[1].v.num.i;
     rt_value v = all_step(self->up[0].v, &i, &self->up[2].v);
     self->up[1].v = RT_INT(i);
-    ret1_owned(out, nout, v);
+    ret1(out, nout, v);
 }
 
 static void empty_iter(rt_closure* self, rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {

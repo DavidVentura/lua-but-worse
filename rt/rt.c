@@ -1648,7 +1648,6 @@ rt_value rt_all_next(rt_value t, int32_t* cursor, rt_value* last) {
     }
     rt_incref(next);
     rt_move(last, next);
-    rt_incref(next);
     *cursor = i;
     return next;
 }
@@ -1831,7 +1830,6 @@ rt_value rt_pairs_next(rt_value tv, int32_t* cursor, rt_value* last, rt_value* v
     *cursor = pos;
     rt_store(last, k);
     if (value != NULL) rt_store(value, v);
-    rt_incref(k);
     return k;
 }
 
@@ -2872,7 +2870,6 @@ static inline __attribute__((always_inline)) rt_value all_next_of(rt_value t, in
     }
     rt_incref(next);
     rt_move(last, next);
-    rt_incref(next);
     *cursor = i;
     return next;
 }
