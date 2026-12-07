@@ -923,3 +923,20 @@ def test_collapsing_cycles_leaves_every_set_as_it_was(monkeypatch):
     assert not merged
     assert collapsed.bits.keys() == apart.bits.keys()
     assert all(collapsed._get(key) == apart._get(key) for key in apart.bits)
+
+
+def test_an_edge_without_nil_passes_values_on_without_decoding_them(monkeypatch):
+    # the reads of a cart whose every table can hold every value pass very many values on through these edges, at
+    # every step, and decoding them to take nil out and encoding the rest again cost as much as all of them
+    solver = valueflow._Solver(None, {}, {}, lambda name: False, {}, {}, set())
+    source, target = solver.node(("source",)), solver.node(("target",))
+    solver.edge_without(source, target, valueflow.NIL_VALUE)
+    texts = {Str(b"w%d" % i) for i in range(100)}
+    decoded = []
+    decode = solver.decode
+    monkeypatch.setattr(solver, "decode", lambda bits: decoded.append(bits) or decode(bits))
+    solver.add(source, {Primitive.NIL} | texts)
+    solver.run()
+    assert not decoded
+    assert solver.held(target) == texts
+

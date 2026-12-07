@@ -578,6 +578,15 @@ class ValueFlow:
         return self.field(GLOBALS, p8scii.encode(name))
 
 
+@dataclass(frozen=True)
+class _Without:
+    """A watcher passing on what its node gains but the excluded values, as bits: one decoding them into values to
+    take those out and encoding the rest again for its target costs as much as the values it passes on, at every
+    step, and the reads of what a cart's every table can hold pass on very many."""
+    target: int
+    excluded: int
+
+
 class _Solver:
     def __init__(self, res: Resolution, functions: dict[int, ir.Function], infos: dict[int, FunctionInfo],
                  is_builtin: Callable[[str], bool], direct: dict, facts: dict[str, Builtin], initialized: set[str]):
@@ -759,7 +768,7 @@ class _Solver:
 
     def edge_without(self, source: int, target: int, excluded: frozenset):
         if self.once(("without", source, target)):
-            self.watch(source, lambda new: self.add(target, new - excluded))
+            self.watch(source, _Without(target, self.bits(excluded)))
 
     def edge(self, source: int, target: int):
         representative = self.representative
@@ -782,7 +791,7 @@ class _Solver:
             targets.add(target)
         self.add_bits(target, self.sets[source])
 
-    def watch(self, node: int, react: Callable[[frozenset], None]):
+    def watch(self, node: int, react: Callable[[frozenset], None] | _Without):
         """Calls react with what node holds now, and again with every value it gains."""
         if self.representative[node] != node:
             node = self.find(node)
@@ -810,7 +819,10 @@ class _Solver:
                 continue
             if self.reactions:
                 react, values = self.reactions.pop()
-                react(self.decode(values))
+                if type(react) is _Without:
+                    self.add_bits(react.target, values & ~react.excluded)
+                else:
+                    react(self.decode(values))
                 continue
             if self.propagated >= self.next_cycle_search:
                 edges = self.collapse_cycles()
@@ -840,8 +852,13 @@ class _Solver:
                         delta[target] |= unseen
                 self.propagated += gained
             if self.watchers[node] is not None:
-                values = self.decode(new)
+                values = None
                 for react in tuple(self.watchers[node]):
+                    if type(react) is _Without:
+                        self.add_bits(react.target, new & ~react.excluded)
+                        continue
+                    if values is None:
+                        values = self.decode(new)
                     react(values)
 
     def collapse_cycles(self) -> int:
