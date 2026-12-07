@@ -258,10 +258,23 @@ class Compute:
     result: Value
     operator: Operator
     inputs: tuple[Value, ...]
-    # an arithmetic operator's expression, which names the table a metamethod it calls directly builds, and the
+    # the operator's expression, which names the table a metamethod it calls directly builds, and the
     # storage that table takes
     source: Optional[Source] = None
     result_storage: StorageTarget = HEAP_STORAGE
+
+    def handler_arguments(self) -> Optional[Arguments]:
+        """What the metamethod the operator may call is passed, as the runtime passes it: a unary minus's operand
+        twice, > and >= their operands the other way round, as < and <= of them; None for a chain of
+        concatenations, whose later steps pass what the steps before them gave."""
+        match self.operator, self.inputs:
+            case Operator.SUBTRACT, (operand,):
+                return Arguments((operand, operand))
+            case Operator.GREATER | Operator.GREATER_EQUAL, (left, right):
+                return Arguments((right, left))
+            case Operator.CONCATENATE, (_, _, _, *_):
+                return None
+        return Arguments(self.inputs)
 
 
 @dataclass(frozen=True)
@@ -772,7 +785,7 @@ class Lowerer:
                 if len(parts) == 1:
                     return parts[0]
                 result = self.value()
-                self.emit(Compute(result, Operator.CONCATENATE, tuple(parts)))
+                self.emit(Compute(result, Operator.CONCATENATE, tuple(parts), self.source(e)))
                 return result
             case ast.BinOp(_, op, left, right):
                 inputs = (self.expr(left), self.expr(right))

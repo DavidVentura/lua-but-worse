@@ -1,8 +1,15 @@
 from dataclasses import dataclass
-from typing import Iterable
+from typing import TYPE_CHECKING, Iterable, Optional
 
 from . import ir
+from .lattice import TAB
 from .valueflow import Fn, Iterator, Native, Table, ValueFlow
+
+if TYPE_CHECKING:
+    from .flow_facts import FunctionFacts
+
+# what calls the cart's code: a call, or an operator that may run a metamethod
+Invocation = ir.Call | ir.Compute
 
 
 @dataclass(frozen=True)
@@ -12,18 +19,32 @@ class Callees:
     unknown: bool = False
 
 
-def resolve(function: int, call: ir.Call, flow: ValueFlow) -> Callees:
-    match call.target:
-        case ir.Direct(callee):
+def passed(op: Invocation) -> Optional[ir.Arguments]:
+    """What a call passes its callee, or an operator the metamethod it calls; None where that isn't values of the
+    function's own (handler_arguments)."""
+    if isinstance(op, ir.Compute):
+        return op.handler_arguments()
+    return op.arguments
+
+
+def resolve(function: int, call: Invocation, flow: ValueFlow, facts: "FunctionFacts") -> Callees:
+    match call:
+        case ir.Compute(result, _, inputs):
+            # a table whose site the types lost can have any handler, which the flow found for none
+            if call.handler_arguments() is None or any(facts.get(value) & TAB and facts.shape(value).unknown
+                                                      for value in inputs):
+                return Callees(unknown=True)
+            values = flow.operator(function, result)
+        case ir.Call(_, ir.Direct(callee)):
             return Callees(functions=frozenset({callee}))
-        case ir.Builtin(name):
+        case ir.Call(_, ir.Builtin(name)):
             return Callees(builtins=frozenset({name}))
-        case ir.Indirect(value):
+        case ir.Call(_, ir.Indirect(value)):
             values = flow.value(function, value)
-        case ir.Method():
-            values = flow.method(function, call.result)
+        case ir.Call(result, ir.Method()):
+            values = flow.method(function, result)
         case _:
-            raise AssertionError(call.target)
+            raise AssertionError(call)
     return Callees(frozenset(v.function for v in values if isinstance(v, Fn)),
                    frozenset(v.name for v in values if isinstance(v, Native)),
                    not values or any(isinstance(v, (Table, Iterator)) for v in values))

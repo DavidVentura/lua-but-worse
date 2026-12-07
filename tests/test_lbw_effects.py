@@ -110,7 +110,7 @@ def test_captured_bindings_and_tables_remain_mutable():
     assert not found["mutate"].preserves_values
 
 
-def test_metamethods_are_callbacks_but_numeric_operands_are_not():
+def test_an_operator_has_its_metamethods_effects_but_numeric_operands_have_none():
     found, _, _ = summaries("""
     meta = {__add = function() changed = 1 return 0 end}
     setmetatable({}, meta)
@@ -118,8 +118,10 @@ def test_metamethods_are_callbacks_but_numeric_operands_are_not():
     function numeric() return 1 + 2 end
     function main() generic(setmetatable({}, meta), 1) numeric() end
     """)
-    assert found["generic"].callbacks
-    assert not found["numeric"].callbacks
+    assert {binding.name for binding in found["generic"].global_writes} == {"changed"}
+    assert not found["generic"].preserves_values
+    assert not found["numeric"].global_writes
+    assert found["numeric"].preserves_values
 
 
 def test_external_effects_are_not_treated_as_lua_mutation():

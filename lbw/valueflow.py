@@ -495,6 +495,10 @@ class ValueFlow:
         """What a method call can find to call."""
         return self._get(("method", function, call))
 
+    def operator(self, function: int, operation: ir.Value) -> frozenset:
+        """What an operator can find to call as its metamethod, at any step of a chain of concatenations."""
+        return self._get(("operator", function, operation))
+
     def elements(self, site: int) -> frozenset:
         return self._get(("elem", site))
 
@@ -1957,7 +1961,9 @@ class _Solver:
                 self.compute_operands(function, op, [left, right], target, step)
                 left = target
             return
-        self.compute_operands(function, op, inputs, result, 0)
+        arguments = op.handler_arguments()
+        assert arguments is not None, "only a chain of concatenations passes what isn't an operand"
+        self.compute_operands(function, op, [self.v(function, value) for value in arguments.prefix], result, 0)
 
     def compute_operands(self, function: int, op: ir.Compute, inputs: list[int], result: int, step: int):
         operator = op.operator.value
@@ -1970,11 +1976,13 @@ class _Solver:
         else:
             assert operator in ARITHMETIC or operator == "-", operator
             gives = NUMBER
-        name = operator_metamethods(operator, len(inputs))[0].encode("latin1")
+        name = operator_metamethods(operator, len(op.inputs))[0].encode("latin1")
         args = self.values_bundle(("operands", function, op.result, step), inputs)
         bundle = ("operator", function, op.result, step)
         # every operand's metamethod gets the same arguments, so one call of each, whichever tables it serves
         handlers = self.node(("operator handlers",) + bundle)
+        if isinstance(function, Context):
+            self.edge(handlers, self.node(("operator", function.function, op.result)))
         self.invoke_each(bundle, handlers, args, bundle, _callable, METAMETHODS_MEGAMORPHIC)
 
         # once every operand has a value, each value an operand gains is all there is to look at: an operand of

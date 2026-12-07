@@ -3293,7 +3293,10 @@ void rt_concat(rt_value* out, const rt_value* parts, uint8_t n) {
         if (builder_put_value(&joined, parts[i])) continue;
         // a non-string operand: fall back to pairwise __concat from the left
         rt_value acc = RT_NIL_V;
-        if (joined.len > 0 || i > 0) {
+        if (i == 1) {
+            // a single part before it is passed as it is, a number included, as lua passes an operand to __concat
+            rt_store(&acc, parts[0]);
+        } else if (joined.len > 0 || i > 0) {
             rt_move(&acc, rt_str_new(builder_bytes(&joined), joined.len));
         } else {
             rt_store(&acc, parts[0]);

@@ -16,7 +16,7 @@ from typing import Iterable, Mapping, Optional
 
 from . import ir
 from .flow_facts import operation_key
-from .calls import Callees, call_components, resolve as resolve_callees
+from .calls import Callees, Invocation, call_components, passed
 from .effect_facts import FreshTable, Parameter
 from .effects import EffectSummaries
 from .valueflow import Primitive, Str, Table, ValueFlow
@@ -126,15 +126,17 @@ class TableWrites:
         self.passed: dict[tuple[int, frozenset[int]], tuple[SiteKeys, SiteKeys]] = {}
         self.summaries = {fid: Summary() for fid in functions}
         own: dict[int, Writes] = {}
-        calls: dict[int, list[ir.Call]] = {}
+        calls: dict[int, list[Invocation]] = {}
         for fid, function in functions.items():
             operations = [op for block in function.blocks for op in block.operations]
-            calls[fid] = [op for op in operations if isinstance(op, ir.Call) and not isinstance(op.target, ir.Builtin)]
+            scan = self.scans[fid]
+            calls[fid] = [op for op in scan.calls if scan.callees[op.result].functions]
+            calling = {op.result for op in calls[fid]}
             own[fid] = Writes.joined(self.of(fid, op) for op in operations
-                                     if not (isinstance(op, ir.Call) and not isinstance(op.target, ir.Builtin)))
+                                     if not (isinstance(op, (ir.Call, ir.Compute)) and op.result in calling))
         # summaries only grow, from nothing written, until each function's agrees with its calls': the functions
         # calling each other together, after those they call, which are settled by then
-        callees = {fid: [callee for call in fid_calls for callee in resolve_callees(fid, call, flow).functions]
+        callees = {fid: [callee for call in fid_calls for callee in self.scans[fid].callees[call.result].functions]
                    for fid, fid_calls in calls.items()}
         for component in call_components(functions, callees):
             while True:
@@ -194,8 +196,10 @@ class TableWrites:
             case ir.Append(owner, _, _, _) | ir.AppendResults(owner, _, _):
                 return Writes(writes=(self.written(fid, owner, NUMBER_KEYS),))
             case ir.Call(_, _, arguments, _):
-                callees = resolve_callees(fid, op, self.flow)
+                callees = scan.callees[op.result]
                 return Writes(anything=scan.flow.operation_facts[operation_key(op)].lookup).join(self.through(fid, callees, arguments))
+            case ir.Compute(result) if result in scan.callees:
+                return self.through(fid, scan.callees[result], passed(op))
             case ir.SetMetatable(_, owner, _):
                 # setmetatable changes no field, but what the table's reads find past its own fields
                 return Writes(anything=scan.runs_code(op), writes=(self.written(fid, owner, METATABLE_KEYS),))

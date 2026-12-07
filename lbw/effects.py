@@ -2,7 +2,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 from . import ir
-from .calls import resolve as resolve_callees
+from .calls import Invocation, passed, resolve as resolve_callees
 from .resolve import GlobalRef, LocalRef, UpvalueRef
 from .effect_facts import CapturedTable, Effects, FreshTable, GlobalTable, Origins, Parameter, Reached, TableOrigin, UNKNOWN_TABLE, builtin_effects
 from .lattice import FunctionRecord
@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 class EffectSummaries:
     scans: dict[int, "_FunctionEffects"] = field(default_factory=dict)
 
-    def call(self, function: int, op: ir.Call, records: dict[int, FunctionRecord]) -> Effects:
+    def call(self, function: int, op: Invocation, records: dict[int, FunctionRecord]) -> Effects:
         return self.scans[function].call_effect(op, records)
 
 
@@ -47,12 +47,13 @@ class _FunctionEffects:
             if before == (self.origins, self.aliases):
                 break
         assert summaries.flow is not None
-        self.callees = {op.result: resolve_callees(function.index, op, summaries.flow)
-                        for op in operations if isinstance(op, ir.Call)}
+        # an operator that may run a metamethod calls what the flow found it can, with what handler_arguments says
+        self.calls: list[Invocation] = [op for op in operations if isinstance(op, ir.Call)
+                                        or isinstance(op, ir.Compute) and self.runs_code(op)]
+        self.callees = {op.result: resolve_callees(function.index, op, summaries.flow, analysis) for op in self.calls}
         names = {'add', 'rnd', 'setmetatable'} | {kind.builtin for kind in ir.IteratorKind}
         names.update(name for callees in self.callees.values() for name in callees.builtins)
         self.builtins = {name: builtin_effects(name, summaries) for name in names}
-        self.calls = [op for op in operations if isinstance(op, ir.Call)]
         self.local = Effects()
         for op in operations:
             self.local = self.local.join(self.effect(op))
@@ -114,21 +115,21 @@ class _FunctionEffects:
     def builtin(self, name: str, *arguments: ir.Value) -> Effects:
         return self.instantiate(self.builtins[name], ir.Arguments(arguments))
 
-    def call_effect(self, op: ir.Call, functions: dict[int, FunctionRecord]) -> Effects:
+    def call_effect(self, op: Invocation, functions: dict[int, FunctionRecord]) -> Effects:
         callees = self.callees[op.result]
         result = self.call_local(op)
         for function in callees.functions:
             effect = functions[function].effect
             assert effect is not None
-            result = result.join(self.instantiate(effect, op.arguments))
+            result = result.join(self.instantiate(effect, passed(op)))
         return result
 
-    def call_local(self, op: ir.Call) -> Effects:
+    def call_local(self, op: Invocation) -> Effects:
         callees = self.callees[op.result]
         result = Effects(unknown=callees.unknown, may_error=True,
-                         callbacks=self.flow.operation_facts[operation_key(op)].lookup)
+                         callbacks=isinstance(op, ir.Call) and self.flow.operation_facts[operation_key(op)].lookup)
         for name in callees.builtins:
-            result = result.join(self.instantiate(self.builtins[name], op.arguments))
+            result = result.join(self.instantiate(self.builtins[name], passed(op)))
         return result
 
     def effect(self, op: ir.Operation) -> Effects:
@@ -164,8 +165,11 @@ class _FunctionEffects:
                 return self.builtin("rnd", owner)
             case ir.SetMetatable(_, owner, _):
                 return self.builtin("setmetatable", owner)
+            case ir.Compute() if op.result in self.callees:
+                # its callees' own effects are added once the summaries settle
+                return self.call_local(op)
             case ir.Compute():
-                return Effects(callbacks=self.runs_code(op), may_error=True)
+                return Effects(may_error=True)
             case ir.ReadMemory():
                 return Effects(external=True, may_error=True)
             case ir.Call():

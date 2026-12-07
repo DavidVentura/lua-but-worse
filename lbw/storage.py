@@ -5,7 +5,7 @@ from typing import Iterable, Iterator, Optional
 
 from . import ir
 from .builtin_facts import Builtin, Retains
-from .calls import Callees, call_components
+from .calls import Callees, Invocation, call_components, passed
 from .flow_facts import FunctionFacts, operation_key
 from .layout import MAX_KEYS
 from .resolve import LocalRef
@@ -183,12 +183,11 @@ class FunctionStorage:
 class StorageAnalysis:
     def __init__(self, functions: dict[int, ir.Function], resumable: set[int], invocations: dict[int, FunctionFacts],
                  callees: dict[int, dict[ir.Value, Callees]], facts: dict[str, Builtin],
-                 metamethod_calls: dict[int, dict[ir.Value, int]], direct_calls: dict[int, dict[ir.Value, int]]):
+                 direct_calls: dict[int, dict[ir.Value, int]]):
         self.functions = functions
-        # calls through a value that surely reach one cart function, by their result
+        # calls through a value, and operators, that surely reach one cart function straight through its native
+        # entry, by their result
         self.direct_calls = direct_calls
-        # operators that surely call one cart function as their metamethod, by their result
-        self.metamethod_calls = metamethod_calls
         self.facts = facts
         self.resumable = resumable
         self.invocations = invocations
@@ -200,8 +199,8 @@ class StorageAnalysis:
         # which analysing each call of one by what the others were found to do with it on the stack can't give
         # without going through every order of their calls.
         self.components = {member: component for component in call_components(functions, {
-            function: [*(callee for found in callees.get(function, {}).values() for callee in found.functions),
-                       *metamethod_calls.get(function, {}).values()] for function in functions})
+            function: [callee for found in callees.get(function, {}).values() for callee in found.functions]
+            for function in functions})
             for member in component.members}
         self.provisional: dict[int, FunctionStorage] = {}
         # one object for each origin: the same objects named again at each call and each round are found in sets
@@ -506,17 +505,10 @@ class _Function:
                 # which each retain what they hand it
                 self.retain(self.get(metatable))
                 self.put(result, self.get(owner))
-            case ir.Compute(result, _, inputs) if result in self.analysis.metamethod_calls[self.function.index]:
-                function = self.analysis.metamethod_calls[self.function.index][result]
-                # the runtime passes a unary operator's operand twice
-                operands = inputs if len(inputs) == 2 else inputs * 2
-                self.call_function(result, ir.Arguments(operands), op.source, True, function)
-            case ir.Compute(result, _, inputs):
-                invokes_lua = self.analysis.invocations[self.function.index].operation_facts[operation_key(op)].invokes
-                if invokes_lua:
-                    for value in inputs:
-                        self.retain(self.get(value))
-                self.put(result, FOREIGN if invokes_lua else EMPTY)
+            case ir.Compute(result) if result in self.analysis.callees[self.function.index]:
+                self.call(op)
+            case ir.Compute(result):
+                self.put(result, EMPTY)
             case ir.ReadMemory(result, _, _):
                 self.put(result, EMPTY)
             case ir.Alias(result, value) | ir.Pick(result, value, _):
@@ -558,26 +550,31 @@ class _Function:
             case _:
                 raise AssertionError(f"unhandled storage operation {op!r}")
 
-    def call(self, op: ir.Call):
+    def call(self, op: Invocation):
         callees = self.analysis.callees[self.function.index][op.result]
-        retaining = callees.unknown or self.analysis.invocations[self.function.index].operation_facts[operation_key(op)].lookup \
+        lookup = isinstance(op, ir.Call) and self.analysis.invocations[self.function.index].operation_facts[operation_key(op)].lookup
+        arguments = passed(op)
+        retaining = callees.unknown or lookup \
             or any(self.analysis.facts[name].retains == Retains.EVERYTHING for name in callees.builtins)
         if retaining:
-            if isinstance(op.target, ir.Indirect):
-                self.retain(self.get(op.target.value))
-            if isinstance(op.target, ir.Method):
-                # a callable table in the method field receives itself when called
-                self.retain(self.read(self.get(op.arguments.prefix[0]), op.target.name))
-            for value in op.arguments.values():
+            match op:
+                case ir.Call(_, ir.Indirect(value)):
+                    self.retain(self.get(value))
+                case ir.Call(_, ir.Method(name), arguments):
+                    # a callable table in the method field receives itself when called
+                    self.retain(self.read(self.get(arguments.prefix[0]), name))
+            # what a chain of concatenations passes is its operands and what its steps gave
+            for value in arguments.values() if arguments is not None else op.inputs:
                 self.retain(self.get(value))
             self.put(op.result, FOREIGN)
         if any(self.analysis.facts[name].retains == Retains.CONTENTS for name in callees.builtins):
-            table = op.arguments.prefix[0] if op.arguments.prefix else op.arguments.tail
+            table = arguments.prefix[0] if arguments.prefix else arguments.tail
             if table is not None:
                 self.put(op.result, self.read(self.get(table), None))
         for function in callees.functions:
-            direct = isinstance(op.target, ir.Direct) or op.result in self.analysis.direct_calls[self.function.index]
-            self.call_function(op.result, op.arguments, op.source, direct, function)
+            direct = isinstance(op, ir.Call) and isinstance(op.target, ir.Direct) \
+                or op.result in self.analysis.direct_calls[self.function.index]
+            self.call_function(op.result, arguments, op.source, direct, function)
 
     def call_function(self, result_value: ir.Value, arguments: ir.Arguments, source: ir.Source, direct: bool,
                       function: int):

@@ -620,7 +620,7 @@ def test_an_operand_that_may_not_be_a_table_tests_before_calling_its_metamethod(
     """
     generated = compile_source(EVALUATOR, source, test_hooks=True)
     twice = re.search(r"static \w+ f\d+_twice_value\([^;]*?\{\n.*?\n}\n", generated, re.S).group()
-    assert re.search(r"\.tag == RT_TAB\) \{ \S+ = f\d+_anon_value\(", twice)
+    assert re.search(r"if \(rt_is_table\(\w+\)\) \{\n[^}]*\S+ = f\d+_anon_value\(", twice)
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ["6 4"]

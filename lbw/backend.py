@@ -21,6 +21,7 @@ from .fix32 import reads_as_number
 from .flow_facts import operation_key
 from .presize import Growth
 from .table_writes import METATABLE_KEYS, Keys
+from .calls import Invocation, passed
 from .controlflow import executable
 from .valueflow import kind as value_kind
 from .slots import Placement, SlotKind
@@ -831,12 +832,17 @@ class FunctionEmitter:
 
     # ---- what operations can do to borrowed values ----
 
-    def call_effect(self, op: ir.Call) -> Effects:
+    def call_effect(self, op: Invocation) -> Effects:
         return self.cart.effects.call(self.function.index, op, self.cart.type_summaries.functions)
+
+    def invokes(self, op) -> bool:
+        """Whether op is a call, or an operator that may run a metamethod, which effects.py follows as one."""
+        return isinstance(op, ir.Call) or isinstance(op, ir.Compute) \
+            and op.result in self.cart.effects.scans[self.function.index].callees
 
     def runs_code(self, op) -> bool:
         # running cart code can reassign globals and boxes or free any table
-        if isinstance(op, ir.Call):
+        if self.invokes(op):
             return not self.call_effect(op).preserves_values
         return self.flow.operation_facts[operation_key(op)].invokes
 
@@ -896,7 +902,7 @@ class FunctionEmitter:
             case GlobalSource(binding):
                 if isinstance(op, ir.Store):
                     return Disturbance.GLOBAL if op.binding == binding else None
-                if not isinstance(op, ir.Call):
+                if not self.invokes(op):
                     return self.unfollowed(op) if self.runs_code(op) else None
                 effect = self.call_effect(op)
                 if effect.invalidates_all_bindings:
@@ -907,9 +913,10 @@ class FunctionEmitter:
     def unfollowed(self, op) -> Disturbance:
         """Why the analyses can't tell what op does to a borrowed value: it calls what the flow can't name, or they
         lose track of it."""
-        if isinstance(op, ir.Call):
+        if self.invokes(op):
             dispatch = self.cart.dispatches[id(self.info)].get(op.result)
-            named = isinstance(op.target, (ir.Direct, ir.Builtin)) or dispatch is not None and not dispatch.guarded
+            named = isinstance(op, ir.Call) and isinstance(op.target, (ir.Direct, ir.Builtin)) \
+                or dispatch is not None and not dispatch.guarded
             return Disturbance.UNKNOWN if named else Disturbance.DYNAMIC
         return Disturbance.DYNAMIC if self.runs_code(op) else Disturbance.UNKNOWN
 
@@ -2133,9 +2140,15 @@ class FunctionEmitter:
         raise AssertionError(target)
 
     def compute(self, op: ir.Compute):
-        from .codegen import ReturnKind
         operator, inputs, result = op.operator.value, op.inputs, op.result
         t = self.flow.get(result)
+        dispatch = self.cart.dispatches[id(self.info)].get(result)
+        # storage was planned only for an operator surely calling its metamethod straight, which the same decision
+        # makes here
+        assert op.result_storage == ir.HEAP_STORAGE or dispatch is not None and not dispatch.tested
+        if dispatch is not None:
+            self.dispatched_operator(op, dispatch)
+            return
         if operator == "not":
             self.define_boolean(result, f"!({self.condition_c(inputs[0])})")
             return
@@ -2144,14 +2157,8 @@ class FunctionEmitter:
             if self.is_num(a) and self.is_num(b):
                 self.define_boolean(result, f"({self.number_c(a)} {operator} {self.number_c(b)})")
                 return
-            x, y = self.value_c(a), self.value_c(b)
-            if operator in ("==", "!="):
-                test = f"rt_eq_fast({x}, {y})"
-                self.define_boolean(result, test if operator == "==" else "!" + test)
-            elif operator in ("<", "<="):
-                self.define_boolean(result, f"rt_{'lt' if operator == '<' else 'le'}_fast({x}, {y})")
-            else:
-                self.define_boolean(result, f"rt_{'lt' if operator == '>' else 'le'}_fast({y}, {x})")
+            compared = self.compared_c(op)
+            self.define_boolean(result, f"!{compared}" if op.operator == ir.Operator.NOT_EQUAL else compared)
             return
         if operator in BITWISE_C and len(inputs) == 2:
             a, b = inputs
@@ -2160,34 +2167,44 @@ class FunctionEmitter:
         if operator == "~":
             self.define_number(result, f"rt_std_bnot({self.value_c(inputs[0])})")
             return
-        if (operator in ARITH_C and len(inputs) == 2 or operator == "-" and len(inputs) == 1) and self.metamethod_call(op):
-            return
         # a metamethod can give a number too, so only operands that can't run one take the numeric path
         numeric = t == NUM and not self.flow.operation_facts[operation_key(op)].invokes
+        if operator == "-" and len(inputs) == 1 and numeric:
+            self.define_number(result, f"rt_nneg({self.number_c(inputs[0])})")
+            return
+        if operator in ARITH_C and len(inputs) == 2 and numeric:
+            x, y = self.number_c(inputs[0]), self.number_c(inputs[1])
+            self.define_number(result, f"rt_n{ARITH_C[operator]}({x}, {y})")
+            return
+        self.operator_into(op, self.result_slot(result))
+
+    def compared_c(self, op: ir.Compute) -> str:
+        """The runtime's comparison of a comparing operator's operands, which asks their metamethod where it needs
+        one: whether they are equal for == and !=, or ordered as the operator asks."""
+        operator, (a, b) = op.operator.value, op.inputs
+        x, y = self.value_c(a), self.value_c(b)
+        if operator in ("==", "!="):
+            return f"rt_eq_fast({x}, {y})"
+        if operator in ("<", "<="):
+            return f"rt_{'lt' if operator == '<' else 'le'}_fast({x}, {y})"
+        return f"rt_{'lt' if operator == '>' else 'le'}_fast({y}, {x})"
+
+    def operator_into(self, op: ir.Compute, out: str):
+        """The runtime's operator other than a comparison, into the slot out, which asks a metamethod where the
+        operands need one."""
+        operator, inputs = op.operator.value, op.inputs
         if operator == "-" and len(inputs) == 1:
-            if numeric:
-                self.define_number(result, f"rt_nneg({self.number_c(inputs[0])})")
-            else:
-                out = self.result_slot(result)
-                self.emit(f"rt_unm(&{out}, {self.value_c(inputs[0])});")
+            self.emit(f"rt_unm(&{out}, {self.value_c(inputs[0])});")
             return
         if operator == "#":
-            out = self.result_slot(result)
             self.emit(f"rt_len(&{out}, {self.value_c(inputs[0])});")
             return
         if operator == "..":
             array = self.new_label("cat")
             self.array(array, str(len(inputs)), tuple(self.value_c(v) for v in inputs))
-            out = self.result_slot(result)
             self.emit(f"rt_concat(&{out}, {array}, {len(inputs)});")
             return
-        a, b = inputs
-        if numeric:
-            x, y = self.number_c(a), self.number_c(b)
-            self.define_number(result, f"rt_n{ARITH_C[operator]}({x}, {y})")
-            return
-        out = self.result_slot(result)
-        x, y = self.value_c(a), self.value_c(b)
+        x, y = self.value_c(inputs[0]), self.value_c(inputs[1])
         if operator == "+":
             self.emit(f"rt_add(&{out}, {x}, {y});")
         elif operator == "-":
@@ -2196,53 +2213,29 @@ class FunctionEmitter:
             code = "\\\\" if operator == "\\" else operator
             self.emit(f"rt_arith(&{out}, '{code}', {x}, {y});")
 
-    def metamethod_call(self, op: ir.Compute) -> bool:
-        """An arithmetic operator calls its metamethod's native entry itself when the flow shows which cart function
-        that is: every table the operand it's taken from can be runs the same one. An operand that can also be
-        something else is tested for being a table first, and the runtime's generic arithmetic handles the rest."""
-        from .codegen import ReturnKind
-        operator, result = op.operator.value, op.result
-        unary = len(op.inputs) == 1
-        a, b = op.inputs[0], op.inputs[-1]
-        call = None if self.resumable else self.cart.metamethod_call(self.flow, op)
-        # storage was planned only for a call the storage analysis was sure of, which the same decision makes here
-        assert op.result_storage == ir.HEAP_STORAGE or call is not None and not call.guarded
-        if call is None:
-            return False
-        function, operands, source, guarded = call.function, call.operands, call.source, call.guarded
-        entry = self.cart.native_functions[function]
-        storage = self.storage_target(op.result_storage)
-        args = [storage or "NULL"] if entry.storage else []
-        for i, t in enumerate(entry.params):
-            arg = self.new_label("a")
-            if i >= len(operands):
-                self.declare(CType.VALUE, arg, "RT_NIL_V")
-            elif t == NUM:
-                self.declare(CType.NUMBER, arg, self.number_c(operands[i]))
-            else:
-                self.declare(CType.VALUE, arg, self.value_c(operands[i]))
-            args.append(arg)
-        invocation = f"{self.cart.function_name(self.res_function(function))}_{entry.result.value[1]}({', '.join(args)})"
-        if not guarded and entry.result == ReturnKind.NUMBER:
-            self.define_number(result, invocation)
-            return True
-        x = self.value_c(a)
-        y = self.value_c(b)
-        out = self.result_slot(result)
-        given = {ReturnKind.NUMBER: f"{out} = RT_NUM_BITS({invocation});", ReturnKind.NONE: f"{invocation}; {out} = RT_NIL_V;"}.get(
-            entry.result, f"{out} = {invocation};")
-        if not guarded:
-            self.emit(given)
-            return True
-        if unary:
-            generic = f"rt_unm(&{out}, {x});"
-        elif operator in ("+", "-"):
-            generic = f"rt_{ARITH_C[operator]}(&{out}, {x}, {y});"
-        else:
-            code = "\\\\" if operator == "\\" else operator
-            generic = f"rt_arith(&{out}, '{code}', {x}, {y});"
-        self.emit(f"if ({self.value_c(source)}.tag == RT_TAB) {{ {given} }} else {{ {generic} }}")
-        return True
+    def dispatched_operator(self, op: ir.Compute, dispatch):
+        """An operator calling its metamethod straight through its native entry, as codegen's Dispatch decided: a
+        comparison's result is whether what the metamethod gave is true."""
+        item, = self.dispatched_call(op, dispatch, 1)
+        if op.operator.value not in COMPARE:
+            self.values[op.result] = item
+            return
+        truth = self.truth_of(item)
+        self.define_boolean(op.result, f"!{truth}" if op.operator == ir.Operator.NOT_EQUAL else truth)
+
+    def truth_of(self, item: Emitted) -> str:
+        """Whether what a call gave is true, which then no longer holds a reference."""
+        if item.repr == Repr.BOOLEAN:
+            return item.c
+        if item.repr == Repr.NUMBER:
+            return "true"
+        truth = self.new_label("c")
+        self.declare(CType.BOOLEAN, truth, f"rt_truthy({item.c})")
+        if item.owned is not None:
+            self.emit(f"rt_release(&{item.c});")
+            self.free_slots.append(item.owned)
+            item.owned = None
+        return truth
 
     def set_metatable(self, result: ir.Value, owner: ir.Value, metatable: ir.Value):
         # setmetatable gives back the table it was given, so only a result something reads takes a reference
@@ -2583,7 +2576,7 @@ class FunctionEmitter:
         # are nil
         dispatch = self.cart.dispatches[id(self.info)].get(op.result)
         if dispatch is not None and (wanted <= 1 or op.result_storage != ir.HEAP_STORAGE):
-            self.dispatched_call(op, dispatch, wanted)
+            self.bundle_items[op.result] = self.dispatched_call(op, dispatch, wanted)
             return
         if wanted <= 1 or op.result_storage != ir.HEAP_STORAGE:
             native = self.native_call(op)
@@ -2603,13 +2596,15 @@ class FunctionEmitter:
         self.call_into(op, f"&{self.slot_ref(base)}", str(wanted))
         self.bundle_items[op.result] = [Emitted(Repr.VALUE, self.slot_ref(base + i), owned=base + i) for i in range(wanted)]
 
-    def dispatched_call(self, op: ir.Call, dispatch, wanted: int):
-        """A call through a value made straight to what it can reach (codegen's Dispatch): to its one target, or
-        to the one of several whose closure the value is, and through the dynamic call when it's none of them."""
+    def dispatched_call(self, op: ir.Call | ir.Compute, dispatch, wanted: int) -> list[Emitted]:
+        """A call through a value, or an operator calling its metamethod, made straight to what it can reach
+        (codegen's Dispatch): to its one target, or to the one of several whose closure the value is, or to an
+        operator's when its operand is a table, and through the dynamic call or the runtime's operator otherwise.
+        What it gives: its one item, or none when nothing wants it."""
         callee = self.dispatched_callee(op, dispatch)
         captures = any(isinstance(target, int) and self.res_function(target).upvalues for target in dispatch.targets)
         held = None
-        if captures and isinstance(op.target, ir.Method) and self.method_disturbed(op) is not None:
+        if captures and isinstance(op, ir.Call) and isinstance(op.target, ir.Method) and self.method_disturbed(op) is not None:
             # the method may replace itself in its receiver while it runs, and its captures are its closure's
             held = self.new_label("m")
             self.declare(CType.VALUE, held, callee)
@@ -2620,29 +2615,38 @@ class FunctionEmitter:
             item = self.dispatch_target(op, dispatch.targets[0], closure, wanted)
             if held is not None:
                 self.emit(f"rt_decref({held});")
-            self.bundle_items[op.result] = [item] if wanted >= 1 or item.owned is not None else []
-            return
-        assert op.arguments.tail is None, "a call telling its targets apart has no trailing values"
-        out = self.result_slot_item() if wanted >= 1 else None
-        value = self.new_label("f")
-        self.declare(CType.VALUE, value, callee)
-        closure = None
+            return [item] if wanted >= 1 or item.owned is not None else []
+        assert passed(op).tail is None, "a call telling its targets apart has no trailing values"
+        out = self.dispatch_out(op, wanted)
+        value = closure = None
+        if callee is not None:
+            value = self.new_label("f")
+            self.declare(CType.VALUE, value, callee)
         if captures:
             closure = self.new_label("cl")
             self.declare(CType.CLOSURE, closure, f"{value}.tag == RT_FUN_COUNTED ? rt_closure_get({value}) : NULL")
         for i, target in enumerate(dispatch.targets):
             last = i == len(dispatch.targets) - 1 and not dispatch.guarded
             lead = "" if i == 0 else "else "
-            self.emit(f"{lead}{{" if last else f"{lead}if ({self.identity_test(target, value, closure)}) {{")
+            test = self.handler_test(op, dispatch) if isinstance(op, ir.Compute) else self.identity_test(target, value, closure)
+            self.emit(f"{lead}{{" if last else f"{lead}if ({test}) {{")
             item = self.dispatch_target(op, target, closure, wanted)
             if out is not None:
-                self.take_item(out.c, item)
+                self.take_item(out, item)
             elif item.owned is not None:
                 # a result nothing wants, which the branches can't each hand on
                 self.emit(f"rt_release(&{item.c});")
                 self.free_slots.append(item.owned)
             self.emit("}")
-        if dispatch.nil_otherwise:
+        if isinstance(op, ir.Compute):
+            assert out is not None, "an operator gives its value"
+            self.emit("else {")
+            if out.repr == Repr.BOOLEAN:
+                self.emit(f"{out.c} = {self.compared_c(op)};")
+            else:
+                self.operator_into(op, out.c)
+            self.emit("}")
+        elif dispatch.nil_otherwise:
             # calling nil errors before the arguments are looked at, with the message the dynamic call gives
             if isinstance(op.target, ir.Method):
                 self.emit(f"else rt_call_method(NULL, 0, {value}, {self.cart.const_str(op.target.name)}, NULL, 0);")
@@ -2654,7 +2658,28 @@ class FunctionEmitter:
             self.emit("}")
         if held is not None:
             self.emit(f"rt_decref({held});")
-        self.bundle_items[op.result] = [out] if out is not None else []
+        return [out] if out is not None else []
+
+    def dispatch_out(self, op: ir.Call | ir.Compute, wanted: int) -> Optional[Emitted]:
+        """Where every branch of a dispatch that tells its targets apart gives its result: a comparison's truth, an
+        operator's value, a call's one result."""
+        if isinstance(op, ir.Call):
+            return self.result_slot_item() if wanted >= 1 else None
+        if op.operator.value in COMPARE:
+            truth = self.new_label("c")
+            self.declare(CType.BOOLEAN, truth, "false")
+            return Emitted(Repr.BOOLEAN, truth)
+        self.result_slot(op.result)
+        return self.values[op.result]
+
+    def handler_test(self, op: ir.Compute, dispatch) -> str:
+        """Whether an operator calls the metamethod its dispatch targets: when the operand that holds it is a table,
+        and for equality only between two tables that aren't one."""
+        operand = self.value_c(dispatch.handler_of)
+        if op.operator not in (ir.Operator.EQUAL, ir.Operator.NOT_EQUAL):
+            return f"rt_is_table({operand})"
+        a, b = (self.value_c(value) for value in op.inputs)
+        return f"rt_is_table({a}) && rt_is_table({b}) && !rt_std_rawequal({a}, {b}).b"
 
     def method_disturbed(self, op: ir.Call) -> Optional[Disturbance]:
         """Why a method call can free the closure it found before the method returns, if it can."""
@@ -2663,9 +2688,11 @@ class FunctionEmitter:
         sites = self.cart.read_sites(writes.sites(self.function.index, receiver))
         return self.disturbs(op, FieldSource(receiver, frozenset({op.target.name}) | METATABLE_KEYS | {b"__index"}, sites))
 
-    def dispatched_callee(self, op: ir.Call, dispatch) -> Optional[str]:
+    def dispatched_callee(self, op: ir.Call | ir.Compute, dispatch) -> Optional[str]:
         """The C of the closure a dispatched call is through, when it tests it or passes a target its captures; a
-        method's is what the planned read of it gives."""
+        method's is what the planned read of it gives. An operator tests its operand instead."""
+        if isinstance(op, ir.Compute):
+            return None
         if not dispatch.tested and not any(isinstance(target, int) and self.res_function(target).upvalues
                                            for target in dispatch.targets):
             return None
@@ -2690,7 +2717,7 @@ class FunctionEmitter:
             return f"{closure} != NULL && {closure}->fn == {name}"
         return f"{value}.tag == RT_FUN_PINNED && {value}.idx == {self.cart.closure_handle(name)}"
 
-    def dispatch_target(self, op: ir.Call, target: int | str, closure: Optional[str], wanted: int) -> Emitted:
+    def dispatch_target(self, op: ir.Call | ir.Compute, target: int | str, closure: Optional[str], wanted: int) -> Emitted:
         """One target of a dispatched call called with its arguments: a cart function through its native entry,
         a builtin through the entry a call naming it would take."""
         if isinstance(target, int):
@@ -2700,7 +2727,8 @@ class FunctionEmitter:
         item = self.native_call(op, ir.Builtin(target))
         if item is not None:
             return item
-        args, n = self.arguments_array(op.arguments), self.arguments_count(op.arguments)
+        arguments = passed(op)
+        args, n = self.arguments_array(arguments), self.arguments_count(arguments)
         symbol = self.cart.builtin_symbol(target)
         if wanted == 0:
             self.emit(f"{symbol}(NULL, 0, {args}, {n});")
@@ -2708,17 +2736,20 @@ class FunctionEmitter:
         else:
             item = self.result_slot_item()
             self.emit(f"{symbol}(&{item.c}, 1, {args}, {n});")
-        self.finish_tail(op, op.arguments)
+        self.finish_tail(op, arguments)
         return item
 
-    def take_item(self, target: str, item: Emitted):
-        """Moves what a branch's call gave into the slot every branch gives its result in."""
+    def take_item(self, out: Emitted, item: Emitted):
+        """Moves what a branch's call gave into where every branch gives its result."""
+        if out.repr == Repr.BOOLEAN:
+            self.emit(f"{out.c} = {self.truth_of(item)};")
+            return
         if item.owned is not None:
-            self.emit(f"{target} = {item.c}; {item.c} = RT_NIL_V;")
+            self.emit(f"{out.c} = {item.c}; {item.c} = RT_NIL_V;")
             self.free_slots.append(item.owned)
             item.owned = None
             return
-        self.emit(f"{target} = {self.value_of(item)};")
+        self.emit(f"{out.c} = {self.value_of(item)};")
 
     def joined_number(self, op: ir.Call, wanted: Optional[int]):
         from .codegen import ReturnKind
@@ -2921,14 +2952,14 @@ class FunctionEmitter:
         self.lines.append(f"resume_{k}:;")
         self.emit(f"if ({call}) {{ F->base.resume_at = {k}; return; }}")
 
-    def native_call(self, op: ir.Call, target=None, closure: Optional[str] = None) -> Optional[Emitted]:
+    def native_call(self, op: ir.Call | ir.Compute, target=None, closure: Optional[str] = None) -> Optional[Emitted]:
         """The call made through a native entry or straight to numeric code, if it has one: its single result
-        (an empty item for calls that give none). A call through a value names the target it reaches, and the C of
-        the closure whose captures that takes."""
+        (an empty item for calls that give none). A call through a value, or an operator calling its metamethod,
+        names the target it reaches, and the C of the closure whose captures that takes."""
         from .codegen import NATIVE_BUILTINS, ArgumentLayout
-        arguments = op.arguments
+        arguments = passed(op)
         target = op.target if target is None else target
-        numeric = self.numeric_call(op)
+        numeric = self.numeric_call(op) if isinstance(op, ir.Call) else None
         if numeric is not None:
             return numeric
         storage = None
