@@ -50,6 +50,10 @@ def test_negate_wraps():
     ("/", "7", "1", (7, 0)),
     ("%", "7", "5", (2, 0)),
     ("%", "7", "0", (0, 0)),
+    # pico-8 takes the remainder by the divisor's magnitude, never below 0
+    ("%", "5.5", "-2", (1, 0x8000)),
+    ("%", "-5.5", "-2", (0, 0x8000)),
+    ("%", "-1", "3", (2, 0)),
     ("\\", "11", "5", (2, 0)),
 ])
 def test_arithmetic(op, a, b, expected):
@@ -134,9 +138,11 @@ static int32_t ref_div(int32_t a, int32_t b) {
     int64_t r = (int64_t)a * 0x10000 / b;
     return r > 0x7fffffff ? 0x7fffffff : r < -0x7fffffff ? (int32_t)0x80000001u : (int32_t)r;
 }
+// pico-8's: the bits' remainder by the divisor's magnitude, from 0 up to it
 static int32_t ref_mod(int32_t a, int32_t b) {
-    if (a == 0 || b == 0) return 0;
-    return (int32_t)((uint32_t)a - (uint32_t)(int32_t)(((int64_t)(ref_div(a, b) & ~0xFFFF) * b) >> 16));
+    if (b == 0) return 0;
+    int64_t m = b < 0 ? -(int64_t)b : b, r = a % m;
+    return (int32_t)(r < 0 ? r + m : r);
 }
 __attribute__((noipa)) static uint32_t vudiv(uint32_t a, uint32_t b) { return fix32_udiv_clamped(a, b); }
 __attribute__((noipa)) static int32_t vdiv(int32_t a, int32_t b) { return fix32_div(fix32_from_bits(a), fix32_from_bits(b)).bits; }

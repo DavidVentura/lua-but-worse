@@ -86,9 +86,11 @@ def _div(a: Fix32, b: Fix32) -> Fix32:
 
 def _mod(a: Fix32, b: Fix32) -> Fix32:
     # pico-8 gives 0 for anything modulo 0
-    if a.bits == 0 or b.bits == 0:
+    if b.bits == 0:
         return Fix32.wrapping(0)
-    return Fix32.wrapping(a.bits - _mul(_floor(_div(a, b)), b).bits)
+    # the remainder of the bits by the divisor's magnitude, from 0 up to it, as fix32_mod gives it; Python's % on a
+    # positive divisor is that already
+    return Fix32.wrapping(a.bits % abs(b.bits))
 
 
 ARITHMETIC = {
