@@ -17,6 +17,11 @@ from conftest import EVALUATOR
 SHAPED = '''
 static rt_value shaped(const rt_layout* layout, const rt_value* values, const uint8_t* checked, uint8_t nchecked,
                        rt_table_storage* storage) {
+    // the runtime finds a table's layout by its id, among those the cart registered
+    static rt_tables_view view;
+    static const rt_layout* layouts[2];
+    layouts[1] = layout;
+    rt_register_tables(&view, layouts, 2);
     rt_value table = RT_NIL_V;
     rt_value* fields = rt_shape_begin(layout, storage, &table);
     for (uint16_t i = 0; i < layout->n; i++) fields[i] = values[i];
@@ -47,7 +52,7 @@ class Probes:
                           'int main(int argc, char** argv) {\n    assert(argc == 3);\n    int variant = atoi(argv[2]);\n'
                           + dispatch + '    return 2;\n}\n')
         exe = directory / 'probes'
-        subprocess.run(['gcc', '-std=gnu11', '-O1', '-g', '-fsanitize=address,undefined',
+        subprocess.run(['gcc', '-std=gnu11', '-O1', '-g', '-fsanitize=address,undefined', '-DRT_CHECK_LOCAL_LIFETIMES',
                         '-fno-sanitize-recover=undefined', *defines, str(source), str(ROOT / 'rt/builtins.c'),
                         str(ROOT / 'fix32.c'), '-lm', '-o', str(exe)], check=True, capture_output=True, text=True)
         self.programs[defines] = exe
@@ -123,15 +128,15 @@ static int probe_shaped_tables(int local) {
     static const uint16_t strings_offsets[]={0,2,4,9};
     static const uint16_t keys[]={RT_CHAR_STRS,RT_CHAR_STRS+1};
     static const uint8_t indices[]={2,1,0,0};
-    static const rt_layout layout={4,0x8001,2,2,0,0,0,0,0,RT_SLOT_BOXED,2*sizeof(rt_value),2*sizeof(rt_value),keys,indices};
+    static const rt_layout layout={4,1,2,2,0,0,0,0,0,RT_SLOT_BOXED,2*sizeof(rt_value),2*sizeof(rt_value),keys,indices};
     uint16_t ids[3];
     rt_register_cart_strs("k0k1extra",strings_offsets,3,ids);
-    rt_value initial[]={RT_INT(7),RT_INT(8)},fields[2];
-    rt_table_storage storage={.fields=fields,.capacity=2};
-    rt_value table=shaped(&layout,initial,NULL,0,local ? &storage : NULL);
-    assert(tab(table)->shaped.extra==NULL);
+    rt_value initial[]={RT_INT(7),RT_INT(8)};
+    rt_table_storage* storage=rt_arena_storage(2);
+    rt_value table=shaped(&layout,initial,NULL,0,local ? storage : NULL);
+    assert(tab(table)->parts.arr==NULL && tab(table)->parts.hash==NULL);
     rt_rawset(table,RT_CONST_STR(RT_CHAR_STRS+2),RT_NIL_V);
-    assert(tab(table)->shaped.extra==NULL);
+    assert(tab(table)->parts.arr==NULL && tab(table)->parts.hash==NULL);
     rt_rawset(table,RT_INT(1),RT_INT(21));
     rt_rawset(table,RT_CONST_STR(RT_CHAR_STRS+2),RT_INT(9));
     assert(rt_rawlen(table)==1);
@@ -147,7 +152,7 @@ static int probe_shaped_tables(int local) {
     rt_rawset(table,RT_CONST_STR(RT_CHAR_STRS+2),RT_NIL_V);
     assert(rt_get(table,RT_CONST_STR(RT_CHAR_STRS+2)).tag==RT_NIL);
     rt_decref(table);
-    assert(storage.table.tag==RT_NIL && rt_debug_tables_used()==0);
+    assert(storage->table.tag==RT_NIL && rt_debug_tables_used()==0);
     rt_reset();
     return 0;
 }
@@ -165,15 +170,15 @@ static int probe_shaped_release(int local) {
     static const uint16_t strings_offsets[]={0,2,4,10};
     static const uint16_t keys[]={RT_CHAR_STRS,RT_CHAR_STRS+1};
     static const uint8_t indices[]={2,1,0,0};
-    static const rt_layout layout={4,0x8001,2,2,0,0,0,0,0,RT_SLOT_BOXED,2*sizeof(rt_value),2*sizeof(rt_value),keys,indices};
+    static const rt_layout layout={4,1,2,2,0,0,0,0,0,RT_SLOT_BOXED,2*sizeof(rt_value),2*sizeof(rt_value),keys,indices};
     uint16_t ids[3];
     rt_register_cart_strs("k0k1pinned",strings_offsets,3,ids);
     for (unsigned mode=0;mode<3;mode++) {
-        rt_value initial[]={RT_INT(7),RT_CONST_STR(RT_CHAR_STRS+2)},fields[2];
-        rt_table_storage storage={.fields=fields,.capacity=2};
+        rt_value initial[]={RT_INT(7),RT_CONST_STR(RT_CHAR_STRS+2)};
+        rt_table_storage* storage=rt_arena_storage(2);
         const uint8_t checked[]={1};
-        rt_value table=shaped(&layout,initial,checked,1,local ? &storage : NULL);
-        assert(tab(table)->shaped.release_slots==0 && tab(table)->shaped.extra==NULL);
+        rt_value table=shaped(&layout,initial,checked,1,local ? storage : NULL);
+        assert(tab(table)->release==0 && tab(table)->parts.arr==NULL && tab(table)->parts.hash==NULL);
         rt_value meta=rt_table_new(0,0);
         rt_setmetatable(table,meta);
         rt_decref(meta);
@@ -184,14 +189,14 @@ static int probe_shaped_release(int local) {
             rt_rawset(table,RT_CONST_STR(RT_CHAR_STRS+1),text);
             rt_decref(child);
             rt_decref(text);
-            assert(tab(table)->shaped.release_slots==3);
+            assert(tab(table)->release==3);
             if (mode==2) {
                 rt_rawset(table,RT_CONST_STR(RT_CHAR_STRS),RT_INT(9));
                 rt_rawset(table,RT_CONST_STR(RT_CHAR_STRS+1),RT_CONST_STR(RT_CHAR_STRS+2));
             }
         }
         rt_decref(table);
-        assert(storage.table.tag==RT_NIL && rt_debug_tables_used()==0);
+        assert(storage->table.tag==RT_NIL && rt_debug_tables_used()==0);
         assert(rt_debug_strings_used()==3);
     }
     rt_reset();
@@ -215,24 +220,24 @@ static int probe_local_values(int variant) {
     static const uint16_t strings_offsets[]={0,2,4};
     static const uint16_t keys[]={RT_CHAR_STRS,RT_CHAR_STRS+1};
     static const uint8_t indices[]={2,1,0,0};
-    static const rt_layout layout={4,0x8001,2,2,0,0,0,0,0,RT_SLOT_BOXED,2*sizeof(rt_value),2*sizeof(rt_value),keys,indices};
+    static const rt_layout layout={4,1,2,2,0,0,0,0,0,RT_SLOT_BOXED,2*sizeof(rt_value),2*sizeof(rt_value),keys,indices};
     uint16_t ids[2];
     rt_register_cart_strs("k0k1",strings_offsets,2,ids);
-    rt_value fields[2],initial[]={RT_INT(7),RT_INT(8)};
-    rt_table_storage storage={.fields=fields,.capacity=2};
+    rt_value initial[]={RT_INT(7),RT_INT(8)};
+    rt_table_storage* storage=rt_arena_storage(2);
     for (unsigned i=0;i<40000;i++) {
-        rt_value table=shaped(&layout,initial,NULL,0,&storage);
-        assert(table.tag==RT_LOCAL_TAB && table.local==&storage);
+        rt_value table=shaped(&layout,initial,NULL,0,storage);
+        assert(table.tag==RT_LOCAL_TAB && table.local==storage);
         assert(tables.slots.cap==0 && table_hot_cap==0 && table_chunk_count==0);
         assert(local_values_read_x(table).num.i==7 && strcmp(rt_typename(table),"table")==0);
         rt_value alias=RT_NIL_V;
         rt_store(&alias,table);
-        assert(storage.refs==2 && rt_eq_fast(table,alias));
+        assert(storage->refs==2 && rt_eq_fast(table,alias));
         rt_setindex(alias,RT_CONST_STR(RT_CHAR_STRS),RT_INT(9));
         rt_decref(table);
-        assert(storage.refs==1 && local_values_read_x(alias).num.i==9);
+        assert(storage->refs==1 && local_values_read_x(alias).num.i==9);
         rt_release(&alias);
-        assert(storage.refs==0 && storage.table.tag==RT_NIL);
+        assert(storage->refs==0 && storage->table.tag==RT_NIL);
     }
     rt_reset();
     return 0;
@@ -248,26 +253,26 @@ def test_local_table_values_pass_through_generic_calls_without_handles(probes, d
 
 ABANDONED_SIDECARS = '''
 static void abandoned_sidecars_frame(const rt_layout* layout) {
-    rt_value fields[2],initial[]={RT_INT(7),RT_INT(8)};
-    rt_table_storage storage={.fields=fields,.capacity=2};
-    rt_value table=shaped(layout,initial,NULL,0,&storage);
+    rt_value initial[]={RT_INT(7),RT_INT(8)};
+    rt_table_storage* storage=rt_arena_storage(2);
+    rt_value table=shaped(layout,initial,NULL,0,storage);
     rt_value child=rt_table_new(0,0);
     rt_rawset(table,RT_INT(1),child);
     rt_rawset(table,RT_CONST_STR(RT_CHAR_STRS+2),child);
     rt_decref(child);
-    assert(local_parts!=NULL);
+    assert(tab(table)->parts.hash!=NULL);
 }
 static int probe_abandoned_sidecars(int variant) {
     static const uint16_t strings_offsets[]={0,2,4,9};
     static const uint16_t keys[]={RT_CHAR_STRS,RT_CHAR_STRS+1};
     static const uint8_t indices[]={2,1,0,0};
-    static const rt_layout layout={4,0x8001,2,2,0,0,0,0,0,RT_SLOT_BOXED,2*sizeof(rt_value),2*sizeof(rt_value),keys,indices};
+    static const rt_layout layout={4,1,2,2,0,0,0,0,0,RT_SLOT_BOXED,2*sizeof(rt_value),2*sizeof(rt_value),keys,indices};
     for(unsigned pass=0;pass<3;pass++) {
         uint16_t ids[3];
         rt_register_cart_strs("k0k1extra",strings_offsets,3,ids);
         abandoned_sidecars_frame(&layout);
         rt_reset();
-        assert(local_parts==NULL && tables.slots.cap==0);
+        assert(tables.slots.cap==0);
     }
     return 0;
 }
@@ -281,25 +286,24 @@ def test_reset_reclaims_local_sidecars_after_their_frame_is_abandoned(probes):
 
 LOCAL_ARRAYS = '''
 static void local_arrays_frame(rt_value child, unsigned grow) {
-    rt_value elements[2];
-    rt_table_storage storage={.fields=elements,.capacity=2};
+    rt_table_storage* storage=rt_arena_storage(2);
     rt_value table=RT_NIL_V;
-    rt_value* slots=rt_array_begin(2,RT_SLOT_BOXED,&storage,&table);
+    rt_value* slots=rt_array_begin(2,RT_SLOT_BOXED,storage,&table);
     slots[0]=RT_INT(7);
     slots[1]=child;
     rt_incref(child);
-    assert(table.tag==RT_LOCAL_TAB && tab(table)->storage_array && rt_rawlen(table)==2);
+    assert(table.tag==RT_LOCAL_TAB && (tab(table)->flags & RT_TABLE_STORAGE_ARRAY) && rt_rawlen(table)==2);
     assert(rt_get_num(table,2<<16).idx==child.idx && rt_get_num(table,3<<16).tag==RT_NIL);
     if (grow) {
         // past the storage's two elements, then into a hash part
         rt_rawset(table,RT_INT(3),child);
-        assert(!tab(table)->storage_array && local_parts!=NULL && rt_rawlen(table)==3);
+        assert(!(tab(table)->flags & RT_TABLE_STORAGE_ARRAY) && rt_rawlen(table)==3);
         assert(rt_get_num(table,1<<16).num.i==7 && rt_get_num(table,3<<16).idx==child.idx);
         rt_rawset(table,RT_CONST_STR(RT_CHAR_STRS),child);
     }
     if (grow==2) return;
     rt_decref(table);
-    assert(storage.table.tag==RT_NIL && local_parts==NULL);
+    assert(storage->table.tag==RT_NIL);
 }
 static int probe_local_arrays(int grow) {
     static const uint16_t strings_offsets[]={0,5};
@@ -310,7 +314,7 @@ static int probe_local_arrays(int grow) {
     if (grow==2) {
         // the frame was abandoned the way an error unwinds one
         rt_reset();
-        assert(local_parts==NULL && tables.slots.cap==0);
+        assert(tables.slots.cap==0);
         return 0;
     }
     assert(table_refs[child.idx]==1);

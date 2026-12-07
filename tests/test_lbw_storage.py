@@ -385,7 +385,9 @@ def test_runtime_reset_after_local_storage_frame_unwinds(tmp_path, runtime):
     static const uint16_t keys[]={0};
     static const uint8_t index_slots[]={1,0,0,0};
     static const uint8_t checked[]={0};
-    static const rt_layout shape={4,0x8001,1,1,0,0,0,0,0,RT_SLOT_BOXED,sizeof(rt_value),sizeof(rt_value),keys,index_slots};
+    static const rt_layout shape={4,1,1,1,0,0,0,0,0,RT_SLOT_BOXED,sizeof(rt_value),sizeof(rt_value),keys,index_slots};
+    static const rt_layout* const layouts[]={NULL,&shape};
+    static rt_tables_view view;
     uint8_t rt_peek(uint16_t addr) { return 0; }
     static void create_and_unwind(void) {
         rt_table_storage* storage=rt_arena_storage(1);
@@ -400,10 +402,12 @@ def test_runtime_reset_after_local_storage_frame_unwinds(tmp_path, runtime):
         static const uint16_t strings_offsets[]={0,2};
         uint16_t ids[1];
         rt_register_cart_strs("xx",strings_offsets,1,ids);
+        rt_register_tables(&view,layouts,2);
         if (!setjmp(jump)) create_and_unwind();
         rt_reset();
         assert(rt_debug_tables_used()==0);
         rt_register_cart_strs("xx",strings_offsets,1,ids);
+        rt_register_tables(&view,layouts,2);
         rt_arena_mark mark=rt_arena_now();
         rt_value child=rt_table_new(0,0);
         rt_value table=shaped(&shape,&child,checked,1,rt_arena_storage(1));

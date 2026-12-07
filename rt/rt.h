@@ -292,36 +292,39 @@ static inline rt_value rt_handle_value(rt_pinned pinned, rt_slot_kind kind, uint
 }
 typedef struct rt_entry rt_entry;
 typedef struct rt_table_storage rt_table_storage;
+// A table's integer keys 1..arr_len, and every key its layout lacks
 typedef struct {
     // arr_cap elements of the table's element kind (rt_table.elements)
     void* arr;
+    // a power of two of entries, as rt_table.flags says, or NULL
     rt_entry* hash;
     uint16_t arr_len;
     uint16_t arr_cap;
-    uint16_t hash_cap;       // 0 or a power of two
-    uint16_t hash_filled;    // live + dead entries
-    // hash slots that may hold a key or value to release when the table dies, for tables of up to 32
-    // slots; the rest hold numbers and pinned constants, which freeing then never reads (see table_free)
-    uint32_t release_slots;
 } rt_table_parts;
-typedef enum __attribute__((packed)) { TABLE_DICTIONARY, TABLE_SHAPED } table_kind;
+enum {
+    // built in a frame's storage, which holds its struct and values
+    RT_TABLE_LOCAL = 1 << 0,
+    // its array part is its storage's buffer, which the table doesn't own
+    RT_TABLE_STORAGE_ARRAY = 1 << 1,
+};
+// the high bits of rt_table.flags: the log2 of its hash part's capacity, 0 for none
+#define RT_TABLE_HASH_SHIFT 4
+// Every table: the values of its layout's slots follow the struct, none for a table of no layout, and its parts hold
+// the rest. Six words on 32-bit targets, as a layout of two numbers then fills a pool block of 32 bytes.
 typedef struct {
     uint16_t meta;           // metatable handle + 1, 0 for none
-    table_kind kind : 1;
-    // a dictionary whose array part is its local storage's field buffer, which the table doesn't own
-    bool storage_array : 1;
+    // its layout's id (rt_register_tables), 0 for none
+    uint16_t layout;
     // what its array part keeps its elements as (an rt_slot_kind, never a maybe-number), fixed when it is made: a
     // number array holds no nil, which lets it drop the presence bits a maybe-number field needs
     uint8_t elements;
-    union {
-        rt_table_parts dictionary;
-        struct {
-            const rt_layout* layout;
-            rt_table_storage* local;
-            rt_table_parts* extra;
-            uint32_t release_slots;
-        } shaped;
-    };
+    uint8_t flags;
+    uint16_t hash_filled;    // live + dead entries
+    // Which of the first 32 places that can hold a reference may hold one to release when the table dies: from bit
+    // 0 its layout's references (its boxed slots, then its handles), then its hash slots. The rest hold numbers and
+    // pinned constants, which freeing then never reads (see table_destroy).
+    uint32_t release;
+    rt_table_parts parts;
 } rt_table;
 struct rt_table_storage {
     rt_value table;
@@ -533,8 +536,7 @@ static inline rt_value* rt_values_of(const rt_tables_view* view, rt_value t) {
     return t.tag == RT_LOCAL_TAB ? (rt_value*)(t.local + 1) : (rt_value*)(view->items[t.idx] + 1);
 }
 static inline uint16_t rt_layout_of(const rt_tables_view* view, rt_value t) {
-    if (t.tag != RT_LOCAL_TAB) return view->shape[t.idx];
-    return t.local->header.kind == TABLE_SHAPED ? t.local->header.shaped.layout->id : 0;
+    return t.tag == RT_LOCAL_TAB ? t.local->header.layout : view->shape[t.idx];
 }
 _Noreturn void rt_index_fail(rt_value t);
 // the values of what the compiler proved is a table or nil, which indexing errors for
@@ -956,7 +958,7 @@ static inline int32_t rt_std_bnot(rt_value a) {
 
 // Bumped whenever what carts and the firmware pass between them changes without changing the names below (a
 // value's layout, how it's passed): carts built for another number would load and then misbehave.
-#define RT_ABI 11
+#define RT_ABI 12
 
 // Every out-of-line symbol compiled carts may reference: the ELF loader resolves carts against this list,
 // so a function added above but missing here fails to load instead of linking against garbage.

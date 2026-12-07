@@ -618,34 +618,15 @@ static size_t element_size(uint8_t elements) {
     }
 }
 
-static const rt_table_parts* table_read_parts(const rt_table* t) {
-    static const rt_table_parts empty;
-    if (t->kind == TABLE_DICTIONARY) return &t->dictionary;
-    return t->shaped.extra ? t->shaped.extra : &empty;
+// the capacity of a table's hash part, which the high bits of its flags keep as a power of two
+static uint16_t hash_cap(const rt_table* t) {
+    uint8_t log = t->flags >> RT_TABLE_HASH_SHIFT;
+    return log ? (uint16_t)(1u << log) : 0;
 }
 
-typedef struct rt_local_parts {
-    rt_table_parts parts;
-    struct rt_local_parts* next;
-    struct rt_local_parts** previous;
-} rt_local_parts;
-
-static rt_local_parts* local_parts;
-
-static rt_table_parts* table_write_parts(rt_table* t) {
-    if (t->kind == TABLE_DICTIONARY) return &t->dictionary;
-    if (t->shaped.extra) return t->shaped.extra;
-    if (!t->shaped.local || t->shaped.local->table.tag != RT_LOCAL_TAB) {
-        t->shaped.extra = pool_alloc(sizeof(rt_table_parts));
-        return t->shaped.extra;
-    }
-    rt_local_parts* extra = pool_alloc(sizeof(rt_local_parts));
-    extra->next = local_parts;
-    extra->previous = &local_parts;
-    if (local_parts) local_parts->previous = &extra->next;
-    local_parts = extra;
-    t->shaped.extra = &extra->parts;
-    return t->shaped.extra;
+static void set_hash_cap(rt_table* t, uint16_t cap) {
+    uint8_t log = cap ? (uint8_t)__builtin_ctz(cap) : 0;
+    t->flags = (uint8_t)((t->flags & ((1u << RT_TABLE_HASH_SHIFT) - 1)) | log << RT_TABLE_HASH_SHIFT);
 }
 
 static rt_table_storage* table_storage(rt_table* t) {
@@ -760,39 +741,31 @@ static void arena_reset(void) {
 // The smallest hash part or layout index, as lbw/layout.py's capacity() starts from. hash_home shifts a 32-bit
 // product right by one more than the capacity's leading zeros, which for a capacity of one is the whole width.
 #define HASH_MIN_CAP 4
-
-// A local table whose elements live in its storage's buffer, about to take a heap buffer: the elements move to the
-// heap under a shaped table of no keys, whose parts are tracked like any local shaped table's, so an error unwinding
-// the frame still frees them.
-static const uint8_t no_keys_index[HASH_MIN_CAP];
-static const rt_layout no_keys = {.cap = HASH_MIN_CAP, .index = no_keys_index};
-
+// A local table whose elements live in its storage's buffer, about to grow them: they move to the pool, which
+// the table then owns as any other's, and frees when its storage retires or the runtime resets.
 static rt_table_parts* table_heap_parts(rt_table* t) {
-    if (!t->storage_array) return table_write_parts(t);
-    rt_table_parts old = t->dictionary;
-    if (old.hash_cap) rt_error("local table's hash part outside the heap");
-    t->storage_array = false;
-    t->kind = TABLE_SHAPED;
-    t->shaped.layout = &no_keys;
-    t->shaped.local = table_storage(t);
-    t->shaped.extra = NULL;
-    t->shaped.release_slots = 0;
-    rt_table_parts* parts = table_write_parts(t);
+    rt_table_parts* parts = &t->parts;
+    if (!(t->flags & RT_TABLE_STORAGE_ARRAY)) return parts;
     size_t size = element_size(t->elements);
-    parts->arr = pool_alloc(old.arr_cap * size);
-    parts->arr_cap = pool_size(old.arr_cap * size) / size;
-    parts->arr_len = old.arr_len;
-    memcpy(parts->arr, old.arr, old.arr_len * size);
+    void* arr = pool_alloc(parts->arr_cap * size);
+    memcpy(arr, parts->arr, parts->arr_len * size);
+    parts->arr = arr;
+    parts->arr_cap = pool_size(parts->arr_cap * size) / size;
+    t->flags &= (uint8_t)~RT_TABLE_STORAGE_ARRAY;
     return parts;
 }
 
+// the running cart's layouts, by id
+static const rt_layout* const* cart_layouts;
+static uint16_t cart_layout_count;
+
+// NULL for a table of no layout, which then needs nothing else read to know it
 static const rt_layout* table_layout(const rt_table* t) {
-    return t->kind == TABLE_SHAPED ? t->shaped.layout : NULL;
+    return t->layout ? cart_layouts[t->layout] : NULL;
 }
 
 static rt_value* table_values(rt_table* t) {
-    if (t->kind != TABLE_SHAPED) rt_error("fields of a dictionary table");
-    return t->shaped.local ? storage_fields(t->shaped.local) : (rt_value*)(t + 1);
+    return (rt_value*)(t + 1);
 }
 
 static rt_table* tab(rt_value t) {
@@ -807,10 +780,6 @@ static uint16_t* table_shape;       // the layout id of a shaped table, 0 for an
 static uint16_t table_hot_cap;
 // the running cart's copy of where these are, which its compiled accesses read
 static rt_tables_view* cart_view;
-// the running cart's layouts, by id
-static const rt_layout* const* cart_layouts;
-static uint16_t cart_layout_count;
-
 static void view_publish(void) {
     if (cart_view == NULL) return;
     *cart_view = (rt_tables_view){table_shape, (rt_table* const*)tables.items, pinned};
@@ -856,12 +825,12 @@ static rt_table* table_slot(uint16_t idx) {
 }
 
 static bool table_owns_block(const rt_table* t) {
-    return t->kind == TABLE_SHAPED && t->shaped.local == NULL;
+    return !(t->flags & RT_TABLE_LOCAL) && t->layout != 0;
 }
 
 const rt_value* rt_array_span(rt_value t, int16_t first, int16_t last) {
     rt_table* tb = tab(t);
-    const rt_table_parts* parts = table_read_parts(tb);
+    const rt_table_parts* parts = &tb->parts;
     if (tb->elements != RT_SLOT_BOXED || first < 1 || last > parts->arr_len) return NULL;
     return &((const rt_value*)parts->arr)[first - 1];
 }
@@ -949,8 +918,8 @@ static void array_shrink(uint8_t elements, rt_table_parts* parts) {
     while (parts->arr_len > 0 && element_load(elements, parts, parts->arr_len - 1).tag == RT_NIL) parts->arr_len--;
 }
 
-// A shaped table's references are its boxed slots and then its handles, numbered in that order, so release_slots
-// says which of the first 32 hold one whatever their kind.
+// A shaped table's references are its boxed slots and then its handles, numbered in that order, so the low bits of
+// its release mask say which of the first 32 hold one whatever their kind.
 static rt_value ref_load(const rt_layout* layout, rt_value* values, uint16_t ref) {
     if (ref < layout->boxed) return values[ref];
     uint16_t nth = ref - layout->boxed;
@@ -964,6 +933,16 @@ static uint16_t ref_count(const rt_layout* layout) {
     return layout->boxed + layout->strings + layout->tables + layout->functions;
 }
 
+// how many of a table's release bits its layout's references take, before its hash slots'
+static uint16_t release_refs(const rt_layout* layout) {
+    return layout ? ref_count(layout) : 0;
+}
+
+// the bits below n of a release mask
+static uint32_t low_bits(uint16_t n) {
+    return n >= RELEASE_SLOTS ? UINT32_MAX : (1u << n) - 1u;
+}
+
 
 rt_value* rt_shape_begin(const rt_layout* layout, rt_table_storage* storage, rt_value* table) {
     if (storage && storage->capacity < layout->n) rt_error("invalid local table storage");
@@ -971,19 +950,15 @@ rt_value* rt_shape_begin(const rt_layout* layout, rt_table_storage* storage, rt_
     rt_value tv = storage ? (rt_value){.tag = RT_LOCAL_TAB, .local = storage}
                           : table_new(0, 0, layout->bytes, layout->elements);
     rt_table* t = tab(tv);
-    t->elements = layout->elements;
     if (storage) {
         storage->refs = 1;
-        // arena memory still holds what an earlier frame built there, which may have been an array in its storage
-        t->storage_array = false;
-        t->meta = 0;
-        t->shaped.extra = NULL;
-        t->shaped.release_slots = 0;
+        // arena memory still holds what an earlier frame built there
+        memset(t, 0, sizeof(*t));
+        t->flags = RT_TABLE_LOCAL;
     }
+    t->elements = layout->elements;
     // Shared keys need no per-instance clearing; the cart writes every value slot next.
-    t->kind = TABLE_SHAPED;
-    t->shaped.layout = layout;
-    t->shaped.local = storage;
+    t->layout = layout->id;
     rt_value* fields = table_values(t);
     // the cart writes every value and presence word next, the nils too, so they aren't cleared here
     if (storage) {
@@ -998,7 +973,7 @@ rt_value* rt_shape_begin(const rt_layout* layout, rt_table_storage* storage, rt_
 void* rt_array_begin(uint16_t n, rt_slot_kind elements, rt_table_storage* storage, rt_value* table) {
     if (storage == NULL) {
         *table = table_new(n, 0, 0, elements);
-        rt_table_parts* parts = &tab(*table)->dictionary;
+        rt_table_parts* parts = &tab(*table)->parts;
         parts->arr_len = n;
         return parts->arr;
     }
@@ -1006,12 +981,11 @@ void* rt_array_begin(uint16_t n, rt_slot_kind elements, rt_table_storage* storag
     storage_retire(storage);
     rt_table* t = &storage->header;
     memset(t, 0, sizeof(*t));
-    t->kind = TABLE_DICTIONARY;
-    t->storage_array = true;
+    t->flags = RT_TABLE_LOCAL | RT_TABLE_STORAGE_ARRAY;
     t->elements = elements;
-    t->dictionary.arr = storage_fields(storage);
-    t->dictionary.arr_cap = storage->capacity;
-    t->dictionary.arr_len = n;
+    t->parts.arr = storage_fields(storage);
+    t->parts.arr_cap = storage->capacity;
+    t->parts.arr_len = n;
     storage->refs = 1;
     storage->table = (rt_value){.tag = RT_LOCAL_TAB, .local = storage};
     *table = storage->table;
@@ -1028,7 +1002,7 @@ void rt_values_from_strs(rt_value* values, const uint16_t* strs, uint16_t n) {
 
 void rt_array_trim(rt_value tv) {
     rt_table* t = tab(tv);
-    rt_table_parts* parts = table_write_parts(t);
+    rt_table_parts* parts = &t->parts;
     // a nil at the end shrinks the sequence, so # stays a border
     while (parts->arr_len > 0 && element_load(t->elements, parts, parts->arr_len - 1).tag == RT_NIL) parts->arr_len--;
 }
@@ -1037,13 +1011,14 @@ static inline __attribute__((always_inline)) void shape_refs(rt_value tv, const 
                                                               value_hand hand) {
     rt_table* t = tab(tv);
     rt_value* fields = table_values(t);
+    const rt_layout* layout = table_layout(t);
     // constant keys are pinned, so they need no reference
     for (uint8_t j = 0; j < n; j++) {
         uint8_t i = refs[j];
-        rt_value value = ref_load(t->shaped.layout, fields, i);
+        rt_value value = ref_load(layout, fields, i);
         if (!(value.tag & RT_COUNTED)) continue;
         if (hand == VALUE_LENT) rt_incref_obj(value);
-        if (i < RELEASE_SLOTS) t->shaped.release_slots |= 1u << i;
+        if (i < RELEASE_SLOTS) t->release |= 1u << i;
     }
 }
 
@@ -1064,7 +1039,7 @@ static rt_value table_new(uint16_t narr, uint16_t nhash, uint16_t inline_bytes, 
     table_hot_grow();
     table_refs[idx] = 1;
     table_shape[idx] = 0;
-    rt_table_parts* parts = table_write_parts(t);
+    rt_table_parts* parts = &t->parts;
     if (narr) {
         size_t size = element_size(elements);
         parts->arr = pool_alloc(narr * size);
@@ -1074,7 +1049,7 @@ static rt_value table_new(uint16_t narr, uint16_t nhash, uint16_t inline_bytes, 
         uint16_t cap = HASH_MIN_CAP;
         while (cap * 3 < nhash * 4) cap *= 2;
         parts->hash = pool_alloc(cap * sizeof(rt_entry));
-        parts->hash_cap = cap;
+        set_hash_cap(t, cap);
     }
     return (rt_value){.tag = RT_TAB, .idx = idx};
 }
@@ -1177,7 +1152,7 @@ static void data_slots(const uint8_t** at, rt_value tv, rt_value* fields, const 
         fields[ref] = value;
         if (!(value.tag & RT_COUNTED)) continue;
         rt_incref_obj(value);
-        if (ref < RELEASE_SLOTS) t->shaped.release_slots |= 1u << ref;
+        if (ref < RELEASE_SLOTS) t->release |= 1u << ref;
     }
     uint8_t* unboxed = (uint8_t*)(fields + layout->boxed);
     // each 32 maybe-numbers after the word of their presence bits
@@ -1196,7 +1171,7 @@ static void data_slots(const uint8_t** at, rt_value tv, rt_value* fields, const 
         uint8_t kind = i < layout->strings ? RT_SLOT_STRING : i < layout->strings + layout->tables ? RT_SLOT_TABLE
                                                                                                    : RT_SLOT_FUNCTION;
         handles[i] = data_handle(at, kind, refs);
-        if (kind != RT_SLOT_STRING && handles[i] && ref < RELEASE_SLOTS) t->shaped.release_slots |= 1u << ref;
+        if (kind != RT_SLOT_STRING && handles[i] && ref < RELEASE_SLOTS) t->release |= 1u << ref;
     }
     uint8_t* truths = (uint8_t*)(handles + nhandles);
     uint8_t ntruths = layout->n - layout->boxed - layout->maybe_numbers - layout->numbers - nhandles;
@@ -1237,7 +1212,7 @@ void rt_tables_from_data(const uint8_t* data, rt_table_storage* const* storages,
                 uint16_t narr = (uint16_t)data_count(&at), nhash = (uint16_t)data_count(&at);
                 uint16_t n = (uint16_t)data_count(&at);
                 tv = table_new(narr, nhash, 0, elements);
-                rt_table_parts* parts = &tab(tv)->dictionary;
+                rt_table_parts* parts = &tab(tv)->parts;
                 data_elements(&at, elements, parts->arr, n, refs);
                 parts->arr_len = n;
                 break;
@@ -1263,13 +1238,28 @@ void rt_tables_from_data(const uint8_t* data, rt_table_storage* const* storages,
     pool_release(refs, bytes);
 }
 
-static void table_parts_free(uint8_t elements, const rt_table_parts* parts) {
-    // numbers and truths hold no references
-    if (elements != RT_SLOT_NUMBER && elements != RT_SLOT_TRUTH) {
-        for (uint16_t i = 0; i < parts->arr_len; i++) rt_decref(element_load(elements, parts, i));
+// what a table's references, numbered as ref_load numbers them, hold to release
+static void refs_free(rt_table* t, const rt_layout* layout, uint16_t refs) {
+    rt_value* values = table_values(t);
+    if (refs > RELEASE_SLOTS) {
+        for (uint16_t ref = 0; ref < refs; ref++) rt_decref(ref_load(layout, values, ref));
+        return;
     }
-    if (parts->hash_cap > RELEASE_SLOTS) {
-        for (uint16_t i = 0; i < parts->hash_cap; i++) {
+    for (uint32_t slots = t->release & low_bits(refs); slots; slots &= slots - 1) {
+        rt_decref(ref_load(layout, values, __builtin_ctz(slots)));
+    }
+}
+
+// what a table's parts hold to release, and the buffers it owns, the release bits from `refs` on being its hash slots'
+static void parts_free(rt_table* t, uint16_t refs) {
+    const rt_table_parts* parts = &t->parts;
+    uint16_t cap = hash_cap(t);
+    // numbers and truths hold no references
+    if (t->elements != RT_SLOT_NUMBER && t->elements != RT_SLOT_TRUTH) {
+        for (uint16_t i = 0; i < parts->arr_len; i++) rt_decref(element_load(t->elements, parts, i));
+    }
+    if (refs + cap > RELEASE_SLOTS) {
+        for (uint16_t i = 0; i < cap; i++) {
             if (parts->hash[i].key.tag == RT_NIL || parts->hash[i].key.tag == RT_DEAD) continue;
             rt_decref(parts->hash[i].key);
             rt_decref(parts->hash[i].value);
@@ -1277,51 +1267,25 @@ static void table_parts_free(uint8_t elements, const rt_table_parts* parts) {
     } else {
         // only the slots marked as holding something to release; the buffer is often in PSRAM, so not
         // reading it at all is what makes freeing cheap
-        for (uint32_t slots = parts->release_slots; slots; slots &= slots - 1) {
+        for (uint32_t slots = t->release >> refs; slots; slots &= slots - 1) {
             rt_entry* e = &parts->hash[__builtin_ctz(slots)];
             if (e->key.tag == RT_NIL || e->key.tag == RT_DEAD) continue;
             rt_decref(e->key);
             rt_decref(e->value);
         }
     }
-    pool_release(parts->arr, parts->arr_cap * element_size(elements));
-    pool_release(parts->hash, parts->hash_cap * sizeof(rt_entry));
+    if (!(t->flags & RT_TABLE_STORAGE_ARRAY)) pool_release(parts->arr, parts->arr_cap * element_size(t->elements));
+    pool_release(parts->hash, cap * sizeof(rt_entry));
 }
 
 static void table_destroy(rt_table* t) {
-    bool direct = t->kind == TABLE_SHAPED && t->shaped.local && t->shaped.local->table.tag == RT_LOCAL_TAB;
-    if (t->kind == TABLE_SHAPED) {
-        const rt_layout* layout = t->shaped.layout;
-        rt_value* values = table_values(t);
-        uint16_t refs = ref_count(layout);
-        if (refs > RELEASE_SLOTS) {
-            for (uint16_t ref = 0; ref < refs; ref++) rt_decref(ref_load(layout, values, ref));
-        } else {
-            for (uint32_t slots = t->shaped.release_slots; slots; slots &= slots - 1) {
-                rt_decref(ref_load(layout, values, __builtin_ctz(slots)));
-            }
-        }
-        if (t->shaped.local) t->shaped.local->table = RT_NIL_V;
-        if (t->shaped.extra) {
-            table_parts_free(t->elements, t->shaped.extra);
-            if (direct) {
-                rt_local_parts* extra = (rt_local_parts*)t->shaped.extra;
-                *extra->previous = extra->next;
-                if (extra->next) extra->next->previous = extra->previous;
-                pool_release(extra, sizeof(*extra));
-            } else {
-                pool_release(t->shaped.extra, sizeof(rt_table_parts));
-            }
-        }
-    } else if (t->storage_array) {
-        // a hash part would have moved the elements to the heap first
-        for (uint16_t i = 0; i < t->dictionary.arr_len; i++) rt_decref(element_load(t->elements, &t->dictionary, i));
-        table_storage(t)->table = RT_NIL_V;
-    } else {
-        table_parts_free(t->elements, &t->dictionary);
-    }
+    const rt_layout* layout = table_layout(t);
+    uint16_t refs = release_refs(layout);
+    if (layout) refs_free(t, layout, refs);
+    if (t->flags & RT_TABLE_LOCAL) table_storage(t)->table = RT_NIL_V;
+    parts_free(t, refs);
     if (t->meta) rt_decref((rt_value){.tag = RT_TAB, .idx = t->meta - 1u});
-    if (table_owns_block(t)) pool_release(t, sizeof(rt_table) + t->shaped.layout->bytes);
+    if (table_owns_block(t)) pool_release(t, sizeof(rt_table) + layout->bytes);
 }
 
 static void table_free(uint16_t idx) {
@@ -1421,7 +1385,7 @@ static void slot_store(rt_table* t, rt_value* values, slot_place place, rt_value
         case RT_SLOT_BOXED:
             if (hand == VALUE_LENT) rt_incref(value);
             rt_move(&values[place.offset], value);
-            mark_release(&t->shaped.release_slots, place.offset, RT_NIL_V, value);
+            mark_release(&t->release, place.offset, RT_NIL_V, value);
             return;
         case RT_SLOT_MAYBE_NUMBER:
             if (value.tag == RT_NIL) {
@@ -1442,8 +1406,8 @@ static void slot_store(rt_table* t, rt_value* values, slot_place place, rt_value
             uint16_t old = *slot;
             *slot = rt_shape_handle(value, place.kind);
             if (hand == VALUE_LENT) rt_incref(value);
-            const rt_layout* layout = t->shaped.layout;
-            mark_release(&t->shaped.release_slots, layout->boxed + (place.offset - layout->handles) / 2u, RT_NIL_V, value);
+            const rt_layout* layout = table_layout(t);
+            mark_release(&t->release, layout->boxed + (place.offset - layout->handles) / 2u, RT_NIL_V, value);
             if (old) rt_decref(rt_handle_value(pinned, place.kind, old - 1u));
             return;
         }
@@ -1459,10 +1423,11 @@ static uint16_t array_key(rt_value k) {
 }
 
 static rt_entry* hash_find(rt_table* t, rt_value key) {
-    const rt_table_parts* parts = table_read_parts(t);
-    if (parts->hash_cap == 0) return NULL;
-    uint16_t mask = parts->hash_cap - 1;
-    for (uint16_t i = hash_home(key, parts->hash_cap);; i = (i + 1) & mask) {
+    const rt_table_parts* parts = &t->parts;
+    uint16_t cap = hash_cap(t);
+    if (cap == 0) return NULL;
+    uint16_t mask = cap - 1;
+    for (uint16_t i = hash_home(key, cap);; i = (i + 1) & mask) {
         rt_entry* e = &parts->hash[i];
         if (e->key.tag == RT_NIL) return NULL;
         if (e->key.tag != RT_DEAD && key_eq(e->key, key)) return e;
@@ -1471,23 +1436,27 @@ static rt_entry* hash_find(rt_table* t, rt_value key) {
 
 static void hash_grow(rt_table* t);
 
+// a hash slot's release bit, after those of the table's layout's references
+static void hash_mark(rt_table* t, uint16_t slot, rt_value key, rt_value value) {
+    mark_release(&t->release, release_refs(table_layout(t)) + slot, key, value);
+}
+
 // takes ownership of the references in key and value
 static void hash_insert_owned(rt_table* t, rt_value key, rt_value value) {
-    const rt_table_parts* read = table_read_parts(t);
-    if ((uint32_t)(read->hash_filled + 1) * 4 > (uint32_t)read->hash_cap * 3) hash_grow(t);
-    rt_table_parts* parts = table_write_parts(t);
-    uint16_t mask = parts->hash_cap - 1;
-    uint16_t i = hash_home(key, parts->hash_cap);
+    if ((uint32_t)(t->hash_filled + 1) * 4 > (uint32_t)hash_cap(t) * 3) hash_grow(t);
+    rt_table_parts* parts = &t->parts;
+    uint16_t mask = hash_cap(t) - 1;
+    uint16_t i = hash_home(key, hash_cap(t));
     while (parts->hash[i].key.tag != RT_NIL && parts->hash[i].key.tag != RT_DEAD) i = (i + 1) & mask;
-    if (parts->hash[i].key.tag == RT_NIL) parts->hash_filled++;
+    if (parts->hash[i].key.tag == RT_NIL) t->hash_filled++;
     parts->hash[i].key = key;
     parts->hash[i].value = value;
-    mark_release(&parts->release_slots, i, key, value);
+    hash_mark(t, i, key, value);
 }
 
 static void hash_grow(rt_table* t) {
-    rt_table_parts* parts = table_heap_parts(t);
-    uint16_t old_cap = parts->hash_cap;
+    rt_table_parts* parts = &t->parts;
+    uint16_t old_cap = hash_cap(t);
     rt_entry* old = parts->hash;
     uint16_t live = 0;
     for (uint16_t i = 0; i < old_cap; i++) {
@@ -1497,10 +1466,10 @@ static void hash_grow(rt_table* t) {
     while (cap * 3 <= (uint32_t)(live + 1) * 4) cap *= 2;
     if (cap > 0x8000) rt_error("table too large");
     parts->hash = pool_alloc(cap * sizeof(rt_entry));
-    parts->hash_cap = cap;
-    parts->hash_filled = 0;
+    set_hash_cap(t, (uint16_t)cap);
+    t->hash_filled = 0;
     // reinserting marks the slots in their new places
-    parts->release_slots = 0;
+    t->release &= low_bits(release_refs(table_layout(t)));
     for (uint16_t i = 0; i < old_cap; i++) {
         if (old[i].key.tag == RT_NIL || old[i].key.tag == RT_DEAD) continue;
         if (old[i].value.tag == RT_NIL) {
@@ -1513,7 +1482,7 @@ static void hash_grow(rt_table* t) {
 }
 
 static void array_reserve(rt_table* t, uint16_t n) {
-    if (n <= table_read_parts(t)->arr_cap) return;
+    if (n <= t->parts.arr_cap) return;
     rt_table_parts* parts = table_heap_parts(t);
     if (n <= parts->arr_cap) return;
     uint32_t cap = parts->arr_cap ? parts->arr_cap : 4;
@@ -1531,7 +1500,7 @@ static void array_reserve(rt_table* t, uint16_t n) {
 // table adding a few more after the loop would otherwise outgrow at once: a loop reserving again for each of its
 // runs over a table it keeps growing still doubles, so the copies stay linear in what it holds.
 static void array_room(rt_table* t, uint32_t n) {
-    if (n > 0xFFFF || n <= table_read_parts(t)->arr_cap) return;
+    if (n > 0xFFFF || n <= t->parts.arr_cap) return;
     rt_table_parts* parts = table_heap_parts(t);
     if (n <= parts->arr_cap) return;
     uint32_t cap = n > 2u * parts->arr_cap ? n : 2u * parts->arr_cap;
@@ -1548,7 +1517,7 @@ static void array_room(rt_table* t, uint32_t n) {
 void rt_reserve_appends(rt_value tv, int32_t n) {
     if (tv.tag == RT_NIL || n <= 0) return;
     rt_table* t = tab(tv);
-    array_room(t, table_read_parts(t)->arr_len + (uint32_t)n);
+    array_room(t, t->parts.arr_len + (uint32_t)n);
 }
 
 void rt_reserve_elements(rt_value tv, int32_t n) {
@@ -1558,12 +1527,12 @@ void rt_reserve_elements(rt_value tv, int32_t n) {
 
 // after the array grew by one, keys that followed it in the hash part now continue the sequence
 static void array_absorb_from_hash(rt_table* t) {
-    while (table_read_parts(t)->hash_cap) {
-        rt_value next_key = RT_INT(table_read_parts(t)->arr_len + 1);
+    while (hash_cap(t)) {
+        rt_value next_key = RT_INT(t->parts.arr_len + 1);
         rt_entry* e = hash_find(t, next_key);
         if (e == NULL || e->value.tag == RT_NIL) return;
-        array_reserve(t, table_read_parts(t)->arr_len + 1);
-        rt_table_parts* parts = table_write_parts(t);
+        array_reserve(t, t->parts.arr_len + 1);
+        rt_table_parts* parts = &t->parts;
         element_init(t->elements, parts, parts->arr_len++, e->value);
         rt_decref(e->key);
         rt_decref(e->value);
@@ -1574,7 +1543,7 @@ static void array_absorb_from_hash(rt_table* t) {
 
 void rt_rawget(rt_value* out, rt_value tv, rt_value key) {
     rt_table* t = tab(tv);
-    const rt_table_parts* parts = table_read_parts(t);
+    const rt_table_parts* parts = &t->parts;
     uint16_t ak = array_key(key);
     if (ak && ak <= parts->arr_len) {
         rt_store(out, element_load(t->elements, parts, ak - 1));
@@ -1590,7 +1559,7 @@ void rt_rawget(rt_value* out, rt_value tv, rt_value key) {
 }
 
 static rt_value rawget_borrowed(rt_table* t, rt_value key) {
-    const rt_table_parts* parts = table_read_parts(t);
+    const rt_table_parts* parts = &t->parts;
     uint16_t ak = array_key(key);
     if (ak && ak <= parts->arr_len) return element_load(t->elements, parts, ak - 1);
     uint16_t field = shape_find(table_layout(t), key);
@@ -1606,7 +1575,7 @@ rt_value rt_all_next_borrowed(rt_value t, int32_t* cursor) {
     rt_table* table = tab(t);
     int16_t i = (int16_t)*cursor;
     rt_value next = rawget_borrowed(table, RT_INT(i));
-    while (next.tag == RT_NIL && i <= table_read_parts(table)->arr_len) {
+    while (next.tag == RT_NIL && i <= table->parts.arr_len) {
         i++;
         next = rawget_borrowed(table, RT_INT(i));
     }
@@ -1646,7 +1615,7 @@ rt_value rt_all_next(rt_value t, int32_t* cursor, rt_value* last) {
         if (equal) i++;
     }
     table = tab(t);
-    uint16_t len = table_read_parts(table)->arr_len;
+    uint16_t len = table->parts.arr_len;
     rt_value next = rawget_borrowed(table, RT_INT(i));
     while (next.tag == RT_NIL && i <= len) {
         i++;
@@ -1666,10 +1635,10 @@ void rt_rawset(rt_value tv, rt_value key, rt_value value) {
         slot_store(t, table_values(t), place_of(table_layout(t), field), value, VALUE_LENT);
         return;
     }
-    const rt_table_parts* read = table_read_parts(t);
+    const rt_table_parts* read = &t->parts;
     uint16_t ak = array_key(key);
     if (ak && ak <= read->arr_len) {
-        rt_table_parts* parts = table_write_parts(t);
+        rt_table_parts* parts = &t->parts;
         if (value.tag != RT_NIL) {
             element_store(t->elements, parts, ak - 1, value);
             return;
@@ -1681,9 +1650,9 @@ void rt_rawset(rt_value tv, rt_value key, rt_value value) {
     if (ak && ak == read->arr_len + 1 && value.tag != RT_NIL) {
         // a key equal to the array length + 1 can't also be in the hash part
         array_reserve(t, ak);
-        rt_table_parts* parts = table_write_parts(t);
+        rt_table_parts* parts = &t->parts;
         element_init(t->elements, parts, parts->arr_len++, value);
-        if (parts->hash_cap) array_absorb_from_hash(t);
+        if (hash_cap(t)) array_absorb_from_hash(t);
         return;
     }
     rt_entry* e = hash_find(t, key);
@@ -1691,8 +1660,7 @@ void rt_rawset(rt_value tv, rt_value key, rt_value value) {
         // a cleared entry keeps its key until the next rehash, so next() can continue past it during a
         // traversal that clears fields, which Lua allows
         rt_store(&e->value, value);
-        rt_table_parts* parts = table_write_parts(t);
-        mark_release(&parts->release_slots, e - parts->hash, e->key, value);
+        hash_mark(t, e - t->parts.hash, e->key, value);
         return;
     }
     if (value.tag == RT_NIL) return;
@@ -1702,7 +1670,7 @@ void rt_rawset(rt_value tv, rt_value key, rt_value value) {
 }
 
 uint16_t rt_rawlen(rt_value tv) {
-    return table_read_parts(tab(tv))->arr_len;
+    return tab(tv)->parts.arr_len;
 }
 
 // A pairs loop's walk, which must keep rt_next's order and its handling of keys the body cleared; rt_next keeps its
@@ -1746,7 +1714,7 @@ static inline __attribute__((always_inline)) bool entry_from(rt_table* t, const 
         *value = v;
         return true;
     }
-    for (uint32_t i = at - parts->arr_len - nfields; i < parts->hash_cap; i++) {
+    for (uint32_t i = at - parts->arr_len - nfields; i < hash_cap(t); i++) {
         const rt_entry* e = &parts->hash[i];
         if (e->key.tag == RT_NIL || e->key.tag == RT_DEAD || e->value.tag == RT_NIL) continue;
         *pos = parts->arr_len + nfields + i + 1;
@@ -1760,15 +1728,16 @@ static inline __attribute__((always_inline)) bool entry_from(rt_table* t, const 
 // Whether the entry just before pos still has `key`, so next_position(key) is pos: a key in the array part is that
 // slot's index, a field's is its layout's, and a key in the hash part is in it once, and can't also be in the array
 // part or the layout.
-static bool continues_at(const rt_table_parts* parts, const rt_layout* layout, uint32_t pos, rt_value key) {
+static bool continues_at(const rt_table* t, const rt_layout* layout, uint32_t pos, rt_value key) {
     if (pos == 0) return key.tag == RT_NIL;
+    const rt_table_parts* parts = &t->parts;
     uint16_t nfields = layout ? layout->n : 0;
     uint32_t at = pos - 1;
     if (at < parts->arr_len) return key_eq(key, RT_INT(pos));
     at -= parts->arr_len;
     if (at < nfields) return key.tag == RT_STR_PINNED && key.idx == layout->keys[at];
     at -= nfields;
-    if (at >= parts->hash_cap) return false;
+    if (at >= hash_cap(t)) return false;
     const rt_entry* e = &parts->hash[at];
     uint16_t ak = array_key(key);
     return e->key.tag != RT_DEAD && key_eq(e->key, key) && !(ak && ak <= parts->arr_len);
@@ -1776,7 +1745,7 @@ static bool continues_at(const rt_table_parts* parts, const rt_layout* layout, u
 
 bool rt_next(rt_value tv, rt_value key, rt_value* out_key, rt_value* out_value) {
     rt_table* t = tab(tv);
-    const rt_table_parts* parts = table_read_parts(t);
+    const rt_table_parts* parts = &t->parts;
     uint16_t nfields = table_layout(t) ? table_layout(t)->n : 0;
     uint32_t pos;   // array slots, shared-shape fields, then hash slots
     if (key.tag == RT_NIL) {
@@ -1811,7 +1780,7 @@ bool rt_next(rt_value tv, rt_value key, rt_value* out_key, rt_value* out_value) 
         rt_store(out_value, value);
         return true;
     }
-    for (uint32_t i = pos - parts->arr_len - nfields; i < parts->hash_cap; i++) {
+    for (uint32_t i = pos - parts->arr_len - nfields; i < hash_cap(t); i++) {
         rt_entry* e = &parts->hash[i];
         if (e->key.tag == RT_NIL || e->key.tag == RT_DEAD || e->value.tag == RT_NIL) continue;
         rt_store(out_key, e->key);
@@ -1824,10 +1793,10 @@ bool rt_next(rt_value tv, rt_value key, rt_value* out_key, rt_value* out_value) 
 rt_value rt_pairs_next(rt_value tv, int32_t* cursor, rt_value* last, rt_value* value) {
     if (tv.tag == RT_NIL) return RT_NIL_V;
     rt_table* t = tab(tv);
-    const rt_table_parts* parts = table_read_parts(t);
+    const rt_table_parts* parts = &t->parts;
     const rt_layout* layout = table_layout(t);
     uint32_t pos = *cursor;
-    if (!continues_at(parts, layout, pos, *last)) pos = next_position(t, parts, layout, *last);
+    if (!continues_at(t, layout, pos, *last)) pos = next_position(t, parts, layout, *last);
     rt_value k, v;
     if (!entry_from(t, parts, layout, &pos, &k, &v)) {
         if (value != NULL) rt_release(value);
@@ -1843,7 +1812,7 @@ rt_value rt_pairs_next_borrowed(rt_value tv, int32_t* cursor, rt_value* value) {
     *value = RT_NIL_V;
     if (tv.tag == RT_NIL) return RT_NIL_V;
     rt_table* t = tab(tv);
-    const rt_table_parts* parts = table_read_parts(t);
+    const rt_table_parts* parts = &t->parts;
     const rt_layout* layout = table_layout(t);
     uint32_t pos = *cursor;
     rt_value k;
@@ -2592,7 +2561,7 @@ static inline bool element_index(const rt_table_parts* parts, int32_t key, uint1
 
 // the array element a number key names, nil if there's none there
 static rt_value present_element(const rt_table* t, int32_t key) {
-    const rt_table_parts* parts = table_read_parts(t);
+    const rt_table_parts* parts = &t->parts;
     uint16_t i;
     if (!element_index(parts, key, &i)) return RT_NIL_V;
     return element_load(t->elements, parts, i);
@@ -2601,7 +2570,7 @@ static rt_value present_element(const rt_table* t, int32_t key) {
 rt_value rt_get_num(rt_value obj, int32_t key) {
     if (rt_is_table(obj)) {
         const rt_table* t = tab(obj);
-        const rt_table_parts* parts = table_read_parts(t);
+        const rt_table_parts* parts = &t->parts;
         uint16_t i;
         // a present element is found before any metatable would be asked; the reads the compiler couldn't type are
         // mostly of boxed or number arrays, so those two are read here and only the other kinds call out
@@ -2622,7 +2591,7 @@ static rt_table* typed_table(rt_value obj, rt_slot_kind elements);
 
 // the table an element read the compiler typed reads, checked: a wrong proof would read the elements as another kind
 static const rt_table_parts* typed_parts(rt_value obj, rt_slot_kind elements) {
-    return table_read_parts(typed_table(obj, elements));
+    return &typed_table(obj, elements)->parts;
 }
 
 rt_value rt_get_element_boxed(rt_value obj, int32_t key) {
@@ -2682,9 +2651,9 @@ static rt_table* typed_table(rt_value obj, rt_slot_kind elements) {
 // past the array can't be in the hash part, but those after it there continue the sequence once it is written.
 static inline __attribute__((always_inline)) bool append_element(rt_table* t, rt_slot_kind kind, rt_value value,
                                                                  value_hand hand) {
-    const rt_table_parts* read = table_read_parts(t);
+    const rt_table_parts* read = &t->parts;
     if (read->arr_len >= read->arr_cap) return false;
-    rt_table_parts* parts = table_write_parts(t);
+    rt_table_parts* parts = &t->parts;
     uint16_t i = parts->arr_len++;
     switch (kind) {
         case RT_SLOT_BOXED:
@@ -2702,19 +2671,19 @@ static inline __attribute__((always_inline)) bool append_element(rt_table* t, rt
             if (hand == VALUE_LENT) rt_incref(value);
             break;
     }
-    if (parts->hash_cap) array_absorb_from_hash(t);
+    if (hash_cap(t)) array_absorb_from_hash(t);
     return true;
 }
 
 // t[key] = value appends when key is one past the array part and no metatable could take the write instead
 static inline bool appends_at(const rt_table* t, int32_t key) {
-    return t->meta == 0 && key > 0 && (key & 0xFFFF) == 0 && ((uint32_t)key >> 16) == table_read_parts(t)->arr_len + 1u;
+    return t->meta == 0 && key > 0 && (key & 0xFFFF) == 0 && ((uint32_t)key >> 16) == t->parts.arr_len + 1u;
 }
 
 void rt_set_element_boxed(rt_value obj, int32_t key, rt_value value) {
     if (rt_is_table(obj) && value.tag != RT_NIL) {
         rt_table* t = typed_table(obj, RT_SLOT_BOXED);
-        rt_table_parts* parts = table_write_parts(t);
+        rt_table_parts* parts = &t->parts;
         uint16_t i;
         if (element_index(parts, key, &i) && ((rt_value*)parts->arr)[i].tag != RT_NIL) {
             rt_value old = ((rt_value*)parts->arr)[i];
@@ -2731,7 +2700,7 @@ void rt_set_element_boxed(rt_value obj, int32_t key, rt_value value) {
 void rt_set_element_number(rt_value obj, int32_t key, int32_t bits) {
     if (rt_is_table(obj)) {
         rt_table* t = typed_table(obj, RT_SLOT_NUMBER);
-        rt_table_parts* parts = table_write_parts(t);
+        rt_table_parts* parts = &t->parts;
         uint16_t i;
         // a number array holds no nil, so every element within it is present
         if (element_index(parts, key, &i)) {
@@ -2746,7 +2715,7 @@ void rt_set_element_number(rt_value obj, int32_t key, int32_t bits) {
 void rt_set_element_handle(rt_value obj, int32_t key, rt_slot_kind kind, rt_value value) {
     if (rt_is_table(obj) && value.tag != RT_NIL) {
         rt_table* t = typed_table(obj, kind);
-        rt_table_parts* parts = table_write_parts(t);
+        rt_table_parts* parts = &t->parts;
         uint16_t i;
         if (element_index(parts, key, &i) && ((uint16_t*)parts->arr)[i]) {
             uint16_t* slot = &((uint16_t*)parts->arr)[i];
@@ -2764,7 +2733,7 @@ void rt_set_element_handle(rt_value obj, int32_t key, rt_slot_kind kind, rt_valu
 void rt_set_element_truth(rt_value obj, int32_t key, rt_value value) {
     if (rt_is_table(obj) && value.tag != RT_NIL) {
         rt_table* t = typed_table(obj, RT_SLOT_TRUTH);
-        rt_table_parts* parts = table_write_parts(t);
+        rt_table_parts* parts = &t->parts;
         uint16_t i;
         if (element_index(parts, key, &i) && ((uint8_t*)parts->arr)[i]) {
             ((uint8_t*)parts->arr)[i] = rt_shape_truth(value);
@@ -2821,7 +2790,7 @@ void rt_append_truth(rt_value t, rt_value value) {
 
 // t[i] for an all() step over an array of a kind every caller passes as a constant, so only its case is compiled
 static inline __attribute__((always_inline)) rt_value all_element(rt_table* table, int16_t i, rt_slot_kind kind) {
-    const rt_table_parts* parts = table_read_parts(table);
+    const rt_table_parts* parts = &table->parts;
     if (i < 1 || i > parts->arr_len) return rawget_borrowed(table, RT_INT(i));
     switch (kind) {
         case RT_SLOT_BOXED:
@@ -2845,7 +2814,7 @@ static inline __attribute__((always_inline)) rt_value all_next_borrowed_of(rt_va
     rt_table* table = typed_table(t, kind);
     int16_t i = (int16_t)*cursor;
     rt_value next = all_element(table, i, kind);
-    while (next.tag == RT_NIL && i <= table_read_parts(table)->arr_len) {
+    while (next.tag == RT_NIL && i <= table->parts.arr_len) {
         i++;
         next = all_element(table, i, kind);
     }
@@ -2868,7 +2837,7 @@ static inline __attribute__((always_inline)) rt_value all_next_of(rt_value t, in
     }
     // __eq can run anything, the table's kind changing included
     table = typed_table(t, kind);
-    uint16_t len = table_read_parts(table)->arr_len;
+    uint16_t len = table->parts.arr_len;
     rt_value next = all_element(table, i, kind);
     while (next.tag == RT_NIL && i <= len) {
         i++;
@@ -2922,7 +2891,7 @@ rt_value rt_all_next_handle(rt_value t, int32_t* cursor, rt_value* last, rt_slot
 
 bool rt_array_values(rt_value tv, int16_t first, int16_t last, rt_value* out) {
     const rt_table* t = tab(tv);
-    const rt_table_parts* parts = table_read_parts(t);
+    const rt_table_parts* parts = &t->parts;
     if (first < 1 || last > parts->arr_len) return false;
     // the kind is the table's, so one loop per kind rather than a kind test per element
     switch (t->elements) {
@@ -2941,7 +2910,7 @@ bool rt_array_values(rt_value tv, int16_t first, int16_t last, rt_value* out) {
 
 void rt_array_remove(rt_value tv, uint16_t at) {
     rt_table* t = tab(tv);
-    rt_table_parts* parts = table_write_parts(t);
+    rt_table_parts* parts = &t->parts;
     if (at < 1 || at > parts->arr_len) rt_error("array removal outside the array part");
     rt_decref(element_load(t->elements, parts, at - 1));
     size_t size = element_size(t->elements);
@@ -2958,7 +2927,7 @@ void rt_set_num(rt_value obj, int32_t key, rt_value value) {
         rt_table* t = tab(obj);
         // a present element never asks __newindex
         if (present_element(t, key).tag != RT_NIL) {
-            element_store(t->elements, table_write_parts(t), ((uint32_t)key >> 16) - 1, value);
+            element_store(t->elements, &t->parts, ((uint32_t)key >> 16) - 1, value);
             return;
         }
     }
@@ -3502,9 +3471,9 @@ void rt_debug_pool(void) {
     for (uint16_t i = 0; i < tables.slots.cap; i++) {
         if (!(tables.slots.used[i / 32] >> (i % 32) & 1) || tables.items[i] == NULL) continue;
         rt_table* t = tables.items[i];
-        live[t->kind == TABLE_SHAPED][esp_ptr_external_ram(t)]++;
+        live[t->layout != 0][esp_ptr_external_ram(t)]++;
     }
-    printf("tables: shaped internal %lu, psram %lu; other internal %lu, psram %lu\n", (unsigned long)live[1][0],
+    printf("tables: with a layout internal %lu, psram %lu; other internal %lu, psram %lu\n", (unsigned long)live[1][0],
            (unsigned long)live[1][1], (unsigned long)live[0][0], (unsigned long)live[0][1]);
 }
 #endif
@@ -3518,17 +3487,16 @@ static void debug_tables(void) {
         if (!(tables.slots.used[i / 32] >> (i % 32) & 1)) continue;
         rt_table* t = tables.items[i];
         const rt_layout* layout = table_layout(t);
-        const rt_table_parts* parts = table_read_parts(t);
+        const rt_table_parts* parts = &t->parts;
         if (layout) {
             keyed++;
-            headers += table_owns_block(t) ? pool_size(sizeof(rt_table) + layout->bytes) : sizeof(rt_table);
-            if (t->shaped.extra) headers += pool_size(sizeof(rt_table_parts));
+            headers += pool_size(sizeof(rt_table) + layout->bytes);
         } else {
             plain++;
             headers += sizeof(rt_table);
         }
-        if (parts->arr_cap && !t->storage_array) arrays += pool_size(parts->arr_cap * element_size(t->elements));
-        if (parts->hash_cap) hashes += pool_size(parts->hash_cap * sizeof(rt_entry));
+        if (parts->arr_cap) arrays += pool_size(parts->arr_cap * element_size(t->elements));
+        if (hash_cap(t)) hashes += pool_size(hash_cap(t) * sizeof(rt_entry));
     }
     size_t handles = (size_t)table_hot_cap * 2 * sizeof(uint16_t);
     printf("tables: %lu with a layout, %lu without; bytes: %lu headers and values, %lu arrays, %lu hash parts, "
@@ -3669,11 +3637,10 @@ static void arena_clear(arena* a, void (*release)(void* item)) {
 
 static void release_table(void* item) {
     rt_table* t = item;
-    const rt_table_parts* parts = table_read_parts(t);
+    const rt_table_parts* parts = &t->parts;
     // straight to the heap: the pools are emptied too
     free(parts->arr);
     free(parts->hash);
-    if (t->kind == TABLE_SHAPED) free(t->shaped.extra);
     if (table_owns_block(t)) free(t);
 }
 
@@ -3686,14 +3653,14 @@ static void release_coroutine(void* item) {
 }
 
 void rt_reset(void) {
-    arena_reset();
-    while (local_parts) {
-        rt_local_parts* extra = local_parts;
-        local_parts = extra->next;
-        free(extra->parts.arr);
-        free(extra->parts.hash);
-        free(extra);
+    // the buffers of the tables in frame storage that an error left live, which no handle reaches
+    for (rt_table_storage* storage = arena_live; storage != NULL; storage = storage->below) {
+        if (storage->table.tag == RT_NIL) continue;
+        rt_table* t = &storage->header;
+        if (!(t->flags & RT_TABLE_STORAGE_ARRAY)) free(t->parts.arr);
+        free(t->parts.hash);
     }
+    arena_reset();
 
     // Unloading a cart releases its peak metadata as well as its live objects.
     arena_clear(&tables, release_table);
