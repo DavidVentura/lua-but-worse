@@ -1087,3 +1087,21 @@ def test_a_bounded_read_gathers_what_the_tables_it_reads_ask_rather_than_a_node_
     # make's table misses the elements below 3, which its __index answers
     assert Str(b"fallback") in read and Primitive.NUMBER in read, read
     assert not [key for key in flow.bits if key[0] == "lookup" and isinstance(key[1], tuple)]
+
+
+def test_calls_of_a_table_made_before_it_has_a_call_handler_reach_the_handler_once_it_does():
+    flow, infos = solved('''
+    mt={}
+    o=setmetatable({},mt)
+    function handler(self,a) return a end
+    function main()
+      return o(5),o("s")
+    end
+    function _update()
+      mt.__call=handler
+    end
+    ''')
+    handler = function(infos, "handler")
+    assert {type(value) for value in flow.parameter(handler, 0)} == {Table}
+    # each call waiting on the table gets its own arguments to the handler
+    assert len(flow.parameter(handler, 1)) == 2, flow.parameter(handler, 1)

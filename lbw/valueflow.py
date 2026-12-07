@@ -818,6 +818,13 @@ class _Without:
 
 
 @dataclass(frozen=True)
+class _TableCall:
+    key: tuple[object, ...]
+    args: list[int]
+    result: tuple[object, ...]
+
+
+@dataclass(frozen=True)
 class _CallsApart:
     """The calls of callees a call reached, each on its own, made once the solve has nothing else to do if still_apart
     holds then: past it the call is merged, and the merged call makes them."""
@@ -955,8 +962,10 @@ class _Solver:
         # those nodes nothing has read yet, which the next such operation in the same block can add to
         self.unread_globals: set[int] = set()
         self.layouts: dict[int, tuple[dict, dict, dict]] = {}
-        # the argument bundles of calls of a table, kept until a __call of it can be called
-        self.table_calls: dict[tuple[tuple, int], list[list[int]]] = {}
+        # by site, the calls of its tables, kept until a __call of them can be called: one watcher of the site's
+        # handlers waits for all of them, as a call can reach most of a cart's tables and most never get a __call
+        self.table_calls: dict[int, list[_TableCall]] = {}
+        self.callable_sites: set[int] = set()
         # (FunctionInfo.index, the call's result) -> what the call reached, in any context
         self.callees: dict[tuple[int, ir.Value], set[AbstractValue]] = defaultdict(set)
         # (FunctionInfo.index, operation_key) -> the metamethods an operator or index ran, in any context
@@ -1439,17 +1448,20 @@ class _Solver:
         """A table is called through its metatables' __call, with itself first. The handlers of every table a call
         reaches get the same arguments, as one call of each, which is how a function's arguments are merged too:
         a call can reach hundreds of tables. A table joins in once one of its handlers can be called."""
-        calls = self.table_calls.get((key, callee.site))
-        if calls is None:
-            calls = self.table_calls[key, callee.site] = []
+        site = callee.site
+        if site not in self.callable_sites:
+            calls = self.table_calls.get(site)
+            if calls is None:
+                calls = self.table_calls[site] = []
 
-            def react(new):
-                if any(_callable(value) for value in new) and self.once(("callable", key, callee.site)):
-                    for pending in calls:
-                        self.invoke_table(key, callee, pending, result)
-            self.watch(self.handlers(callee.site, b"__call"), react)
-        if ("callable", key, callee.site) not in self.done:
-            calls.append(args)
+                def react(new):
+                    if site in self.callable_sites or not any(_callable(value) for value in new):
+                        return
+                    self.callable_sites.add(site)
+                    for pending in self.table_calls.pop(site):
+                        self.invoke_table(pending.key, callee, pending.args, pending.result)
+                self.watch(self.handlers(site, b"__call"), react)
+            calls.append(_TableCall(key, args, result))
             return
         # a table with __call is called with itself first, including through another table's __call
         prepended = self.prepended(key + ("__call",), frozenset({callee}), args)
