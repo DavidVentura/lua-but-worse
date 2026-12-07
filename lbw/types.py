@@ -20,9 +20,9 @@ from .resolve import FunctionInfo, GlobalRef, Resolution
 from .effect_facts import builtin_effects
 from .invocation import Invocations
 from .lattice import ANY, TypeSummaries, ANY_SHAPE, Body
-from .flow_facts import FunctionFacts, operation_key, project_body
+from .flow_facts import FunctionFacts, OperationKey, operation_key, project_body
 from .layout import MAX_KEYS
-from .valueflow import EveryGlobal, Fn, GlobalReads, Iterator, Native
+from .valueflow import AbstractValue, EveryGlobal, Fn, GlobalReads, Iterator, Native
 
 
 class FunctionAnalyses:
@@ -35,7 +35,7 @@ class FunctionAnalyses:
         self.bodies: dict[tuple[int, Body], FunctionFacts] = {}
         self.rewrite(functions)
 
-    def rewrite(self, functions: dict[int, ir.Function]):
+    def rewrite(self, functions: dict[int, ir.Function]) -> None:
         flow = self.summaries.flow
         if flow is None:
             raise ValueError('function projection requires a solved control-flow graph')
@@ -54,7 +54,7 @@ class FunctionAnalyses:
                 self.bodies.pop((fid, Body.DIRECT), None)
         self.functions = dict(functions)
 
-    def grown(self, functions: dict[int, ir.Function], summaries: TypeSummaries):
+    def grown(self, functions: dict[int, ir.Function], summaries: TypeSummaries) -> None:
         """The analyses once constructors grew slots, given the summaries with the keys they now have: only the
         functions with grown constructors are projected again, as nothing but the keys their facts carry changed for
         the others."""
@@ -72,7 +72,8 @@ class FunctionAnalyses:
 # only keeps its callback for the pause menu, which can't open before _init.
 class _StartOrder:
     def __init__(self, functions: dict[int, ir.Function], summaries: TypeSummaries, tracked: set[str],
-                 callees: dict[tuple[int, ir.Value], set], handled: dict[tuple[int, ir.Value | int], set],
+                 callees: dict[tuple[int, ir.Value], set[AbstractValue]],
+                 handled: dict[tuple[int, OperationKey], set[AbstractValue]],
                  global_reads: Callable[[int, ir.Operation], GlobalReads]):
         self.functions, self.summaries, self.tracked, self.callees = functions, summaries, tracked, callees
         self.handled, self.global_reads = handled, global_reads
@@ -83,7 +84,7 @@ class _StartOrder:
                             for fid, function in functions.items()}
         self.read: set[str] = set()
         self.active: set[int] = set()
-        self.local_reads = {}
+        self.local_reads: dict[int, set[str]] = {}
         self.cache: dict[int, tuple[frozenset[str], frozenset[str]]] = {}
         self.written: set[str] = set()
         self.nonreturning: set[int] = set()
@@ -94,21 +95,21 @@ class _StartOrder:
         # each function's own part of reads_of, which every function that reaches it shares
         self.own: dict[int, tuple[frozenset[str], frozenset[int]]] = {}
 
-    def runs_builtin_code(self, name):
+    def runs_builtin_code(self, name: str) -> bool:
         runs = self.builtin_runs.get(name)
         if runs is None:
             effect = builtin_effects(name, self.summaries)
             runs = self.builtin_runs[name] = effect.callbacks or effect.unknown
         return runs
 
-    def unknown(self, fid, op):
+    def unknown(self, fid: int, op: ir.Operation) -> bool:
         key = (fid, id(op))
         found = self.unknowns.get(key)
         if found is None:
             found = self.unknowns[key] = self.runs_unknown(fid, op)
         return found
 
-    def runs_unknown(self, fid, op):
+    def runs_unknown(self, fid: int, op: ir.Operation) -> bool:
         if isinstance(op, ir.IterationStep):
             # what the loop turns out to be is only known once solved: a builtin's walk can take __pairs, __ipairs
             # or __eq, and a call runs what it reached
@@ -130,7 +131,7 @@ class _StartOrder:
                        for handler in self.handled.get((fid, operation_key(op)), ()))
         return self.invocations[fid].runs_code(op)
 
-    def through_table(self, fid, op) -> frozenset[str]:
+    def through_table(self, fid: int, op: ir.Operation) -> frozenset[str]:
         """The globals op reads through the global table held as a value."""
         key = (fid, id(op))
         found = self.table_reads.get(key)
@@ -139,7 +140,7 @@ class _StartOrder:
             found = self.table_reads[key] = frozenset(self.tracked) if reads is EveryGlobal.EVERY else reads
         return found
 
-    def called(self, fid, op) -> list[int]:
+    def called(self, fid: int, op: ir.Operation) -> list[int]:
         if isinstance(op, (ir.Compute, ir.LoadIndex, ir.StoreIndex)):
             return [handler.function for handler in self.handled.get((fid, operation_key(op)), ())
                     if isinstance(handler, Fn)]
@@ -154,11 +155,12 @@ class _StartOrder:
             return [callee.function for callee in self.callees.get((fid, op.result), ()) if isinstance(callee, Fn)]
         return []
 
-    def own_reads(self, fid) -> tuple[frozenset[str], frozenset[int]]:
+    def own_reads(self, fid: int) -> tuple[frozenset[str], frozenset[int]]:
         """The globals fid's own operations can read, and the functions they call."""
         found = self.own.get(fid)
         if found is None:
-            reads, calls = set(), set()
+            reads: set[str] = set()
+            calls: set[int] = set()
             for block in self.functions[fid].blocks:
                 for op in block.operations:
                     if self.unknown(fid, op):
@@ -170,9 +172,11 @@ class _StartOrder:
             found = self.own[fid] = (frozenset(reads), frozenset(calls))
         return found
 
-    def reads_of(self, fid):
+    def reads_of(self, fid: int) -> set[str]:
         if fid not in self.local_reads:
-            pending, seen, reads = [fid], set(), set()
+            pending = [fid]
+            seen: set[int] = set()
+            reads: set[str] = set()
             while pending:
                 current = pending.pop()
                 if current in seen:
@@ -184,7 +188,7 @@ class _StartOrder:
             self.local_reads[fid] = reads
         return self.local_reads[fid]
 
-    def call(self, fid, initial):
+    def call(self, fid: int, initial: set[str]) -> set[str]:
         if fid in self.active:
             self.read |= self.reads_of(fid) - initial
             return initial
@@ -199,29 +203,30 @@ class _StartOrder:
         """What surely holds after one of called, each as call() takes it: what each of them reads goes from
         initial once, and what all of them write joins it once, as a call can reach hundreds of functions."""
         reads: set[str] = set()
-        writes: Optional[frozenset[str]] = None
+        written: list[frozenset[str]] = []
         for fid in called:
             if fid in self.active:
                 reads |= self.reads_of(fid)
-                writes = frozenset()
+                written.append(frozenset())
                 continue
             summary = self.cache.get(fid)
             if summary is None:
                 summary = self.cache[fid] = self.summarize(fid)
             reads |= summary[1]
-            writes = summary[0] if writes is None else writes & summary[0]
+            written.append(summary[0])
         self.read |= reads - initial
-        return initial | writes
+        return initial | frozenset.intersection(*written)
 
-    def summarize(self, fid) -> tuple[frozenset[str], frozenset[str]]:
+    def summarize(self, fid: int) -> tuple[frozenset[str], frozenset[str]]:
         """The globals a call of fid surely assigns, and those it reads before it assigns them, from a start
         where none are. What a call starts with only adds to the first and takes from the second, so one summary
         serves every call: told apart by what each starts with, a cart whose calls start with many different
         sets would follow each function again for every one."""
         outer, self.read = self.read, set()
         self.active.add(fid)
-        initial = set()
-        edges, exits = {}, {}
+        initial: set[str] = set()
+        edges: dict[tuple[int, int], set[str]] = {}
+        exits: dict[int, set[str]] = {}
         # by block, the edges into it
         entering: dict[int, list[tuple[int, int]]] = defaultdict(list)
         for block in self.functions[fid].blocks:
@@ -269,7 +274,7 @@ class _StartOrder:
         reads, self.read = frozenset(self.read), outer
         return writes, reads
 
-    def initialized(self, main: int, init: Optional[int]):
+    def initialized(self, main: int, init: Optional[int]) -> set[str]:
         done = self.call(main, set())
         if main in self.nonreturning:
             return self.written - self.read
@@ -345,7 +350,7 @@ def named_accesses(functions: dict[int, ir.Function], analyses: FunctionAnalyses
 def grow_constructors(functions: dict[int, ir.Function], grown: dict[int, set[bytes]]) -> dict[int, ir.Function]:
     """The functions with each constructor given slots for the keys written after it. Only the allocations
     change, so every value and program point keeps its identity, and what the value flow found still holds."""
-    def grow(op):
+    def grow(op: ir.Operation) -> ir.Operation:
         if not isinstance(op, ir.Allocate) or op.source.expression not in grown:
             return op
         keys = op.keys + tuple(sorted(grown[op.source.expression]))
@@ -357,7 +362,7 @@ def grow_constructors(functions: dict[int, ir.Function], grown: dict[int, set[by
         operations = tuple(grow(op) for op in b.operations)
         return b if operations == b.operations else replace(b, operations=operations)
 
-    result = {}
+    result: dict[int, ir.Function] = {}
     for fid, function in functions.items():
         blocks, unreachable = tuple(map(block, function.blocks)), tuple(map(block, function.unreachable))
         changed = blocks != function.blocks or unreachable != function.unreachable
