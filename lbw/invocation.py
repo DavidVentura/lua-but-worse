@@ -39,10 +39,13 @@ class Invocations:
             return False
         return self.handles(table, (kind.metamethod.decode(),))
 
-    def custom_state(self, kind: ir.IteratorKind, state: ir.Value) -> bool:
+    def iterator_state(self, state: ir.Value) -> ir.IteratorState:
         definition = self.definitions[state]
         assert isinstance(definition, ir.IteratorState)
-        return self.custom(kind, definition.table)
+        return definition
+
+    def custom_state(self, kind: ir.IteratorKind, state: ir.Value) -> bool:
+        return self.custom(kind, self.iterator_state(state).table)
 
     def runs_code(self, op: ir.Operation) -> bool:
         """Whether an operation other than a call may run the cart's own code."""
@@ -62,8 +65,7 @@ class Invocations:
                     return True
                 if not invokes_equality:
                     return False
-                definition = self.definitions[state]
-                contents = self.summaries.contents(self.shapes(definition.table))
+                contents = self.summaries.contents(self.shapes(self.iterator_state(state).table))
                 if not contents.types & TAB:
                     return False
                 handlers = self.tables.handlers(contents.shapes, ('__eq',))
