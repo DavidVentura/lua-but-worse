@@ -2058,27 +2058,39 @@ class _Solver:
         """Adds nil to node once site's tables can miss k and a read of them can stop there: when a table can be
         without a metatable, or have one whose __index is nil. An __index function gives what the access calls it
         for, and an __index table is read on along the chain."""
-        def ends():
-            if self.once(("missing ends", site, k, node)):
-                self.add(node, NIL_VALUE)
+        def missed(new):
+            if Primitive.NIL not in new or not self.once(("missed", site, k, node)):
+                return
+            self.edge(self.chain_end(site), node)
+        if self.once(("missing", site, k, node)):
+            self.watch(self.site_slots(site, k), missed)
+
+    def chain_end(self, site: int) -> int:
+        """Nil once a read missing its key in site's tables can stop there (missing_ends). It's the same for every
+        key, so each key's read joins it rather than watching site's metatables on its own."""
+        node = self.node(("chain end", site))
+        if not self.once(("chain end", site)):
+            return node
+        if site not in self.metatabled:
+            self.add(node, NIL_VALUE)
+            return node
 
         def metatables(found):
             for meta in found:
                 if meta == Primitive.NIL:
-                    ends()
+                    self.add(node, NIL_VALUE)
                 elif isinstance(meta, Table):
-                    self.watch(self.site_slots(meta.site, Str(b"__index")),
-                               lambda handlers: ends() if Primitive.NIL in handlers else None)
+                    self.edge(self.unhandled(meta.site), node)
+        self.watch(self.metatable(site), metatables)
+        return node
 
-        def missed(new):
-            if Primitive.NIL not in new or not self.once(("missed", site, k, node)):
-                return
-            if site not in self.metatabled:
-                ends()
-                return
-            self.watch(self.metatable(site), metatables)
-        if self.once(("missing", site, k, node)):
-            self.watch(self.site_slots(site, k), missed)
+    def unhandled(self, meta: int) -> int:
+        """Nil once the __index of meta's tables, as metatables, can be nil."""
+        node = self.node(("unhandled", meta))
+        if self.once(("unhandled", meta)):
+            self.watch(self.site_slots(meta, Str(b"__index")),
+                       lambda handlers: self.add(node, NIL_VALUE) if Primitive.NIL in handlers else None)
+        return node
 
     def merged_lookup(self, k: AbstractValue, mode: ir.IndexMode) -> int:
         """What reading k from the tables of every merged chain of __index tables (chain_tables) gives."""

@@ -1137,3 +1137,22 @@ def test_every_key_read_along_a_chain_finds_what_its_tables_hold_whether_or_not_
         assert Primitive.NUMBER in flow.variable(variable(infos, "main", "a")), depth
         assert Primitive.NIL in flow.variable(variable(infos, "main", "b")), depth
         assert {Primitive.STRING, Str(b"s")} & flow.variable(variable(infos, "main", "c")), depth
+
+
+def test_a_read_along_a_chain_finds_nil_only_where_the_chain_can_end_at_a_table_missing_its_key():
+    flow, infos = solved('''
+    base={x=1}
+    base.__index=base
+    ended={}
+    ended.__index=nil
+    o=setmetatable({},base)
+    p=setmetatable({},ended)
+    function main()
+      local a,b,c=o.x,o.y,p.x
+      return a,b,c
+    end
+    ''')
+    assert flow.variable(variable(infos, "main", "a")) == {Primitive.NUMBER} or \
+        Primitive.NIL not in flow.variable(variable(infos, "main", "a")), flow.variable(variable(infos, "main", "a"))
+    assert Primitive.NIL in flow.variable(variable(infos, "main", "b"))
+    assert Primitive.NIL in flow.variable(variable(infos, "main", "c"))
