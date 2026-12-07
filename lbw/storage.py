@@ -1,10 +1,10 @@
 from dataclasses import dataclass, field
 from functools import cache
-from typing import Callable, Iterable, Iterator, Optional
+from typing import AbstractSet, Callable, Iterable, Iterator, Optional
 
 from . import ir
 from .builtin_facts import Builtin, Retains
-from .calls import Callees, Invocation, call_components, passed
+from .calls import Callees, Invocation, call_components, known_passed, passed
 from .flow_facts import FunctionFacts, operation_key
 from .layout import MAX_KEYS
 from .resolve import LocalRef
@@ -22,7 +22,7 @@ class Allocation:
     # origins are hashed at every set operation, and a dataclass would hash the call path each time
     hashed: int = field(init=False, repr=False, compare=False)
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         object.__setattr__(self, "hashed", hash((self.site, self.path)))
 
     def __hash__(self) -> int:
@@ -46,7 +46,7 @@ class Projection:
     # a dataclass would hash the whole chain of owners each time
     hashed: int = field(init=False, repr=False, compare=False)
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         object.__setattr__(self, "hashed", hash((self.owner, self.key)))
 
     def __hash__(self) -> int:
@@ -150,7 +150,7 @@ class Contents:
         copied.including = {owner: list(groups) for owner, groups in self.including.items()}
         return copied
 
-    def __eq__(self, other) -> bool:
+    def __eq__(self, other: object) -> bool:
         return isinstance(other, Contents) and self.groups == other.groups
 
 
@@ -215,7 +215,7 @@ class FunctionStorage:
         on_stack: set[Origin] = set()
         found: set[Origin] = set()
 
-        def visit(origin: Origin, work: list):
+        def visit(origin: Origin, work: list[tuple[Origin, Iterator[Origin]]]) -> None:
             order[origin] = low[origin] = len(order)
             stack.append(origin)
             on_stack.add(origin)
@@ -272,7 +272,7 @@ class FunctionStorage:
 
 
 class StorageAnalysis:
-    def __init__(self, functions: dict[int, ir.Function], resumable: set[int], invocations: dict[int, FunctionFacts],
+    def __init__(self, functions: dict[int, ir.Function], resumable: AbstractSet[int], invocations: dict[int, FunctionFacts],
                  callees: dict[int, dict[ir.Value, Callees]], facts: dict[str, Builtin],
                  direct_calls: dict[int, dict[ir.Value, int]]):
         self.functions = functions
@@ -296,11 +296,15 @@ class StorageAnalysis:
         self.provisional: dict[int, FunctionStorage] = {}
         # one object for each origin: the same objects named again at each call and each round are found in sets
         # by identity, without comparing their fields
-        self.origins: dict[Origin, Origin] = {}
+        self.allocations: dict[Allocation, Allocation] = {}
+        self.projections: dict[Projection, Projection] = {}
         self.sets: dict[Origins, Origins] = {}
 
-    def origin(self, origin: Origin) -> Origin:
-        return self.origins.setdefault(origin, origin)
+    def allocation(self, allocation: Allocation) -> Allocation:
+        return self.allocations.setdefault(allocation, allocation)
+
+    def projection(self, projection: Projection) -> Projection:
+        return self.projections.setdefault(projection, projection)
 
     def interned(self, origins: Origins) -> Origins:
         """One object for each set of origins a field holds: the summaries of functions that reach the same
@@ -351,7 +355,8 @@ class _Function:
         self.function = function
         self.result = FunctionStorage(contents=Contents(analysis.interned),
                                       disabled=function.index in analysis.resumable or function.has_goto)
-        self.env = {binding: frozenset({Parameter(i)}) for i, binding in enumerate(function.params)}
+        self.env: dict[LocalRef | ir.Cell, Origins] = {
+            binding: frozenset({Parameter(i)}) for i, binding in enumerate(function.params)}
         self.values: dict[ir.Value, Origins] = {}
         # the writes made so far: contents only grow, so one made again adds nothing. Each round of the analysis
         # makes every call's writes again, each of many values into many owners. By owners and keys, every value
@@ -375,7 +380,7 @@ class _Function:
     def get(self, value: ir.Value) -> Origins:
         return self.values.get(value, EMPTY)
 
-    def put(self, value: ir.Value, origins: Origins):
+    def put(self, value: ir.Value, origins: Origins) -> None:
         self.values[value] = self.get(value) | origins
 
     def analyze(self) -> FunctionStorage:
@@ -395,7 +400,7 @@ class _Function:
         retained = self.result.reach(self.result.retained)
         self.result.retained = retained
         outward = self.result.reach(self.result.results | frozenset(Parameter(i) for i in range(len(self.function.params))) | frozenset({VARIADIC}))
-        placements = {}
+        placements: dict[int, list[Allocation]] = {}
         for origin, obj in self.result.objects.items():
             if obj.expression is not None:
                 placements.setdefault(obj.expression, []).append(origin)
@@ -416,7 +421,7 @@ class _Function:
                 o not in retained and not self.result.objects[o].region and self.result.objects[o].fields
                 for o in fresh):
             self.result.result_fields = max(self.result.objects[o].fields for o in fresh)
-            self.result.returned = frozenset(self.result.objects[o].expression for o in fresh)
+            self.result.returned = frozenset(site for site in sites if site is not None)
         # a result built where the caller says is in the caller's frame when the caller's storage is, and what the
         # caller passes can be in its own
         framed = {o for o, obj in self.result.objects.items() if obj.expression in self.result.local
@@ -437,7 +442,7 @@ class _Function:
         grown = self.grown
         return any(grown.get(owner, 0) > clock for owner in owners)
 
-    def grow(self, owners: Origins):
+    def grow(self, owners: Origins) -> None:
         # each owner rather than the set: a write that adds nothing, which most are, gets here not at all, while
         # every read and call asks whether its owners grew
         for owner in owners:
@@ -445,14 +450,14 @@ class _Function:
             self.grown[owner] = self.clock
             self.growths.append(owner)
 
-    def read(self, owners: Origins, key) -> Origins:
+    def read(self, owners: Origins, key: Key) -> Origins:
         made = self.reads.get((owners, key))
         if made is not None and not self.grown_since(owners, made[1]):
             return made[0]
         # gathered in one set: a union for each owner would copy what the others hold again each time. Fields hold
         # interned sets, and the many owners of a cart whose every value reaches every table hold the same ones,
         # which are taken in once
-        values = set()
+        values: set[Origin] = set()
         gathered: dict[int, Origins] = {}
         contents = self.result.contents
         for owner in owners:
@@ -462,7 +467,8 @@ class _Function:
                     gathered[id(held)] = held
                     values.update(held)
             if not isinstance(owner, Allocation):
-                depth, parent = 0, owner
+                depth = 0
+                parent: Origin = owner
                 while isinstance(parent, Projection):
                     depth += 1
                     parent = parent.owner
@@ -472,7 +478,7 @@ class _Function:
                 # below a parameter's own fields, one object stands for every field: naming each path would
                 # multiply objects by the number of keys at every level, and their contents by that again
                 projected = FOREIGN if owner == EXTERNAL or depth >= 3 else \
-                    frozenset({self.analysis.origin(Projection(owner, key if depth == 0 else None))})
+                    frozenset({self.analysis.projection(Projection(owner, key if depth == 0 else None))})
                 values.update(projected)
                 if owner != EXTERNAL:
                     alone = self.analysis.interned(frozenset({owner}))
@@ -484,21 +490,21 @@ class _Function:
         return found
 
     # both are asked to take in what they mostly hold already, and a union copies all they hold each time
-    def linger(self, origins: Origins):
+    def linger(self, origins: Origins) -> None:
         if not origins <= self.result.lingering:
             self.result.lingering = self.result.lingering | origins
 
-    def retain(self, origins: Origins):
+    def retain(self, origins: Origins) -> None:
         # Substitution can retain aliases while reading projections; evaluate it before merging retention.
         if not origins <= self.result.retained:
             self.result.retained = self.result.retained | origins
 
-    def index_key(self, owners: Origins, keys: Origins):
+    def index_key(self, owners: Origins, keys: Origins) -> None:
         # Escaped allocations can acquire metatables through aliases.
         if any(not isinstance(owner, Allocation) or owner in self.result.retained for owner in owners):
             self.retain(keys)
 
-    def write(self, owners: Origins, keys: tuple[Optional[bytes | int], ...], values: Origins):
+    def write(self, owners: Origins, keys: tuple[Optional[bytes | int], ...], values: Origins) -> None:
         before = self.written.get((owners, keys), EMPTY)
         if values <= before:
             return
@@ -525,7 +531,7 @@ class _Function:
         if changed:
             self.grow(owners)
 
-    def bind(self, binding, values: Origins):
+    def bind(self, binding: LocalRef | ir.Cell, values: Origins) -> None:
         self.env[binding] = self.env.get(binding, EMPTY) | values
         for value in values:
             if isinstance(value, Allocation):
@@ -535,7 +541,7 @@ class _Function:
         if isinstance(binding, LocalRef) and binding.var.captured:
             self.retain(values)
 
-    def operation(self, op: ir.Operation):
+    def operation(self, op: ir.Operation) -> None:
         match op:
             case ir.Line():
                 pass
@@ -555,7 +561,7 @@ class _Function:
             case ir.Variadic(result):
                 self.put(result, frozenset({VARIADIC}))
             case ir.Allocate(result, source, fields):
-                origin = self.analysis.origin(Allocation(source.expression))
+                origin = self.analysis.allocation(Allocation(source.expression))
                 # frame and caller storage hold at most MAX_KEYS fields: a bigger table is the heap's
                 self.result.objects[origin] = Object(source.expression, source.region, fields if fields <= MAX_KEYS else 0)
                 self.put(result, frozenset({origin}))
@@ -625,10 +631,10 @@ class _Function:
                 self.retain(self.get(control))
                 self.put(result, FOREIGN)
             case ir.IteratorNext(result, _, state, _, invokes_equality, _):
-                values = self.read(self.get(state), None)
+                found = self.read(self.get(state), None)
                 if self.analysis.invocations[self.function.index].operation_facts[operation_key(op)].invokes:
-                    self.retain(values)
-                self.put(result, values)
+                    self.retain(found)
+                self.put(result, found)
             case ir.NumericState(result, _, _, _) | ir.CallsSelf(result, _):
                 self.put(result, EMPTY)
             case ir.NumericNext(_, value, valid):
@@ -639,7 +645,7 @@ class _Function:
             case _:
                 raise AssertionError(f"unhandled storage operation {op!r}")
 
-    def call(self, op: Invocation):
+    def call(self, op: Invocation) -> None:
         callees = self.analysis.callees[self.function.index][op.result]
         lookup = isinstance(op, ir.Call) and self.analysis.invocations[self.function.index].operation_facts[operation_key(op)].lookup
         arguments = passed(op)
@@ -652,21 +658,27 @@ class _Function:
                 case ir.Call(_, ir.Method(name), arguments):
                     # a callable table in the method field receives itself when called
                     self.retain(self.read(self.get(arguments.prefix[0]), name))
-            # what a chain of concatenations passes is its operands and what its steps gave
-            for value in arguments.values() if arguments is not None else op.inputs:
+            if arguments is not None:
+                handed = arguments.values()
+            else:
+                assert isinstance(op, ir.Compute), "a call passes its arguments"
+                # what a chain of concatenations passes is its operands and what its steps gave
+                handed = op.inputs
+            for value in handed:
                 self.retain(self.get(value))
             self.put(op.result, FOREIGN)
         if any(self.analysis.facts[name].retains == Retains.CONTENTS for name in callees.builtins):
-            table = arguments.prefix[0] if arguments.prefix else arguments.tail
+            contents = known_passed(op)
+            table = contents.prefix[0] if contents.prefix else contents.tail
             if table is not None:
                 self.put(op.result, self.read(self.get(table), None))
         for function in callees.functions:
             direct = isinstance(op, ir.Call) and isinstance(op.target, ir.Direct) \
                 or op.result in self.analysis.direct_calls[self.function.index]
-            self.call_function(op.result, arguments, op.source, direct, function)
+            self.call_function(op.result, known_passed(op), op.source, direct, function)
 
     def call_function(self, result_value: ir.Value, arguments: ir.Arguments, source: ir.Source, direct: bool,
-                      function: int):
+                      function: int) -> None:
         callee = self.analysis.functions[function]
         summary = self.analysis.function_id(function)
         # a call made again with the same summary and arguments, none of whose substituted owners grew since it was
@@ -680,7 +692,7 @@ class _Function:
         clock = self.clock
         read: list[Origins] = []
         visible = summary.reach_from_outside(len(callee.params))
-        imported = {}
+        imported: dict[Allocation, Allocation] = {}
         # a call back into a function still being analysed builds its objects at a depth of calls no storage here
         # can follow, and naming them by the call would grow their paths at every round, so they are foreign
         recursive = function in self.analysis.provisional
@@ -688,14 +700,14 @@ class _Function:
             # what the callee retains is foreign to every caller as well: a copy of it at each call would multiply
             # with the depth of the calls that reach it, and could only be retained in turn
             if isinstance(origin, Allocation) and origin not in summary.retained:
-                new = self.analysis.origin(Allocation(origin.site, (source.expression,) + origin.path))
+                new = self.analysis.allocation(Allocation(origin.site, (source.expression,) + origin.path))
                 imported[origin] = new
                 obj = summary.objects[origin]
                 expression = source.expression if direct and origin in summary.results else None
                 self.result.objects[new] = Object(expression, source.region, obj.fields)
 
         @cache
-        def substitute_root(origin):
+        def substitute_root(origin: Origin) -> Origins:
             if isinstance(origin, Parameter):
                 if origin.index < len(arguments.prefix):
                     return self.get(arguments.prefix[origin.index])
@@ -712,8 +724,8 @@ class _Function:
         # a projection is read down its chain of keys rather than by substitute calling itself: a cached function
         # that does is a cycle, holding every set it gave until a full collection
         @cache
-        def substitute(origin):
-            keys = []
+        def substitute(origin: Origin) -> Origins:
+            keys: list[Key] = []
             while isinstance(origin, Projection):
                 keys.append(origin.key)
                 origin = origin.owner
