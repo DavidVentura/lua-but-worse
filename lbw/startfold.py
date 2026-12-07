@@ -6,16 +6,21 @@ allows, on constants, runs in the folding cart with the globals given those cons
 the console calls it made, the globals it changed and what it gives."""
 from dataclasses import dataclass
 from enum import Enum, auto
-from typing import Callable, Optional
+from typing import Callable, Optional, Union
 
 from . import ast
-from .cartfold import CartFolder, GlobalUse, NOT_LITERAL, children, constant_expression, constant_values, literal, \
-    tables_within
-from .evaluate import Evaluation, Folded, FoldedTable, same
+from .cartfold import CartFolder, GlobalAssignment, GlobalUse, NOT_LITERAL, children, constant_expression, \
+    constant_values, global_assignment, literal, literals, tables_within
+from .evaluate import Evaluation, Folded, FoldedTable, Scalar, same
 from .resolve import EnvRef, FunctionInfo, GlobalRef, Resolution
 
-# a global whose value the walk can't know
-UNKNOWN = object()
+
+class Unknown(Enum):
+    # a global whose value the walk can't know
+    UNKNOWN = auto()
+
+
+UNKNOWN = Unknown.UNKNOWN
 
 
 class Origin(Enum):
@@ -34,7 +39,7 @@ class StartFold:
     there before the call."""
     evaluation: Evaluation
     written: tuple[tuple[str, Folded], ...]
-    paths: dict[int, tuple[str, tuple[Folded, ...]]]
+    paths: dict[int, tuple[str, tuple[Scalar, ...]]]
 
 
 @dataclass(frozen=True)
@@ -52,12 +57,13 @@ class Start:
 
 def start_seeds(start: Start) -> tuple[tuple[str, Folded], ...]:
     """The constants the main chunk and the start of _init assign to globals, in order."""
-    found = []
+    found: list[tuple[str, Folded]] = []
     for stmt in start_statements(start):
-        if constant_assignment(start, stmt):
-            values = constant_values(stmt, start.fold_constant)
+        assignment = constant_assignment(start, stmt)
+        if assignment is not None:
+            values = constant_values(assignment.statement, start.fold_constant)
             if values is not None:
-                found.extend((target.name, value) for target, value in zip(stmt.targets, values))
+                found.extend((target.name, value) for target, value in zip(assignment.targets, values))
     return tuple(found)
 
 
@@ -65,13 +71,14 @@ def start_reached(start: Start) -> frozenset[str]:
     """The functions the calls at the start of _init that could fold reach: the folding cart has these besides."""
     if not starts_straight(start):
         return frozenset()
-    return frozenset().union(*(start.uses[call.func.name].functions for stmt in start.defined["_init"].node.body.stmts
+    return frozenset().union(*(start.uses[call.name].functions
+                               for stmt in start.defined["_init"].definition.body.stmts
                                if (call := start_call(start, stmt)) is not None))
 
 
-def start_statements(start: Start) -> list:
+def start_statements(start: Start) -> list[ast.Stmt]:
     init = start.defined.get("_init")
-    body = list(init.node.body.stmts) if init is not None and init_runs_once(start) else []
+    body = list(init.definition.body.stmts) if init is not None and init_runs_once(start) else []
     return list(start.chunk.stmts) + body
 
 
@@ -102,18 +109,22 @@ def engine_runs_init_once(chunk: ast.Block, res: Resolution, init: FunctionInfo)
     return True
 
 
-def defines(chunk: ast.Block, name: ast.Name, function) -> bool:
+def defines(chunk: ast.Block, name: ast.Name, function: Optional[ast.Function]) -> bool:
     return any(isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and stmt.targets[0] is name
                and stmt.values[0] is function for stmt in chunk.stmts)
 
 
-def constant_assignment(start: Start, stmt) -> bool:
-    return isinstance(stmt, ast.Assign) and not definition(stmt) \
-        and all(isinstance(t, ast.Name) and isinstance(start.res.binding(t), GlobalRef) for t in stmt.targets) \
-        and all(constant_expression(v) for v in stmt.values)
+def constant_assignment(start: Start, stmt: ast.Stmt) -> Optional[GlobalAssignment]:
+    """An assignment of constant expressions to globals."""
+    if definition(stmt):
+        return None
+    assignment = global_assignment(start.res, stmt)
+    if assignment is None or not all(constant_expression(v) for v in assignment.statement.values):
+        return None
+    return assignment
 
 
-def definition(stmt) -> bool:
+def definition(stmt: ast.Stmt) -> bool:
     return isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.values[0], ast.Function) \
         and isinstance(stmt.targets[0], ast.Name)
 
@@ -131,7 +142,7 @@ def start_folds(start: Start, folder: CartFolder, seeds: tuple[tuple[str, Folded
         seeded.setdefault(name, []).append(value)
     # what folded calls may assign, as the folding cart's analysis sees it assigned
     assigned = frozenset().union(*(use.writes for use in start.uses.values()))
-    env: dict[str, object] = {}
+    env: dict[str, Union[Folded, Unknown]] = {}
     origins: dict[str, Origin] = {}
     found = {}
 
@@ -149,7 +160,7 @@ def start_folds(start: Start, folder: CartFolder, seeds: tuple[tuple[str, Folded
                 return name in assigned
         return False
 
-    def forget(stmt) -> bool:
+    def forget(stmt: ast.Stmt) -> bool:
         effect = may_write(start, stmt)
         if effect is None:
             return False
@@ -157,40 +168,40 @@ def start_folds(start: Start, folder: CartFolder, seeds: tuple[tuple[str, Folded
         lost = [name for name in named if isinstance(env.get(name), FoldedTable)] + list(assigned)
         # a table reached through one global may be held by others, which see what is done to it
         while lost:
-            reachable = {id(table) for table in tables_within(tuple(env.get(name) for name in lost))}
+            reachable = {id(table) for table in tables_within(tuple(known(env.get(name)) for name in lost))}
             for name in lost:
                 env[name] = UNKNOWN
             lost = [name for name, value in env.items() if isinstance(value, FoldedTable)
                     and any(id(table) in reachable for table in tables_within((value,)))]
         return True
 
-    in_init = {id(stmt) for stmt in start.defined["_init"].node.body.stmts}
+    in_init = {id(stmt) for stmt in start.defined["_init"].definition.body.stmts}
     for stmt in start_statements(start):
         if definition(stmt) and id(stmt) not in in_init:
             continue
         call = start_call(start, stmt) if id(stmt) in in_init else None
         if call is not None:
-            name = call.func.name
-            args = tuple(literal(a) for a in call.args)
+            name = call.name
+            args = literals(call.call.args)
             if all(covered(n) for n in start.uses[name].names):
-                values = {n: (None if v is UNKNOWN else v) for n, v in env.items()}
+                values = {n: known(v) for n, v in env.items()}
                 done = folder.fold_start(name, args, values, data_globals, state)
                 # a table as a key is one only its own constructor's lookups would find
                 if done is not None and not keyed_by_table(done):
                     evaluation, written = done
-                    found[id(call)] = StartFold(evaluation, tuple(sorted(written.items(), key=lambda item: item[0])),
-                                                table_paths(env))
+                    found[id(call.call)] = StartFold(evaluation, tuple(sorted(written.items(), key=lambda item: item[0])),
+                                                     table_paths(env))
                     for global_name, value in written.items():
                         env[global_name], origins[global_name] = value, Origin.CALL
-                    if isinstance(stmt, ast.Assign):
-                        results = list(evaluation.results) + [None] * len(stmt.targets)
-                        for target, value in zip(stmt.targets, results):
-                            env[target.name], origins[target.name] = value, Origin.RESULT
+                    results = list(evaluation.results) + [None] * len(call.targets)
+                    for target, result in zip(call.targets, results):
+                        env[target.name], origins[target.name] = result, Origin.RESULT
                     continue
-        if constant_assignment(start, stmt):
-            values = constant_values(stmt, start.fold_constant)
-            if values is not None:
-                for target, value in zip(stmt.targets, values):
+        assignment = constant_assignment(start, stmt)
+        if assignment is not None:
+            assigned_values = constant_values(assignment.statement, start.fold_constant)
+            if assigned_values is not None:
+                for target, value in zip(assignment.targets, assigned_values):
                     env[target.name], origins[target.name] = value, Origin.SEED
                 continue
         if not forget(stmt):
@@ -198,22 +209,36 @@ def start_folds(start: Start, folder: CartFolder, seeds: tuple[tuple[str, Folded
     return found
 
 
-def start_call(start: Start, stmt) -> Optional[ast.Call]:
+@dataclass(frozen=True)
+class StartCall:
+    """A call of a function folding at the start, by its name, and the globals a statement assigns its results."""
+    call: ast.Call
+    name: str
+    targets: tuple[ast.Name, ...]
+
+
+def known(value: Union[Folded, Unknown]) -> Folded:
+    """A global's value as the folding cart is given it: nil where the walk can't know it."""
+    return None if value is UNKNOWN else value
+
+
+def start_call(start: Start, stmt: ast.Stmt) -> Optional[StartCall]:
     """The call a statement of _init makes of a function folding at the start, on literals: as a statement, or
     giving the values of globals."""
+    targets: tuple[ast.Name, ...]
     if isinstance(stmt, ast.CallStmt) and isinstance(stmt.call, ast.Call):
-        call = stmt.call
+        call, targets = stmt.call, ()
     elif isinstance(stmt, ast.Assign) and len(stmt.values) == 1 and isinstance(stmt.values[0], ast.Call) \
-            and all(isinstance(t, ast.Name) and isinstance(start.res.binding(t), GlobalRef) for t in stmt.targets):
-        call = stmt.values[0]
+            and (assignment := global_assignment(start.res, stmt)) is not None:
+        call, targets = stmt.values[0], assignment.targets
     else:
         return None
-    if not (isinstance(call.func, ast.Name) and isinstance(start.res.binding(call.func), GlobalRef)
-            and call.func.name in start.uses):
+    func = call.func
+    if not (isinstance(func, ast.Name) and isinstance(start.res.binding(func), GlobalRef) and func.name in start.uses):
         return None
     if any(literal(a) is NOT_LITERAL for a in call.args):
         return None
-    return call
+    return StartCall(call, func.name, targets)
 
 
 def state_globals(start: Start) -> frozenset[str]:
@@ -229,7 +254,7 @@ def state_globals(start: Start) -> frozenset[str]:
                     assigned[target.name] = assigned.get(target.name, 0) + 1
         if isinstance(node, ast.Name) and isinstance(start.res.binding(node), GlobalRef):
             references.setdefault(node.name, []).append(node)
-    found = set()
+    found: set[str] = set()
     for stmt in start.chunk.stmts:
         if not isinstance(stmt, ast.Assign) or definition(stmt):
             continue
@@ -243,32 +268,34 @@ def state_globals(start: Start) -> frozenset[str]:
     return frozenset(found)
 
 
-def indexed_or_measured(node: ast.Name, parents: dict[int, object]) -> bool:
+def indexed_or_measured(node: ast.Name, parents: dict[int, ast.Syntax]) -> bool:
     parent = parents.get(id(node))
     if isinstance(parent, ast.UnOp) and parent.op == "#":
         return True
     return isinstance(parent, ast.Index) and parent.obj is node
 
 
-def may_write(start: Start, stmt) -> Optional[tuple[set[str], set[str]]]:
+def may_write(start: Start, stmt: ast.Stmt) -> Optional[tuple[set[str], set[str]]]:
     """The globals a statement the walk doesn't fold may assign, a field of one at any depth included, and those
     whose tables it may reach, through the bodies of the functions it calls; or None if it may call code the walk
     can't name."""
     assigned: set[str] = set()
     named: set[str] = set()
-    pending, reached = [stmt], set()
+    pending: list[ast.Syntax] = [stmt]
+    reached: set[str] = set()
     while pending:
         node = pending.pop()
         callees = {id(inner.func) for inner in ast.nodes(node) if isinstance(inner, ast.Call)}
         for inner in ast.nodes(node):
             if isinstance(inner, (ast.Assign, ast.CompoundAssign)):
                 for target in inner.targets if isinstance(inner, ast.Assign) else (inner.target,):
-                    while isinstance(target, ast.Index):
-                        target = target.obj
-                    if isinstance(target, ast.Name) and isinstance(start.res.binding(target), EnvRef):
+                    written: ast.Expr = target
+                    while isinstance(written, ast.Index):
+                        written = written.obj
+                    if isinstance(written, ast.Name) and isinstance(start.res.binding(written), EnvRef):
                         return None
-                    if isinstance(target, ast.Name) and isinstance(start.res.binding(target), GlobalRef):
-                        assigned.add(target.name)
+                    if isinstance(written, ast.Name) and isinstance(start.res.binding(written), GlobalRef):
+                        assigned.add(written.name)
             if isinstance(inner, ast.MethodCall):
                 return None
             if isinstance(inner, ast.Call):
@@ -278,7 +305,7 @@ def may_write(start: Start, stmt) -> Optional[tuple[set[str], set[str]]]:
                 if callee.name in start.defined and not start.is_builtin(callee.name):
                     if callee.name not in reached:
                         reached.add(callee.name)
-                        pending.append(start.defined[callee.name].node.body)
+                        pending.append(start.defined[callee.name].definition.body)
                 elif not start.is_builtin(callee.name):
                     return None
             if isinstance(inner, ast.Name) and isinstance(start.res.binding(inner), GlobalRef):
@@ -289,11 +316,12 @@ def may_write(start: Start, stmt) -> Optional[tuple[set[str], set[str]]]:
     return assigned, named
 
 
-def table_paths(env: dict[str, object]) -> dict[int, tuple[str, tuple[Folded, ...]]]:
+def table_paths(env: dict[str, Union[Folded, Unknown]]) -> dict[int, tuple[str, tuple[Scalar, ...]]]:
     """For each table the globals hold, by id, a global and the keys reaching it from there."""
-    found: dict[int, tuple[str, tuple[Folded, ...]]] = {}
-    pending = [(value, name, ()) for name, value in sorted(env.items(), key=lambda item: item[0])
-               if isinstance(value, FoldedTable)]
+    found: dict[int, tuple[str, tuple[Scalar, ...]]] = {}
+    pending: list[tuple[FoldedTable, str, tuple[Scalar, ...]]] = [
+        (value, name, ()) for name, value in sorted(env.items(), key=lambda item: item[0])
+        if isinstance(value, FoldedTable)]
     while pending:
         table, name, keys = pending.pop(0)
         if id(table) in found:

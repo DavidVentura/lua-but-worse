@@ -101,6 +101,12 @@ class FunctionInfo:
     upvalues: list[Var] = field(default_factory=list)
     children: list["FunctionInfo"] = field(default_factory=list)
 
+    @property
+    def definition(self) -> ast.Function:
+        """The node of a function the cart defines, which every function but the main chunk is."""
+        assert self.node is not None, "the main chunk is no function node"
+        return self.node
+
     def upvalue_index(self, var: Var, line: int) -> int:
         if var not in self.upvalues:
             if len(self.upvalues) == MAX_UPVALUES:

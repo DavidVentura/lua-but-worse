@@ -58,7 +58,8 @@ class FoldedTable:
 
 
 # nil, a boolean, a number's fix32 bits, a string's bytes, or a table of those
-Folded = Union[None, bool, int, bytes, FoldedTable]
+Scalar = Union[None, bool, int, bytes]
+Folded = Union[Scalar, FoldedTable]
 
 
 @dataclass(frozen=True)

@@ -39,6 +39,7 @@ class Folder:
         return self.functions is not None and self.functions.folds(name)
 
     def fold_function(self, name: str, args: tuple[Folded, ...]) -> Evaluation | None:
+        assert self.functions is not None, "only a function folds_function says folds"
         return self.functions.fold(name, args)
 
     def start_fold(self, call: int) -> Optional[StartFold]:
