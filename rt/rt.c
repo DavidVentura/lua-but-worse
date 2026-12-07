@@ -1454,14 +1454,26 @@ static void parts_free(rt_table* t, uint16_t refs) {
 
 #ifdef RT_CHECK_LOCAL_LIFETIMES
 // what a table the compiler proved holds nothing to release holds anyway
-static const char* plain_holding(const rt_table* t) {
-    if (t->release) return "a reference";
+// a value whose release does nothing in a trusted build: one that isn't counted, or a table in frame storage proven
+// to hold nothing to release, which only a build checking lifetimes counts
+static bool plain_value(rt_value v) {
+    return !(v.tag & RT_COUNTED) || (v.tag & RT_LOCAL && v.local->header.flags & RT_TABLE_PLAIN);
+}
+
+static const char* plain_holding(rt_table* t) {
+    const rt_layout* layout = table_layout(t);
+    uint16_t refs = release_refs(layout);
+    // a slot without its release bit holds what the table was lent, which it never releases
+    for (uint16_t ref = 0; ref < refs; ref++) {
+        bool released = refs > RELEASE_SLOTS || t->release & 1u << ref;
+        if (released && !plain_value(ref_load(layout, table_values(t), ref))) return "a reference";
+    }
     if (t->meta && t->meta - 1u >= pinned.tabs) return "a counted metatable";
     if (t->parts.hash) return "a hash part";
     if (!(t->flags & RT_TABLE_STORAGE_ARRAY) && t->parts.arr) return "an array from the pool";
     if (t->elements != RT_SLOT_NUMBER && t->elements != RT_SLOT_TRUTH) {
         for (uint16_t i = 0; i < t->parts.arr_len; i++) {
-            if (element_load(t->elements, &t->parts, i).tag & RT_COUNTED) return "a counted element";
+            if (!plain_value(element_load(t->elements, &t->parts, i))) return "a counted element";
         }
     }
     return NULL;

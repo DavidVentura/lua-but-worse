@@ -958,3 +958,23 @@ def test_a_frame_table_holds_what_something_else_keeps_alive_for_the_call_withou
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['12']
+
+
+def test_a_frame_table_holding_only_frame_tables_that_hold_nothing_to_release_counts_no_references(tmp_path, run_cart):
+    source = '''
+    function main()
+        local total=0
+        for i=1,3+flr(rnd(1)) do
+            local pair={{i,i*2},{i*3,i}}
+            total+=pair[1][1]+pair[1][2]+pair[2][1]+pair[2][2]
+        end
+        printh(total)
+        return 0
+    end
+    '''
+    generated = compile_source(EVALUATOR, source, test_hooks=True)
+    begins = [line for line in generated.splitlines() if "rt_array_begin(" in line]
+    assert len(begins) == 3 and all("_frame" in line and "RT_FRAME_PLAIN" in line for line in begins), begins
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['42']

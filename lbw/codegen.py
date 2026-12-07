@@ -24,6 +24,7 @@ from .folding import Folder
 from .cartfold import CartFolder, Effects, Folding, definitions, foldable_builtin, foldable_functions, \
     invariant_candidates, invariant_values, pure_functions, recorded_console, start_functions
 from .startfold import Start, StartFold, engine_runs_init_once, start_folds, start_reached, start_seeds
+from .ownership import immortal
 from .pinning import pinned_sites
 from .c import KindChecks, closure_signature
 from .api import Identifier, Invocation, Number, ParseError, flags, identifier, natural, read_macro
@@ -42,7 +43,8 @@ from .layout import CHAR_STRS, layout
 from .access import Fixed, Metatables, Tables, merged_keys, read as planned_read
 from .fieldcode import FieldCode, HeldTables
 from .ownership import counts
-from .frame_tables import FrameTable, calling_into_arena, frame_table, lendable, written_after_building
+from .frame_tables import (FrameTable, calling_into_arena, frame_table, lendable, own_frame_sites,
+                           written_after_building)
 from .slots import Counts, Held, Layout, SlotKind, arrangements, element_kind
 from .resumable import resumable_functions
 from .results import ResultCount, VARYING
@@ -787,11 +789,25 @@ class CartGen:
 
     def frame_table(self, site: int, layout_keys: Optional[frozenset[bytes]], lent: frozenset[bytes]) -> FrameTable:
         """How a table of site counts references when built in a frame's storage."""
-        found = self.frame_tables.get((site, layout_keys, lent))
-        if found is None:
-            found = self.frame_tables[site, layout_keys, lent] = frame_table(self.flow, site, layout_keys, lent,
-                                                                             self.captured_functions, self.pinned)
+        key = (site, layout_keys, lent)
+        found = self.frame_tables.get(key)
+        if found is not None:
+            return found
+        # a table that comes to hold itself, through others or not, is taken to count until it's worked out
+        self.frame_tables[key] = FrameTable.COUNTED
+        found = self.frame_tables[key] = frame_table(self.flow, site, layout_keys, lent, self.releases_nothing)
         return found
+
+    def releases_nothing(self, value: valueflow.AbstractValue) -> bool:
+        """Whether releasing a value does nothing: one never counted, or a table only ever built in its own frame's
+        storage that holds nothing to release, whose tag has no counted bit."""
+        if immortal(value, self.captured_functions, self.pinned):
+            return True
+        if not isinstance(value, valueflow.Table) or value.site not in self.own_frame_sites:
+            return False
+        allocate = self.own_frame_sites[value.site]
+        keys = None if allocate.positional else frozenset(allocate.keys + allocate.grown)
+        return self.frame_table(value.site, keys, frozenset()) == FrameTable.PLAIN
 
     def lendable(self, site: int, key: bytes) -> bool:
         """Whether a constructor of site can lend key a value something else keeps alive for the table's life."""
@@ -868,6 +884,7 @@ class CartGen:
         plans: dict[int, list[ir.Function]] = {}
         for info, function, _ in emitted:
             plans.setdefault(info.index, []).append(function)
+        self.own_frame_sites = own_frame_sites(plans)
         self.calling_into_arena = calling_into_arena(plans, self.effects.scans)
         shape_keys = self.type_summaries.shape_keys
         boxed = frozenset((site, name) for site, keys in shape_keys.items() if site in self.frame_holders for name in keys

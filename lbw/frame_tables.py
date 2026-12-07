@@ -6,13 +6,12 @@ a buffer its parts took from the pool, a metatable) has to know when its last re
 One that can hold nothing of the kind needs no count at all, and its releases are tag tests that do nothing.
 """
 from enum import Enum
-from typing import Container, Callable, Mapping, Optional
+from typing import Callable, Mapping, Optional
 
 from . import ir
-from .ownership import immortal
 from .resolve import LocalRef, UpvalueRef
 from .table_writes import Keys, TableWrites, Writes, overlaps
-from .valueflow import Primitive, Str, ValueFlow
+from .valueflow import AbstractValue, Primitive, Str, ValueFlow
 
 
 class FrameTable(Enum):
@@ -22,11 +21,11 @@ class FrameTable(Enum):
 
 
 def frame_table(flow: ValueFlow, site: int, layout_keys: Optional[frozenset[bytes]], lent: frozenset[bytes],
-                captured_functions: frozenset[int], pinned: Container[int]) -> FrameTable:
+                releases_nothing: Callable[[AbstractValue], bool]) -> FrameTable:
     """How a table of site, built in a frame's storage with its layout's keys or, for a constructor of positional
     values, its elements there, counts references: PLAIN when nothing can make it hold anything to release. The
     lent keys hold what the table doesn't own, which it never releases."""
-    if not all(immortal(value, captured_functions, pinned) for value in flow.metatable(site)):
+    if not all(releases_nothing(value) for value in flow.metatable(site)):
         return FrameTable.COUNTED
     keys = flow.table_keys(site)
     if layout_keys is None:
@@ -38,7 +37,7 @@ def frame_table(flow: ValueFlow, site: int, layout_keys: Optional[frozenset[byte
         if any(not isinstance(key, Str) or key.value not in layout_keys for key in keys):
             return FrameTable.COUNTED
         held = frozenset().union(*(flow.field(site, key.value) for key in keys if key.value not in lent))
-    if all(immortal(value, captured_functions, pinned) for value in held):
+    if all(releases_nothing(value) for value in held):
         return FrameTable.PLAIN
     return FrameTable.COUNTED
 
@@ -112,3 +111,19 @@ def whole_call(definitions: Callable[[ir.Value], object], kinds: Mapping[object,
 def lendable(written: Optional[dict[int, Keys]], site: int, key: bytes) -> bool:
     """Whether the value a constructor of site gives key stays there as long as the table does."""
     return written is not None and not overlaps(written.get(site, frozenset()), frozenset({key}))
+
+
+def own_frame_sites(plans: Mapping[int, list[ir.Function]]) -> dict[int, ir.Allocate]:
+    """The constructor sites every plan of every function builds in that frame's own storage, by their constructor:
+    never on the heap, nor where a caller says, which can be the heap."""
+    found: dict[int, ir.Allocate] = {}
+    elsewhere: set[int] = set()
+    for functions in plans.values():
+        for op in (op for function in functions for block in function.blocks for op in block.operations):
+            if not isinstance(op, ir.Allocate):
+                continue
+            if isinstance(op.storage, (ir.FrameStorage, ir.ArenaStorage)):
+                found[op.source.expression] = op
+            else:
+                elsewhere.add(op.source.expression)
+    return {site: op for site, op in found.items() if site not in elsewhere}
