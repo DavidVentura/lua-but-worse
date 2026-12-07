@@ -38,7 +38,7 @@ from .ir import lower as lower_functions
 from . import valueflow
 from .backend import FunctionEmitter
 from .layout import CHAR_STRS, layout
-from .access import Tables, merged_keys, read as planned_read
+from .access import Fixed, Metatables, Tables, merged_keys, read as planned_read
 from .fieldcode import FieldCode
 from .slots import Layout, SlotKind, arrangements, element_kind
 from .resumable import resumable_functions
@@ -313,8 +313,10 @@ def direct_calls(header: Path, macro: str) -> dict[str, tuple[DirectCall, ...]]:
     return {name: tuple(entries) for name, entries in calls.items()}
 
 
-def site_tables(flow: valueflow.ValueFlow, shape_keys: dict[int, tuple[bytes, ...]], constructed: frozenset[int]) -> Tables:
-    """What the value flow found of each constructor site's tables, as planning their accesses asks it."""
+def site_tables(flow: valueflow.ValueFlow, shape_keys: dict[int, tuple[bytes, ...]], constructed: frozenset[int],
+                globals_by_slot: bool) -> Tables:
+    """What the value flow found of each constructor site's tables, as planning their accesses asks it;
+    globals_by_slot when every global the cart names has a slot of its own that the global table reads."""
     def held(site: int, key: bytes) -> bool:
         return bool(flow.string_writes(site)) or any(value != valueflow.Primitive.NIL for value in flow.field(site, key))
 
@@ -323,9 +325,16 @@ def site_tables(flow: valueflow.ValueFlow, shape_keys: dict[int, tuple[bytes, ..
             return None
         return frozenset(value.site for value in values if isinstance(value, valueflow.Table))
 
+    def fixed(sites: frozenset[int]) -> Optional[Fixed]:
+        found = flow.fixed_handlers(sites, b"__index")
+        if found is None or not all(isinstance(value, valueflow.Table) for value in found[0]):
+            return None
+        return Fixed(frozenset(value.site for value in found[0]), Metatables.ALWAYS if found[1] else Metatables.MAYBE)
+
     return Tables({site: keys for site, keys in shape_keys.items() if keys}, constructed, held,
                   lambda site: tables_of(flow.metatable(site)),
-                  lambda sites, name: tables_of(flow.handlers(sites, (name.decode('latin1'),))))
+                  lambda sites, name: tables_of(flow.handlers(sites, (name.decode('latin1'),))),
+                  fixed, valueflow.GLOBALS if globals_by_slot else None)
 
 
 def frame_built(functions: Iterable[tuple[int, ir.Function]], direct_calls: dict[int, dict[ir.Value, int]]) -> frozenset[int]:
@@ -421,9 +430,11 @@ class CartGen:
             self.type_summaries = replace(self.type_summaries, shape_keys=constructor_keys(self.lowered_functions))
             self.analyses.grown(self.lowered_functions, self.type_summaries)
         self.flow = flow
+        # a folding cart has only some of the cart's globals, so reading the others takes the _ENV table's lookup
         self.tables = site_tables(flow, self.type_summaries.shape_keys, frozenset(
             op.source.expression for function in self.lowered_functions.values()
-            for block in function.blocks + function.unreachable for op in block.operations if isinstance(op, ir.Allocate)))
+            for block in function.blocks + function.unreachable for op in block.operations if isinstance(op, ir.Allocate)),
+            self.uses_env and self.hosted is None)
         self.slot_contents = valueflow.slot_contents(flow, self.type_summaries.shape_keys)
         # functions no call reaches keep only their closures, which can still be stored, compared and printed
         self.unreached = frozenset(fid for fid in self.lowered_functions if fid != id(res.main) and fid not in flow.invoked)
@@ -751,6 +762,12 @@ class CartGen:
             self.globals[name] = len(self.globals)
         return self.globals[name]
 
+    def global_slot(self, key: bytes) -> str:
+        """The C of the global a key of the global table names: a slot the _ENV table then reads it in too
+        (env_support), which starts as the builtin or the glyph's value a name without one gives."""
+        named = (name for name in (*self.globals, *GLYPH_GLOBALS) if p8scii.encode(name) == key)
+        return f"G[{self.global_index(next(named, ''.join(p8scii.CHARS[byte] for byte in key)))}]"
+
     def is_builtin(self, name: str) -> bool:
         # a cart may define its own function under a builtin's name
         return name in self.builtins and name not in self.res.assigned_globals
@@ -823,7 +840,7 @@ class CartGen:
                                    if any(isinstance(value, valueflow.Table) and value.site in framed
                                           for value in self.flow.elements(site)))
         self.arranged = arrangements(shape_keys, self.slot_contents, boxed, elements, boxed_elements)
-        self.fields = FieldCode(self.layout, shape_keys, self.const_str, framed, self.kind_checks)
+        self.fields = FieldCode(self.layout, shape_keys, self.const_str, framed, self.kind_checks, self.global_slot)
         # only the tables compiled constructors build keep elements unboxed: the runtime builds its own boxed
         built = {op.source.expression for _, function, _ in emitted for block in function.blocks
                  for op in block.operations if isinstance(op, ir.Allocate)}

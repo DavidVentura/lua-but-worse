@@ -1,4 +1,7 @@
-from lbw.access import Absence, Exact, Inherit, MERGED_SLOTS, Missing, Read, Rows, Tables, Write, merged_keys, read, write
+from dataclasses import replace
+
+from lbw.access import Absence, Exact, Fixed, Global, Inherit, MERGED_SLOTS, Metatables, Missing, Read, Rows, Tables, \
+    Through, Write, merged_keys, read, write
 from lbw.ir import IndexMode
 
 
@@ -115,3 +118,33 @@ def test_index_tables_are_followed_however_deep_and_a_loop_back_leaves_the_rest_
                     handlers={(1, b"__index"): frozenset({5}), (5, b"__index"): frozenset({5})})
     assert read(frozenset({1}), b"m", looped).absent == Inherit(
         Read(b"__index", Exact(5), Absence.NIL, frozenset({5})), Read(b"m", Missing(), Absence.LOOKUP, frozenset({5})))
+
+
+def test_a_chain_of_metatables_that_always_hold_a_table_reads_it_straight():
+    known = tables({1: (b"x",), 5: (b"__index",), 6: (b"m", b"x")}, metatables={1: frozenset({5})},
+                   handlers={(1, b"__index"): frozenset({6})})
+    fixed = replace(known, fixed=lambda sites: Fixed(frozenset({6}), Metatables.ALWAYS) if sites == {1} else None)
+    index = Read(b"__index", Exact(5), Absence.NIL, frozenset({5}))
+    assert read(frozenset({1}), b"m", fixed).absent == Through(index, Read(b"m", Exact(6), Absence.NIL, frozenset({6})),
+                                                              Metatables.ALWAYS)
+    # a nil own slot reads the class's too, which only loads
+    assert read(frozenset({1}), b"x", fixed).absent == Through(index, Read(b"x", Exact(6), Absence.NIL, frozenset({6})),
+                                                              Metatables.ALWAYS)
+    # one the class itself only finds through the runtime's lookup is read past a missing slot alone
+    held = replace(fixed, held=lambda site, key: (site, key) == (6, b"q"))
+    assert read(frozenset({1}), b"q", held).absent == Through(index, Read(b"q", Missing(), Absence.LOOKUP, frozenset({6})),
+                                                             Metatables.ALWAYS)
+    # past a slot that may hold the key too, as the read goes on only when the slot is nil
+    lookup = replace(fixed, keys={1: (b"x",), 5: (b"__index",), 6: (b"m",)}, held=lambda site, key: (site, key) == (6, b"x"))
+    assert read(frozenset({1}), b"x", lookup).absent == Through(index, Read(b"x", Missing(), Absence.LOOKUP, frozenset({6})),
+                                                               Metatables.ALWAYS)
+
+
+def test_a_chain_to_the_global_table_reads_the_global():
+    known = tables({1: (b"x",), 5: (b"__index",)}, metatables={1: frozenset({5})},
+                   handlers={(1, b"__index"): frozenset({0})})
+    fixed = replace(known, fixed=lambda sites: Fixed(frozenset({0}), Metatables.MAYBE), globals=0)
+    assert read(frozenset({1}), b"g", fixed).absent == Global(b"g", Metatables.MAYBE)
+    assert read(frozenset({1}), b"x", fixed).absent == Global(b"x", Metatables.MAYBE)
+    # without slots for the globals, the global table is one of no layout like any other
+    assert not isinstance(read(frozenset({1}), b"g", replace(fixed, globals=None)).absent, Global)

@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from enum import Enum, auto
 from typing import Callable, Mapping, Optional
 
-from .access import Absence, Exact, Inherit, Missing, Read, Rows
+from .access import Absence, Exact, Global, Inherit, Metatables, Missing, Read, Rows, Through
 from .c import KindChecks
 from .slots import Layout, SlotKind
 
@@ -74,12 +74,19 @@ def place_c(layout: Layout, slot: int) -> str:
 
 class FieldCode:
     def __init__(self, layout: Callable[[tuple[bytes, ...]], tuple[int, Layout]], keys: Mapping[int, tuple[bytes, ...]],
-                 const_str: Callable[[bytes], int], framed: frozenset[int], checks: KindChecks):
+                 const_str: Callable[[bytes], int], framed: frozenset[int], checks: KindChecks,
+                 global_c: Callable[[bytes], str]):
         self.layout, self.keys, self.const_str, self.framed, self.checks = layout, keys, const_str, framed, checks
+        # the C of the cart's global of a name, for reads that go on to the global table
+        self.global_c = global_c
         # by key, where it is in each layout number some row access expects
         self.rows: dict[bytes, dict[int, Optional[str]]] = {}
         # the keys reads find through __index tables, each with its rt_inherit_rows
         self.inherited: set[bytes] = set()
+        # by plan, the function of each read through metatables that always hold a table as __index, after those it
+        # calls
+        self.chains: dict[Through | Global, str] = {}
+        self.chain_functions: list[str] = []
 
     def kept(self, site: int, key: bytes) -> tuple[int, Layout, Optional[int]]:
         """The layout number of a site's tables, their layout, and the slot of key in it."""
@@ -143,23 +150,56 @@ class FieldCode:
             case _:
                 found = None
         if found is None or found.form == Form.VALUE:
-            found = CRead(Form.VALUE, self.absent(o, found.code if found is not None else None, read.absent, key))
+            found = self.absent(o, found.code if found is not None else None, read.absent, key)
         if guard != Guard.LOOKUP:
             return found
         code = f"RT_NUM_BITS({found.code})" if found.form == Form.NUMBER else found.code
         return CRead(Form.VALUE, f"(rt_is_table({o}) ? {code} : {lookup})")
 
-    def absent(self, o: str, code: Optional[str], absent: Absence | Inherit, key: int) -> str:
+    def absent(self, o: str, code: Optional[str], absent: Absence | Inherit | Through | Global, key: int) -> CRead:
         """A read's value with what it finds when the table has nothing; code None for a table of no slot for it."""
         match absent:
             case Absence.NIL:
-                return code if code is not None else "RT_NIL_V"
+                return CRead(Form.VALUE, code if code is not None else "RT_NIL_V")
             case Absence.LOOKUP:
-                return f"rt_or_get({code}, {o}, {key})" if code is not None else f"rt_get({o}, RT_CONST_STR({key}))"
+                return CRead(Form.VALUE, f"rt_or_get({code}, {o}, {key})" if code is not None
+                             else f"rt_get({o}, RT_CONST_STR({key}))")
             case Inherit():
                 rows = self.inherit(absent)
-                return f"rt_or_inherit({code}, {o}, {rows})" if code is not None else f"rt_inherit({o}, {rows})"
+                return CRead(Form.VALUE, f"rt_or_inherit({code}, {o}, {rows})" if code is not None
+                             else f"rt_inherit({o}, {rows})")
+            case Global(name, Metatables.ALWAYS):
+                found = self.global_c(name)
+                # the global's slot is one load, cheaper to make than to skip
+                return CRead(Form.VALUE, f"rt_or({code}, {found})" if code is not None else found)
+            case Global() | Through():
+                return CRead(Form.VALUE, f"{self.chain(absent)}({code if code is not None else 'RT_NIL_V'}, {o})")
         raise AssertionError(absent)
+
+    def chain(self, absent: Through | Global) -> str:
+        """The function that gives a read's value, or when it is nil what it finds through its tables' metatables,
+        made only then."""
+        if absent in self.chains:
+            return self.chains[absent]
+        lines = ["    if (value.tag != RT_NIL) return value;"]
+        if absent.metatables == Metatables.MAYBE:
+            lines.append("    if (!rt_has_meta(&TV, t)) return RT_NIL_V;")
+        match absent:
+            case Global(name):
+                lines.append(f"    return {self.global_c(name)};")
+            case Through(index, inherited, metatables):
+                meta = "rt_checked_meta(t)" if self.checks == KindChecks.CHECKED and metatables == Metatables.ALWAYS \
+                    else "rt_meta_of(&TV, t)"
+                lines.append(f"    rt_value meta = {meta};")
+                handler = self.read("meta", index, Guard.NONE)
+                assert handler.form == Form.VALUE, index
+                lines.append(f"    rt_value handler = {handler.code};")
+                found = self.read("handler", inherited, Guard.NONE)
+                lines.append(f"    return {f'RT_NUM_BITS({found.code})' if found.form == Form.NUMBER else found.code};")
+        name = f"CHAIN{len(self.chains)}"
+        self.chains[absent] = name
+        self.chain_functions += [f"static inline rt_value {name}(rt_value value, rt_value t) {{", *lines, "}"]
+        return name
 
     def inherit(self, inherit: Inherit) -> str:
         """rt_inherit's rows for a read's key, which take where the key is in each __index table along its chain and
@@ -188,7 +228,8 @@ class FieldCode:
         raise AssertionError(placement)
 
     def declarations(self) -> list[str]:
-        """The rows the accesses use, and the view they read the tables through."""
+        """The rows the accesses use, the view they read the tables through, and the functions of reads through
+        metatables."""
         out = ["static rt_tables_view TV;"]
         for key, entries in sorted(self.rows.items(), key=lambda item: self.const_str(item[0])):
             places = [entries.get(i, "0") or "RT_PLACE_ABSENT" for i in range(max(entries) + 1)]
@@ -197,4 +238,4 @@ class FieldCode:
             row, index = f"ROW{self.const_str(key)}", f"ROW{self.const_str(b'__index')}"
             out.append(f"static const rt_inherit_rows INHERIT{self.const_str(key)} = {{{row}, {index}, "
                        f"{self.const_str(key)}, sizeof({row}) / sizeof({row}[0]), sizeof({index}) / sizeof({index}[0])}};")
-        return out
+        return out + self.chain_functions

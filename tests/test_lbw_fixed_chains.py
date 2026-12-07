@@ -1,7 +1,14 @@
-"""Reads that miss their table and go on through metatables' __index tables that nothing can change, and what the
+"""Reads that miss their table and go on through metatables that always hold a table as __index, and what the
 analyses must prove for them: which globals hold their value before anything reads them, and which tables surely
 have a metatable."""
+import re
+
+from lbw.compile import compile_source
+from conftest import EVALUATOR
+from test_lbw_lending import MODES, check, function_body
 from test_lbw_valueflow import sites, solved, variable
+
+WALK = re.compile(r"rt_(or_)?inherit\(")
 
 
 def test_loading_the_global_table_reads_no_global_until_something_reads_it():
@@ -83,3 +90,87 @@ def test_a_function_that_may_not_give_the_table_a_metatable_or_shows_it_first_gi
     assert not constructor_sites(flow, infos, "main", "b") & flow.metatabled
     # a read before it has one finds it without
     assert not constructor_sites(flow, infos, "main", "c") & flow.metatabled
+
+
+@MODES
+def test_objects_whose_index_is_the_global_table_read_the_globals_slots(tmp_path, run_cart, kind_checks):
+    source = '''
+    SPEED,G_frames=3,0
+    env_mt={__index=_ENV,__newindex=function(t,k,v) rawset(sub(k,1,2)=="G_" and _ENV or t,k,v) end}
+    function envtable(t) return setmetatable(t,env_mt) end
+    function step(_ENV)
+      x+=SPEED
+      G_frames+=1
+      steps=(steps or 0)+1
+    end
+    function main()
+      local o=envtable{x=1}
+      step(o) step(o)
+      printh(o.x.." "..G_frames.." "..o.steps.." "..tostr(rawget(o,"G_frames")).." "..abs(-SPEED))
+      return 0
+    end
+    '''
+    step = function_body(compile_source(EVALUATOR, source, test_hooks=True, kind_checks=kind_checks), "step")
+    assert not WALK.search(step) and re.search(r"G\[\d+\]", step)
+    check(source, tmp_path, run_cart, kind_checks, ['7 2 2 [nil] 3'])
+
+
+@MODES
+def test_instances_read_methods_and_defaults_from_their_class_and_its_base(tmp_path, run_cart, kind_checks):
+    source = '''
+    Base={hp=10,kind="base"}
+    Base.__index=Base
+    function Base:describe() return self.kind.." "..self.hp end
+    Class=setmetatable({kind="class"},{__index=Base})
+    Class.__index=Class
+    function Class:heal(n) self.hp+=n end
+    function new(hp) return setmetatable({hp=hp},{__index=Class}) end
+    function main()
+      local a,b=new(nil),new(4)
+      a:heal(1) b:heal(2)
+      printh(a:describe().." "..b:describe())
+      Class.kind="changed"
+      Base.hp=20
+      local c=new(nil)
+      printh(c:describe().." "..a.hp)
+      return 0
+    end
+    '''
+    main = function_body(compile_source(EVALUATOR, source, test_hooks=True, kind_checks=kind_checks), "main")
+    describe = function_body(compile_source(EVALUATOR, source, test_hooks=True, kind_checks=kind_checks), "Base_describe")
+    for body in (main, describe):
+        assert not WALK.search(body)
+    check(source, tmp_path, run_cart, kind_checks, ['class 11 class 6', 'changed 20 11'])
+
+
+@MODES
+def test_a_chain_something_can_break_stays_a_walk(tmp_path, run_cart, kind_checks):
+    source = '''
+    A={name="a"} A.__index=A
+    B={name="b"} B.__index=B
+    mt={__index=A}
+    gone={__index=A}
+    function main()
+      -- __index can become another table: still read straight from the metatable's
+      local o=setmetatable({},mt)
+      printh(o.name)
+      if rnd(1)<2 then mt.__index=B end
+      printh(o.name)
+      -- a metatable that can lose its __index
+      local q=setmetatable({},gone)
+      printh(q.name)
+      if rnd(1)<2 then gone.__index=nil end
+      printh(tostr(q.name))
+      -- a table that may have no metatable reads nil where it has none
+      local p,r={},{}
+      if rnd(1)<2 then setmetatable(p,A) end
+      printh(p.name)
+      printh(tostr(r.name))
+      return 0
+    end
+    '''
+    code = compile_source(EVALUATOR, source, test_hooks=True, kind_checks=kind_checks)
+    main = function_body(code, "main")
+    assert code.count("rt_has_meta(") == 1 and len(re.findall(r"CHAIN\d+\(", main)) == 3
+    assert len(WALK.findall(main)) == 2
+    check(source, tmp_path, run_cart, kind_checks, ['a', 'b', 'a', '[nil]', 'a', '[nil]'])

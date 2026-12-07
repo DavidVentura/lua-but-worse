@@ -625,6 +625,22 @@ rt_value rt_inherit(rt_value t, const rt_inherit_rows* rows);
 static inline rt_value rt_or_inherit(rt_value value, rt_value t, const rt_inherit_rows* rows) {
     return value.tag != RT_NIL ? value : rt_inherit(t, rows);
 }
+static inline uint16_t rt_meta_handle(const rt_tables_view* view, rt_value t) {
+    return t.tag == RT_LOCAL_TAB ? t.local->header.meta : view->items[t.idx]->meta;
+}
+static inline bool rt_has_meta(const rt_tables_view* view, rt_value t) {
+    return rt_meta_handle(view, t) != 0;
+}
+// the metatable of a table the compiler proved has one
+static inline rt_value rt_meta_of(const rt_tables_view* view, rt_value t) {
+    return (rt_value){.tag = RT_TAB, .idx = rt_meta_handle(view, t) - 1u};
+}
+// rt_meta_of, verified in a checking build
+rt_value rt_checked_meta(rt_value t);
+// a read's value, or when it is nil another read's, which the compiler made only of loads
+static inline rt_value rt_or(rt_value value, rt_value other) {
+    return value.tag != RT_NIL ? value : other;
+}
 // a read's value, or when it is nil what a full lookup finds, as a metatable may give more
 static inline rt_value rt_or_get(rt_value value, rt_value t, uint16_t key) {
     return value.tag != RT_NIL ? value : rt_get(t, RT_CONST_STR(key));
@@ -977,7 +993,7 @@ static inline int32_t rt_std_bnot(rt_value a) {
     X(rt_incref_obj) X(rt_decref_obj) X(rt_box_new) X(rt_box_incref) X(rt_box_decref) X(rt_error) X(rt_typename) X(rt_check_kind) X(rt_check_empty) \
     X(rt_register_cart_strs) X(rt_register_closures) X(rt_str_new) X(rt_str_data) X(rt_str_len) \
     X(rt_arena_now) X(rt_arena_rewind) X(rt_arena_take) X(rt_arena_storage) \
-    X(rt_table_new) X(rt_table_new_typed) X(rt_tables_from_data) X(rt_shape_begin) X(rt_array_begin) X(rt_values_from_nums) X(rt_values_from_strs) X(rt_array_trim) X(rt_get_num) X(rt_set_num) X(rt_get_element_boxed) X(rt_get_element_number) X(rt_get_element_handle) X(rt_get_element_truth) X(rt_set_element_boxed) X(rt_set_element_number) X(rt_set_element_handle) X(rt_set_element_truth) X(rt_append_boxed) X(rt_append_number) X(rt_append_handle) X(rt_append_truth) X(rt_append_boxed_owned) X(rt_append_handle_owned) X(rt_all_next_borrowed_boxed) X(rt_all_next_borrowed_number) X(rt_all_next_borrowed_handle) X(rt_all_next_borrowed_truth) X(rt_all_next_boxed) X(rt_all_next_number) X(rt_all_next_handle) X(rt_all_next_truth) X(rt_array_values) X(rt_array_remove) X(rt_reserve_appends) X(rt_reserve_elements) X(rt_shape_refs) X(rt_shape_given) X(rt_checked_values) X(rt_checked_place) X(rt_inherit) X(rt_put) X(rt_put_owned) X(rt_register_tables) X(rt_register_env) X(rt_index_fail) X(rt_call_method) X(rt_rawget) X(rt_rawset) X(rt_rawlen) X(rt_next) X(rt_pairs_next) X(rt_pairs_next_borrowed) X(rt_ipairs_next) X(rt_ipairs_next_borrowed) X(rt_setmetatable) X(rt_getmetatable) \
+    X(rt_table_new) X(rt_table_new_typed) X(rt_tables_from_data) X(rt_shape_begin) X(rt_array_begin) X(rt_values_from_nums) X(rt_values_from_strs) X(rt_array_trim) X(rt_get_num) X(rt_set_num) X(rt_get_element_boxed) X(rt_get_element_number) X(rt_get_element_handle) X(rt_get_element_truth) X(rt_set_element_boxed) X(rt_set_element_number) X(rt_set_element_handle) X(rt_set_element_truth) X(rt_append_boxed) X(rt_append_number) X(rt_append_handle) X(rt_append_truth) X(rt_append_boxed_owned) X(rt_append_handle_owned) X(rt_all_next_borrowed_boxed) X(rt_all_next_borrowed_number) X(rt_all_next_borrowed_handle) X(rt_all_next_borrowed_truth) X(rt_all_next_boxed) X(rt_all_next_number) X(rt_all_next_handle) X(rt_all_next_truth) X(rt_array_values) X(rt_array_remove) X(rt_reserve_appends) X(rt_reserve_elements) X(rt_shape_refs) X(rt_shape_given) X(rt_checked_values) X(rt_checked_place) X(rt_checked_meta) X(rt_inherit) X(rt_put) X(rt_put_owned) X(rt_register_tables) X(rt_register_env) X(rt_index_fail) X(rt_call_method) X(rt_rawget) X(rt_rawset) X(rt_rawlen) X(rt_next) X(rt_pairs_next) X(rt_pairs_next_borrowed) X(rt_ipairs_next) X(rt_ipairs_next_borrowed) X(rt_setmetatable) X(rt_getmetatable) \
     X(rt_table_setlist) X(rt_closure_new) X(rt_closure_get) X(rt_closure_static) X(rt_call) X(rt_method_call) \
     X(rt_return) X(rt_index) X(rt_get) X(rt_setindex) X(rt_arith) X(rt_unm_slow) X(rt_len) X(rt_concat) X(rt_builder_set) X(rt_builder_append) X(rt_builder_byte) X(rt_builder_string) X(rt_builder_clear) X(rt_builder_free) X(rt_eq) X(rt_lt) \
     X(rt_le) X(rt_tonumber_arith_slow) X(rt_arith_fail) X(rt_for_number_slow) X(rt_bitop) X(rt_bnot) X(rt_tostring) X(rt_peek_op) \

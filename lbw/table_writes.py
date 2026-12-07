@@ -14,12 +14,13 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Iterable, Mapping, Optional
 
-from . import ir
+from . import ir, p8scii
 from .flow_facts import operation_key
 from .calls import Callees, Invocation, call_components, passed
 from .effect_facts import FreshTable, Parameter
 from .effects import EffectSummaries
-from .valueflow import Primitive, Str, Table, ValueFlow
+from .resolve import GlobalRef
+from .valueflow import GLOBALS, Primitive, Str, Table, ValueFlow
 
 
 class KeyClass(Enum):
@@ -200,6 +201,9 @@ class TableWrites:
                 return Writes(anything=scan.flow.operation_facts[operation_key(op)].lookup).join(self.through(fid, callees, arguments))
             case ir.Compute(result) if result in scan.callees:
                 return self.through(fid, scan.callees[result], passed(op))
+            case ir.Store(GlobalRef(name), _):
+                # the globals are the global table's fields, which a read through an __index chain can find
+                return Writes(writes=(Write(None, self.to_sites(frozenset({GLOBALS}), frozenset({p8scii.encode(name)}))),))
             case ir.SetMetatable(_, owner, _):
                 # setmetatable changes no field, but what the table's reads find past its own fields
                 return Writes(anything=scan.runs_code(op), writes=(self.written(fid, owner, METATABLE_KEYS),))

@@ -540,22 +540,34 @@ class ValueFlow:
                 for meta in self.metatable(site) if isinstance(meta, Table)))
         return found
 
-    def metamethod(self, sites: Iterable[int], name: bytes) -> Optional[int]:
-        """id(FunctionInfo) of the one cart function every table of these sites runs as its metatable's name: each
-        table surely has a metatable, and each of those surely holds that function there. None if any may not."""
+    def fixed_handlers(self, sites: Iterable[int], name: bytes) -> Optional[tuple[frozenset, bool]]:
+        """What the metatables of these sites' tables hold under name, when nothing can take it away: each of those
+        metatables holds something there from when it is built, which nothing replaces with nil or by a key the
+        flow can't name; and whether every table surely has a metatable. None if any metatable may not hold it."""
         found: set[AbstractValue] = set()
+        always = True
         for site in sites:
             metatables = self.metatable(site)
             if site not in self.metatabled or not metatables or Primitive.NIL in metatables:
-                return None
+                always = False
             for meta in metatables:
+                if meta == Primitive.NIL:
+                    continue
                 if not isinstance(meta, Table) or name not in self.constructed.get(meta.site, ()) \
                         or self.string_writes(meta.site):
                     return None
                 found |= self.field(meta.site, name)
-        if len(found) != 1:
+        if not found or Primitive.NIL in found:
             return None
-        handler = next(iter(found))
+        return frozenset(found), always
+
+    def metamethod(self, sites: Iterable[int], name: bytes) -> Optional[int]:
+        """id(FunctionInfo) of the one cart function every table of these sites runs as its metatable's name: each
+        table surely has a metatable, and each of those surely holds that function there. None if any may not."""
+        fixed = self.fixed_handlers(sites, name)
+        if fixed is None or not fixed[1] or len(fixed[0]) != 1:
+            return None
+        handler = next(iter(fixed[0]))
         return handler.function if isinstance(handler, Fn) else None
 
     def global_(self, name: str) -> frozenset:

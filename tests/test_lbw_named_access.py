@@ -80,8 +80,10 @@ def test_absent_keys_and_nil_slots_follow_index_tables(tmp_path, run_cart, kind_
     '''
     generated = compile_source(EVALUATOR, source, test_hooks=True)
     main = function_body(generated, "main")
-    # o:go() reaches base.go or what replaces it, told apart by the closure the method read gives
-    assert re.search(r"rt_(or_)?inherit\(", main) and "rt_call_method(" not in main and "rt_method_call(" not in main
+    # o:go() reaches base.go or what replaces it, told apart by the closure the method read gives; o has kid as its
+    # metatable from the start, and kid base, so its reads go through each to the class that holds the key
+    assert re.search(r"CHAIN\d+\(", main) and not re.search(r"rt_(or_)?inherit\(", main)
+    assert "rt_call_method(" not in main and "rt_method_call(" not in main
     assert re.search(r"idx == CL_f\d+_(base_go|anon)\)", main)
     check(source, tmp_path, run_cart, kind_checks, ['6 3 k [nil]', '10 5', '-1', '[nil]'])
 
@@ -119,7 +121,8 @@ def test_environment_tables_read_the_globals_through_their_metatable(tmp_path, r
     end
     '''
     main = function_body(compile_source(EVALUATOR, source, test_hooks=True), "main")
-    assert re.search(r"rt_(or_)?inherit\(", main)
+    # o has env_mt from the start, whose __index is the global table, so what o lacks is the global's slot
+    assert re.search(r"G\[\d+\]", main) and not re.search(r"rt_(or_)?inherit\(", main)
     check(source, tmp_path, run_cart, kind_checks, ['12 3 [nil]'])
 
 
@@ -229,10 +232,13 @@ def test_reads_walk_index_tables_past_any_depth(tmp_path, run_cart, kind_checks)
     source = '''
     function class(parent)
         local c={}
+        -- classes are listed before they answer __index, which the runtime's walk then finds wherever it is
+        add(classes,c)
         c.__index=c
         if parent then setmetatable(c,parent) end
         return c
     end
+    classes={}
     function main()
         local c1=class()
         function c1:name() return "c1 "..self.v end

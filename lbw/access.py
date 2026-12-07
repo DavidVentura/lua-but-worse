@@ -5,7 +5,9 @@ keeps the key; one whose tables have several reads a row of where each layout ke
 layout, which for a table of none, such as an array's, has the key nowhere; a key no layout has is nowhere in them. What a read finds where its table has nothing comes from what can
 put the key anywhere else: nothing, when no metatable answers and no write puts the key outside a layout; the
 metatables' __index tables, read the same way, when every one of those is a constructor's table; or else the full
-lookup the runtime makes.
+lookup the runtime makes. Where every table has a metatable from the start and every such metatable always holds a
+table as __index, the read goes straight to that table, or to the global when it is the global table, rather than
+having the runtime walk there.
 
 Constructors that one access reaches together share their keys when that adds only a few slots to each, so their
 tables have one layout and the access a slot.
@@ -58,11 +60,45 @@ class Inherit:
     inherited: 'Read'
 
 
+class Metatables(Enum):
+    # every table a read reaches has a metatable from when anything else can see it
+    ALWAYS = 'always'
+    # a table may have none, where the read is nil past its own fields
+    MAYBE = 'maybe'
+
+
+@dataclass(frozen=True)
+class Fixed:
+    """The tables the metatables of some sites' tables always hold as __index, by site."""
+    handlers: frozenset[int]
+    metatables: Metatables
+
+
+@dataclass(frozen=True)
+class Through:
+    """A read that, where the table has nothing, reads the key from the table its metatable holds as __index: every
+    metatable its tables have holds a table as __index from when it is built, never nil or anything but a table.
+    index reads that table from the metatable, and inherited reads the key from it, so the read goes straight to
+    the table that holds the key rather than walking there; where a table may have no metatable, it gives nil."""
+    index: 'Read'
+    inherited: 'Read'
+    metatables: Metatables
+
+
+@dataclass(frozen=True)
+class Global:
+    """A read that, where the table has nothing, reads the cart's global of the key: every metatable its tables
+    have holds the global table as __index from when it is built, never anything else, and the global table's
+    fields are the globals."""
+    key: bytes
+    metatables: Metatables
+
+
 @dataclass(frozen=True)
 class Read:
     key: bytes
     placement: Placement
-    absent: Absence | Inherit
+    absent: Absence | Inherit | Through | Global
     # every site the read reaches: a placement names one of each layout, but where a table lives is the site's own
     sites: frozenset[int]
 
@@ -89,6 +125,11 @@ class Tables:
     # the sites of the tables the metatables of these sites hold under a name, None when one can be anything else;
     # those without it are left out
     handlers: Callable[[frozenset[int], bytes], Optional[frozenset[int]]]
+    # the tables the metatables of these sites hold as __index when each metatable surely holds a table there
+    # (Through), None when one may not
+    fixed: Callable[[frozenset[int]], Optional[Fixed]] = lambda _sites: None
+    # the site of the global table, when the cart keeps every global it names in a slot of its own
+    globals: Optional[int] = None
 
 
 def placement(sites: frozenset[int], key: bytes, tables: Tables) -> Optional[Placement]:
@@ -106,8 +147,15 @@ def placement(sites: frozenset[int], key: bytes, tables: Tables) -> Optional[Pla
     return Rows(tuple(sorted(layouts.values())))
 
 
+class Chain(Enum):
+    # a read that nothing walks to may go straight to the table that holds its key
+    DIRECT = 'direct'
+    # one the runtime's walk reaches, through the rows of every level below it
+    WALKED = 'walked'
+
+
 def read(sites: frozenset[int], key: bytes, tables: Tables, mode: IndexMode = IndexMode.LUA,
-         followed: frozenset[frozenset[int]] = frozenset()) -> Optional[Read]:
+         followed: frozenset[frozenset[int]] = frozenset(), chain: Chain = Chain.DIRECT) -> Optional[Read]:
     """A read of key from tables of these sites; a raw one asks no metatable. followed holds the sites of the tables
     the read already went through on its way up __index tables."""
     found = placement(sites, key, tables)
@@ -117,11 +165,15 @@ def read(sites: frozenset[int], key: bytes, tables: Tables, mode: IndexMode = In
         return Read(key, found, Absence.LOOKUP, sites)
     if mode == IndexMode.RAW:
         return Read(key, found, Absence.NIL, sites)
-    return Read(key, found, absence(sites, key, tables, followed | {sites}), sites)
+    return Read(key, found, absence(sites, key, tables, followed | {sites}, chain), sites)
 
 
-def absence(sites: frozenset[int], key: bytes, tables: Tables, followed: frozenset[frozenset[int]]) -> Absence | Inherit:
+def absence(sites: frozenset[int], key: bytes, tables: Tables, followed: frozenset[frozenset[int]],
+            chain: Chain = Chain.DIRECT) -> Absence | Inherit | Through | Global:
     """What a read finds where its table has nothing, its own other keys aside."""
+    fixed = fixed_absence(sites, key, tables, followed) if chain == Chain.DIRECT else None
+    if fixed is not None:
+        return fixed
     handlers = tables.handlers(sites, b"__index")
     if handlers is not None and not handlers:
         return Absence.NIL
@@ -136,10 +188,34 @@ def absence(sites: frozenset[int], key: bytes, tables: Tables, followed: frozens
     if found is None or isinstance(found.placement, Missing) or found.absent != Absence.NIL:
         return Absence.LOOKUP
     # __index tables of no layout, such as the globals', take the runtime's lookup from there
-    inherited = read(handlers, key, tables, IndexMode.LUA, followed) or Read(key, Missing(), Absence.LOOKUP, handlers)
+    inherited = read(handlers, key, tables, IndexMode.LUA, followed, Chain.WALKED) \
+        or Read(key, Missing(), Absence.LOOKUP, handlers)
     if inherited == Read(key, Missing(), Absence.NIL, handlers):
         return Absence.NIL
     return Inherit(found, inherited)
+
+
+def fixed_absence(sites: frozenset[int], key: bytes, tables: Tables,
+                  followed: frozenset[frozenset[int]]) -> Optional[Through | Global]:
+    """A read through metatables that always hold a table as __index, straight to the one that holds the key."""
+    fixed = tables.fixed(sites)
+    if fixed is None or fixed.handlers in followed:
+        return None
+    handlers = fixed.handlers
+    if tables.globals is not None and handlers == {tables.globals}:
+        return Global(key, fixed.metatables)
+    if tables.globals in handlers:
+        return None
+    metatables = frozenset().union(*(tables.metatables(site) or frozenset() for site in sites))
+    if not all(b"__index" in tables.keys.get(site, ()) for site in metatables):
+        return None
+    index = read(metatables, b"__index", tables, IndexMode.RAW)
+    inherited = read(handlers, key, tables, IndexMode.LUA, followed)
+    if index is None or inherited is None or index.absent != Absence.NIL:
+        return None
+    if inherited == Read(key, Missing(), Absence.NIL, handlers):
+        return None
+    return Through(index, inherited, fixed.metatables)
 
 
 def write(sites: frozenset[int], key: bytes, tables: Tables) -> Optional[Write]:

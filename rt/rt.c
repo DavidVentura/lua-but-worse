@@ -3036,6 +3036,13 @@ rt_value* rt_checked_values(rt_value obj, const rt_layout* layout) {
     return table_values(tab(obj));
 }
 
+rt_value rt_checked_meta(rt_value obj) {
+    if (!rt_is_table(obj)) rt_error("metatable of a %s value", rt_typename(obj));
+    uint16_t meta = tab(obj)->meta;
+    if (meta == 0) rt_error("a table the compiler proved has a metatable has none");
+    return (rt_value){.tag = RT_TAB, .idx = meta - 1u};
+}
+
 uint32_t rt_checked_place(rt_value obj, const uint32_t* row, uint16_t n) {
     if (!rt_is_table(obj)) rt_error("field access to a %s value", rt_typename(obj));
     const rt_layout* found = table_layout(tab(obj));
