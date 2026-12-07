@@ -112,3 +112,67 @@ int main(void) {{
     binary = tmp_path / "division"
     subprocess.run(["gcc", "-O2", f"-I{root}", str(source), "-o", str(binary)], check=True)
     assert subprocess.run([str(binary)]).returncode == 0
+
+
+@pytest.mark.parametrize("machine", ["", "-m32"])
+def test_division_in_32_bits_matches_a_64_bit_division(tmp_path, machine):
+    # fix32_div divides in 32 bits where the cpu has no 64-bit division (fix32_udiv_clamped); the reference divides
+    # in 64 bits. Every divisor near 0 for dividends at the edges and the other way round, then random pairs shaped
+    # like carts' divisors: any bits, whole numbers, fractions under 1.0, and small magnitudes.
+    import subprocess
+    from pathlib import Path
+    root = Path(__file__).resolve().parent.parent
+    probe = tmp_path / "probe.c"
+    probe.write_text("int main(void) { return 0; }\n")
+    if machine and subprocess.run(["gcc", machine, str(probe), "-o", str(tmp_path / "probe")]).returncode != 0:
+        pytest.skip(f"gcc can't build {machine}")
+    source = tmp_path / "division.c"
+    source.write_text("""#include "fix32.h"
+static int32_t ref_div(int32_t a, int32_t b) {
+    if (b == 0x10000) return a;
+    if (b == 0) return a >= 0 ? 0x7fffffff : (int32_t)0x80000001u;
+    int64_t r = (int64_t)a * 0x10000 / b;
+    return r > 0x7fffffff ? 0x7fffffff : r < -0x7fffffff ? (int32_t)0x80000001u : (int32_t)r;
+}
+static int32_t ref_mod(int32_t a, int32_t b) {
+    if (a == 0 || b == 0) return 0;
+    return (int32_t)((uint32_t)a - (uint32_t)(int32_t)(((int64_t)(ref_div(a, b) & ~0xFFFF) * b) >> 16));
+}
+__attribute__((noipa)) static uint32_t vudiv(uint32_t a, uint32_t b) { return fix32_udiv_clamped(a, b); }
+__attribute__((noipa)) static int32_t vdiv(int32_t a, int32_t b) { return fix32_div(fix32_from_bits(a), fix32_from_bits(b)).bits; }
+__attribute__((noipa)) static int32_t vfdiv(int32_t a, int32_t b) { return fix32_fdiv(fix32_from_bits(a), fix32_from_bits(b)).bits; }
+__attribute__((noipa)) static int32_t vmod(int32_t a, int32_t b) { return fix32_mod(fix32_from_bits(a), fix32_from_bits(b)).bits; }
+static int check(int32_t a, int32_t b) {
+    uint32_t ua = a < 0 ? -(uint32_t)a : (uint32_t)a, ub = b < 0 ? -(uint32_t)b : (uint32_t)b;
+    if (ub != 0) {
+        uint64_t q = ((uint64_t)ua << 16) / ub;
+        if (vudiv(ua, ub) != (q > 0x7fffffff ? 0x7fffffff : q)) return 1;
+    }
+    int32_t d = ref_div(a, b);
+    return vdiv(a, b) != d || vfdiv(a, b) != (d & ~0xFFFF) || vmod(a, b) != ref_mod(a, b);
+}
+int main(void) {
+    const int32_t edges[] = {0, 1, -1, 0x10000, -0x10000, 0x7fffffff, (int32_t)0x80000000u, (int32_t)0x80000001u,
+        0x7fff0000, (int32_t)0x80010000u, 0xffff, -0xffff, 0x10001, -0x10001, 0x8000, 0x12345678, -0x12345678,
+        0x40000000, (int32_t)0xc0000000u, 0x7ffe1234};
+    for (unsigned i = 0; i < sizeof(edges) / sizeof(edges[0]); i++)
+        for (int32_t n = -0x40000; n <= 0x40000; n++)
+            if (check(edges[i], n) || check(n, edges[i])) return 1;
+    uint64_t x = 0x9E3779B97F4A7C15ull;
+    for (int i = 0; i < 10000000; i++) {
+        x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+        int32_t a = (int32_t)x, b = (int32_t)(x >> 32);
+        switch (i & 3) {
+        case 1: b &= ~0xFFFF; break;
+        case 2: b &= 0x1FFFF; if (x & (1u << 20)) b = -b; break;
+        case 3: a >>= (x >> 40) & 31; b >>= (x >> 48) & 31; break;
+        }
+        if (check(a, b)) return 1;
+    }
+    return 0;
+}
+""")
+    binary = tmp_path / "division"
+    subprocess.run(["gcc", *([machine] if machine else []), "-O2", f"-I{root}", str(source), "-o", str(binary)],
+                   check=True)
+    assert subprocess.run([str(binary)]).returncode == 0

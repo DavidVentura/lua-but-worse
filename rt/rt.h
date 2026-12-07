@@ -697,8 +697,12 @@ static inline fix32_t rt_for_number(rt_value v, const char* what) {
 // most elements an array can hold, just one more than that, which is all a table grown by the loop needs to know.
 static inline int32_t rt_for_steps(int32_t start, int32_t limit, int32_t step) {
     if (step == 0 || (step > 0 ? start > limit : start < limit)) return 0;
-    int64_t steps = ((int64_t)limit - start) / step + 1;
-    return steps > 0x10000 ? 0x10000 : (int32_t)steps;
+    // the distance and the step as magnitudes, both of which fit 32 unsigned bits, for a 32-bit division: carts can't
+    // call a 64-bit one (picopico's cart_vector.py)
+    uint32_t span = step > 0 ? (uint32_t)limit - (uint32_t)start : (uint32_t)start - (uint32_t)limit;
+    uint32_t stride = step > 0 ? (uint32_t)step : -(uint32_t)step;
+    uint32_t beyond_first = span / stride;
+    return beyond_first >= 0x10000 ? 0x10000 : (int32_t)beyond_first + 1;
 }
 // Room in a table's array (nil is left alone, as add leaves it) for n more elements after its last, or for n in
 // all, before a loop that grows it by that many: one buffer of that size instead of doubling to it. Room is all
@@ -747,7 +751,7 @@ static inline bool rt_eq_fast(rt_value a, rt_value b) {
 // ---- raw fixed-point arithmetic, for values the compiler proved to be numbers ----
 static inline __attribute__((always_inline)) int32_t rt_nmul(int32_t a, int32_t b) { return (int32_t)(((int64_t)a * b) >> 16); }
 // Division by a constant, the usual case (x % 16, x \ 8, x / 2), is inlined for the compiler to reduce to shifts and
-// masks; by anything else it's a call to one copy, as 64-bit division and pico-8's clamping are too much to repeat
+// masks; by anything else it's a call to one copy, as dividing 48 bits and pico-8's clamping are too much to repeat
 // wherever a cart divides. __builtin_constant_p is settled when compiling, so neither costs a test when running.
 static __attribute__((noinline, unused)) int32_t rt_ndiv_call(int32_t a, int32_t b) { return fix32_div(fix32_from_bits(a), fix32_from_bits(b)).bits; }
 static __attribute__((noinline, unused)) int32_t rt_nidiv_call(int32_t a, int32_t b) { return fix32_fdiv(fix32_from_bits(a), fix32_from_bits(b)).bits; }

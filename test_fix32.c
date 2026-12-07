@@ -131,6 +131,40 @@ void test_cos() {
 	assert_eq(fix32_cos(ONE), 				ONE);
 	printf("COS ok\n");
 }
+void test_div() {
+	// a, b, a / b, a \ b as pico-8 0.2.7 gives them: clamping at both ends, the negative one 0x8000.0001, x / 0, and
+	// quotients truncated towards 0
+	const uint32_t cases[][4] = {
+		{0x00010000, 0x00000000, 0x7fffffff, 0x7fff0000},
+		{0xffff0000, 0x00000000, 0x80000001, 0x80000000},
+		{0x00000000, 0x00000000, 0x7fffffff, 0x7fff0000},
+		{0x7fffffff, 0x00008000, 0x7fffffff, 0x7fff0000},
+		{0x80000001, 0x00008000, 0x80000001, 0x80000000},
+		{0x80000000, 0xffff0000, 0x7fffffff, 0x7fff0000},
+		{0x80000000, 0x00010000, 0x80000000, 0x80000000},
+		{0x80000000, 0x00008000, 0x80000001, 0x80000000},
+		{0x7fffffff, 0xffff0000, 0x80000001, 0x80000000},
+		{0x00010000, 0x00030000, 0x00005555, 0x00000000},
+		{0xffff0000, 0x00030000, 0xffffaaab, 0xffff0000},
+		{0x00640000, 0x00000041, 0x7fffffff, 0x7fff0000},
+		{0x00018000, 0x00014000, 0x00013333, 0x00010000},
+		{0x00058000, 0xfffe0000, 0xfffd4000, 0xfffd0000},
+		{0xfffb0000, 0x00020000, 0xfffd8000, 0xfffd0000},
+		{0x7fffffff, 0x7fffffff, 0x00010000, 0x00010000},
+		{0x7fffffff, 0x80000000, 0xffff0001, 0xffff0000},
+		{0x00000001, 0x7fffffff, 0x00000000, 0x00000000},
+		{0x7fff0000, 0x00000001, 0x7fffffff, 0x7fff0000},
+		{0x12345678, 0x00009abc, 0x1e1e4985, 0x1e1e0000},
+		{0xedcba988, 0x0029abcd, 0xff9029ee, 0xff900000},
+	};
+	for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		fix32_t a = fix32_from_bits((int32_t)cases[i][0]), b = fix32_from_bits((int32_t)cases[i][1]);
+		assert_eq(fix32_div(a, b), fix32_from_bits((int32_t)cases[i][2]));
+		assert_eq(fix32_fdiv(a, b), fix32_from_bits((int32_t)cases[i][3]));
+	}
+	printf("DIV ok\n");
+}
+
 void test_mod() {
 	assert_eq(fix32_mod(ZERO, ZERO), ZERO);
 	assert_eq(fix32_mod(ZERO, ONE), ZERO);
@@ -200,6 +234,7 @@ int main() {
 	test_invert_sign();
 	test_ceil();
 	test_cmp();
+	test_div();
 	test_mod();
 	test_abs();
 	test_sub();
