@@ -109,6 +109,13 @@ class _StartOrder:
         return found
 
     def runs_unknown(self, fid, op):
+        if isinstance(op, ir.IterationStep):
+            # what the loop turns out to be is only known once solved: a builtin's walk can take __pairs, __ipairs
+            # or __eq, and a call runs what it reached
+            return self.summaries.may_define("__pairs", "__ipairs", "__eq") or any(
+                isinstance(callee, Native) and self.runs_builtin_code(callee.name)
+                or isinstance(callee, Iterator) and self.summaries.may_define("__eq")
+                for callee in self.callees.get((fid, op.result), ()))
         if isinstance(op, ir.Call):
             if isinstance(op.target, (ir.Indirect, ir.Method)):
                 # a table's __call handlers are among what the call reached, so the table itself runs nothing
@@ -136,6 +143,8 @@ class _StartOrder:
         if isinstance(op, (ir.Compute, ir.LoadIndex, ir.StoreIndex)):
             return [handler.function for handler in self.handled.get((fid, operation_key(op)), ())
                     if isinstance(handler, Fn)]
+        if isinstance(op, ir.IterationStep):
+            return [callee.function for callee in self.callees.get((fid, op.result), ()) if isinstance(callee, Fn)]
         if not isinstance(op, ir.Call):
             return []
         if isinstance(op.target, ir.Direct):

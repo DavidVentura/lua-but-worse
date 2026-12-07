@@ -441,8 +441,8 @@ class FunctionEmitter:
                 if isinstance(target, ir.Indirect):
                     inputs.insert(0, target.value)
                 return inputs
-            case ir.IteratorState(_, _, table):
-                return [table]
+            case ir.IteratorState(_, _, table, called):
+                return [table] if called is None else [called, table]
             case ir.IteratorControl(_, _, state):
                 return [state]
             case ir.IteratorNext(_, kind, state, control, _, _):
@@ -3223,6 +3223,10 @@ class FunctionEmitter:
 
     def iterator_state(self, op: ir.IteratorState):
         state = {"kind": op.kind}
+        if op.called is not None:
+            # calling nil errors before the arguments are looked at, with the message the dynamic call gives
+            called = self.value_c(op.called)
+            self.emit(f"if ({called}.tag == RT_NIL) rt_call(NULL, 0, {called}, NULL, 0);")
         if op.kind == ir.IteratorKind.ALL:
             table = self.slot()
             self.permanent.add(table)

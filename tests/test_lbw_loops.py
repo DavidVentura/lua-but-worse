@@ -6,7 +6,8 @@ import pytest
 from conftest import EVALUATOR, NO_FOLDING
 from lbw import ir
 from lbw.cartfold import Folding
-from lbw.compile import compile_source
+from lbw.codegen import CartGen
+from lbw.compile import builtins_from, compile_source
 from lbw.loops import domains
 from lbw.parser import parse
 from lbw.resolve import resolve
@@ -27,12 +28,11 @@ def lines(source, directory, run_cart):
 
 
 def lowered_domains(source: str) -> list:
-    """The domains of the loops of a main chunk."""
+    """The domains of the loops of a main chunk, once value-flow decided which loop each generic for is."""
     tree = parse(source)
     resolution = resolve(tree)
-    builtins = {"all", "pairs", "ipairs", "next", "inext", "printh"}
-    program = ir.lower(resolution, [(resolution.main, tree)], {}, lambda name: name in builtins, NO_FOLDING)
-    return list(domains(program[resolution.main.index]))
+    cart = CartGen(tree, resolution, builtins_from(EVALUATOR, []), [], 'loops.lua', True, folding=Folding.BUILTINS)
+    return list(domains(cart.lowered_functions[resolution.main.index]))
 
 
 def fields_read_as(source: str) -> set[str]:
@@ -58,15 +58,18 @@ def test_every_kind_of_for_loop_is_a_domain_of_its_table():
     assert [domain.key is not None for domain in found] == [True, False, True, True, True, True]
 
 
-@pytest.mark.parametrize('iterate', ['next,t', 'next,t,nil', 'inext,t', 'inext,t,nil', 'inext,t,0'])
+@pytest.mark.parametrize('iterate', ['next,t', 'next,t,nil', 'inext,t', 'inext,t,nil', 'inext,t,0', 'n,t',
+                                     'next,one()'])
 def test_the_raw_steps_from_the_first_key_are_loops_over_their_table(iterate):
-    source = 'local t={1,2} for k,v in ' + iterate + ' do printh(v) end'
+    # the step is what its value is, whatever names it, and a call giving no control value starts at the first key
+    source = 'local n,t=next,{1,2} function one() return t end for k,v in ' + iterate + ' do printh(v) end'
     assert [domain.visit for domain in lowered_domains(source)] in ([ir.Visit.ENTRIES], [ir.Visit.SEQUENCE])
 
 
-@pytest.mark.parametrize('iterate', ['next,t,1', 'inext,t,1', 'next,f()', 'n,t'])
+@pytest.mark.parametrize('iterate', ['next,t,1', 'inext,t,1', 'next,two()', 'f,t'])
 def test_a_raw_step_from_elsewhere_stays_a_call(iterate):
-    source = 'local n,t=next,{1,2} for k,v in ' + iterate + ' do printh(v) end'
+    source = ('local f,t=function() end,{1,2} function two() return t,1 end '
+              'for k,v in ' + iterate + ' do printh(v) end')
     assert lowered_domains(source) == []
 
 
@@ -269,3 +272,125 @@ def test_all_refuses_what_is_neither_a_table_nor_a_string(walked, tmp_path, run_
     run = run_cart(source, tmp_path)
     assert run.returncode != 0
     assert "bad argument #1 to 'all'" in run.stdout + run.stderr
+
+
+def test_all_reached_through_a_local_env_steps_as_all(tmp_path, run_cart):
+    source = '''
+    function main()
+        local o=setmetatable({items={1,2,3}},{__index=_ENV})
+        local _ENV=o
+        for v in all(items) do printh(v) end
+        return 0
+    end
+    '''
+    assert "rt_all_next" in compile_source(EVALUATOR, source, test_hooks=True)
+    assert lines(source, tmp_path, run_cart) == ['1', '2', '3']
+
+
+def test_all_under_another_name_steps_as_all(tmp_path, run_cart):
+    source = '''
+    walk=all
+    function main()
+        for v in walk({4,5}) do printh(v) end
+        return 0
+    end
+    '''
+    assert "rt_all_next" in compile_source(EVALUATOR, source, test_hooks=True)
+    assert lines(source, tmp_path, run_cart) == ['4', '5']
+
+
+def test_all_through_a_value_that_may_be_nil_errors_as_calling_nil(tmp_path, run_cart):
+    source = '''
+    function main()
+        local o=setmetatable({},{__index=rnd(1)<2 and {} or _ENV})
+        local _ENV=o
+        for v in all({1}) do printh(v) end
+        return 0
+    end
+    '''
+    assert "rt_all_next" in compile_source(EVALUATOR, source, test_hooks=True)
+    run = run_cart(source, tmp_path)
+    assert run.returncode != 0
+    assert "attempt to call a nil value" in run.stdout + run.stderr
+
+
+def test_foreach_calls_a_function_it_is_given_directly(tmp_path, run_cart):
+    source = '''
+    function main()
+        local s=0
+        foreach({1,2,3}, function(v) s+=v end)
+        printh(s)
+        return 0
+    end
+    '''
+    generated = compile_source(EVALUATOR, source, test_hooks=True)
+    assert "rt_all_next" in generated
+    assert "rt_bi_foreach(" not in generated
+    assert re.search(r"f\d+_anon_direct\(rt_closure_get", generated)
+    assert lines(source, tmp_path, run_cart) == ['6']
+
+
+# what pico-8 prints for each (pico8 -x), as foreach walks its table with all()
+def test_foreach_over_a_table_its_function_changes_walks_as_pico8(tmp_path, run_cart):
+    source = '''
+    function show(t) local s="" for i=1,#t do s=s..tostr(t[i]).."," end return s end
+    function main()
+        local t={1,2,3,4,5}
+        local seen=""
+        foreach(t,function(v) seen=seen..v.."," if v==2 then del(t,v) end end)
+        printh("a "..seen.." | "..show(t))
+        t={1,2,3,4,5} seen=""
+        foreach(t,function(v) seen=seen..v.."," if v==3 then del(t,1) end end)
+        printh("b "..seen.." | "..show(t))
+        t={1,2,3} seen=""
+        foreach(t,function(v) seen=seen..v.."," if v==2 then add(t,9) end end)
+        printh("c "..seen.." | "..show(t))
+        t={1,2,3,4} seen=""
+        foreach(t,function(v) seen=seen..v.."," if v==1 then del(t,3) end end)
+        printh("d "..seen.." | "..show(t))
+        seen="" foreach(nil,function(v) seen=seen.."x" end) printh("e ["..seen.."]")
+        seen="" foreach("abc",function(v) seen=seen..v.."." end) printh("f "..seen)
+        foreach({},nil) printh("g")
+        t={1,nil,3} t[5]=5 seen=""
+        foreach(t,function(v) seen=seen..tostr(v).."," end) printh("i "..seen)
+        t={2,2,2,3} seen=""
+        foreach(t,function(v) seen=seen..v.."," del(t,v) end) printh("j "..seen.." | "..show(t))
+        t={1,2,3,4} seen=""
+        foreach(t,function(v) seen=seen..v.."," if v==2 then t[2]=nil end end) printh("k "..seen.." | "..show(t))
+        t={1,2,3,4} seen=""
+        foreach(t,function(v) seen=seen..v.."," if v==2 then deli(t,2) end end) printh("l "..seen.." | "..show(t))
+        local o={}
+        o.f=function(v) seen=seen..v.."," o.f=nil end
+        t={1,2} seen=""
+        foreach(t,o.f) printh("m "..seen)
+        return 0
+    end
+    '''
+    assert "rt_bi_foreach(" not in compile_source(EVALUATOR, source, test_hooks=True)
+    assert lines(source, tmp_path, run_cart) == [
+        'a 1,2,3,4,5, | 1,3,4,5,', 'b 1,2,3,4,5, | 2,3,4,5,', 'c 1,2,3,9, | 1,2,3,9,', 'd 1,2,4, | 1,2,4,',
+        'e []', 'f a.b.c.', 'g', 'i 1,3,', 'j 2,2,3, | 2,', 'k 1,2,3,4, | 1,[nil],3,4,',
+        'l 1,2,3,4, | 1,3,4,', 'm 1,2,']
+
+
+def test_foreach_passed_as_a_value_still_calls_its_function(tmp_path, run_cart):
+    source = '''
+    function apply(each, t, f) each(t, f) end
+    function main()
+        local seen=""
+        apply(foreach, {4,5}, function(v) seen=seen..v.."," end)
+        local fe=foreach
+        fe({6},function(v) seen=seen..v.."," end)
+        foreach({7},function(v) seen=seen..v.."," end)
+        printh(seen)
+        -- a call whose every result is kept gives foreach's none
+        printh(#{foreach({1},function(v) return 7,8 end)})
+        printh("g "..tostr(foreach({},nil)))
+        return 0
+    end
+    '''
+    generated = compile_source(EVALUATOR, source, test_hooks=True)
+    # the call through a value walks in the runtime, the one by name in the cart
+    assert "rt_bi_foreach(" in generated
+    assert "rt_all_next" in generated
+    assert lines(source, tmp_path, run_cart) == ['4,5,6,7,', '0', 'g ']

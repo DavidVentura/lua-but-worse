@@ -9,7 +9,7 @@ from .lattice import Body
 from .resolve import LocalRef
 from .table_facts import TableFacts
 from .table_writes import KeyClass, TableWrites, Writes
-from .valueflow import ValueFlow
+from .valueflow import Primitive, ValueFlow
 
 
 def executable(function: ir.Function, flow: ValueFlow, body: Body = Body.GENERIC) -> ir.Function:
@@ -34,7 +34,7 @@ def executable(function: ir.Function, flow: ValueFlow, body: Body = Body.GENERIC
         blocks.append(replace(block, operations=operations, end=end))
     if not blocks:
         blocks = [ir.Block(function.blocks[0].index, (), ir.Unreachable())]
-    blocks = without_unfinished_constructors(reverse_postorder(blocks))
+    blocks = without_unfinished_constructors(reverse_postorder(walked(function.index, blocks, flow)))
     results = {value for block in blocks for op in block.operations for value in ir.results(op)}
     # a body of known kinds can run less than the generic one storage was planned for
     targets = {op.storage if isinstance(op, ir.Allocate) else op.result_storage
@@ -43,6 +43,62 @@ def executable(function: ir.Function, flow: ValueFlow, body: Body = Body.GENERIC
                    frame_storage=tuple(target for target in function.frame_storage if target in targets),
                    calls={source: call for source, call in function.calls.items() if call.result in results},
                    expressions={source: value for source, value in function.expressions.items() if value in results})
+
+
+def walked(fid: int, blocks: list[ir.Block], flow: ValueFlow) -> list[ir.Block]:
+    """The blocks with each generic for made the loop value-flow found it to be (ValueFlow.walk): a builtin's loop
+    walking its table, or the call of its function at each step. A loop all(), pairs() or ipairs() start walks the
+    call's first argument without the call being made, and the values it gave are then the loop's own. What goes
+    comes after the last call of its block, the loop's builtin that always returns, so the operations after it keep
+    the points the flow reached them at."""
+    starts = {op.result: op for block in blocks for op in block.operations if isinstance(op, ir.IterationStart)}
+    if not starts:
+        return blocks
+    walks = {value: flow.walk(fid, start.loop) for value, start in starts.items()}
+    definitions = {result: op for block in blocks for op in block.operations for result in ir.results(op)}
+    uses: dict[ir.Value, int] = {}
+    for block in blocks:
+        for op in list(block.operations) + [block.end]:
+            for value in ir.operands(op):
+                uses[value] = uses.get(value, 0) + 1
+    made: dict[int, list[ir.Operation]] = {}
+
+    def nil_called(value: ir.Value) -> Optional[ir.Value]:
+        return value if Primitive.NIL in flow.value(fid, value) else None
+
+    def becomes(op, *operations):
+        made[id(op)] = list(operations)
+
+    for value, start in starts.items():
+        kind = walks[value]
+        argument = definitions.get(start.argument)
+        # the call's first argument picked from the trailing call it was given, for the loop alone to walk
+        if isinstance(argument, ir.Pick) and uses[start.argument] == 1 and not (kind is not None and kind.called):
+            becomes(argument)
+        if kind is None:
+            becomes(start)
+            continue
+        if not kind.called:
+            becomes(start, ir.IteratorState(start.result, kind, start.invariant, nil_called(start.function)))
+            continue
+        assert start.call is not None and start.argument is not None
+        call = definitions[start.call]
+        called = nil_called(call.target.value) if isinstance(call.target, ir.Indirect) else None
+        becomes(call)
+        for picked in (start.function, start.invariant):
+            assert isinstance(definitions[picked], ir.Pick) and uses[picked] == 1, "a loop's own value used elsewhere"
+            becomes(definitions[picked])
+        becomes(definitions[start.control], ir.IteratorState(start.result, kind, start.argument, called))
+        becomes(start, ir.IteratorControl(start.control, kind, start.result) if kind.metamethod is not None
+                else ir.Constant(start.control, None))
+    for block in blocks:
+        for op in block.operations:
+            if isinstance(op, ir.IterationStep):
+                start, kind = starts[op.start], walks[op.start]
+                becomes(op, ir.step_call(start, op) if kind is None else ir.IteratorNext(
+                    op.result, kind, start.result, op.control, kind == ir.IteratorKind.ALL and op.may_equal, op.loop))
+    return [replace(block, operations=tuple(new for op in block.operations for new in made.get(id(op), (op,))))
+            for block in blocks]
 
 
 def without_unfinished_constructors(blocks: list[ir.Block]) -> list[ir.Block]:

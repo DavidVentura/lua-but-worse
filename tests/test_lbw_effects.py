@@ -84,7 +84,7 @@ def test_recursion_reaches_a_fixed_point():
 def test_callbacks_suspension_and_unknown_targets_propagate():
     found, _, _ = summaries("""
     function invoke(f) f() end
-    function visit(t, f) foreach(t, f) end
+    function visit(t, f) local each = foreach each(t, f) end
     function wait() yield() end
     function wrapper() wait() end
     function main() local co=cocreate(wrapper) coresume(co) visit({}, unknown) invoke(unknown) end

@@ -24,7 +24,7 @@ from .builtin_facts import NUMERIC, Builtin
 from .results import ResultCount, VARYING
 from .lattice import ARITHMETIC, BITWISE, BOOL, COMPARISON, FALSE, FUN, METAMETHODS, NIL, NONE, \
     NUM, STR, TAB, THREAD, TRUE, Body, Contents, FunctionRecord, Parameters, Shapes, TypeSummaries, operator_metamethods
-from .bounds import Bound, Range, access_bounds
+from .bounds import Bound, Condition, Range, access_bounds
 from .construction import construction, metatable_givers
 from .resolve import EnvRef, FunctionInfo, GlobalRef, LocalRef, Resolution, UpvalueRef, Var
 from .lexer import GLYPH_GLOBALS, GLYPH_KEYS
@@ -287,6 +287,47 @@ def walks_characters(iterated: AbstractValue) -> bool:
     return iterated == Primitive.STRING or isinstance(iterated, Str)
 
 
+@dataclass(frozen=True)
+class Walking:
+    """What a generic for was found to be in one context at some point of the solve: the loop of the builtin that
+    starts it or is its step, or None for one calling its function at each step. A loop found to be more than one,
+    in one context or across them, calls its function."""
+    kind: Optional[ir.IteratorKind]
+
+
+CALLING = Walking(None)
+_CALLED_WALKS = {kind.builtin: kind for kind in ir.IteratorKind if kind.called}
+_STEP_WALKS = {kind.builtin: kind for kind in ir.IteratorKind if not kind.called}
+
+
+def walk_of(callee: Optional[frozenset], callee_value: bool, function: frozenset, control: frozenset,
+            starts_first: bool) -> Optional[Walking]:
+    """The loop a generic for is from what its values can be: callee, what the call its expressions are the results
+    of can call, or None when they aren't one call's, and callee_value whether that call is through a value of the
+    function's; function and control, the first and third of those values. starts_first is whether the control
+    value is the constant 0, the key before inext's first. None while what decides it isn't known yet. A builtin
+    that is called or stepped with through a value that may be nil is still its loop: the loop starts by testing
+    that value, as calling nil errors."""
+    if callee is not None:
+        if not callee:
+            return None
+        named = callee - NIL_VALUE if callee_value else callee
+        if len(named) == 1:
+            (only,) = named
+            if isinstance(only, Native) and only.name in _CALLED_WALKS:
+                return Walking(_CALLED_WALKS[only.name])
+    if not function or not control:
+        return None
+    named = function - NIL_VALUE
+    if len(named) == 1:
+        (only,) = named
+        kind = _STEP_WALKS.get(only.name) if isinstance(only, Native) else None
+        # next and inext start from the first key given nil, and inext from 0 too
+        if kind is not None and (control == NIL_VALUE or kind == ir.IteratorKind.INEXT and starts_first):
+            return Walking(kind)
+    return CALLING
+
+
 def split_lengths(texts: frozenset, separators: frozenset) -> frozenset:
     """The lengths split(text, separator) can give; a table's length is unknown unless the text and separator are."""
     found = set()
@@ -515,6 +556,15 @@ class ValueFlow:
     def elements(self, site: int) -> frozenset:
         return self._get(("elem", site))
 
+    def walk(self, function: int, loop: int) -> Optional[ir.IteratorKind]:
+        """The loop a generic for of the function is in every context: the builtin's that starts it or is its step,
+        or None for one calling its function at each step."""
+        found = self._get(("walking", function, loop))
+        if len(found) != 1:
+            return None
+        (walk,) = found
+        return walk.kind
+
     def coroutine_bodies(self) -> frozenset[int]:
         """FunctionInfo.index of the functions a reached cocreate can be given."""
         return frozenset(v.function for (site,) in self.keys("body") for v in self._get(("body", site)) if isinstance(v, Fn))
@@ -648,11 +698,18 @@ class _Solver:
         # and by their key here once reached: a read finds no nil where within() holds of the tables it reads, and a
         # write keeps their length where every key it can write is within it
         self.bounds: dict[tuple[int, object], Bound] = {}
+        # the generic for loops a bound of a key one of them gives needs to be the builtin's (bounds.Condition)
+        self.bound_conditions: dict[tuple[int, object], frozenset[Condition]] = {}
         for index, lowered in self.functions.items():
-            reads, writes = access_bounds(lowered)
-            self.bounds.update({(index, result): bound for result, bound in reads.items()})
-            self.bounds.update({(index, op): bound for op, bound in writes.items()})
+            found = access_bounds(lowered)
+            self.bounds.update({(index, result): bound for result, bound in found.reads.items()})
+            self.bounds.update({(index, op): bound for op, bound in found.writes.items()})
+            self.bound_conditions.update({(index, at): needed for at, needed in found.conditions.items()})
         self.bounded: dict[tuple, Bound] = {}
+        # the accesses whose bound stopped holding once a loop it needed was found to be another, and the sites
+        # the writes among them kept the length of while it held
+        self.lapsed: set[tuple] = set()
+        self.kept_lengths: dict[tuple, set[int]] = defaultdict(set)
         # sites whose tables are built at a known length with no holes, unless an element can be nil: split calls
         # and constructors of only positional values
         self.dense_sites: set[int] = set()
@@ -675,7 +732,13 @@ class _Solver:
         self.coroutine_sites: dict[tuple[int, ir.Value], set[int]] = {}
         # (FunctionInfo.index, Value) of the values that are several values at once
         self.bundles: set[tuple[int, ir.Value]] = set()
-        self.iterations: dict[tuple[Context, ir.Value], ir.IteratorKind] = {}
+        # (context, result) of the generic for steps, and by function and result their starts
+        self.steps: set[tuple[Context, ir.Value]] = set()
+        self.starts: dict[tuple[int, ir.Value], ir.IterationStart] = {
+            (index, op.result): op for index, lowered in self.functions.items() for block in lowered.blocks
+            for op in block.operations if isinstance(op, ir.IterationStart)}
+        # by function and result, the calls made where the IR has them, which a generic for's start looks up
+        self.made: dict[int, dict[ir.Value, ir.Call]] = {}
         self.block_definitions: dict[tuple[Context, int], ir.Block] = {}
         self.block_bindings: dict[tuple[int, int], dict] = {}
         self.exit_bindings: dict[tuple[int, int], dict] = {}
@@ -1490,6 +1553,11 @@ class _Solver:
                             or not passed(fid, op):
                         return found
                     return EveryGlobal.EVERY
+                case ir.IterationStep(_, start):
+                    # a builtin's loop walks the table it was given, and any other calls the loop's function
+                    if Table(GLOBALS) in held(("v", fid, start)):
+                        return EveryGlobal.EVERY
+                    return reads(fid, ir.step_call(self.starts[fid, start], op))
                 case ir.Load() | ir.Store() | ir.Alias() | ir.Phi() | ir.Pick() | ir.Closure() | ir.StoreIndex() \
                         | ir.SetMetatable() | ir.Append() | ir.AppendResults() | ir.Retain() | ir.Line() \
                         | ir.Constant() | ir.Allocate():
@@ -1888,13 +1956,49 @@ class _Solver:
         check(frozenset())
         return node
 
+    def take_bound(self, function: Context, at: ir.Value | int, key: tuple, lapse: Callable[[], None]):
+        """Takes the access's bound where it holds: one that a generic for's key gives holds while the loop is found
+        to be the builtin's it needs in this context, and once it's found to be anything else lapse adds what the
+        access does without the bound."""
+        found = self.bounds.get((function.function, at))
+        if found is None:
+            return
+        walks = [(self.node(("walking", function, loop)), frozenset({Walking(kind)}))
+                 for loop, kind in self.bound_conditions.get((function.function, at), ())]
+        if any(self.held(node) != walk for node, walk in walks):
+            return
+        self.bounded[key] = found
+
+        def check(_new):
+            if any(self.held(node) != walk for node, walk in walks) and self.once(("lapsed", key)):
+                self.lapsed.add(key)
+                lapse()
+        for node, _ in walks:
+            self.watch(node, check)
+
+    def lapse_read(self, key: tuple, owner: int, field_key: int, result: int, mode: ir.IndexMode):
+        """What a read whose bound lapsed does without it: asks __index, and finds nil past the end of its tables
+        and of strings."""
+        def first(site):
+            if mode == ir.IndexMode.LUA:
+                self.chain_calls(b"__index", key, site, field_key, result)
+
+        def react(site, keys):
+            if Primitive.NUMBER in keys:
+                self.edge(self.site_lookup(site, Primitive.NUMBER, mode), result)
+        self.tables_and_keys(owner, field_key, first, react, _layout_key)
+        if mode == ir.IndexMode.LUA:
+            self.watch(owner, lambda new: self.add(result, NIL_VALUE)
+                       if any(isinstance(o, Str) or o == Primitive.STRING for o in new) else None)
+
     def resize_unless_within(self, key: tuple, site: int):
         """A write of a number key resizes site's tables unless every key it can write is within every length they
         can have: a value written there replaces one, and if it's nil the elements can be nil, which within() sees."""
         bound = self.bounded.get(key)
-        if bound is None or site not in self.dense_sites:
+        if bound is None or key in self.lapsed or site not in self.dense_sites:
             self.add(self.resized(site), {Primitive.TRUE})
             return
+        self.kept_lengths[key].add(site)
         def check(_new):
             if not all(bound.within(length.n) for length in self.held(self.node(("lengths", site)))):
                 self.add(self.resized(site), {Primitive.TRUE})
@@ -2182,15 +2286,85 @@ class _Solver:
         else:
             self.edge(self.pos(bundle, 0), result)
 
-    def iterate(self, function: int, op: ir.IteratorNext):
-        bundle = ("b", function, op.result)
+    def callee_node(self, function: Context, call: ir.Call) -> int:
+        """What the call can call."""
+        match call.target:
+            case ir.Indirect(value):
+                return self.v(function, value)
+            case ir.Method():
+                return self.node(("method", function, call.result))
+            case ir.Builtin(name):
+                return self.constant_node(frozenset({Native(name)}))
+            case ir.Direct(callee):
+                return self.constant_node(frozenset({Fn(callee)}))
+        raise AssertionError(call.target)
+
+    def start_iteration(self, function: Context, op: ir.IterationStart):
+        """Finds in this context which loop the generic for is, from what its values can be (walk_of), and gives its
+        start the table such a loop walks."""
+        lowered = self.functions[function]
+        walking = self.node(("walking", function, op.loop))
+        self.edge(walking, self.node(("walking", function.function, op.loop)))
+        made = self.made.get(lowered.index)
+        if made is None:
+            made = self.made[lowered.index] = {o.result: o for block in lowered.blocks for o in block.operations
+                                               if isinstance(o, ir.Call)}
+        call = made[op.call] if op.call is not None else None
+        callee = self.callee_node(function, call) if call is not None else None
+        callee_value = call is not None and isinstance(call.target, ir.Indirect)
+        functions, controls = self.v(function, op.function), self.v(function, op.control)
+        zero = lowered.constants.get(op.control)
+        starts_first = type(zero) is int and zero == 0
+
+        def classify(_new):
+            found = walk_of(self.held(callee) if callee is not None else None, callee_value, self.held(functions),
+                            self.held(controls), starts_first)
+            if found is not None:
+                self.add(walking, {found})
+        for node in (functions, controls) if callee is None else (functions, controls, callee):
+            self.watch(node, classify)
+
+        def walked(new):
+            for walk in new:
+                if walk.kind is None:
+                    continue
+                self.edge(self.v(function, op.argument if walk.kind.called else op.invariant), self.v(function, op.result))
+                if walk.kind.metamethod is not None:
+                    # where __pairs or __ipairs takes the loop over, it starts from the control value that gives
+                    self.add(controls, NUMBER | NIL_VALUE)
+        self.watch(walking, walked)
+
+    def step_iteration(self, function: Context, op: ir.IterationStep):
+        """A generic for's step: the loop of each builtin it was found to be in this context, and the call of its
+        function in every context once it was found to be anything else anywhere."""
+        start = self.starts[self.functions[function].index, op.start]
+        walking = self.node(("walking", function, op.loop))
+        everywhere = self.node(("walking", function.function, op.loop))
+
+        def walked(new):
+            for walk in new:
+                if walk.kind is not None and self.once(("walk", function, op.result, walk.kind)):
+                    self.iterate(function, op.result, walk.kind, start.result, op.control)
+        self.watch(walking, walked)
+
+        def calling(_new):
+            found = self.held(everywhere)
+            if (len(found) > 1 or CALLING in found) and self.once(("calling step", function, op.result)):
+                self.call(function, ir.step_call(start, op))
+                self.edge(self.pos(("b", function, op.result), 1),
+                          self.node(("iteration value", function, op.result, 1)))
+        self.watch(everywhere, calling)
+
+    def iterate(self, function: Context, result: ir.Value, kind: ir.IteratorKind, state: ir.Value, control: ir.Value):
+        bundle = ("b", function, result)
         self.add_count(bundle, VARYING)
         targets = self.positions(bundle)
-        self.edge(targets[0], self.v(function, op.result))
+        self.edge(targets[0], self.v(function, result))
         for j in range(REST + 1):
             self.add(targets[j], NIL_VALUE)
-        kind = op.kind
-        valid_second = self.node(("iteration value", function, op.result, 1))
+        valid_second = self.node(("iteration value", function, result, 1))
+        if kind.visit == ir.Visit.ELEMENTS:
+            self.add(valid_second, NIL_VALUE)
         normal = self.node(("normal", bundle))
         def states(values):
             # pico-8 iterates nil as an empty table, with all, ipairs and pairs alike, where next and inext refuse it
@@ -2199,14 +2373,14 @@ class _Solver:
             if kind.visit == ir.Visit.ELEMENTS and any(map(walks_characters, values)):
                 self.add(normal, {Primitive.TRUE})
                 self.add(targets[0], STRING)
-        self.watch(self.v(function, op.state), states)
+        self.watch(self.v(function, state), states)
 
         def tables(site):
             custom = kind.metamethod
             match kind.visit:
                 case ir.Visit.ELEMENTS:
                     self.edge(self.elements(site), targets[0])
-                    self.stepped(site, ("iterator", function, op.result))
+                    self.stepped(site, ("iterator", function, result))
                 case ir.Visit.SEQUENCE:
                     self.add(targets[0], NUMBER)
                     self.edge(self.elements(site), targets[1])
@@ -2219,7 +2393,7 @@ class _Solver:
                 return
             # __pairs gives the triple the loop then calls, as a generic for-in would; the handlers of every table
             # the loop can walk are one call of it, which told apart by table would repeat each for every one
-            key = ("custom", function, op.result)
+            key = ("custom", function, result)
             tables_node = self.node(("custom tables",) + key)
             self.add(tables_node, {Table(site)})
             handlers = self.node(("custom handlers",) + key)
@@ -2229,13 +2403,13 @@ class _Solver:
             triple = ("triple",) + key
             self.invoke_each(key, handlers, self.values_bundle(key, [tables_node]), triple, _callable,
                              METAMETHODS_MEGAMORPHIC)
-            step = self.values_bundle(("step",) + key, [self.pos(triple, 1), self.v(function, op.control)])
+            step = self.values_bundle(("step",) + key, [self.pos(triple, 1), self.v(function, control)])
             custom_bundle = ("custom step",) + key
             self.invoke_each(("next",) + key, self.pos(triple, 0), step, custom_bundle)
             for index in range(REST + 1):
                 self.edge(self.pos(custom_bundle, index), targets[index])
             self.edge(self.pos(custom_bundle, 1), valid_second)
-        self.each_table(self.v(function, op.state), tables)
+        self.each_table(self.v(function, state), tables)
 
     def operation(self, function: int, op):
         match op:
@@ -2261,14 +2435,17 @@ class _Solver:
                 name = self.functions[function].constants.get(key)
                 if mode == ir.IndexMode.LUA and isinstance(name, bytes):
                     self.field_loads[function, result] = FieldLoad(owner, name)
-                if (function.function, result) in self.bounds:
-                    self.bounded[("load", function, result)] = self.bounds[function.function, result]
-                self.read(("load", function, result), self.v(function, owner), self.v(function, key), self.v(function, result), mode)
+                access = ("load", function, result)
+                self.take_bound(function, result, access, lambda: self.lapse_read(
+                    access, self.v(function, owner), self.v(function, key), self.v(function, result), mode))
+                self.read(access, self.v(function, owner), self.v(function, key), self.v(function, result), mode)
             case ir.StoreIndex(owner, key, value, mode, slot):
                 if slot is not None:
                     self.construction_stores.add(("store", function, id(op)))
-                elif (function.function, id(op)) in self.bounds:
-                    self.bounded[("store", function, id(op))] = self.bounds[function.function, id(op)]
+                else:
+                    access = ("store", function, id(op))
+                    self.take_bound(function, id(op), access, lambda: [
+                        self.add(self.resized(site), {Primitive.TRUE}) for site in self.kept_lengths[access]])
                 self.write(("store", function, id(op)), self.v(function, owner), self.v(function, key), self.v(function, value), mode)
             case ir.Compute():
                 self.compute(function, op)
@@ -2332,8 +2509,7 @@ class _Solver:
                 # the loop's body only runs once a step's first value isn't the nil that ends it; the step's other
                 # values can still be nil
                 self.edge_without(self.bundled(function, bundle, 0), self.v(function, result), NIL_VALUE)
-            case ir.IterationPick(result, bundle, 1) if (function, bundle) in self.iterations \
-                    and self.iterations[function, bundle].visit != ir.Visit.ELEMENTS:
+            case ir.IterationPick(result, bundle, 1) if (function, bundle) in self.steps:
                 self.edge(self.node(("iteration value", function, bundle, 1)), self.v(function, result))
             case ir.Pick(result, bundle, index):
                 self.edge(self.bundled(function, bundle, index), self.v(function, result))
@@ -2344,12 +2520,10 @@ class _Solver:
                         self.edge(self.v(function, capture.value), self.var(var))
             case ir.Call():
                 self.call(function, op)
-            case ir.IteratorState(result, _, table):
-                self.edge(self.v(function, table), self.v(function, result))
-            case ir.IteratorControl(result, _, _):
-                self.add(self.v(function, result), NUMBER | NIL_VALUE)
-            case ir.IteratorNext():
-                self.iterate(function, op)
+            case ir.IterationStart():
+                self.start_iteration(function, op)
+            case ir.IterationStep():
+                self.step_iteration(function, op)
             case ir.NumericNext(_, value, valid):
                 self.add(self.v(function, value), NUMBER)
                 self.add(self.v(function, valid), BOOLEAN)
@@ -2365,9 +2539,9 @@ class _Solver:
             return
         lowered = self.functions[function]
         self.bundles |= {(function, op.result) for block in lowered.blocks for op in block.operations
-                         if isinstance(op, (ir.Call, ir.Variadic, ir.IteratorNext))}
-        self.iterations.update({(function, op.result): op.kind for block in lowered.blocks for op in block.operations
-                                if isinstance(op, ir.IteratorNext)})
+                         if isinstance(op, (ir.Call, ir.Variadic, ir.IterationStep))}
+        self.steps |= {(function, op.result) for block in lowered.blocks for op in block.operations
+                       if isinstance(op, ir.IterationStep)}
         for call in lowered.calls.values():
             if isinstance(call.target, ir.Builtin) and (function, call.result) not in self.bundles:
                 count = self.facts[call.target.name].results
@@ -2677,7 +2851,7 @@ class _Solver:
                 self.watch(signal, resume)
 
             self.points.add((function, index, offset))
-            if isinstance(op, (ir.Call, ir.IteratorNext, ir.LoadIndex, ir.StoreIndex, ir.Compute, ir.Load, ir.Store)):
+            if isinstance(op, (ir.Call, ir.IterationStep, ir.LoadIndex, ir.StoreIndex, ir.Compute, ir.Load, ir.Store)):
                 marker = id(op) if isinstance(op, (ir.StoreIndex, ir.Store)) else op.result
                 point = (function, index, offset)
                 self.operation_points[function, marker] = point
@@ -2735,7 +2909,7 @@ class _Solver:
             if isinstance(op, ir.Store) and isinstance(op.binding, EnvRef):
                 suspend(self.node(("normal access", ("env", function, id(op)))))
                 return
-            if isinstance(op, (ir.Call, ir.IteratorNext)):
+            if isinstance(op, (ir.Call, ir.IterationStep)):
                 suspend(self.node(("normal", ("b", function, op.result))))
                 return
             if isinstance(op, ir.LoadIndex):

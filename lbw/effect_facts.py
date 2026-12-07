@@ -137,7 +137,7 @@ def builtin_effects(name: str, summaries: TypeSummaries) -> Effects:
         case Calls.EQUALITY:
             callbacks = summaries.may_define("__eq")
         case Calls.ITERATION:
-            callbacks = custom_iteration(ir.ITERATORS[name], summaries)
+            callbacks = custom_iteration(ir.IteratorKind[name.upper()], summaries)
         case Calls.ALWAYS:
             callbacks = True
     return Effects(table_reads=first if builtin.reads else frozenset(),

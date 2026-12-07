@@ -1,7 +1,7 @@
 """The whole-cart value flow (lbw/valueflow.py): what each variable, parameter and field can hold."""
 from lbw import ir, valueflow
 from lbw.cartfold import Folding
-from lbw.codegen import CartGen, ENTRY_POINTS
+from lbw.codegen import CartGen
 from lbw.compile import builtins_from
 from lbw.lattice import FUN, NIL, NUM, STR, TAB
 from lbw.parser import parse
@@ -15,13 +15,29 @@ from conftest import EVALUATOR
 CONSOLE = (ROOT.parent / "src" / "console_api.h", "CONSOLE_API", "p8_", "CONSOLE_DIRECT_API")
 
 
+def solving(tree, res, apis: tuple = ()):
+    """The arguments the cart's compile solves its value flow with: the functions as lowered, before what the flow
+    finds rewrites them."""
+    arguments = []
+    solve = valueflow.solve
+
+    def kept(*args):
+        arguments.append(args)
+        return solve(*args)
+    valueflow.solve = kept
+    try:
+        # these look at what calls pass and give, which calls of the cart's functions on constants would no longer do
+        CartGen(tree, res, builtins_from(EVALUATOR, list(apis)), [], "cart.lua", True, folding=Folding.BUILTINS)
+    finally:
+        valueflow.solve = solve
+    (found,) = arguments
+    return found
+
+
 def solved(src: str, apis: tuple = ()):
     tree = parse(src)
     res = resolve(tree)
-    # these look at what calls pass and give, which calls of the cart's functions on constants would no longer do
-    cart = CartGen(tree, res, builtins_from(EVALUATOR, list(apis)), [], "cart.lua", True, folding=Folding.BUILTINS)
-    flow = valueflow.solve(res, cart.lowered_functions, cart.is_builtin, cart.direct, cart.facts, ENTRY_POINTS + ("main",),
-                           cart.constant_functions.get("_init"))
+    flow = valueflow.solve(*solving(tree, res, apis))
     return flow, valueflow._infos(res)
 
 
@@ -904,12 +920,10 @@ def test_collapsing_cycles_leaves_every_set_as_it_was(monkeypatch):
       return 0
     end
     ''')
-    res = resolve(tree)
-    cart = CartGen(tree, res, builtins_from(EVALUATOR, []), [], "cart.lua", True, folding=Folding.BUILTINS)
+    arguments = solving(tree, resolve(tree))
 
     def solved_once():
-        return valueflow.solve(res, cart.lowered_functions, cart.is_builtin, cart.direct, cart.facts,
-                               ENTRY_POINTS + ("main",), cart.constant_functions.get("_init"))
+        return valueflow.solve(*arguments)
     merged = []
     merge = valueflow._Solver.merge
     monkeypatch.setattr(valueflow._Solver, "merge", lambda self, component: (merged.append(component),

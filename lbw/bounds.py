@@ -112,9 +112,21 @@ def _join(a: Edge, b: Edge, lowest: bool) -> Optional[Edge]:
     return Edge(min(a.offset, b.offset) if lowest else max(a.offset, b.offset), a.of)
 
 
-def access_bounds(function: ir.Function) -> tuple[dict[ir.Value, Bound], dict[int, Bound]]:
-    """The bounds of the function's index reads, by result, and of its index writes, by id of the operation, whose
-    key's range is known."""
+# a generic for's loop by its ordinal, and the builtin's loop (ipairs, inext) value-flow must find it to be for a bound
+# of its key to hold
+Condition = tuple[int, ir.IteratorKind]
+
+
+@dataclass(frozen=True)
+class Bounds:
+    """The bounds of a function's index reads, by result, and of its index writes, by id of the operation, whose
+    key's range is known, and for those whose range is a generic for's key, the loops each needs to be."""
+    reads: dict[ir.Value, Bound]
+    writes: dict[int, Bound]
+    conditions: dict[ir.Value | int, frozenset[Condition]]
+
+
+def access_bounds(function: ir.Function) -> Bounds:
     definitions = {result: op for block in function.blocks for op in block.operations for result in ir.results(op)}
     # each steady local's stores: its declaration's, or each step's for a loop variable
     stores: dict[Var, list[ir.Value]] = {}
@@ -125,6 +137,7 @@ def access_bounds(function: ir.Function) -> tuple[dict[ir.Value, Bound], dict[in
     # each loop's key, which the body stores in its variable
     keyed = {domain.key: domain for domain in domains(function) if domain.key is not None}
     found: dict[ir.Value, Optional[Bound]] = {}
+    needs: dict[ir.Value, frozenset[Condition]] = {}
 
     def local(value: ir.Value) -> Optional[Var]:
         op = definitions.get(value)
@@ -133,6 +146,22 @@ def access_bounds(function: ir.Function) -> tuple[dict[ir.Value, Bound], dict[in
     def constant(value: ir.Value) -> object:
         op = definitions.get(value)
         return op.value if isinstance(op, ir.Constant) else None
+
+    # each generic for's key, from 1 to the length of the table it walks if it turns out to be ipairs' loop, which
+    # walks the call's argument, or inext's, which walks the state
+    walked: dict[ir.Value, tuple[Condition, Var]] = {}
+    steps = {op.start: op.result for block in function.blocks for op in block.operations
+             if isinstance(op, ir.IterationStep)}
+    picks = {op.bundle: op.result for block in function.blocks for op in block.operations
+             if isinstance(op, ir.IterationPick) and op.index == 0}
+    for block in function.blocks:
+        for op in block.operations:
+            if not isinstance(op, ir.IterationStart) or picks.get(steps.get(op.result)) is None:
+                continue
+            for kind, table in ((ir.IteratorKind.IPAIRS, op.argument), (ir.IteratorKind.INEXT, op.invariant)):
+                if table is not None and local(table) is not None:
+                    walked[picks[steps[op.result]]] = ((op.loop, kind), local(table))
+                    break
 
     def loop(domain: Domain) -> Optional[Bound]:
         """What a loop's key can be, from the keys its domain visits."""
@@ -173,8 +202,21 @@ def access_bounds(function: ir.Function) -> tuple[dict[ir.Value, Bound], dict[in
             return found[value]
         # a value defined through itself has no range, rather than recursing forever
         found[value] = None
+        needs[value] = frozenset()
         found[value] = result = compute(value)
         return result
+
+    def needed(*values: ir.Value) -> frozenset[Condition]:
+        return frozenset().union(*(needs.get(value, frozenset()) for value in values))
+
+    def stored(value: ir.Value) -> Optional[Bound]:
+        if value in keyed:
+            return loop(keyed[value])
+        if value in walked:
+            condition, table = walked[value]
+            needs[value] = frozenset({condition})
+            return Bound(Edge(1), Edge(0, table))
+        return range_of(value)
 
     def compute(value: ir.Value) -> Optional[Bound]:
         op = definitions.get(value)
@@ -182,9 +224,11 @@ def access_bounds(function: ir.Function) -> tuple[dict[ir.Value, Bound], dict[in
             case ir.Constant(_, bits) if _integer(bits) is not None:
                 return Bound(Edge(_integer(bits)), Edge(_integer(bits)))
             case ir.Load() if local(value) is not None:
-                ranges = [loop(keyed[v]) if v in keyed else range_of(v) for v in stores.get(local(value), [])]
+                sources = stores.get(local(value), [])
+                ranges = [stored(v) for v in sources]
                 if not ranges or None in ranges:
                     return None
+                needs[value] = needed(*sources)
                 if len(ranges) == 1:
                     return ranges[0]
                 low, high = ranges[0].low, ranges[0].high
@@ -199,6 +243,7 @@ def access_bounds(function: ir.Function) -> tuple[dict[ir.Value, Bound], dict[in
                 ra, rb = range_of(a), range_of(b)
                 if ra is None or rb is None:
                     return None
+                needs[value] = needed(a, b)
                 if rb.constant():
                     return ra.shifted(rb.low.offset, rb.high.offset)
                 if ra.constant():
@@ -207,15 +252,19 @@ def access_bounds(function: ir.Function) -> tuple[dict[ir.Value, Bound], dict[in
                 ra, rb = range_of(a), range_of(b)
                 if ra is None or rb is None or not rb.constant():
                     return None
+                needs[value] = needed(a, b)
                 return ra.shifted(-rb.high.offset, -rb.low.offset)
             case ir.Compute(_, ir.Operator.MULTIPLY, (a, b)):
                 ra, rb = range_of(a), range_of(b)
                 if ra is None or rb is None or not ra.constant() or not rb.constant():
                     return None
+                needs[value] = needed(a, b)
                 products = [x * y for x in (ra.low.offset, ra.high.offset) for y in (rb.low.offset, rb.high.offset)]
                 return Bound(Edge(min(products)), Edge(max(products)))
             case ir.Alias(_, inner):
-                return range_of(inner)
+                found_range = range_of(inner)
+                needs[value] = needed(inner)
+                return found_range
         return None
 
     def bound(owner: ir.Value, key: ir.Value) -> Optional[Bound]:
@@ -229,10 +278,15 @@ def access_bounds(function: ir.Function) -> tuple[dict[ir.Value, Bound], dict[in
 
     reads: dict[ir.Value, Bound] = {}
     writes: dict[int, Bound] = {}
+    conditions: dict[ir.Value | int, frozenset[Condition]] = {}
     for block in function.blocks:
         for op in block.operations:
             if isinstance(op, ir.LoadIndex) and (b := bound(op.owner, op.key)) is not None:
                 reads[op.result] = b
+                if needs[op.key]:
+                    conditions[op.result] = needs[op.key]
             elif isinstance(op, ir.StoreIndex) and (b := bound(op.owner, op.key)) is not None:
                 writes[id(op)] = b
-    return reads, writes
+                if needs[op.key]:
+                    conditions[id(op)] = needs[op.key]
+    return Bounds(reads, writes, conditions)

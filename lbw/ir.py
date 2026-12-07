@@ -1,7 +1,7 @@
 from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from functools import cached_property
-from typing import Optional
+from typing import Callable, Optional
 
 from . import ast, p8scii
 from .evaluate import Folded, FoldedTable
@@ -83,6 +83,12 @@ class IteratorKind(Enum):
     @property
     def walks_nil(self) -> bool:
         """Whether nil walks as an empty table, as pico-8's all, pairs and ipairs take it."""
+        return self.called
+
+    @property
+    def called(self) -> bool:
+        """Whether a call of the builtin starts the loop, which walks the call's first argument (all, pairs and
+        ipairs), rather than the builtin being the step each turn calls (next and inext)."""
         return self not in (IteratorKind.NEXT, IteratorKind.INEXT)
 
 
@@ -405,6 +411,9 @@ class IteratorState:
     result: Value
     kind: IteratorKind
     table: Value
+    # the value the loop's builtin is called through or steps with, where it may be nil: calling that errors before
+    # the loop starts, as the call would
+    called: Optional[Value] = None
 
 
 # whether calling the value runs the function this operation is in, with the same upvalues: a tail call of it is
@@ -423,6 +432,38 @@ class IteratorControl:
     state: Value
 
 
+# A generic for's start, as the IR builder lowers every one: the function, state and control its expressions gave,
+# and when those are one call's results, that call and its first argument. What the function is decides the loop
+# (ValueFlow.walk): all, pairs and ipairs called there walk that argument without the call being made, next and
+# inext as the function walk the state, and any other is called at each step. controlflow.executable makes the start
+# and its steps that loop's operations.
+@dataclass(frozen=True)
+class IterationStart:
+    result: Value
+    function: Value
+    invariant: Value
+    control: Value
+    call: Optional[Value]
+    argument: Optional[Value]
+    loop: int
+
+
+# A generic for's step, from its start and the control value the step before left, at the for statement's source
+@dataclass(frozen=True)
+class IterationStep:
+    result: Value
+    start: Value
+    control: Value
+    may_equal: bool
+    loop: int
+    source: Source
+
+
+def step_call(start: IterationStart, step: IterationStep) -> Call:
+    """The call a generic for's step makes when its function is no builtin's loop."""
+    return Call(step.result, Indirect(start.function), Arguments((start.invariant, step.control)), step.source)
+
+
 @dataclass(frozen=True)
 class NumericState:
     result: Value
@@ -439,7 +480,7 @@ class NumericNext:
     loop: int
 
 
-Operation = Line | Constant | Load | Store | Variadic | Allocate | LoadIndex | StoreIndex | Compute | ReadMemory | Phi | Alias | Append | AppendResults | Random | SetMetatable | Pick | Closure | Retain | Call | IteratorNext | IteratorState | IteratorControl | NumericState | NumericNext | CallsSelf
+Operation = Line | Constant | Load | Store | Variadic | Allocate | LoadIndex | StoreIndex | Compute | ReadMemory | Phi | Alias | Append | AppendResults | Random | SetMetatable | Pick | Closure | Retain | Call | IteratorNext | IteratorState | IteratorControl | IterationStart | IterationStep | NumericState | NumericNext | CallsSelf
 
 
 def operands(item) -> tuple[Value, ...]:
@@ -545,14 +586,13 @@ class BuiltinAction(Enum):
     ADD = auto()
     RANDOM = auto()
     SET_METATABLE = auto()
+    # pico-8 defines foreach(t, f) as `for v in all(t) do f(v) end`
+    EACH = auto()
 
 
 BUILTIN_ACTIONS = {"rawget": BuiltinAction.RAW_GET, "rawset": BuiltinAction.RAW_SET,
                    "add": BuiltinAction.ADD, "rnd": BuiltinAction.RANDOM,
-                   "setmetatable": BuiltinAction.SET_METATABLE}
-ITERATORS = {"all": IteratorKind.ALL, "pairs": IteratorKind.PAIRS, "ipairs": IteratorKind.IPAIRS}
-# the builtins a generic for can name as its step, starting from the first key
-RAW_STEPS = {"next": IteratorKind.NEXT, "inext": IteratorKind.INEXT}
+                   "setmetatable": BuiltinAction.SET_METATABLE, "foreach": BuiltinAction.EACH}
 
 
 def literal_string(e) -> Optional[bytes]:
@@ -841,8 +881,8 @@ class Lowerer:
             return result
         action = BUILTIN_ACTIONS.get(builtin)
         # where every result counts, these give nothing back in cases an action's single result can't show:
-        # rnd({}) and add() with no table, which the builtins themselves handle
-        if action in (BuiltinAction.RANDOM, BuiltinAction.ADD) and whole_results:
+        # rnd({}) and add() with no table, which the builtins themselves handle, and foreach always
+        if action in (BuiltinAction.RANDOM, BuiltinAction.ADD, BuiltinAction.EACH) and whole_results:
             action = None
         target = Direct(callee.index) if callee is not None else Builtin(builtin) if builtin is not None else Indirect(function)
         self.calls[self.res.ordinal(e)] = Invocation(result, target, args)
@@ -876,6 +916,11 @@ class Lowerer:
             self.emit(Phi(result, ((before, owner), (present.index, value))))
         elif action == BuiltinAction.SET_METATABLE:
             self.emit(SetMetatable(result, self.pick(args, 0), self.pick(args, 1)))
+        elif action == BuiltinAction.EACH:
+            self.each(e, args)
+            if not discarded:
+                self.emit(Constant(result, None))
+                self.constants[result] = None
         else:
             self.emit(Call(result, target, args, self.source(e)))
         return result
@@ -1165,75 +1210,73 @@ class Lowerer:
         self.region = region
         self.current = end
 
-    def raw_step(self, exprs) -> Optional[IteratorKind]:
-        """The loop `for k, v in next, t` or `inext, t` is, which starts from the first key: with no third value, or
-        one that is nil (or 0 for inext, the key before the first)."""
-        kind = RAW_STEPS.get(self.res.builtin_name(exprs[0], self.is_builtin)) if exprs else None
-        if kind is None:
-            return None
-        if len(exprs) == 2:
-            # a call or ... there would give the control value too
-            return kind if not isinstance(exprs[1], (ast.Call, ast.MethodCall, ast.Vararg)) else None
-        if len(exprs) != 3:
-            return None
-        start = exprs[2]
-        if isinstance(start, ast.Nil) or kind == IteratorKind.INEXT and isinstance(start, ast.Number) and start.bits == 0:
-            return kind
-        return None
-
     def iterator(self, stmt, exprs, nested):
-        kind = None
-        if len(exprs) == 1 and isinstance(exprs[0], ast.Call):
-            function = exprs[0].func
-            kind = ITERATORS.get(self.res.builtin_name(function, self.is_builtin))
-        raw = self.raw_step(exprs)
-        if raw is not None:
-            table = self.expr(exprs[1])
-            state = self.value()
-            self.emit(IteratorState(state, raw, table))
-            control = self.constant()
-            kind = raw
-        elif kind is not None:
-            args = self.arguments(exprs[0].args)
-            table = self.pick(args, 0)
-            state = self.value()
-            self.emit(IteratorState(state, kind, table))
-            function = None
-            if kind == IteratorKind.ALL:
-                control = self.constant()
-            else:
-                control = self.value()
-                self.emit(IteratorControl(control, kind, state))
-        else:
-            args = self.arguments(exprs, every=False)
-            function, state, control = (self.pick(args, i) for i in range(3))
+        lone = exprs[0] if len(exprs) == 1 and isinstance(exprs[0], (ast.Call, ast.MethodCall)) else None
+        args = self.arguments(exprs, every=False)
+
+        def body(step: Value):
+            for i, var in enumerate(self.res.declarations[id(stmt)]):
+                binding = LocalRef(var)
+                self.regions[binding] = self.region
+                value = self.value()
+                self.emit(IterationPick(value, step, i))
+                self.emit(Store(binding, value, fresh=True))
+            self.statements(nested)
+        self.walk(self.res.ordinal(stmt), args, self.made_call(lone, args), body)
+
+    def made_call(self, lone, args: Arguments) -> Optional[tuple[Value, Value]]:
+        """The call whose results a for's expressions are, and its first argument: the lone call they are, unless
+        an action or a fold made it something else."""
+        if lone is None or args.prefix or args.tail is None or not self.current.operations:
+            return None
+        last = self.current.operations[-1]
+        if not isinstance(last, Call) or last.result != args.tail:
+            return None
+        return last.result, self.pick(last.arguments, 0)
+
+    def each(self, e: ast.Call, args: Arguments):
+        table, function = self.pick(args, 0), self.pick(args, 1)
+        walked = self.value()
+        self.emit(Call(walked, Builtin("all"), Arguments((table,)), self.source(e)))
+        loop = self.res.ordinal(e)
+
+        def body(step: Value):
+            element = self.value()
+            self.emit(IterationPick(element, step, 0))
+            result = self.value()
+            arguments = Arguments((element,))
+            self.calls[loop] = Invocation(result, Indirect(function), arguments)
+            self.emit(Call(result, Indirect(function), arguments, Source(loop, self.region, self.repeated)))
+        self.walk(loop, Arguments((), walked), (walked, table), body)
+
+    def walk(self, loop: int, args: Arguments, call: Optional[tuple[Value, Value]], body: Callable[[Value], None]):
+        """A generic for over what args give, whose body `body` lowers from the step's results."""
+        function, invariant, control = (self.pick(args, i) for i in range(3))
+        start = self.value()
+        made, argument = call if call is not None else (None, None)
+        self.emit(IterationStart(start, function, invariant, control, made, argument, loop))
         self.cells += 1
         cell = Cell(self.cells)
         self.regions[cell] = self.region
         self.emit(Store(cell, control, fresh=True))
-        header, body, end = self.block(), self.block(), self.block()
+        header, block, end = self.block(), self.block(), self.block()
         self.jump(header)
         self.current = header
-        control = self.load(cell)
         result = self.value()
-        if kind is not None:
-            self.emit(IteratorNext(result, kind, state, control, kind == IteratorKind.ALL and self.may_equal, self.res.ordinal(stmt)))
-        else:
-            first = exprs[0] if exprs else None
-            name = self.res.builtin_name(first, self.is_builtin) if first is not None else None
-            target = Builtin(name) if name in ('next', 'inext') else Indirect(function)
-            self.emit(Call(result, target, Arguments((state, control)), self.source(stmt)))
+        self.emit(IterationStep(result, start, self.load(cell), self.may_equal, loop,
+                                Source(loop, self.region, self.repeated)))
         first = self.pick(Arguments((), result), 0)
         self.emit(Store(cell, first))
-        self.current.end = Branch(first, body.index, end.index, Condition.NON_NIL)
-        self.current = body
-        for i, var in enumerate(self.res.declarations[id(stmt)]):
-            binding = LocalRef(var)
-            self.regions[binding] = self.region + (self.res.ordinal(stmt),)
-            value = self.value()
-            self.emit(IterationPick(value, result, i))
-            self.emit(Store(binding, value, fresh=True))
-        self.loop_body(stmt, nested, body, header, end)
+        self.current.end = Branch(first, block.index, end.index, Condition.NON_NIL)
+        self.current = block
+        region = self.region
+        self.region += (loop,)
+        self.breaks.append(end.index)
+        body(result)
+        self.jump(header)
+        self.breaks.pop()
+        self.region = region
+        self.current = end
 
     def restart_if_self(self, call: ast.Call):
         """`return f(...)` where f holds the function it's in: its arguments become the parameters and the
