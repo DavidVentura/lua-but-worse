@@ -1010,3 +1010,30 @@ def test_reads_through_the_global_table_are_told_from_the_bits_of_what_their_tab
     assert frozenset({"speed"}) in found
     # what the chains of the tables are made of is decoded once for each table, not each access's tables
     assert sum(bits.bit_count() for bits in decoded) < 50
+
+
+def test_the_tables_whose_chain_reaches_the_global_table_are_found_going_over_each_link_once(monkeypatch):
+    # every object sharing a class shares its chain of __index tables, which following each object's chain on its own
+    # goes over again for each of them
+    solvers = []
+    init = valueflow._Solver.__init__
+
+    def capture(self, *arguments):
+        solvers.append(self)
+        init(self, *arguments)
+    monkeypatch.setattr(valueflow._Solver, "__init__", capture)
+    levels, objects = 8, 60
+    chain = ["local c0 = setmetatable({}, {__index = _ENV}) c0.__index = c0"] + [
+        f"local c{i} = setmetatable({{}}, c{i - 1}) c{i}.__index = c{i}" for i in range(1, levels)]
+    made = [f"local o{i} = setmetatable({{}}, c{levels - 1}) printh(o{i}.speed)" for i in range(objects)]
+    solved("speed = 1\nfunction main()\n" + "\n".join(chain + made) + "\nend")
+    solver = solvers[-1]
+    reads = solver.table_global_reads()
+    asked = []
+    held = solver.held
+    monkeypatch.setattr(solver, "held", lambda node: asked.append(node) or held(node))
+    found = [reads(fid, op) for fid, function in solver.functions.items() if isinstance(fid, int)
+             for block in function.blocks for op in block.operations if isinstance(op, ir.LoadIndex)]
+    assert found.count(frozenset({"speed"})) == objects
+    # each table's metatables once, and each metatable's __index tables once
+    assert len(asked) <= 2 * (objects + levels) + 3 * levels + 10

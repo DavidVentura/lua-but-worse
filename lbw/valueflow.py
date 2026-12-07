@@ -1596,33 +1596,12 @@ class _Solver:
         for key in self.done:
             if key[0] == "function":
                 contexts[key[1].function].append(key[1])
-        reaching: dict[int, bool] = {}
         # the start order tracks the globals the cart assigns, which are all its keys can name
         names = {p8scii.encode(name): name for name in self.res.assigned_globals}
 
         def held(key: tuple) -> frozenset:
             node = self.ids.get(key)
             return self.held(node) if node is not None else frozenset()
-
-        def chain_reaches(site: int) -> bool:
-            found = reaching.get(site)
-            if found is not None:
-                return found
-            seen, pending = {site}, [site]
-            while pending:
-                current = pending.pop()
-                if current == GLOBALS:
-                    reaching[site] = True
-                    return True
-                for meta in held(("meta", current)):
-                    if not isinstance(meta, Table):
-                        continue
-                    for handler in held(("field", meta.site, b"__index")) | held(("strings", meta.site)):
-                        if isinstance(handler, Table) and handler.site not in seen:
-                            seen.add(handler.site)
-                            pending.append(handler.site)
-            reaching[site] = False
-            return False
 
         def keyed(fid: int, key: ir.Value) -> GlobalReads:
             constant = self.functions[fid].constants.get(key)
@@ -1639,9 +1618,32 @@ class _Solver:
 
         def reaching_tables() -> tuple[int, int]:
             if not reaching_bits:
+                # backwards from the global table along the links from a table to its __index tables, once for every
+                # table: following each table's chain on its own goes again over the chains they share
+                handlers: dict[int, list[int]] = {}
+                before: dict[int, list[int]] = defaultdict(list)
+                for value in self.index:
+                    if not isinstance(value, Table):
+                        continue
+                    for meta in held(("meta", value.site)):
+                        if not isinstance(meta, Table):
+                            continue
+                        found_handlers = handlers.get(meta.site)
+                        if found_handlers is None:
+                            found_handlers = handlers[meta.site] = [
+                                handler.site for handler in held(("field", meta.site, b"__index")) | held(("strings", meta.site))
+                                if isinstance(handler, Table)]
+                        for handler in found_handlers:
+                            before[handler].append(value.site)
+                reaching, pending = {GLOBALS}, [GLOBALS]
+                while pending:
+                    for site in before[pending.pop()]:
+                        if site not in reaching:
+                            reaching.add(site)
+                            pending.append(site)
                 found = 0
                 for value, index in self.index.items():
-                    if isinstance(value, Table) and chain_reaches(value.site):
+                    if isinstance(value, Table) and value.site in reaching:
                         found |= 1 << index
                 own = self.index.get(Table(GLOBALS))
                 reaching_bits.extend((0 if own is None else 1 << own, found))
