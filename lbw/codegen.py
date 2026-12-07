@@ -484,6 +484,23 @@ class CartGen:
         self.function_infos = {id(info): info for info, _ in self.function_bodies()}
         self.captured_functions = frozenset(fid for fid, info in self.function_infos.items() if info.upvalues)
         self.function_globals = {id(info): name for name, info in self.known_globals.items()}
+        self.unread_globals = self.find_unread_globals(escaping)
+
+    def find_unread_globals(self, escaping: set[str]) -> frozenset[str]:
+        """Known global functions nothing reads as a value: direct calls go straight to them, so the closure their
+        definition would store is never looked at, nor the generic body behind it."""
+        if self.uses_env or self.res.chunk_env is not None or self.hosted is not None:
+            return frozenset()
+        loaded = set()
+        for function in self.lowered_functions.values():
+            blocks = function.blocks + function.unreachable
+            # a direct call still loads its callee, but leaves the load unused, which writes no code
+            used = {value for block in blocks for item in [*block.operations, block.end] for value in ir.operands(item)}
+            loaded |= {op.binding.name for block in blocks for op in block.operations
+                       if isinstance(op, ir.Load) and isinstance(op.binding, GlobalRef) and op.result in used}
+        # one with upvalues is called through its closure, which the global holds
+        return frozenset(name for name, info in self.known_globals.items()
+                         if name not in escaping and name not in loaded and not info.upvalues)
 
     def metamethod_call(self, facts, op: ir.Compute) -> Optional[MetamethodCall]:
         """The cart function an arithmetic operator calls through its native entry, when the flow shows every table
@@ -604,6 +621,11 @@ class CartGen:
     def builtin_symbol(self, name: str) -> str:
         return self.builtins[name]
 
+    @staticmethod
+    def closure_cache(name: str) -> str:
+        """Where rt_closure_static keeps the one closure of a function without upvalues, by the function's C name."""
+        return f"CLOSURES.{name}"
+
     def builtin_wrapper(self, name: str) -> str:
         self.used_wrappers.add(name)
         return f"bw_{self.global_safe(name)}"
@@ -697,8 +719,11 @@ class CartGen:
         out += [f"    {self.c_string(value)}" for value, _ in consts] or ['    ""']
         out[-1] += ";"
         out.append(f"static const uint16_t K_OFFSETS[{len(offsets)}] = {{{', '.join(map(str, offsets))}}};")
+        # one struct, so a restart forgets every closure with one memset rather than a store for each
+        caches = [*self.function_names.values(), *sorted(self.builtin_wrapper(n) for n in self.used_wrappers)] \
+            + (["env_index", "env_newindex"] if self.uses_env else [])
+        out.append(f"static struct {{ uint32_t {', '.join(caches)}; }} CLOSURES;")
         for info_id, name in self.function_names.items():
-            out.append(f"static uint32_t {name}_cache;")
             if info_id in self.unreached:
                 continue
             upvalues = self.function_infos[info_id].upvalues
@@ -712,7 +737,6 @@ class CartGen:
                        + ' { (void)self; (void)out; (void)nout; (void)args; (void)nargs; rt_error("called a function proven never called"); }')
         for name in sorted(self.used_wrappers):
             w = self.builtin_wrapper(name)
-            out.append(f"static uint32_t {w}_cache;")
             out.append(closure_signature(w) + f" {{ (void)self; {self.builtins[name]}(out, nout, args, nargs); }}")
         out.append("")
         for body in bodies:
@@ -801,9 +825,8 @@ class CartGen:
         ] + [f"    [{k}] = {v}," for k, v in sorted(entries.items())] + [
             "};",
             f"static const rt_fn ENV_BUILTIN_FN[{max(len(wrappers), 1)}] = {{{', '.join(wrappers) or 'NULL'}}};",
-            f"static uint32_t* const ENV_BUILTIN_CACHE[{max(len(wrappers), 1)}] = {{{', '.join(f'&{w}_cache' for w in wrappers) or 'NULL'}}};",
+            f"static uint32_t* const ENV_BUILTIN_CACHE[{max(len(wrappers), 1)}] = {{{', '.join(f'&{self.closure_cache(w)}' for w in wrappers) or 'NULL'}}};",
             f"static const int32_t ENV_GLYPH_BITS[{max(len(glyph_bits), 1)}] = {{{', '.join(glyph_bits) or '0'}}};",
-            "static uint32_t env_index_cache, env_newindex_cache;",
             "",
             "// cart strings are handles 0..RT_CHAR_STRS+K-1, so a key's handle finds its entry",
             "static env_name env_name_of(rt_value key) {",
@@ -848,9 +871,9 @@ class CartGen:
             "    ENV = rt_table_new(0, 0);",
             "    rt_value meta = rt_table_new(0, 2);",
             "    rt_value f = RT_NIL_V;",
-            "    rt_closure_static(&f, env_index, &env_index_cache);",
+            f"    rt_closure_static(&f, env_index, &{self.closure_cache('env_index')});",
             f"    rt_rawset(meta, RT_STR_V({index_key}), f);",
-            "    rt_closure_static(&f, env_newindex, &env_newindex_cache);",
+            f"    rt_closure_static(&f, env_newindex, &{self.closure_cache('env_newindex')});",
             f"    rt_rawset(meta, RT_STR_V({newindex_key}), f);",
             "    rt_release(&f);",
             "    rt_setmetatable(ENV, meta);",
@@ -864,7 +887,7 @@ class CartGen:
         # a cart that redefines a builtin reads the original first (`_pal = pal`), so the global starts as it;
         # built first, since naming a wrapper is what makes it one the reset below must clear
         seeding = [
-            f"    rt_closure_static(&G[{gi}], {self.builtin_wrapper(name)}, &{self.builtin_wrapper(name)}_cache);"
+            f"    rt_closure_static(&G[{gi}], {self.builtin_wrapper(name)}, &{self.closure_cache(self.builtin_wrapper(name))});"
             for name, gi in sorted(self.globals.items(), key=lambda kv: kv[1]) if name in self.builtins
         ] + [
             # pico-8 starts the glyph globals at their buttons and patterns, and a cart may assign them
@@ -875,9 +898,7 @@ class CartGen:
             "static void run_main(void) {",
             # a restarted cart runs again from nothing: the runtime was reset, so these point at freed objects
             "    memset(G, 0, sizeof(G));",
-        ] + [f"    {name}_cache = 0;" for name in self.function_names.values()
-        ] + [f"    {w}_cache = 0;" for w in sorted(self.builtin_wrapper(n) for n in self.used_wrappers)
-        ] + (["    env_index_cache = 0;", "    env_newindex_cache = 0;"] if self.uses_env else []) + [
+            "    memset(&CLOSURES, 0, sizeof(CLOSURES));",
             f"    rt_register_cart_strs(K_BYTES, K_OFFSETS, {nconsts}, K);",
             "    rt_register_tables(&TV);",
         ] + (["    env_init();"] if self.uses_env else []) + seeding + [

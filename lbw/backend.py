@@ -300,6 +300,13 @@ class FunctionEmitter:
         # operations whose work another one does, which write no code of their own
         self.folded: set[int] = set()
         self.joined_numbers: dict[int, tuple[ir.Value, ...]] = {}
+        for block in self.function.blocks:
+            for op in block.operations:
+                if isinstance(op, ir.Store) and isinstance(op.binding, GlobalRef) \
+                        and op.binding.name in self.cart.unread_globals:
+                    assert isinstance(self.definitions[op.value][2], ir.Closure), "an unread global is only defined"
+                    # a definition nothing reads: its closure then has no use either, so neither is made
+                    self.folded.add(id(op))
         self.find_data_runs()
         self.find_appends()
         self.find_joined_numbers()
@@ -1439,7 +1446,7 @@ class FunctionEmitter:
             case GlobalRef(name) if self.cart.is_builtin(name):
                 slot = self.slot()
                 wrapper = self.cart.builtin_wrapper(name)
-                self.emit(f"rt_closure_static(&{self.slot_ref(slot)}, {wrapper}, &{wrapper}_cache);")
+                self.emit(f"rt_closure_static(&{self.slot_ref(slot)}, {wrapper}, &{self.cart.closure_cache(wrapper)});")
                 self.values[result] = Emitted(Repr.VALUE, self.slot_ref(slot), owned=slot)
             case GlobalRef(name):
                 self.define(result, Repr.VALUE, CReference(f"G[{self.cart.global_index(name)}]"), Validity.MUTABLE)
@@ -2090,10 +2097,10 @@ class FunctionEmitter:
             if info.upvalues:
                 self.fill(target, f"rt_closure_new({UNREACHABLE}, 0, NULL)")
             else:
-                self.emit(f"rt_closure_static(&{target}, {UNREACHABLE}, &{c_name}_cache);")
+                self.emit(f"rt_closure_static(&{target}, {UNREACHABLE}, &{self.cart.closure_cache(c_name)});")
             return
         if not info.upvalues:
-            self.emit(f"rt_closure_static(&{target}, {c_name}, &{c_name}_cache);")
+            self.emit(f"rt_closure_static(&{target}, {c_name}, &{self.cart.closure_cache(c_name)});")
             return
         self.fill(target, f"rt_closure_new({c_name}, {len(info.upvalues)}, {c_name}_boxed)")
         c = self.new_label("cl")
@@ -2120,7 +2127,7 @@ class FunctionEmitter:
         if self.info.upvalues:
             same = f"{value}.idx == self->idx"
         else:
-            same = f"{value}.idx + 1 == {self.cart.function_name(self.info)}_cache"
+            same = f"{value}.idx + 1 == {self.cart.closure_cache(self.cart.function_name(self.info))}"
         self.define_boolean(result, f"{value}.tag == RT_FUN && {same}")
 
     def numeric_state(self, state: ir.Value, start: ir.Value, stop: ir.Value, step: ir.Value):

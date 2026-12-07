@@ -64,6 +64,33 @@ def test_optional_arguments_and_escaping_functions_keep_generic_entries():
     assert "rt_std_sin(" in generated
 
 
+def test_functions_only_called_by_name_make_no_closure(tmp_path, run_cart):
+    source = """
+    local counted = 0
+    function direct(x) return x + 1 end
+    function captures() counted += 1 return counted end
+    function named(x) return x * 2 end
+    kept = named
+    function main()
+        __internal_debug_assert_eq(direct(1), 2)
+        __internal_debug_assert_eq(captures(), 1)
+        __internal_debug_assert_eq(kept(3), 6)
+        __internal_debug_assert_eq(named(4), 8)
+        printh("ok")
+        return 0
+    end
+    """
+    generated = compile_source(EVALUATOR, source, test_hooks=True)
+    assert not re.search(r"rt_closure_static\([^;]*\bf\d+_direct\b", generated)
+    assert re.search(r"rt_closure_static\([^;]*\bf\d+_named\b", generated)
+    # one with upvalues is called through the closure its global holds
+    assert re.search(r"rt_closure_new\(f\d+_captures\b", generated)
+    assert "memset(&CLOSURES, 0, sizeof(CLOSURES));" in generated
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ["ok"]
+
+
 def test_expanding_and_extra_arguments_use_tagged_numeric_entries():
     generated = compile_source(EVALUATOR, """
     function pair() return 1, 2 end
