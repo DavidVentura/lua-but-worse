@@ -131,3 +131,24 @@ def test_a_call_that_goes_megamorphic_leaves_no_context_of_its_own_for_what_it_r
     first = function(infos, "f0").index
     reached = [context for context in flow.contexts if context.function == first]
     assert reached and all(context.site == valueflow.MERGED for context in reached), reached
+
+
+def test_a_merged_call_calls_what_it_reaches_after_merging():
+    count = valueflow.MEGAMORPHIC + 6
+    functions = "\n".join(f"function f{i}(x) return x end" for i in range(count))
+    listed = ",".join(f"f{i}" for i in range(count))
+    flow, infos = solved(f'''
+    {functions}
+    function late(x) return x end
+    fs={{{listed}}}
+    function main()
+        local g=fs[flr(rnd({count}))+1]
+        g(1)
+    end
+    function _update()
+        add(fs,late)
+    end
+    ''')
+    late = function(infos, "late").index
+    reached = [context for context in flow.contexts if context.function == late]
+    assert reached and all(context.site == valueflow.MERGED for context in reached), reached

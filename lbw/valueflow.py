@@ -1646,6 +1646,9 @@ class _Solver:
         reached: set[AbstractValue] = set()
 
         def react(new):
+            # merged, it calls what it reaches through the merged call, and what it reaches past that needn't be kept
+            if len(reached) > megamorphic:
+                return
             accepted = [c for c in new if accept(c)]
             reached.update(map(self.syntactic_value, accepted))
             if len(reached) > megamorphic:
