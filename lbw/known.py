@@ -13,15 +13,15 @@ so a value is a constant here only where it is the same constant in each of them
 """
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from typing import Optional
+from typing import Optional, TypeGuard, Union
 
 from . import ir
 from .builtin_facts import Builtin, Calls
 from .construction import first_metatables
 from .lattice import NUM, STR, TAB, Body, Shapes
-from .resolve import LocalRef
+from .resolve import Binding, LocalRef
 from .table_facts import Access, TableFacts
-from .valueflow import Primitive, Str, Table, ValueFlow, kinds
+from .valueflow import AbstractValue, Primitive, Str, Table, ValueFlow, kinds
 
 _CONSTANTS = {Primitive.NIL: None, Primitive.FALSE: False, Primitive.TRUE: True}
 _ORDERED = (ir.Operator.LESS, ir.Operator.LESS_EQUAL, ir.Operator.GREATER, ir.Operator.GREATER_EQUAL)
@@ -45,7 +45,7 @@ class _Quiet:
         self.fid, self.flow, self.body, self.facts = fid, flow, body, facts
         self.tables = TableFacts(flow)
 
-    def values(self, value: ir.Value) -> frozenset:
+    def values(self, value: ir.Value) -> frozenset[AbstractValue]:
         return self.flow.body_value(self.fid, self.body, value)
 
     def __call__(self, op: ir.Operation, constants: Mapping[ir.Value, object]) -> bool:
@@ -59,11 +59,12 @@ class _Quiet:
                 return self.operator(op)
             case ir.LoadIndex(_, owner, key, mode):
                 owners = self.values(owner)
-                if not owners or not all(isinstance(value, Table) for value in owners):
+                tables = [value for value in owners if isinstance(value, Table)]
+                if not owners or len(tables) != len(owners):
                     return False
                 constant = constants.get(key)
                 named = constant if isinstance(constant, (bytes, int)) and not isinstance(constant, bool) else None
-                sites = frozenset(value.site for value in owners)
+                sites = frozenset(table.site for table in tables)
                 return not self.tables.index_invokes(Shapes(sites), mode, named) \
                     and (mode == ir.IndexMode.RAW or all(self.chain_ends(site, set()) for site in sites))
             case ir.Call(_, ir.Builtin(name)):
@@ -104,14 +105,16 @@ class _Quiet:
         return all(t == NUM for t in types)
 
 
-def _constant(values: frozenset):
+def _constant(values: frozenset[AbstractValue]) -> Union[ir.ConstantValue, frozenset[AbstractValue]]:
     """The constant every value of the set is, or the set itself when it isn't one."""
     if len(values) != 1:
         return values
     value = next(iter(values))
     if isinstance(value, Str):
         return value.value
-    return _CONSTANTS.get(value, values)
+    if isinstance(value, Primitive) and value in _CONSTANTS:
+        return _CONSTANTS[value]
+    return values
 
 
 def settle(function: ir.Function, flow: ValueFlow, body: Body, facts: Mapping[str, Builtin]) -> Settled:
@@ -139,18 +142,18 @@ def settle(function: ir.Function, flow: ValueFlow, body: Body, facts: Mapping[st
     unobserved = _Unobserved(blocks, quiet, constants, first_metatables(replace(function, blocks=tuple(blocks))))
     blocks = [replace(block, operations=tuple(op for op in block.operations if id(op) in unobserved.live))
               for block in blocks]
-    results = {value for block in blocks for op in block.operations for value in ir.results(op)}
+    kept = {value for block in blocks for op in block.operations for value in ir.results(op)}
     # a table nothing builds takes none of the frame's storage
     targets = {op.storage if isinstance(op, ir.Allocate) else op.result_storage
                for block in blocks for op in block.operations if isinstance(op, (ir.Allocate, ir.Call, ir.Compute))}
     settled = replace(function, blocks=tuple(blocks),
                       frame_storage=tuple(target for target in function.frame_storage if target in targets),
-                      calls={source: call for source, call in function.calls.items() if call.result in results},
-                      expressions={source: value for source, value in function.expressions.items() if value in results})
+                      calls={source: call for source, call in function.calls.items() if call.result in kept},
+                      expressions={source: value for source, value in function.expressions.items() if value in kept})
     return Settled(settled, made, unobserved.dropped, unobserved.tables)
 
 
-def _plain(binding) -> bool:
+def _plain(binding: Binding | ir.Cell) -> TypeGuard[LocalRef]:
     # a local no closure shares is read only by its loads
     return isinstance(binding, LocalRef) and not binding.var.captured
 
@@ -204,17 +207,17 @@ class _Unobserved:
         self.dropped = sum(not isinstance(op, (ir.Constant, ir.Load, ir.Store)) for op in dropped)
         self.tables = sum(isinstance(op, ir.Allocate) for op in dropped)
 
-    def reached(self, op: ir.Operation):
+    def reached(self, op: ir.Operation) -> None:
         if id(op) not in self.live:
             self.live.add(id(op))
             self.pending.append(op)
 
-    def used(self, value: ir.Value):
+    def used(self, value: ir.Value) -> None:
         op = self.definitions.get(value)
         if op is not None:
             self.reached(op)
 
-    def table(self, value: ir.Value, seen: frozenset = frozenset()) -> Optional[ir.Value]:
+    def table(self, value: ir.Value, seen: frozenset[ir.Value] = frozenset()) -> Optional[ir.Value]:
         """The table built here that the value always is, through aliases, setmetatable and the locals holding it."""
         if value in seen:
             return None
@@ -224,11 +227,11 @@ class _Unobserved:
                 return result
             case ir.Alias(_, aliased) | ir.SetMetatable(_, aliased, _):
                 return self.table(aliased, seen | {value})
-            case ir.Load(_, binding) if binding in self.held:
+            case ir.Load(_, LocalRef() as binding) if binding in self.held:
                 return self.held[binding]
         return None
 
-    def hold(self):
+    def hold(self) -> None:
         """Finds the plain locals every store gives one table built here, or nil, by that table."""
         held = self.held
         changed = True
@@ -238,8 +241,8 @@ class _Unobserved:
                 if binding in held:
                     continue
                 tables = {self.table(store.value) for store in stores if self.constants.get(store.value, ...) is not None}
-                if len(tables) == 1 and None not in tables:
-                    held[binding] = tables.pop()
+                if len(tables) == 1 and (table := next(iter(tables))) is not None:
+                    held[binding] = table
                     changed = True
 
     def attached_to(self, op: ir.Operation) -> Optional[ir.Value]:
