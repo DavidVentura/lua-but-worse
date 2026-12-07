@@ -19,8 +19,8 @@ static rt_layout boxed_layout(uint8_t n, uint16_t* keys, uint8_t* index, uint16_
         while (index[slot]) slot = (slot + 1) & (cap - 1);
         index[slot] = i + 1;
     }
-    return (rt_layout){cap, 1, n, n, 0, 0, 0, 0, 0, RT_SLOT_BOXED, n * sizeof(rt_value), n * sizeof(rt_value), keys,
-                       index};
+    return (rt_layout){.cap = cap, .id = 1, .n = n, .refs = n, .elements = RT_SLOT_BOXED, .counts = {[RT_SLOT_BOXED] = n},
+                       .bytes = n * sizeof(rt_value), .handles = n * sizeof(rt_value), .keys = keys, .index = index};
 }
 static void strings(uint16_t n) {
     static char bytes[64 * 3 + 1];

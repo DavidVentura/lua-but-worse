@@ -256,30 +256,29 @@ uint16_t rt_str_len(rt_value s);
 // ---- tables ----
 rt_value rt_table_new(uint16_t narr, uint16_t nhash);
 
+#include "slot_kinds.h"
 // A constructor whose keys are all constant strings, laid out by the compiler (lbw/layout.py): the shared
 // index has `cap` entries, each holding a value-slot index plus one, or zero for an empty slot.
-// Its slots are sorted by what each can hold (lbw/slots.py), and their counts say where each slot is: the first
-// `boxed` are rt_values, and the rest keep their values unboxed, `bytes` of values in all. The maybe-number slots
-// come in groups of 32 after a word whose bits say which of them hold a number, so a slot's word is found from its
-// offset and bit alone; then the number slots, both as fix32; then from `handles` the string, table and function
-// handles, each its index plus one or 0 for nil; then a byte for each truth slot (0 nil, 1 false, 2 true). Zeroed,
+// Its slots are sorted by what each can hold (lbw/slots.py), and the count of each kind says where each slot is: the
+// boxed ones first, as rt_values, and the rest unboxed, `bytes` of values in all. The maybe-number slots come in
+// groups of 32 after a word whose bits say which of them hold a number, so a slot's word is found from its offset
+// and bit alone; then the number slots, both as fix32; then from `handles` the handles, each its index plus one or 0
+// for nil, those that may hold a reference first; then a byte for each truth slot (0 nil, 1 false, 2 true). Zeroed,
 // every unboxed slot is nil.
 typedef struct {
     uint16_t cap;
     uint16_t id;
     uint8_t n;
-    uint8_t boxed;
-    uint8_t maybe_numbers, numbers, strings, tables, functions;
+    // the slots that may hold a reference: the boxed ones, then the handles of kinds that may (RT_KINDS_RELEASED)
+    uint8_t refs;
     // the element kind of its tables' array parts
     uint8_t elements;
+    uint8_t counts[RT_SLOT_KINDS];
     uint16_t bytes;
     uint16_t handles;
     const uint16_t* keys;
     const uint8_t* index;
 } rt_layout;
-// what a slot holds, in the order a layout keeps them (lbw/slots.py SlotKind)
-typedef enum { RT_SLOT_BOXED, RT_SLOT_MAYBE_NUMBER, RT_SLOT_NUMBER, RT_SLOT_STRING, RT_SLOT_TABLE, RT_SLOT_FUNCTION,
-               RT_SLOT_TRUTH } rt_slot_kind;
 // Each handle space starts with its pinned objects, which count no references and live until the cart is reset: the
 // strings below `strs` (the one-byte strings, the cart's constants and the runtime's own names), the closures
 // below `funs` (one for each of the cart's functions without upvalues, rt_register_closures) and the tables below
@@ -290,13 +289,38 @@ typedef struct {
     uint16_t funs;
     uint16_t tabs;
 } rt_pinned;
-static inline rt_value rt_handle_value(rt_pinned pinned, rt_slot_kind kind, uint16_t idx) {
-    switch (kind) {
-        case RT_SLOT_STRING: return (rt_value){.tag = idx < pinned.strs ? RT_STR_PINNED : RT_STR_COUNTED, .idx = idx};
-        case RT_SLOT_TABLE: return (rt_value){.tag = idx < pinned.tabs ? RT_TAB_PINNED : RT_TAB, .idx = idx};
-        default: return (rt_value){.tag = idx < pinned.funs ? RT_FUN_PINNED : RT_FUN_COUNTED, .idx = idx};
+// forced, as every kind fact is, so that a kind passed as a constant folds to its own few instructions
+static inline __attribute__((always_inline)) uint16_t rt_pinned_count(rt_pinned pinned, rt_type type) {
+    switch (type) {
+        case RT_TYPE_STR: return pinned.strs;
+        case RT_TYPE_TAB: return pinned.tabs;
+        case RT_TYPE_FUN: return pinned.funs;
+        case RT_TYPE_NIL:
+        case RT_TYPE_BOOL:
+        case RT_TYPE_NUM:
+        case RT_TYPE_THREAD:
+        case RT_TYPE_LOCAL_TAB:
+            break;
     }
+    rt_error("no pinned handles of type %u", (unsigned)type);
 }
+// a handle as a value: a pinned object's tag is its type alone, a counted one's has RT_COUNTED too
+static inline __attribute__((always_inline)) rt_value rt_handle_value(rt_pinned pinned, rt_slot_kind kind,
+                                                                      uint16_t idx) {
+    rt_type type = rt_kind_type(kind);
+    switch (rt_kind_holds(kind)) {
+        case RT_HOLDS_NEVER_COUNTED: return (rt_value){.tag = type, .idx = idx};
+        case RT_HOLDS_ALWAYS_COUNTED: return (rt_value){.tag = type | RT_COUNTED, .idx = idx};
+        case RT_HOLDS_TAG_SAYS:
+            return (rt_value){.tag = idx < rt_pinned_count(pinned, type) ? type : type | RT_COUNTED, .idx = idx};
+    }
+    rt_error("not a slot kind: %u", (unsigned)kind);
+}
+_Static_assert((unsigned)RT_STR_PINNED == RT_TYPE_STR && (unsigned)RT_TAB_PINNED == RT_TYPE_TAB
+               && (unsigned)RT_FUN_PINNED == RT_TYPE_FUN && (unsigned)RT_STR_COUNTED == (RT_TYPE_STR | RT_COUNTED)
+               && (unsigned)RT_TAB == (RT_TYPE_TAB | RT_COUNTED)
+               && (unsigned)RT_FUN_COUNTED == (RT_TYPE_FUN | RT_COUNTED),
+               "a handle's tag is its type, and RT_COUNTED if counted");
 typedef struct rt_entry rt_entry;
 typedef struct rt_table_storage rt_table_storage;
 // A table's integer keys 1..arr_len, and every key its layout lacks
@@ -338,7 +362,7 @@ struct rt_table_storage {
     // the storage taken from the arena before this one, which a rewind retires after it
     struct rt_table_storage* below;
     uint16_t capacity;
-    // counted only when checking lifetimes (RT_COUNTED_LAST)
+    // counted only when checking lifetimes (RT_CHECK_LOCAL_LIFETIMES)
     uint16_t refs;
     rt_table header;
     // then capacity values
@@ -371,20 +395,26 @@ void rt_tables_from_data(const uint8_t* data, rt_table_storage* const* storages,
                          rt_value* outputs);
 // an unboxed slot of a table's values, at an offset in bytes the compiler worked out from its layout
 #define RT_SLOT(values, type, offset) (*(type*)((uint8_t*)(values) + (offset)))
-// a constructor's value for an unboxed slot: the handle as the slot keeps it, with
-// its reference taken by rt_shape_refs; a value of a kind the slot doesn't keep means the compiler's proof was wrong
+// a value for an unboxed slot or element of a handle kind: the handle as the slot keeps it, with its reference taken
+// by rt_shape_refs; a value of a type, or counted when the kind says it never or always is, that the kind doesn't
+// keep means the compiler's proof was wrong
 static inline uint16_t rt_shape_handle(rt_value value, rt_slot_kind kind) {
     if (value.tag == RT_NIL) return 0;
     // a table built in a frame's storage has no handle, and its type isn't RT_TYPE_TAB
-    rt_type type = kind == RT_SLOT_STRING ? RT_TYPE_STR : kind == RT_SLOT_TABLE ? RT_TYPE_TAB : RT_TYPE_FUN;
-    if (rt_type_of(value) != type) rt_error("a %s value in a field kept for another kind", rt_typename(value));
+    if (rt_type_of(value) != rt_kind_type(kind)) {
+        rt_error("a %s value in a field kept for another kind", rt_typename(value));
+    }
+    switch (rt_kind_holds(kind)) {
+        case RT_HOLDS_NEVER_COUNTED:
+            if (value.tag & RT_COUNTED) rt_error("a counted %s in a place kept for pinned ones", rt_typename(value));
+            break;
+        case RT_HOLDS_ALWAYS_COUNTED:
+            if (!(value.tag & RT_COUNTED)) rt_error("a pinned %s in a place kept for counted ones", rt_typename(value));
+            break;
+        case RT_HOLDS_TAG_SAYS:
+            break;
+    }
     return (uint16_t)(value.idx + 1);
-}
-// a positional constructor's value for an array kept as handles: an array of tables holds counted ones only (lbw
-// keeps an array that may hold a pinned table as values), so the runtime reads its handles without testing them
-static inline uint16_t rt_element_handle(rt_value value, rt_slot_kind kind) {
-    if (kind == RT_SLOT_TABLE && value.tag == RT_TAB_PINNED) rt_error("a pinned table in an array kept for counted tables");
-    return rt_shape_handle(value, kind);
 }
 static inline int32_t rt_shape_number(rt_value value) {
     if (value.tag != RT_NUM) rt_error("a %s value in a field kept for numbers", rt_typename(value));
@@ -542,7 +572,9 @@ void rt_pin_table(rt_value* table, uint16_t handle);
 // reports
 #define RT_PLACE_ABSENT 0x40000000u
 #define RT_PLACE_PRESENT(place) ((place) >> 31)
-#define RT_PLACE_KIND(place) ((rt_slot_kind)((place) >> 24 & 7u))
+#define RT_PLACE_KIND_MASK 7u
+_Static_assert(RT_SLOT_KINDS <= RT_PLACE_KIND_MASK + 1, "a place has room for every slot kind");
+#define RT_PLACE_KIND(place) ((rt_slot_kind)((place) >> 24 & RT_PLACE_KIND_MASK))
 #define RT_PLACE_BIT(place) ((uint8_t)((place) >> 16 & 31u))
 #define RT_PLACE_OFFSET(place) ((uint16_t)(place))
 // a table's values, for the tables of a layout the compiler proved, which a checking build verifies instead
@@ -582,20 +614,23 @@ static inline rt_value rt_maybe_number_at(const rt_value* values, uint16_t offse
     if (!(RT_PRESENCE(values, offset, bit) >> (bit % 32u) & 1u)) return RT_NIL_V;
     return RT_NUM_BITS(RT_SLOT(values, int32_t, offset));
 }
+// a handle slot's value, for a kind every caller passes as a constant
+static inline __attribute__((always_inline)) rt_value rt_handle_at(rt_pinned pinned, const rt_value* values,
+                                                                   uint16_t offset, rt_slot_kind kind) {
+    uint16_t handle = RT_SLOT(values, uint16_t, offset);
+    return handle ? rt_handle_value(pinned, kind, handle - 1u) : RT_NIL_V;
+}
 // one reader per handle kind, as a reader taking the kind keeps a branch on it wherever it isn't inlined
 static inline rt_value rt_string_at(const rt_tables_view* view, const rt_value* values, uint16_t offset) {
-    uint16_t handle = RT_SLOT(values, uint16_t, offset);
-    return handle ? rt_handle_value(view->pinned, RT_SLOT_STRING, handle - 1u) : RT_NIL_V;
+    return rt_handle_at(view->pinned, values, offset, RT_SLOT_STRING);
 }
 static inline rt_value rt_table_at(const rt_tables_view* view, const rt_value* values, uint16_t offset) {
-    uint16_t handle = RT_SLOT(values, uint16_t, offset);
-    return handle ? rt_handle_value(view->pinned, RT_SLOT_TABLE, handle - 1u) : RT_NIL_V;
+    return rt_handle_at(view->pinned, values, offset, RT_SLOT_TABLE);
 }
 // for a slot the compiler proved holds no pinned table, whose handle then needn't be tested, which a checking build
 // does instead
-static inline rt_value rt_counted_table_at(const rt_value* values, uint16_t offset) {
-    uint16_t handle = RT_SLOT(values, uint16_t, offset);
-    return handle ? (rt_value){.tag = RT_TAB, .idx = handle - 1u} : RT_NIL_V;
+static inline rt_value rt_counted_table_at(const rt_tables_view* view, const rt_value* values, uint16_t offset) {
+    return rt_handle_at(view->pinned, values, offset, RT_SLOT_COUNTED_TABLE);
 }
 static inline rt_value rt_checked_counted_table_at(const rt_tables_view* view, const rt_value* values, uint16_t offset) {
     rt_value t = rt_table_at(view, values, offset);
@@ -603,8 +638,7 @@ static inline rt_value rt_checked_counted_table_at(const rt_tables_view* view, c
     return t;
 }
 static inline rt_value rt_function_at(const rt_tables_view* view, const rt_value* values, uint16_t offset) {
-    uint16_t handle = RT_SLOT(values, uint16_t, offset);
-    return handle ? rt_handle_value(view->pinned, RT_SLOT_FUNCTION, handle - 1u) : RT_NIL_V;
+    return rt_handle_at(view->pinned, values, offset, RT_SLOT_FUNCTION);
 }
 static inline rt_value rt_truth_at(const rt_value* values, uint16_t offset) {
     uint8_t truth = RT_SLOT(values, uint8_t, offset);
@@ -620,8 +654,10 @@ static inline rt_value rt_load(const rt_tables_view* view, const rt_value* value
         case RT_SLOT_TRUTH: return rt_truth_at(values, offset);
         case RT_SLOT_STRING: return rt_string_at(view, values, offset);
         case RT_SLOT_TABLE: return rt_table_at(view, values, offset);
-        default: return rt_function_at(view, values, offset);
+        case RT_SLOT_COUNTED_TABLE: return rt_counted_table_at(view, values, offset);
+        case RT_SLOT_FUNCTION: return rt_function_at(view, values, offset);
     }
+    rt_error("not a slot kind: %u", (unsigned)RT_PLACE_KIND(place));
 }
 // what a row's place holds in t, nil where t's layout lacks the key
 static inline rt_value rt_place_get(const rt_tables_view* view, rt_value t, uint32_t place) {
@@ -629,7 +665,8 @@ static inline rt_value rt_place_get(const rt_tables_view* view, rt_value t, uint
 }
 // rt_place_get for a row whose places are all of one kind
 static inline rt_value rt_place_get_as(const rt_tables_view* view, rt_value t, uint32_t place, rt_slot_kind kind) {
-    return RT_PLACE_PRESENT(place) ? rt_load(view, rt_values_of(view, t), (place & 0xF8FFFFFFu) | (uint32_t)kind << 24) : RT_NIL_V;
+    if (!RT_PLACE_PRESENT(place)) return RT_NIL_V;
+    return rt_load(view, rt_values_of(view, t), (place & ~(RT_PLACE_KIND_MASK << 24)) | (uint32_t)kind << 24);
 }
 // the number at a row's place in t, for a row of number slots in every layout
 static inline int32_t rt_place_number(const rt_tables_view* view, rt_value t, uint32_t place) {
@@ -988,7 +1025,7 @@ static inline int32_t rt_std_bnot(rt_value a) {
 
 // Bumped whenever what carts and the firmware pass between them changes without changing the names below (a
 // value's layout, how it's passed): carts built for another number would load and then misbehave.
-#define RT_ABI 15
+#define RT_ABI 16
 
 // Every out-of-line symbol compiled carts may reference: the ELF loader resolves carts against this list,
 // so a function added above but missing here fails to load instead of linking against garbage.

@@ -246,7 +246,7 @@ def test_a_pinned_tables_handle_reads_back_pinned_and_is_never_freed(tmp_path, r
     uint16_t slots[2] = {(uint16_t)(kept.idx + 1), (uint16_t)(counted.idx + 1)};
     assert(rt_table_at(&view, (rt_value*)slots, 0).word == kept.word);
     assert(rt_table_at(&view, (rt_value*)slots, 2).word == counted.word);
-    assert(rt_counted_table_at((rt_value*)slots, 2).word == counted.word);
+    assert(rt_counted_table_at(&view, (rt_value*)slots, 2).word == counted.word);
     rt_setmetatable(counted, kept);
     assert(rt_getmetatable(counted).word == kept.word && rt_meta_of(&view, counted).word == kept.word);
     rt_decref(counted);
@@ -280,11 +280,11 @@ def test_a_pinned_table_in_an_array_kept_for_tables_stops_the_cart(tmp_path, run
     rt_value kept = rt_table_new(0, 0);
     rt_pin_table(&kept, 0);
     rt_value list = RT_NIL_V;
-    rt_array_begin(0, RT_SLOT_TABLE, NULL, &list);
-    rt_set_element_handle(list, 1 << 16, RT_SLOT_TABLE, kept);
+    rt_array_begin(0, RT_SLOT_COUNTED_TABLE, NULL, &list);
+    rt_set_element_handle(list, 1 << 16, RT_SLOT_COUNTED_TABLE, kept);
     """, tmp_path, runtime)
     assert run.returncode != 0
-    assert run.stdout == "runtime error: a pinned table in an array kept for counted tables\n"
+    assert run.stdout == "runtime error: a pinned table in a place kept for counted ones\n"
 
 
 # an array that may hold a pinned table keeps its elements as values, which read it back pinned
@@ -300,5 +300,5 @@ def test_an_array_that_may_hold_a_pinned_table_keeps_values(tmp_path, run_cart):
     """
     generated = compile_source(EVALUATOR, source, test_hooks=True)
     assert pinned_tables(generated) == 1
-    assert "RT_SLOT_TABLE, " not in generated
+    assert "RT_SLOT_COUNTED_TABLE, " not in generated
     assert run_lua(source, tmp_path, run_cart) == ["true", "false"]

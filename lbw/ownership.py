@@ -2,7 +2,8 @@ from enum import Enum, auto
 from typing import Container
 
 from .lattice import ANY, FUN, NONE, SCALAR, STR, only
-from .valueflow import AbstractValue, Fn, Native, Primitive, Str, Table
+from .slots import Counts
+from .valueflow import AbstractValue, Fn, Native, Primitive, Str, Table, kind
 
 
 class Lifetime(Enum):
@@ -55,3 +56,22 @@ def classify(types: int, lifetime: Lifetime) -> Ownership:
     if not types & (SCALAR | STR | FUN) and lifetime != Lifetime.MAY_BE_UNCOUNTED:
         return Ownership.COUNTED_REFERENCE
     return Ownership.MAYBE_COUNTED
+
+
+def counts(values: frozenset[AbstractValue], captured_functions: frozenset[int], framed: Container[int],
+           pinned: Container[int]) -> Counts:
+    """Whether the values other than nil a slot can hold may count references, may not, or both, each as the value
+    alone would be owned: a slot's kind takes this from here, so it never disagrees with the ownership of a value
+    stored into it."""
+    result = Counts(0)
+    for value in values:
+        if value == Primitive.NIL:
+            continue
+        match classify(kind(value), lifetime_of(frozenset((value,)), captured_functions, framed, pinned)):
+            case Ownership.SCALAR | Ownership.IMMORTAL_REFERENCE:
+                result |= Counts.UNCOUNTED
+            case Ownership.COUNTED_REFERENCE:
+                result |= Counts.COUNTED
+            case Ownership.MAYBE_COUNTED:
+                result |= Counts.COUNTED | Counts.UNCOUNTED
+    return result

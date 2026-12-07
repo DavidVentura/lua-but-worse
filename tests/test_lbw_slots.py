@@ -1,11 +1,29 @@
 import re
 import pytest
 
-from conftest import EVALUATOR
+from conftest import EVALUATOR, ROOT
 from lbw.compile import compile_source
 
 from lbw.lattice import FALSE, FUN, NIL, NONE, NUM, STR, TAB, THREAD, TRUE
-from lbw.slots import SlotKind, arrange, arrangements, element_kind, slot_kind
+from lbw.slots import Counts, Held, Repr, SlotKind, arrange, arrangements, element_kind, runtime_header, \
+    slot_kind
+
+# values that count references as their tags say, as most a slot holds do
+EITHER = Counts.COUNTED | Counts.UNCOUNTED
+
+
+def test_the_runtime_keeps_the_kinds_the_compiler_defines():
+    assert (ROOT / "rt" / "slot_kinds.h").read_text() == runtime_header(), "regenerate it: python -m lbw.slots"
+
+
+def test_a_layout_keeps_its_references_first_so_their_numbers_follow_from_their_offsets():
+    order = list(SlotKind)
+    assert order[0] == SlotKind.BOXED and order[-1].facts.repr == Repr.BYTE
+    handles = [kind for kind in order if kind.facts.repr == Repr.HANDLE]
+    first = order.index(handles[0])
+    assert order[first:first + len(handles)] == handles
+    references = [kind.facts.is_reference for kind in handles]
+    assert references == sorted(references, reverse=True)
 
 
 @pytest.mark.parametrize('kinds, expected', [
@@ -25,17 +43,26 @@ from lbw.slots import SlotKind, arrange, arrangements, element_kind, slot_kind
     (NONE, SlotKind.BOXED),
 ])
 def test_a_slot_kind_follows_from_what_its_key_can_hold(kinds, expected):
-    assert slot_kind(kinds) == expected
+    assert slot_kind(Held(kinds, EITHER)) == expected
 
 
 @pytest.mark.parametrize('kinds, expected', [
     (NUM, SlotKind.NUMBER),
     (NUM | NIL, SlotKind.BOXED),
-    (TAB | NIL, SlotKind.TABLE),
     (FALSE | TRUE, SlotKind.TRUTH),
 ])
 def test_an_array_keeps_numbers_unboxed_only_when_none_can_be_nil(kinds, expected):
-    assert element_kind(kinds) == expected
+    assert element_kind(Held(kinds, Counts.UNCOUNTED)) == expected
+
+
+@pytest.mark.parametrize('counts, expected', [
+    (Counts.COUNTED, SlotKind.COUNTED_TABLE),
+    (EITHER, SlotKind.BOXED),
+    (Counts.UNCOUNTED, SlotKind.BOXED),
+])
+def test_an_array_keeps_tables_as_handles_only_when_every_one_is_counted(counts, expected):
+    assert element_kind(Held(TAB | NIL, counts)) == expected
+    assert slot_kind(Held(TAB | NIL, counts)) == SlotKind.TABLE
 
 
 def test_slots_are_sorted_by_kind_keeping_the_order_of_keys_of_one_kind():
@@ -51,17 +78,22 @@ def test_slots_are_sorted_by_kind_keeping_the_order_of_keys_of_one_kind():
 
 def test_constructors_with_the_same_keys_share_a_layout_holding_what_either_holds():
     keys = (b"x", b"label")
-    layouts = arrangements({1: keys, 2: keys, 3: (b"x",)}, {1: (NUM, STR), 2: (NUM | NIL, STR), 3: (STR,)}, frozenset(),
-                           {1: TAB, 2: TAB | NIL, 3: NUM}, frozenset())
+    def held(kinds: int) -> Held:
+        return Held(kinds, Counts.COUNTED if kinds & TAB else EITHER)
+
+    layouts = arrangements({1: keys, 2: keys, 3: (b"x",)},
+                           {1: (held(NUM), held(STR)), 2: (held(NUM | NIL), held(STR)), 3: (held(STR),)}, frozenset(),
+                           {1: held(TAB), 2: held(TAB | NIL), 3: held(NUM)}, frozenset())
     assert layouts[keys].kinds == (SlotKind.MAYBE_NUMBER, SlotKind.STRING)
-    assert layouts[keys].elements == SlotKind.TABLE
+    assert layouts[keys].elements == SlotKind.COUNTED_TABLE
     assert layouts[(b"x",)].kinds == (SlotKind.STRING,)
     assert layouts[(b"x",)].elements == SlotKind.NUMBER
 
 
 def test_constructors_naming_the_same_keys_in_another_order_share_one_arrangement():
     first, second = (b"x", b"name", b"y"), (b"name", b"y", b"x")
-    layouts = arrangements({1: first, 2: second}, {1: (NUM, STR, NUM), 2: (STR, NUM | NIL, NUM)}, frozenset(),
+    num, maybe, string = Held(NUM, Counts.UNCOUNTED), Held(NUM | NIL, Counts.UNCOUNTED), Held(STR, EITHER)
+    layouts = arrangements({1: first, 2: second}, {1: (num, string, num), 2: (string, maybe, num)}, frozenset(),
                            {}, frozenset())
     assert layouts[first].keys == layouts[second].keys == (b"y", b"x", b"name")
     assert layouts[first].kinds == layouts[second].kinds == (SlotKind.MAYBE_NUMBER, SlotKind.NUMBER, SlotKind.STRING)
@@ -158,7 +190,7 @@ def test_arrays_keep_their_elements_unboxed_through_every_generic_path(tmp_path,
     end
     '''
     generated = compile_source(EVALUATOR, source, test_hooks=True)
-    for kind in ("NUMBER", "STRING", "TABLE", "TRUTH"):
+    for kind in ("NUMBER", "STRING", "COUNTED_TABLE", "TRUTH"):
         assert f"rt_table_new_typed(0, 0, RT_SLOT_{kind})" in generated, kind
     assert "rt_get_element_number(" in generated
     run = run_cart(source, tmp_path)

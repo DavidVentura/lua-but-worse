@@ -128,7 +128,7 @@ static int probe_shaped_tables(int local) {
     static const uint16_t strings_offsets[]={0,2,4,9};
     static const uint16_t keys[]={RT_CHAR_STRS,RT_CHAR_STRS+1};
     static const uint8_t indices[]={2,1,0,0};
-    static const rt_layout layout={4,1,2,2,0,0,0,0,0,RT_SLOT_BOXED,2*sizeof(rt_value),2*sizeof(rt_value),keys,indices};
+    static const rt_layout layout={.cap=4,.id=1,.n=2,.refs=2,.elements=RT_SLOT_BOXED,.counts={[RT_SLOT_BOXED]=2},.bytes=2*sizeof(rt_value),.handles=2*sizeof(rt_value),.keys=keys,.index=indices};
     uint16_t ids[3];
     rt_register_cart_strs("k0k1extra",strings_offsets,3,ids);
     rt_value initial[]={RT_INT(7),RT_INT(8)};
@@ -170,7 +170,7 @@ static int probe_shaped_release(int local) {
     static const uint16_t strings_offsets[]={0,2,4,10};
     static const uint16_t keys[]={RT_CHAR_STRS,RT_CHAR_STRS+1};
     static const uint8_t indices[]={2,1,0,0};
-    static const rt_layout layout={4,1,2,2,0,0,0,0,0,RT_SLOT_BOXED,2*sizeof(rt_value),2*sizeof(rt_value),keys,indices};
+    static const rt_layout layout={.cap=4,.id=1,.n=2,.refs=2,.elements=RT_SLOT_BOXED,.counts={[RT_SLOT_BOXED]=2},.bytes=2*sizeof(rt_value),.handles=2*sizeof(rt_value),.keys=keys,.index=indices};
     uint16_t ids[3];
     rt_register_cart_strs("k0k1pinned",strings_offsets,3,ids);
     for (unsigned mode=0;mode<3;mode++) {
@@ -220,7 +220,7 @@ static int probe_local_values(int variant) {
     static const uint16_t strings_offsets[]={0,2,4};
     static const uint16_t keys[]={RT_CHAR_STRS,RT_CHAR_STRS+1};
     static const uint8_t indices[]={2,1,0,0};
-    static const rt_layout layout={4,1,2,2,0,0,0,0,0,RT_SLOT_BOXED,2*sizeof(rt_value),2*sizeof(rt_value),keys,indices};
+    static const rt_layout layout={.cap=4,.id=1,.n=2,.refs=2,.elements=RT_SLOT_BOXED,.counts={[RT_SLOT_BOXED]=2},.bytes=2*sizeof(rt_value),.handles=2*sizeof(rt_value),.keys=keys,.index=indices};
     uint16_t ids[2];
     rt_register_cart_strs("k0k1",strings_offsets,2,ids);
     rt_value initial[]={RT_INT(7),RT_INT(8)};
@@ -266,7 +266,7 @@ static int probe_abandoned_sidecars(int variant) {
     static const uint16_t strings_offsets[]={0,2,4,9};
     static const uint16_t keys[]={RT_CHAR_STRS,RT_CHAR_STRS+1};
     static const uint8_t indices[]={2,1,0,0};
-    static const rt_layout layout={4,1,2,2,0,0,0,0,0,RT_SLOT_BOXED,2*sizeof(rt_value),2*sizeof(rt_value),keys,indices};
+    static const rt_layout layout={.cap=4,.id=1,.n=2,.refs=2,.elements=RT_SLOT_BOXED,.counts={[RT_SLOT_BOXED]=2},.bytes=2*sizeof(rt_value),.handles=2*sizeof(rt_value),.keys=keys,.index=indices};
     for(unsigned pass=0;pass<3;pass++) {
         uint16_t ids[3];
         rt_register_cart_strs("k0k1extra",strings_offsets,3,ids);

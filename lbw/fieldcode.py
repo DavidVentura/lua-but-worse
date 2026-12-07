@@ -76,7 +76,7 @@ class HeldTables(Enum):
     def reader(self, checks: KindChecks) -> str:
         if self == HeldTables.PINNABLE:
             return "rt_table_at(&TV, "
-        return "rt_checked_counted_table_at(&TV, " if checks == KindChecks.CHECKED else "rt_counted_table_at("
+        return "rt_checked_counted_table_at(&TV, " if checks == KindChecks.CHECKED else "rt_counted_table_at(&TV, "
 
 
 class Form(Enum):
@@ -122,6 +122,8 @@ def exact_read(values: str, layout: Layout, slot: int, tables: str, constant: Co
             return CRead(Form.VALUE, f"rt_truth_at({values}, {offset})")
         case SlotKind.TABLE:
             return CRead(Form.VALUE, f"{tables}{values}, {offset})")
+        case SlotKind.COUNTED_TABLE:
+            return CRead(Form.VALUE, f"rt_counted_table_at(&TV, {values}, {offset})")
         case SlotKind.STRING:
             return CRead(Form.VALUE, f"rt_string_at(&TV, {values}, {offset})")
         case SlotKind.FUNCTION:
@@ -132,7 +134,7 @@ def exact_read(values: str, layout: Layout, slot: int, tables: str, constant: Co
 def place_c(layout: Layout, slot: int) -> str:
     place = layout.place(slot)
     offset = f"{place.offset} * sizeof(rt_value)" if place.kind == SlotKind.BOXED else place.offset
-    return f"RT_PLACE(RT_SLOT_{place.kind.name}, {place.bit % 32}, {offset})"
+    return f"RT_PLACE({place.kind.c}, {place.bit % 32}, {offset})"
 
 
 class FieldCode:
@@ -211,7 +213,7 @@ class FieldCode:
                 if kinds == {SlotKind.NUMBER} and complete:
                     found = CRead(Form.NUMBER, f"rt_place_number(&TV, {o}, {place})")
                 elif len(kinds) == 1:
-                    found = CRead(Form.VALUE, f"rt_place_get_as(&TV, {o}, {place}, RT_SLOT_{next(iter(kinds)).name})")
+                    found = CRead(Form.VALUE, f"rt_place_get_as(&TV, {o}, {place}, {next(iter(kinds)).c})")
                 else:
                     found = CRead(Form.VALUE, f"rt_place_get(&TV, {o}, {place})")
             case _:

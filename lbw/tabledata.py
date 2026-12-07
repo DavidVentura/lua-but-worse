@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from enum import IntEnum
 from typing import Optional, Union
 
-from .slots import Layout, SlotKind
+from .slots import Handle, Layout, Repr, SlotKind
 
 
 @dataclass(frozen=True)
@@ -132,12 +132,12 @@ def item(value: Item) -> bytes:
 def handle(kind: SlotKind, value: Item) -> int:
     """A handle slot's or element's value: its handle plus one, a table's its reference plus one, which the runtime
     makes the table's handle plus one; 0 for nil."""
-    match kind, value:
+    match kind.facts.handle, value:
         case _, None:
             return 0
-        case SlotKind.STRING, StringConstant(index):
+        case Handle.STR, StringConstant(index):
             return index + 1
-        case SlotKind.TABLE, TableRef(index):
+        case Handle.TAB, TableRef(index):
             return index + 1
     raise AssertionError(f"{value!r} in a slot kept for {kind.name}")
 
@@ -154,23 +154,23 @@ def number(value: Item) -> int:
 
 def kept(kind: SlotKind, value: Item) -> bytes:
     """A slot's or element's value as a slot of its kind keeps it."""
-    match kind:
-        case SlotKind.BOXED:
+    match kind.facts.repr:
+        case Repr.BOXED:
             return item(value)
-        case SlotKind.MAYBE_NUMBER:
+        case Repr.WORD if kind == SlotKind.MAYBE_NUMBER:
             return count(0 if value is None else number(value) + 1)
-        case SlotKind.NUMBER:
+        case Repr.WORD:
             return count(number(value))
-        case SlotKind.STRING | SlotKind.TABLE | SlotKind.FUNCTION:
+        case Repr.HANDLE:
             return count(handle(kind, value))
-        case SlotKind.TRUTH:
+        case Repr.BYTE:
             return bytes([truth(value)])
     raise AssertionError(kind)
 
 
 def first(begin: Begin, kind: SlotKind, data: TableData) -> bytes:
     return bytes([begin | (IN_STORAGE if data.storage is not None else 0) | (WITH_ENTRIES if data.entries else 0)
-                  | kind.value << ELEMENTS_SHIFT])
+                  | kind.facts.number << ELEMENTS_SHIFT])
 
 
 def table(data: TableData) -> bytes:

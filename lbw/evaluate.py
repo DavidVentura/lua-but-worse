@@ -275,7 +275,7 @@ class Evaluator:
             ctypes.memmove(ctypes.byref(value), ctypes.byref(made[id(folded)]), ctypes.sizeof(_Value))
             self.lib.lbw_hold(value)
             return value
-        elements = self.lib.rt_array_begin(len(folded.array), SlotKind.BOXED.value, None, ctypes.byref(value))
+        elements = self.lib.rt_array_begin(len(folded.array), SlotKind.BOXED.facts.number, None, ctypes.byref(value))
         if made is not None:
             made[id(folded)] = value
             tables[id(folded)] = folded

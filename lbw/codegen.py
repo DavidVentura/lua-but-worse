@@ -41,7 +41,8 @@ from .backend import FunctionEmitter
 from .layout import CHAR_STRS, layout
 from .access import Fixed, Metatables, Tables, merged_keys, read as planned_read
 from .fieldcode import FieldCode, HeldTables
-from .slots import Layout, SlotKind, arrangements, element_kind
+from .ownership import counts
+from .slots import Counts, Held, Layout, SlotKind, arrangements, element_kind
 from .resumable import resumable_functions
 from .results import ResultCount, VARYING
 from .resolve import EnvRef, FunctionInfo, GlobalRef, Resolution, resolve
@@ -731,11 +732,9 @@ class CartGen:
             self.layouts += [
                 f"static const uint16_t LK{n}[] = {{{', '.join(map(str, kidx))}}};",
                 f"static const uint8_t LI{n}[] = {{{', '.join(map(str, index))}}};",
-                f"static const rt_layout LAYOUT{n} = {{{cap}, {n + 1}, {len(keys)}, "
-                f"{arranged.count(SlotKind.BOXED)}, {arranged.count(SlotKind.MAYBE_NUMBER)}, {arranged.count(SlotKind.NUMBER)}, "
-                f"{arranged.count(SlotKind.STRING)}, {arranged.count(SlotKind.TABLE)}, "
-                f"{arranged.count(SlotKind.FUNCTION)}, RT_SLOT_{arranged.elements.name}, {arranged.bytes_c(SlotKind.TRUTH)}, "
-                f"{arranged.bytes_c(SlotKind.STRING)}, LK{n}, LI{n}}};",
+                f"static const rt_layout LAYOUT{n} = {{{cap}, {n + 1}, {len(keys)}, {arranged.references()}, "
+                f"{arranged.elements.c}, {{{', '.join(str(arranged.count(kind)) for kind in SlotKind)}}}, "
+                f"{arranged.size_c()}, {arranged.handles_c()}, LK{n}, LI{n}}};",
             ]
         return self.shapes[names], arranged
 
@@ -790,10 +789,15 @@ class CartGen:
     def global_safe(name: str) -> str:
         return "".join(c if c.isalnum() or c == "_" else f"_{ord(c):x}" for c in name)
 
+    def held(self, values: frozenset) -> Held:
+        """What a slot or an array part holding these values holds, its counting as the values' ownership says."""
+        # a table's site can build some in a frame's storage, but those never reach a table's slot or element but
+        # in a frame holder, whose slots keep them boxed (codegen.frame_built)
+        return Held(valueflow.kinds(values), counts(values, self.captured_functions, frozenset(), self.pinned))
+
     def slot_tables(self, sites: frozenset[int], key: bytes) -> HeldTables:
-        held = (self.flow.field(site, key) | self.flow.string_writes(site) for site in sites)
-        return HeldTables.PINNABLE if any(isinstance(value, valueflow.Table) and value.site in self.pinned
-                                      for values in held for value in values) else HeldTables.COUNTED
+        values = frozenset().union(*(self.flow.field(site, key) | self.flow.string_writes(site) for site in sites))
+        return HeldTables.PINNABLE if Counts.UNCOUNTED in self.held(values).counts else HeldTables.COUNTED
 
     def function_bodies(self) -> list[tuple[FunctionInfo, ast.Block]]:
         bodies = []
@@ -847,21 +851,20 @@ class CartGen:
         boxed = frozenset((site, name) for site, keys in shape_keys.items() if site in self.frame_holders for name in keys
                           if any(isinstance(value, valueflow.Table) and value.site in framed
                                  for value in self.flow.field(site, name) | self.flow.string_writes(site)))
-        elements = valueflow.element_contents(self.flow)
-        # an array of tables holds counted ones only, so the runtime's loops over one read a handle without testing
-        # it: an array that may hold a pinned table keeps it as a value
-        boxed_elements = frozenset(site for site in elements
-                                   if any(isinstance(value, valueflow.Table)
-                                          and (value.site in framed and site in self.frame_holders
-                                               or value.site in self.pinned)
-                                          for value in self.flow.elements(site)))
-        self.arranged = arrangements(shape_keys, self.slot_contents, boxed, elements, boxed_elements)
+        elements = {site: self.held(values) for site, values in valueflow.element_contents(self.flow).items()}
+        # a table built in a frame's storage has no handle, so an array that may hold one keeps it as a value
+        boxed_elements = frozenset(site for site in elements if site in self.frame_holders
+                                   and any(isinstance(value, valueflow.Table) and value.site in framed
+                                           for value in self.flow.elements(site)))
+        contents = {site: tuple(map(self.held, values)) for site, values in self.slot_contents.items()}
+        self.arranged = arrangements(shape_keys, contents, boxed, elements, boxed_elements)
         self.fields = FieldCode(self.layout, shape_keys, self.const_str, framed, self.kind_checks, self.global_of,
                                 self.slot_tables)
         # only the tables compiled constructors build keep elements unboxed: the runtime builds its own boxed
         built = {op.source.expression for _, function, _ in emitted for block in function.blocks
                  for op in block.operations if isinstance(op, ir.Allocate)}
-        self.element_kinds = {site: SlotKind.BOXED if site in boxed_elements else element_kind(elements.get(site, 0))
+        self.element_kinds = {site: SlotKind.BOXED if site in boxed_elements
+                              else element_kind(elements.get(site, self.held(frozenset())))
                               for site in built}
         bodies = [FunctionEmitter(self, info, self.function_name(info), function, role).generate()
                   for info, function, role in emitted]

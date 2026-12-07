@@ -201,7 +201,7 @@ def test_only_a_table_its_frame_keeps_holds_tables_the_frame_built_as_values(tmp
     # len2 builds its vec in its frame and main its box's in the arena, but a table in stars outlives any frame,
     # so stars keeps table handles while box, on the heap only as nothing tells its size, keeps values
     generated = compile_source(EVALUATOR, source, test_hooks=True)
-    assert generated.count("rt_table_new_typed(0, 0, RT_SLOT_TABLE)") == 1
+    assert generated.count("rt_table_new_typed(0, 0, RT_SLOT_COUNTED_TABLE)") == 1
     assert "rt_all_next_borrowed_handle(" in generated and "rt_all_next_borrowed_boxed(" in generated
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
@@ -222,7 +222,7 @@ def test_a_table_its_frame_keeps_holds_what_the_caller_can_keep_in_its_own_as_va
     end
     '''
     generated = compile_source(EVALUATOR, source, test_hooks=True)
-    assert "rt_array_begin(1, RT_SLOT_BOXED" in generated and "RT_SLOT_TABLE" not in generated
+    assert "rt_array_begin(1, RT_SLOT_BOXED" in generated and "RT_SLOT_COUNTED_TABLE" not in generated
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['1']
@@ -385,7 +385,7 @@ def test_runtime_reset_after_local_storage_frame_unwinds(tmp_path, runtime):
     static const uint16_t keys[]={0};
     static const uint8_t index_slots[]={1,0,0,0};
     static const uint8_t checked[]={0};
-    static const rt_layout shape={4,1,1,1,0,0,0,0,0,RT_SLOT_BOXED,sizeof(rt_value),sizeof(rt_value),keys,index_slots};
+    static const rt_layout shape={.cap=4,.id=1,.n=1,.refs=1,.elements=RT_SLOT_BOXED,.counts={[RT_SLOT_BOXED]=1},.bytes=sizeof(rt_value),.handles=sizeof(rt_value),.keys=keys,.index=index_slots};
     static const rt_layout* const layouts[]={NULL,&shape};
     static rt_tables_view view;
     uint8_t rt_peek(uint16_t addr) { return 0; }
