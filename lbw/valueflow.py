@@ -3401,7 +3401,12 @@ class _Solver:
                 self.each_table(args[0], tables)
                 gives(NIL_VALUE)
             case "unpack":
-                self.each_table(args[0], lambda s: [self.edge(self.elements(s), out[j]) for j in range(REST + 1)])
+                # every element can be at any position: gathered first, a table's elements are one edge rather than
+                # one for each position
+                unpacked = self.node(("unpacked", result))
+                for j in range(REST + 1):
+                    self.edge(unpacked, out[j])
+                self.each_table(args[0], lambda s: self.edge(self.elements(s), unpacked))
                 gives(NIL_VALUE)
             case "select":
                 for j in range(REST + 1):

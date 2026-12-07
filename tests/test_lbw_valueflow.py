@@ -1105,3 +1105,16 @@ def test_calls_of_a_table_made_before_it_has_a_call_handler_reach_the_handler_on
     assert {type(value) for value in flow.parameter(handler, 0)} == {Table}
     # each call waiting on the table gets its own arguments to the handler
     assert len(flow.parameter(handler, 1)) == 2, flow.parameter(handler, 1)
+
+
+def test_unpack_gives_every_element_of_every_table_it_can_unpack_at_each_position():
+    flow, infos = solved('''
+    function main()
+      local t=rnd(1)<0.5 and {1,2} or {"a","b","c"}
+      local a,b,c,d=unpack(t)
+      return a,b,c,d
+    end
+    ''')
+    for name in "abcd":
+        held = flow.variable(variable(infos, "main", name))
+        assert Primitive.NUMBER in held and Primitive.NIL in held and (Primitive.STRING in held or Str(b"a") in held), held
