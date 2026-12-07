@@ -10,22 +10,16 @@
 #include "../fix32.h"
 
 // What a value is, the low bits of its tag
-// The tables' two types are the only ones with every bit of RT_TYPE_TAB set, so one mask tests for a table of
-// either kind, pinned, counted or in a frame's storage.
 typedef enum {
     RT_TYPE_NIL = 0,
     RT_TYPE_BOOL,
     RT_TYPE_NUM,
-    RT_TYPE_THREAD,
+    RT_TYPE_LOCAL_TAB,
     RT_TYPE_STR,
     RT_TYPE_TAB,
     RT_TYPE_FUN,
-    RT_TYPE_LOCAL_TAB,
+    RT_TYPE_THREAD,
 } rt_type;
-_Static_assert((RT_TYPE_NIL & RT_TYPE_TAB) != RT_TYPE_TAB && (RT_TYPE_BOOL & RT_TYPE_TAB) != RT_TYPE_TAB
-               && (RT_TYPE_NUM & RT_TYPE_TAB) != RT_TYPE_TAB && (RT_TYPE_THREAD & RT_TYPE_TAB) != RT_TYPE_TAB
-               && (RT_TYPE_STR & RT_TYPE_TAB) != RT_TYPE_TAB && (RT_TYPE_FUN & RT_TYPE_TAB) != RT_TYPE_TAB
-               && (RT_TYPE_LOCAL_TAB & RT_TYPE_TAB) == RT_TYPE_TAB, "only the tables' types have RT_TYPE_TAB's bits");
 #define RT_TYPE_MASK 7u
 // Set in the tag of a value whose object counts its references. An object is pinned or counted from when it is made
 // (see rt_pinned), so its values all have the one tag, and testing this bit is all it takes to skip counting both a
@@ -73,8 +67,12 @@ _Static_assert(sizeof(rt_value) == 2 * sizeof(uintptr_t), "rt_value must stay tw
 static inline rt_type rt_type_of(rt_value v) {
     return (rt_type)(v.tag & RT_TYPE_MASK);
 }
+// a table's tag is one of three, tested at once as bits of a word: as two tests of its type and of the local tag,
+// it grew past what gcc inlines at -Os, and as a mask of the type's bits, gcc's xtensa ball/bnall branches it
+// compiles to stopped a cart on the board
+#define RT_TABLE_TAGS (1u << RT_TAB | 1u << RT_TAB_PINNED | 1u << RT_LOCAL_TAB)
 static inline bool rt_is_table(rt_value v) {
-    return (v.tag & RT_TYPE_TAB) == RT_TYPE_TAB;
+    return RT_TABLE_TAGS >> v.tag & 1u;
 }
 static inline bool rt_is_str(rt_value v) {
     return rt_type_of(v) == RT_TYPE_STR;
