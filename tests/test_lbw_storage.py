@@ -157,6 +157,8 @@ def test_retained_tables_keep_persistent_storage(escape, tmp_path, run_cart):
     assert run.stdout.splitlines() == ['7']
 
 
+# The tables these look at have their lengths read, which keeps them: one whose reads all go to what was stored into
+# it is never built.
 def test_loop_carried_and_iteration_local_lifetimes(tmp_path, run_cart):
     source = '''
     function make(n) return {x=n} end
@@ -166,7 +168,7 @@ def test_loop_carried_and_iteration_local_lifetimes(tmp_path, run_cart):
             local retained=make(i)
             add(box,retained)
             local temporary={x=i}
-            __internal_debug_assert_eq(temporary.x,i)
+            __internal_debug_assert_eq(temporary.x+#temporary,i)
         end
         local total=0
         for p in all(box) do total+=p.x end
@@ -211,9 +213,9 @@ def test_only_a_table_its_frame_keeps_holds_tables_the_frame_built_as_values(tmp
 
 @pytest.mark.parametrize('callee,call', [
     # make builds s where its caller says, which can be the caller's frame
-    ('function make(n) local s={x=n} local tmp={s} tmp[1].x+=1 return s end', 'make(flr(rnd(1))).x'),
+    ('function make(n) local s={x=n} local tmp={s} tmp[1].x+=#tmp return s end', 'make(flr(rnd(1))).x'),
     # what first is passed can be in its caller's frame
-    ('function first(a) local t={a} return t[1].x+1 end', 'first({x=flr(rnd(1))})'),
+    ('function first(a) local t={a} return t[1].x+#t end', 'first({x=flr(rnd(1))})'),
 ])
 def test_a_table_its_frame_keeps_holds_what_the_caller_can_keep_in_its_own_as_values(callee, call, tmp_path, run_cart):
     source = callee + '''
@@ -355,7 +357,7 @@ def test_tables_a_callee_retains_are_one_foreign_value_at_every_depth_of_calls(t
         local holder={{}}
         f{levels - 1}(holder)
         local p={{x=1}}
-        printh(p.x+holder.last.n)
+        printh(p.x+#p+holder.last.n)
         return 0
     end
     '''
@@ -846,9 +848,9 @@ def test_a_frame_table_counts_references_only_where_it_can_hold_something_to_rel
         local word=sub("abcd",1,2+flr(rnd(1)))
         for i=1,3 do
             local point={x=i,y=i*2}
-            total+=point.x+point.y
+            total+=point.x+point.y+#point
             local named={x=i,name=word..i}
-            total+=#named.name
+            total+=#named.name+#named
         end
         printh(total)
         return 0
@@ -872,17 +874,17 @@ def test_frame_tables_sit_at_fixed_places_off_one_block_the_frame_takes_and_give
     source = '''
     function twice(n)
         local p={x=n,y=n}
-        return p.x+p.y
+        return p.x+p.y+#p
     end
     function sum(n)
         local total=0
         for i=1,n do
             local a={x=i,y=i*2}
             local b={x=i*3,y=twice(a.x)}
-            total+=a.x+a.y+b.x+b.y
+            total+=a.x+a.y+b.x+b.y+#a+#b
         end
         local c={x=total,y=1}
-        printh(c.x)
+        printh(c.x+#c)
         return c.y
     end
     function main()
@@ -909,11 +911,11 @@ def test_a_frame_whose_tables_die_before_it_calls_into_the_arena_uses_the_room_a
     source = '''
     function leaf(n)
         local p={x=n,y=n+1}
-        return p.x*p.y
+        return p.x*p.y+#p
     end
     function caller(n)
         local q={x=n,y=2}
-        local r=leaf(q.x)+q.y
+        local r=leaf(q.x)+q.y+#q
         return r
     end
     function main()
@@ -932,9 +934,9 @@ def test_a_frame_whose_tables_die_before_it_calls_into_the_arena_uses_the_room_a
 
 @pytest.mark.parametrize('body,lent', [
     # the caller keeps name alive for the whole call, and nothing writes p.name after the constructor
-    ('local p={x=i,name=name} total+=#p.name+p.x', True),
-    ('local p={x=i,name=name} if i==2 then p.name="zz" end total+=#p.name+p.x', False),
-    ('local s=name..i local p={x=i,name=s} total+=#p.name+p.x-1', False),
+    ('local p={x=i,name=name} total+=#p.name+p.x+#p', True),
+    ('local p={x=i,name=name} if i==2 then p.name="zz" end total+=#p.name+p.x+#p', False),
+    ('local s=name..i local p={x=i,name=s} total+=#p.name+p.x+#p-1', False),
 ])
 def test_a_frame_table_holds_what_something_else_keeps_alive_for_the_call_without_a_reference(body, lent, tmp_path,
                                                                                             run_cart):
@@ -966,7 +968,7 @@ def test_a_frame_table_holding_only_frame_tables_that_hold_nothing_to_release_co
         local total=0
         for i=1,3+flr(rnd(1)) do
             local pair={{i,i*2},{i*3,i}}
-            total+=pair[1][1]+pair[1][2]+pair[2][1]+pair[2][2]
+            total+=pair[1][1]+pair[1][2]+pair[2][1]+pair[2][2]+#pair+#pair[1]+#pair[2]-6
         end
         printh(total)
         return 0

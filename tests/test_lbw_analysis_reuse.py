@@ -135,6 +135,8 @@ def test_constructor_growth_keeps_the_one_value_flow(monkeypatch):
         local q = {}
         q.z = 3
         printh(p.x + p.y + q.z)
+        printh(p)
+        printh(q)
     end
     ''')
     assert len(solves) == 1

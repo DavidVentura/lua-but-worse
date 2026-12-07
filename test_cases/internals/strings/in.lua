@@ -19,6 +19,8 @@ function _inner()
 	__internal_debug_assert_eq(__internal_debug_str_used(), 2) -- "hi2" is a KNOWN str (next)
 	local c = "hi2"
 	__internal_debug_assert_eq(__internal_debug_str_used(), 2)
+	-- read, so that the constants are the cart's
+	__internal_debug_assert_eq(#a + #b + #c, 6)
 end
 
 -- the constants "hi" and "hi2" are counted, "2", of one byte, isn't

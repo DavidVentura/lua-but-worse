@@ -13,11 +13,13 @@ so a value is a constant here only where it is the same constant in each of them
 """
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
+from typing import Optional
 
 from . import ir
 from .builtin_facts import Builtin, Calls
 from .lattice import NUM, STR, TAB, Body, Shapes
-from .table_facts import TableFacts
+from .resolve import LocalRef
+from .table_facts import Access, TableFacts
 from .valueflow import Primitive, Str, Table, ValueFlow, kinds
 
 _CONSTANTS = {Primitive.NIL: None, Primitive.FALSE: False, Primitive.TRUE: True}
@@ -28,10 +30,11 @@ _EQUALITY = (ir.Operator.EQUAL, ir.Operator.NOT_EQUAL)
 @dataclass(frozen=True)
 class Settled:
     function: ir.Function
-    # operations made the constant they give, and those dropped as nothing observed what they did (constants and
-    # loads aside)
+    # operations made the constant they give, those dropped as nothing observed what they did (constants and locals'
+    # loads and stores aside), and the tables among them
     constants: int
     dropped: int
+    tables: int
 
 
 class _Quiet:
@@ -143,18 +146,40 @@ def settle(function: ir.Function, flow: ValueFlow, body: Body, facts: Mapping[st
                       frame_storage=tuple(target for target in function.frame_storage if target in targets),
                       calls={source: call for source, call in function.calls.items() if call.result in results},
                       expressions={source: value for source, value in function.expressions.items() if value in results})
-    return Settled(settled, made, unobserved.dropped)
+    return Settled(settled, made, unobserved.dropped, unobserved.tables)
+
+
+def _plain(binding) -> bool:
+    # a local no closure shares is read only by its loads
+    return isinstance(binding, LocalRef) and not binding.var.captured
 
 
 class _Unobserved:
     """The operations a run of the function can tell happened, as `live`: every one doing something observable, and
-    what gives the values those read."""
+    what gives the values those read. A table built here that nothing observes isn't built, and what only stores into
+    it goes with it: its constructor's stores, the writes that land in it, its setmetatable, and the stores of locals
+    only it is in. Observing it is anything else done with it: a read, passing it, storing it elsewhere, comparing,
+    returning it or keying by it. A local nothing reads is stored to by nothing, which can leave a table only it held
+    unobserved; a result local starts as nil, so a local held is one every store gives the table or nil."""
 
     def __init__(self, blocks: list[ir.Block], quiet: _Quiet, constants: Mapping[ir.Value, object]):
         self.quiet, self.constants = quiet, constants
         operations = [op for block in blocks for op in block.operations]
         self.definitions = {value: op for op in operations for value in ir.results(op)}
+        self.stores: dict[LocalRef, list[ir.Store]] = {}
+        for op in operations:
+            if isinstance(op, ir.Store) and _plain(op.binding):
+                self.stores.setdefault(op.binding, []).append(op)
+        self.held: dict[LocalRef, ir.Value] = {}
+        self.hold()
+        # by table, what only stores into it
+        self.attached: dict[ir.Value, list[ir.Operation]] = {}
+        for op in operations:
+            table = self.attached_to(op)
+            if table is not None:
+                self.attached.setdefault(table, []).append(op)
         self.live: set[int] = set()
+        self.live_locals: set[LocalRef] = set()
         self.pending: list[ir.Operation] = []
         for op in operations:
             if not self.removable(op):
@@ -166,8 +191,16 @@ class _Unobserved:
             op = self.pending.pop()
             for value in ir.operands(op):
                 self.used(value)
+            if isinstance(op, ir.Allocate):
+                for attached in self.attached.get(op.result, ()):
+                    self.reached(attached)
+            if isinstance(op, ir.Load) and _plain(op.binding) and op.binding not in self.live_locals:
+                self.live_locals.add(op.binding)
+                for store in self.stores.get(op.binding, ()):
+                    self.reached(store)
         dropped = [op for op in operations if id(op) not in self.live]
-        self.dropped = sum(not isinstance(op, (ir.Constant, ir.Load)) for op in dropped)
+        self.dropped = sum(not isinstance(op, (ir.Constant, ir.Load, ir.Store)) for op in dropped)
+        self.tables = sum(isinstance(op, ir.Allocate) for op in dropped)
 
     def reached(self, op: ir.Operation):
         if id(op) not in self.live:
@@ -179,5 +212,83 @@ class _Unobserved:
         if op is not None:
             self.reached(op)
 
+    def table(self, value: ir.Value, seen: frozenset = frozenset()) -> Optional[ir.Value]:
+        """The table built here that the value always is, through aliases, setmetatable and the locals holding it."""
+        if value in seen:
+            return None
+        op = self.definitions.get(value)
+        match op:
+            case ir.Allocate(result):
+                return result
+            case ir.Alias(_, aliased) | ir.SetMetatable(_, aliased, _):
+                return self.table(aliased, seen | {value})
+            case ir.Load(_, binding) if binding in self.held:
+                return self.held[binding]
+        return None
+
+    def hold(self):
+        """Finds the plain locals every store gives one table built here, or nil, by that table."""
+        held = self.held
+        changed = True
+        while changed:
+            changed = False
+            for binding, stores in self.stores.items():
+                if binding in held:
+                    continue
+                tables = {self.table(store.value) for store in stores if self.constants.get(store.value, ...) is not None}
+                if len(tables) == 1 and None not in tables:
+                    held[binding] = tables.pop()
+                    changed = True
+
+    def attached_to(self, op: ir.Operation) -> Optional[ir.Value]:
+        """The table op only stores into, where it can't fail and nothing but the table sees what it does."""
+        match op:
+            case ir.StoreIndex(owner, key, _, mode):
+                table = self.table(owner)
+                if table is None or not self.only(owner, table) or Primitive.NIL in self.quiet.values(key):
+                    return None
+                named = self.constants.get(key)
+                writing = self.quiet.tables.indexing(Shapes(frozenset({self.site(table)})), mode,
+                                                     named if isinstance(named, bytes) else None, Access.WRITE)
+                if writing.invokes or writing.redirected.unknown or writing.redirected.sites:
+                    return None
+                return table
+            case ir.SetMetatable(_, owner, metatable):
+                table = self.table(owner)
+                if table is None or not self.only(owner, table):
+                    return None
+                metatables = self.quiet.values(metatable)
+                if not metatables or not all(isinstance(value, Table) or value == Primitive.NIL for value in metatables):
+                    return None
+                # pico-8 refuses to replace a protected metatable, and runs a metatable's __gc once the table goes
+                flow = self.quiet.flow
+                if any(self.sets(meta.site, b"__metatable") for meta in flow.metatable(self.site(table))
+                       if isinstance(meta, Table)):
+                    return None
+                if any(self.sets(meta.site, b"__gc") for meta in metatables if isinstance(meta, Table)):
+                    return None
+                return table
+        return None
+
+    def sets(self, site: int, name: bytes) -> bool:
+        flow = self.quiet.flow
+        return bool(flow.field(site, name) - {Primitive.NIL}) or bool(flow.string_writes(site))
+
+    def site(self, table: ir.Value) -> int:
+        allocate = self.definitions[table]
+        assert isinstance(allocate, ir.Allocate)
+        return allocate.source.expression
+
+    def only(self, owner: ir.Value, table: ir.Value) -> bool:
+        # a local holding the table can still be nil where it is read
+        return self.quiet.values(owner) == frozenset({Table(self.site(table))})
+
     def removable(self, op: ir.Operation) -> bool:
+        match op:
+            case ir.Allocate():
+                return True
+            case ir.Store(binding):
+                return _plain(binding)
+            case ir.StoreIndex() | ir.SetMetatable() if self.attached_to(op) is not None:
+                return True
         return bool(ir.results(op)) and self.quiet(op, self.constants)

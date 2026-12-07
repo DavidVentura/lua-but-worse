@@ -32,6 +32,7 @@ from .lattice import ANY, BOOL, NIL, NONE, NUM, SCALAR, STR, TAB, Body, only, op
 from .types import FunctionAnalyses, constructor_keys, escaping_functions, grow_constructors, grown_keys, named_accesses
 from .fields import forward_fields
 from .controlflow import executable, forwarding
+from .known import settle
 from .table_writes import Keys, TableWrites
 from .effects import borrowed_loops, infer_effects
 from .presize import presized_loops
@@ -458,7 +459,10 @@ class CartGen:
         self.type_summaries = replace(self.type_summaries, functions=records)
         self.table_writes = TableWrites(self.lowered_functions, self.effects, flow)
         if not self.uses_env:
-            self.lowered_functions = forward_fields(self.lowered_functions, forwarding(self.lowered_functions, self.table_writes, flow))
+            forwarded = forward_fields(self.lowered_functions, forwarding(self.lowered_functions, self.table_writes, flow))
+            # a table whose reads all went to the values stored into it is seen by nothing
+            self.lowered_functions = {fid: settle(function, flow, Body.GENERIC, self.facts).function
+                                      for fid, function in forwarded.items()}
             self.analyses.rewrite(self.lowered_functions)
         self.native_functions: dict[int, NativeEntry] = {}
         # functions that can also be called through a value, but whose direct calls pass more than anything: they

@@ -30,7 +30,7 @@ def constants(operations) -> dict[ir.Value, object]:
 
 
 def test_split_of_a_constant_string_becomes_a_constructor_of_its_pieces():
-    operations = lowered('function main() local t = split"0x10,,abc,1.5" printh(t[1]) return 0 end')
+    operations = lowered('function main() local t = split"0x10,,abc,1.5" printh(t[1]) printh(#t) return 0 end')
     assert "split" not in builtin_calls(operations)
     allocate = next(op for op in operations if isinstance(op, ir.Allocate))
     assert allocate.positional and allocate.fields == 4
@@ -131,7 +131,7 @@ def test_a_cart_function_on_constants_folds_into_a_constructor_of_its_result():
       for v in all(split(s)) do add(t, tonum(v) or v) end
       return t
     end
-    function main() local t = parse"1,a,0x2" printh(t[2]) return 0 end
+    function main() local t = parse"1,a,0x2" printh(t[2]) printh(#t) return 0 end
     ''')
     assert direct_calls(operations) == []
     allocate = next(op for op in operations if isinstance(op, ir.Allocate))
@@ -147,7 +147,7 @@ def test_tables_within_a_folded_result_are_constructors_of_their_own_sites():
       for row in all(split(s, "|")) do add(t, {name = row, size = #row}) end
       return t
     end
-    function main() local t = rows"ab|cde" printh(t[2].size) return 0 end
+    function main() local t = rows"ab|cde" printh(t[2].size) printh(#t) return 0 end
     ''')
     assert direct_calls(operations) == []
     allocates = [op for op in operations if isinstance(op, ir.Allocate)]

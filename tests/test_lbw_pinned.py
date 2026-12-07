@@ -321,7 +321,7 @@ function main()
     local names, fns, classes={"x","y","z"}, {greet,wave}, {cls,cls}
     add(names, p.name)
     printh(p.name..p.fn()..tostr(p.class==cls)..p.n)
-    printh(names[4]..#names..fns[2]()..tostr(classes[2]==cls))
+    printh(names[4]..#names..fns[2]()..tostr(classes[2]==cls)..#fns..#classes)
     return 0
 end
 """
@@ -344,7 +344,7 @@ def test_slots_and_elements_of_pinned_objects_store_without_counting(tmp_path, r
         assert re.search(rf"rt_array_begin\(\d, RT_SLOT_PINNED_{kind},", generated), kind
     writes = [line for line in main.splitlines() if "rt_put_handle(" in line]
     assert not any(REFCOUNTING.findall(line) or "rt_mark" in line for line in writes), writes
-    assert run_lua(PINNED_FIELDS, tmp_path, run_cart) == ["byotrue1", "b4yotrue"]
+    assert run_lua(PINNED_FIELDS, tmp_path, run_cart) == ["byotrue1", "b4yotrue22"]
 
 
 # freeing a table reads none of an array part whose elements never count: this one's buffer is missing, which a
