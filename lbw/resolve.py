@@ -5,7 +5,7 @@ declaration need a shared box, so the declaring function and its closures see ea
 captured variables are copied into the closure when it is created.
 """
 from dataclasses import dataclass, field, replace
-from typing import Callable, Optional, Union
+from typing import Callable, Iterable, Optional, Union
 
 from . import ast
 from .lexer import GLYPH_GLOBALS
@@ -71,7 +71,10 @@ class EnvRef:
 Binding = Union[LocalRef, UpvalueRef, GlobalRef, EnvRef]
 
 
-def binding_order(binding: Binding) -> tuple:
+BindingKey = tuple[Union[int, str, "BindingKey"], ...]
+
+
+def binding_order(binding: Binding) -> BindingKey:
     # a binding's repr walks its variable's whole function, so ordering by it is far too slow
     match binding:
         case LocalRef(var):
@@ -128,7 +131,7 @@ class Resolution:
     def function(self, node: ast.Function) -> FunctionInfo:
         return self.functions[id(node)]
 
-    def ordinal(self, node) -> int:
+    def ordinal(self, node: ast.Syntax) -> int:
         return self.ordinals[id(node)]
 
     def binding(self, name: ast.Name) -> Binding:
@@ -148,16 +151,17 @@ class _Scope:
 
 
 class Resolver:
-    def __init__(self):
+    def __init__(self) -> None:
         self.functions: dict[int, FunctionInfo] = {}
         self.bindings: dict[int, Binding] = {}
         self.declarations: dict[int, list[Var]] = {}
         self.assigned_globals: set[str] = set()
         self.goto_targets: dict[int, ast.Label] = {}
         self.declared = 0
-        self.func: Optional[FunctionInfo] = None
+        self.main = FunctionInfo(node=None, parent=None, index=0)
+        self.func = self.main
         # per function: stack of block scopes
-        self.scopes: list[_Scope] = []
+        self.scopes = [_Scope()]
         # scope stacks of the enclosing functions, innermost last
         self.outer_scopes: list[list[_Scope]] = []
         self.pending_gotos: list[tuple[ast.Goto, list[_Scope]]] = []
@@ -168,9 +172,7 @@ class Resolver:
         self.named_tail_calls: list[tuple[FunctionInfo, ast.Return, ast.Name]] = []
 
     def resolve(self, chunk: ast.Block) -> Resolution:
-        main = FunctionInfo(node=None, parent=None, index=0)
-        self.func = main
-        self.scopes = [_Scope()]
+        main = self.main
         self._block_stmts(chunk)
         self._finish_gotos()
         ordinals: dict[int, int] = {}
@@ -184,7 +186,7 @@ class Resolver:
         to its start where the name still holds the function itself: Lua's tail calls take no stack, and a
         function walking a string a character at a time this way would otherwise recurse once per character.
         Each such function's parameters are then assigned again, by the jump."""
-        found = set()
+        found: set[int] = set()
         for info, stmt, name in self.named_tail_calls:
             defined = self.defined_in.get(id(info.node))
             match self.bindings[id(name)]:
@@ -225,7 +227,7 @@ class Resolver:
                     return scope.names[name]
         return None
 
-    def _bind(self, name_node: ast.Name, assigned: bool = False):
+    def _bind(self, name_node: ast.Name, assigned: bool = False) -> None:
         var = self._lookup(name_node.name)
         if var is not None:
             if assigned:
@@ -251,6 +253,7 @@ class Resolver:
         f = self.func
         while f is not var.func:
             chain.append(f)
+            assert f.parent is not None, f"{var.name} is used outside the function declaring it"
             f = f.parent
         for f in reversed(chain):
             f.upvalue_index(var, line)
@@ -261,7 +264,7 @@ class Resolver:
         self.scopes.append(scope)
         return scope
 
-    def _pop(self):
+    def _pop(self) -> None:
         self.scopes.pop()
 
     def _in_loop(self) -> bool:
@@ -269,14 +272,14 @@ class Resolver:
 
     # ---- statements ----
 
-    def _block(self, block: ast.Block, is_loop: bool = False, declare=()):
+    def _block(self, block: ast.Block, is_loop: bool = False, declare: Iterable[tuple[str, int, int]] = ()) -> None:
         self._push(is_loop)
         for name, line, key in declare:
             self.declarations.setdefault(key, []).append(self._declare(name, line))
         self._block_stmts(block)
         self._pop()
 
-    def _block_stmts(self, block: ast.Block):
+    def _block_stmts(self, block: ast.Block) -> None:
         # labels are visible throughout their block, also to gotos before them
         for stmt in block.stmts:
             if isinstance(stmt, ast.Label):
@@ -286,7 +289,7 @@ class Resolver:
         for stmt in block.stmts:
             self._stmt(stmt)
 
-    def _stmt(self, s: ast.Stmt):
+    def _stmt(self, s: ast.Stmt) -> None:
         match s:
             case ast.Local(_, names, values):
                 for v in values:
@@ -362,7 +365,7 @@ class Resolver:
             case _:
                 raise AssertionError(f"unhandled statement {s!r}")
 
-    def _finish_gotos(self):
+    def _finish_gotos(self) -> None:
         for goto, scopes in self.pending_gotos:
             for scope in reversed(scopes):
                 if goto.label in scope.labels:
@@ -371,7 +374,7 @@ class Resolver:
             else:
                 raise ResolveError(f"no visible label '{goto.label}' for goto", goto.line)
 
-    def _target(self, t: ast.Expr):
+    def _target(self, t: ast.Target) -> None:
         if isinstance(t, ast.Name):
             self._bind(t, assigned=True)
         elif isinstance(t, ast.Index):
@@ -382,7 +385,7 @@ class Resolver:
 
     # ---- expressions ----
 
-    def _expr(self, e: ast.Expr):
+    def _expr(self, e: ast.Expr) -> None:
         match e:
             case ast.Nil() | ast.Bool() | ast.Number() | ast.String():
                 pass
@@ -423,7 +426,7 @@ class Resolver:
         # the top-level chunk is vararg in Lua, but carts are never called with arguments
         return self.func.node is not None and self.func.node.is_vararg
 
-    def _function(self, node: ast.Function):
+    def _function(self, node: ast.Function) -> None:
         info = FunctionInfo(node=node, parent=self.func, index=len(self.functions) + 1)
         self.func.children.append(info)
         self.functions[id(node)] = info
