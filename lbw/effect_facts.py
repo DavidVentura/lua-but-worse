@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from typing import Iterable
 from . import ir
 from .builtin_facts import Calls
 from .lattice import TypeSummaries
@@ -77,6 +78,49 @@ class Effects:
             callbacks=self.callbacks or other.callbacks, suspends=self.suspends or other.suspends,
             unknown=self.unknown or other.unknown, external=self.external or other.external,
             allocates=self.allocates or other.allocates, may_error=self.may_error or other.may_error)
+
+    @staticmethod
+    def joined(effects: "Iterable[Effects]") -> "Effects":
+        """The join of all of effects, each set gathered once: joining them one at a time copies what the ones
+        before gave again at every step, and a call can reach hundreds of functions that each touch most tables."""
+        sets: dict[str, set] = {name: set() for name in SET_FIELDS}
+        flags = dict.fromkeys(FLAG_FIELDS, False)
+        for effect in effects:
+            for name, gathered in sets.items():
+                gathered.update(getattr(effect, name))
+            for name in FLAG_FIELDS:
+                flags[name] = flags[name] or getattr(effect, name)
+        return Effects(**{name: frozenset(gathered) for name, gathered in sets.items()}, **flags)
+
+
+class GatheredEffects:
+    """Effects gathered a part at a time, in sets that grow in place, telling what each part adds."""
+
+    def __init__(self, start: Effects):
+        self.sets: dict[str, set] = {name: set(getattr(start, name)) for name in SET_FIELDS}
+        self.flags: dict[str, bool] = {name: getattr(start, name) for name in FLAG_FIELDS}
+
+    def add(self, effect: Effects) -> "Effects | None":
+        """Takes in effect, and gives what of it wasn't here, or None if all of it was."""
+        new_sets = {}
+        for name, held in self.sets.items():
+            gained = getattr(effect, name) - held
+            if gained:
+                held.update(gained)
+                new_sets[name] = gained
+        new_flags = {name: True for name, held in self.flags.items() if not held and getattr(effect, name)}
+        self.flags.update(new_flags)
+        if not new_sets and not new_flags:
+            return None
+        return Effects(**new_sets, **new_flags)
+
+    def effects(self) -> Effects:
+        return Effects(**{name: frozenset(held) for name, held in self.sets.items()}, **self.flags)
+
+
+SET_FIELDS = ("global_reads", "global_writes", "captured_reads", "captured_writes", "table_reads", "table_writes",
+              "array_writes")
+FLAG_FIELDS = ("callbacks", "suspends", "unknown", "external", "allocates", "may_error")
 
 
 def custom_iteration(kind: ir.IteratorKind, summaries: TypeSummaries) -> bool:

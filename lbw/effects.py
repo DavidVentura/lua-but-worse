@@ -1,10 +1,12 @@
+import operator
+from collections import defaultdict, deque
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 from . import ir
-from .calls import Invocation, passed, resolve as resolve_callees
+from .calls import Invocation, call_components, passed, resolve as resolve_callees
 from .resolve import GlobalRef, LocalRef, UpvalueRef
-from .effect_facts import CapturedTable, Effects, FreshTable, GlobalTable, Origins, Parameter, Reached, TableOrigin, UNKNOWN_TABLE, builtin_effects
+from .effect_facts import CapturedTable, Effects, FreshTable, GatheredEffects, GlobalTable, Origins, Parameter, Reached, TableOrigin, UNKNOWN_TABLE, builtin_effects
 from .lattice import FunctionRecord
 from .loops import domains
 from .types import FunctionAnalyses
@@ -54,6 +56,10 @@ class _FunctionEffects:
         names = {'add', 'rnd', 'setmetatable'} | {kind.builtin for kind in ir.IteratorKind}
         names.update(name for callees in self.callees.values() for name in callees.builtins)
         self.builtins = {name: builtin_effects(name, summaries) for name in names}
+        # what a call does itself, and what it does with the callees' effects it was last given: both are asked again
+        # at every round until the summaries settle, and by codegen for every call after
+        self.local_calls: dict[ir.Value, Effects] = {}
+        self.instantiated: dict[ir.Value, tuple[tuple[Effects, ...], Effects]] = {}
         self.local = Effects()
         for op in operations:
             self.local = self.local.join(self.effect(op))
@@ -116,15 +122,22 @@ class _FunctionEffects:
         return self.instantiate(self.builtins[name], ir.Arguments(arguments))
 
     def call_effect(self, op: Invocation, functions: dict[int, FunctionRecord]) -> Effects:
-        callees = self.callees[op.result]
-        result = self.call_local(op)
-        for function in callees.functions:
-            effect = functions[function].effect
-            assert effect is not None
-            result = result.join(self.instantiate(effect, passed(op)))
+        effects = tuple(functions[function].effect for function in self.callees[op.result].functions)
+        made = self.instantiated.get(op.result)
+        if made is not None and all(map(operator.is_, made[0], effects)):
+            return made[1]
+        arguments = passed(op)
+        result = Effects.joined([self.call_local(op), *(self.instantiate(effect, arguments) for effect in effects)])
+        self.instantiated[op.result] = effects, result
         return result
 
     def call_local(self, op: Invocation) -> Effects:
+        made = self.local_calls.get(op.result)
+        if made is None:
+            made = self.local_calls[op.result] = self.local_call(op)
+        return made
+
+    def local_call(self, op: Invocation) -> Effects:
         callees = self.callees[op.result]
         result = Effects(unknown=callees.unknown, may_error=True,
                          callbacks=isinstance(op, ir.Call) and self.flow.operation_facts[operation_key(op)].lookup)
@@ -188,19 +201,40 @@ def infer_effects(lowered: dict[int, ir.Function], analyses: FunctionAnalyses) -
     types = analyses.summaries
     scans = {fid: _FunctionEffects(function, analyses.body(fid), types)
              for fid, function in lowered.items()}
-    current = {fid: replace(record, effect=Effects()) for fid, record in types.functions.items()}
-    while True:
-        found = {}
-        for fid, scan in scans.items():
-            effect = scan.local
-            for call in scan.calls:
-                effect = effect.join(scan.call_effect(call, current))
-            found[fid] = replace(current[fid], effect=effect)
-        for fid in current.keys() - found.keys():
-            found[fid] = current[fid]
-        if found == current:
-            return current, EffectSummaries(scans)
-        current = found
+    callers: dict[int, list[tuple[int, Invocation]]] = defaultdict(list)
+    for fid, scan in scans.items():
+        for call in scan.calls:
+            for callee in scan.callees[call.result].functions:
+                callers[callee].append((fid, call))
+    # a function does what it does itself and what its callees do with what it passes them, and a callee's effects
+    # reach each call of it as only what they gained since they last did: a call taking in its callees' whole
+    # effects again whenever one of them grows costs the effects' size at every step, and when every call can
+    # reach most functions the cart's functions are one cycle that grows a step at a time
+    gathered = {fid: GatheredEffects(scan.local) for fid, scan in scans.items()}
+    # what each function gained that its callers haven't taken in, callees first, so a chain of calls is settled
+    # in one pass up it
+    gains: dict[int, Effects] = {}
+    callees = {fid: [callee for call in scan.calls for callee in scan.callees[call.result].functions]
+               for fid, scan in scans.items()}
+    for component in call_components(lowered, callees):
+        for fid in component.members:
+            gains[fid] = scans[fid].local
+    pending = deque(gains)
+    while pending:
+        callee = pending.popleft()
+        gained = gains.pop(callee)
+        for caller, call in callers[callee]:
+            new = gathered[caller].add(scans[caller].instantiate(gained, passed(call)))
+            if new is None:
+                continue
+            if caller in gains:
+                gains[caller] = gains[caller].join(new)
+                continue
+            gains[caller] = new
+            pending.append(caller)
+    found = {fid: replace(record, effect=gathered[fid].effects() if fid in gathered else Effects())
+             for fid, record in types.functions.items()}
+    return found, EffectSummaries(scans)
 
 
 def borrowed_loops(writes: "TableWrites", function: ir.Function) -> frozenset[int]:

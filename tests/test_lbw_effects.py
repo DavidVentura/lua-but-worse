@@ -251,3 +251,26 @@ def test_a_table_reached_through_a_field_of_one_built_by_the_caller_may_be_older
     assert found["leaf"].table_writes == frozenset({Reached(0)})
     assert UNKNOWN_TABLE in found["wrap"].table_writes
     assert not found["wrap"].preserves_values
+
+
+def test_a_chain_of_calls_takes_in_each_callee_once_it_settled(monkeypatch):
+    # every function calls the next: settling them all together, round after round, took in each call again at
+    # every round, as many rounds as the chain is long
+    from lbw import effects
+    instantiated = 0
+    instantiate = effects._FunctionEffects.instantiate
+
+    def counted(self, effect, arguments):
+        nonlocal instantiated
+        instantiated += 1
+        return instantiate(self, effect, arguments)
+    monkeypatch.setattr(effects._FunctionEffects, "instantiate", counted)
+    depth = 60
+    chain = "\n".join(f"function f{i}(t) t.x{i} = {i} f{i + 1}(t) end" for i in range(depth))
+    found, _, _ = summaries(f"""
+    {chain}
+    function f{depth}(t) t.last = 1 end
+    function main() f0({{}}) end
+    """)
+    assert Parameter(0) in found["f0"].table_writes
+    assert instantiated < 4 * depth
