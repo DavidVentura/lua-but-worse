@@ -8,6 +8,7 @@ import sys
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Iterator, Sequence
 
 from .c import KindChecks
 from .builtin_facts import BUILTINS
@@ -49,7 +50,7 @@ def builtins_from(evaluator: Evaluator, apis: list[tuple[Path, str, str, str]]) 
 # all, again and again as the value flow grows, while what a compile leaves to collect is freed by reference counting
 # as soon as it's done: no structure it builds is a cycle that holds much
 @contextmanager
-def collections_paused():
+def collections_paused() -> Iterator[None]:
     enabled = gc.isenabled()
     gc.disable()
     try:
@@ -66,7 +67,7 @@ class CompiledCart:
     cart_names: CartNames
 
 
-def compile_cart(evaluator: Evaluator, src: str, apis: list[tuple[Path, str, str, str]] = (), entry: str = "cart_exports",
+def compile_cart(evaluator: Evaluator, src: str, apis: Sequence[tuple[Path, str, str, str]] = (), entry: str = "cart_exports",
                  source_name: str = "cart.lua", test_hooks: bool = False,
                  kind_checks: KindChecks = KindChecks.TRUSTED,
                  folding: Folding = Folding.BUILTINS_AND_FUNCTIONS) -> CompiledCart:
@@ -75,17 +76,20 @@ def compile_cart(evaluator: Evaluator, src: str, apis: list[tuple[Path, str, str
         headers = [h.name for h, _, _, _ in apis]
         cart = CartGen(tree, res, builtins_from(evaluator, list(apis)), headers, source_name, test_hooks, kind_checks,
                        folding)
-        return CompiledCart(cart.generate(entry), cart.type_summaries.flow.cart_names)
+        c = cart.generate(entry)
+        flow = cart.type_summaries.flow
+        assert flow is not None, "generating a cart solves its value flow"
+        return CompiledCart(c, flow.cart_names)
 
 
-def compile_source(evaluator: Evaluator, src: str, apis: list[tuple[Path, str, str, str]] = (), entry: str = "cart_exports",
+def compile_source(evaluator: Evaluator, src: str, apis: Sequence[tuple[Path, str, str, str]] = (), entry: str = "cart_exports",
                    source_name: str = "cart.lua", test_hooks: bool = False,
                    kind_checks: KindChecks = KindChecks.TRUSTED,
                    folding: Folding = Folding.BUILTINS_AND_FUNCTIONS) -> str:
     return compile_cart(evaluator, src, apis, entry, source_name, test_hooks, kind_checks, folding).c
 
 
-def main():
+def main() -> None:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("source", type=Path)
     p.add_argument("--api", action="append", default=[],

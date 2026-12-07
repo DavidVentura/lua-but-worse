@@ -19,13 +19,16 @@ import traceback
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 
 from .c import KindChecks
 from .cartfold import Folding
 from .compile import CompiledCart, compile_cart
 from .evaluate import COMPILE, Evaluator
 from .valueflow import CartNames
+
+if TYPE_CHECKING:
+    from _hashlib import HASH
 
 ENVIRONMENT = "LBW_CACHE"
 # entries are a cart's C compressed, a few hundred kilobytes, so this keeps thousands of compiles
@@ -86,7 +89,7 @@ def compiler_identity(root: Path) -> CompilerIdentity:
     return CompilerIdentity(digest.digest())
 
 
-def update_field(digest, data: bytes):
+def update_field(digest: "HASH", data: bytes) -> None:
     # each field's length first, so no two sequences of fields hash the same bytes
     digest.update(len(data).to_bytes(8, "little"))
     digest.update(data)
@@ -109,10 +112,14 @@ def encoded(outcome: Outcome) -> bytes:
     match outcome:
         case CompiledCart(c, CartNames(names, unknown)):
             # names are bytes, which latin-1 keeps one for one
-            document = {"compiled": {"c": c, "names": sorted(name.decode("latin-1") for name in names),
-                                     "unknown": unknown}}
+            return _compressed({"compiled": {"c": c, "names": sorted(name.decode("latin-1") for name in names),
+                                             "unknown": unknown}})
         case Failure(text):
-            document = {"failed": {"traceback": text}}
+            return _compressed({"failed": {"traceback": text}})
+    raise AssertionError(outcome)
+
+
+def _compressed(document: dict[str, dict[str, object]]) -> bytes:
     return zlib.compress(json.dumps(document).encode("utf-8"))
 
 
@@ -173,7 +180,7 @@ class DiskCache:
             self.store(path, compiled)
         return compiled
 
-    def store(self, path: Path, outcome: Outcome):
+    def store(self, path: Path, outcome: Outcome) -> None:
         data = encoded(outcome)
         # named by the system, as a container's process ids are another's on the host
         descriptor, partial = tempfile.mkstemp(dir=self.directory, prefix=f".{path.name}.", suffix=".partial")
@@ -187,7 +194,7 @@ class DiskCache:
         os.replace(partial, path)
         self.evict()
 
-    def evict(self):
+    def evict(self) -> None:
         entries = []
         for entry in os.scandir(self.directory):
             try:
