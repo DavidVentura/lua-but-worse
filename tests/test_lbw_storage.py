@@ -806,3 +806,30 @@ def test_functions_that_all_call_each_other_are_analysed_together(tmp_path, run_
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['20', '1', '20']
+
+
+def test_whether_owners_grew_since_looks_at_the_fewer_of_them_and_what_grew_since():
+    # a cart whose every value reaches every table asks this of most of its objects at every read and call of each
+    # round, while few of them grow between
+    from lbw.storage import _Function
+
+    class Counted(dict):
+        asked = 0
+
+        def get(self, *arguments):
+            Counted.asked += 1
+            return super().get(*arguments)
+    function = _Function.__new__(_Function)
+    function.grown, function.growths, function.clock = Counted(), [], 0
+    owners = [Parameter(i) for i in range(1000)]
+    for owner in owners[:10]:
+        function.grow(owner)
+    every = frozenset(owners)
+    assert function.grown_since(every, 0)
+    assert not function.grown_since(every, 10)
+    function.grow(owners[500])
+    assert function.grown_since(every, 10)
+    assert not function.grown_since(frozenset(owners[600:]), 10)
+    assert function.grown_since(frozenset(owners[:2]), 1)
+    assert not function.grown_since(frozenset(owners[:2]), 2)
+    assert Counted.asked <= 4

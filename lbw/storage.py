@@ -1,6 +1,5 @@
 from dataclasses import dataclass, field
 from functools import cache
-from itertools import repeat
 from typing import Iterable, Iterator, Optional
 
 from . import ir
@@ -270,6 +269,8 @@ class _Function:
         self.reads: dict[tuple[Origins, Optional[bytes | int]], tuple[Origins, int]] = {}
         self.grown: dict[Origin, int] = {}
         self.clock = 0
+        # the owner that grew at each tick of the clock, from the first
+        self.growths: list[Origin] = []
         # by call and callee, the last time the call applied the callee's summary
         self.applied: dict[tuple[ir.Value, int], _Applied] = {}
         self.constants = function.constants
@@ -331,17 +332,23 @@ class _Function:
         self.result.values = dict(self.values)
         return self.result
 
-    def last_grown(self, owners: Origins) -> int:
-        """When the contents of any of owners last grew."""
-        return max(map(self.grown.get, owners, repeat(0)), default=0)
+    def grown_since(self, owners: Origins, clock: int) -> bool:
+        """Whether the contents of any of owners grew after clock. Owners can be most of a cart's objects, asked
+        about again at every read and call of each round, while few grow between: by the growths since, when
+        there are fewer of them."""
+        if len(self.growths) - clock < len(owners):
+            return any(owner in owners for owner in self.growths[clock:])
+        grown = self.grown
+        return any(grown.get(owner, 0) > clock for owner in owners)
 
     def grow(self, owner: Origin):
         self.clock += 1
         self.grown[owner] = self.clock
+        self.growths.append(owner)
 
     def read(self, owners: Origins, key) -> Origins:
         made = self.reads.get((owners, key))
-        if made is not None and self.last_grown(owners) <= made[1]:
+        if made is not None and not self.grown_since(owners, made[1]):
             return made[0]
         # gathered in one set: a union for each owner would copy what the others hold again each time. Fields hold
         # interned sets, and the many owners of a cart whose every value reaches every table hold the same ones,
@@ -586,7 +593,7 @@ class _Function:
         passed = tuple(self.get(value) for value in arguments.values())
         made = self.applied.get((result_value, function))
         if made is not None and made.summary is summary and made.passed == passed \
-                and all(self.last_grown(owners) <= made.clock for owners in made.read):
+                and not any(self.grown_since(owners, made.clock) for owners in made.read):
             return
         clock = self.clock
         read: list[Origins] = []
