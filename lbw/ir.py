@@ -1,16 +1,17 @@
 from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from functools import cached_property
-from typing import Callable, Optional
+from typing import Callable, Optional, Sequence, Union
 
 from . import ast, p8scii
-from .evaluate import Folded, FoldedTable, LuaSizes, constructor_sizes
+from .evaluate import Evaluation, Folded, FoldedTable, LuaSizes, constructor_sizes
 from .startfold import StartFold
 from .fix32 import ARITHMETIC, COMPARISON, Fix32, negate
 from .folding import Folder
 from .layout import MAX_ELEMENTS, MAX_KEYS
 from .lexer import GLYPH_GLOBALS
-from .resolve import Binding, EnvRef, GlobalRef, LocalRef, Resolution, UpvalueRef, Var, is_constant_glyph
+from .resolve import Binding, EnvRef, FunctionInfo, GlobalRef, LocalRef, Resolution, UpvalueRef, Var, \
+    is_constant_glyph
 from .results import ResultCount
 
 
@@ -203,7 +204,7 @@ class FrameStorage:
     index: int
     fields: int
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         assert self.index >= 0 and 1 <= self.fields <= MAX_KEYS
 
 
@@ -211,7 +212,7 @@ class FrameStorage:
 class CallerStorage:
     fields: int
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         assert 1 <= self.fields <= MAX_KEYS
 
 
@@ -221,7 +222,7 @@ class ArenaStorage:
     # alive at once until the frame returns
     fields: int
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         assert 1 <= self.fields <= MAX_KEYS
 
 
@@ -286,7 +287,7 @@ class Compute:
     inputs: tuple[Value, ...]
     # the operator's expression, which names the table a metamethod it calls directly builds, and the
     # storage that table takes
-    source: Optional[Source] = None
+    source: Source
     result_storage: StorageTarget = HEAP_STORAGE
 
     def handler_arguments(self) -> Optional[Arguments]:
@@ -506,11 +507,11 @@ class NumericNext:
 Operation = Line | Constant | Load | Store | Variadic | Allocate | LoadIndex | StoreIndex | Compute | ReadMemory | Phi | Alias | Append | AppendResults | Random | SetMetatable | Pick | Closure | Retain | Call | IteratorNext | IteratorState | IteratorControl | IterationStart | IterationStep | NumericState | NumericNext | CallsSelf
 
 
-def operands(item) -> tuple[Value, ...]:
+def operands(item: Union[Operation, "Terminator"]) -> tuple[Value, ...]:
     produced = set(results(item)) if not isinstance(item, (Jump, Branch, Return, Unreachable)) else set()
     found = []
 
-    def walk(x):
+    def walk(x: object) -> None:
         if isinstance(x, Value):
             if x not in produced:
                 found.append(x)
@@ -569,11 +570,14 @@ def successors(end: Jump | Branch | Return | Unreachable) -> tuple[int, ...]:
     return ()
 
 
+Terminator = Jump | Branch | Return | Unreachable
+
+
 @dataclass(frozen=True)
 class Block:
     index: int
     operations: tuple[Operation, ...]
-    end: Jump | Branch | Return | Unreachable
+    end: Terminator
 
 
 @dataclass(frozen=True)
@@ -627,7 +631,7 @@ def may_walk(target: Direct | Indirect | Method | Builtin) -> bool:
     return True
 
 
-def literal_string(e) -> Optional[bytes]:
+def literal_string(e: ast.Expr) -> Optional[bytes]:
     if isinstance(e, ast.Paren):
         return literal_string(e.expr)
     if isinstance(e, ast.String):
@@ -645,8 +649,13 @@ class _Block:
         self.end: Optional[Jump | Branch | Return] = None
 
 
+# a constant's value: nil, a boolean, a number's fix32 bits or a string's bytes
+ConstantValue = bytes | int | bool | None
+
+
 class Lowerer:
-    def __init__(self, res: Resolution, info, known_globals, is_builtin, folder: Folder, may_equal: bool):
+    def __init__(self, res: Resolution, info: FunctionInfo, known_globals: dict[str, FunctionInfo],
+                 is_builtin: Callable[[str], bool], folder: Folder, may_equal: bool):
         self.res, self.info = res, info
         self.known_globals, self.is_builtin = known_globals, is_builtin
         self.folder = folder
@@ -680,10 +689,10 @@ class Lowerer:
         self.values += 1
         return Value(self.values)
 
-    def emit(self, operation: Operation):
+    def emit(self, operation: Operation) -> None:
         self.current.operations.append(operation)
 
-    def constant(self, value=None) -> Value:
+    def constant(self, value: ConstantValue = None) -> Value:
         result = self.value()
         self.emit(Constant(result, value))
         self.constants[result] = value
@@ -694,8 +703,8 @@ class Lowerer:
         return constant if type(constant) is int else None
 
     def folded(self, op: str, inputs: tuple[Value, ...]) -> Optional[Value]:
-        if op == "-" and len(inputs) == 1 and self.number(inputs[0]) is not None:
-            return self.constant(negate(Fix32(self.number(inputs[0]))).bits)
+        if op == "-" and len(inputs) == 1 and (operand := self.number(inputs[0])) is not None:
+            return self.constant(negate(Fix32(operand)).bits)
         if len(inputs) != 2:
             return None
         a, b = self.number(inputs[0]), self.number(inputs[1])
@@ -711,11 +720,11 @@ class Lowerer:
         self.blocks.append(result)
         return result
 
-    def jump(self, target: _Block):
+    def jump(self, target: _Block) -> None:
         if self.current.end is None:
             self.current.end = Jump(target.index)
 
-    def load(self, binding) -> Value:
+    def load(self, binding: Binding | Cell) -> Value:
         if isinstance(binding, EnvRef):
             owner = self.load(binding.env)
             key = self.constant(p8scii.encode(binding.name))
@@ -728,10 +737,10 @@ class Lowerer:
         self.emit(Load(result, binding))
         return result
 
-    def source(self, e) -> Source:
+    def source(self, e: ast.Syntax) -> Source:
         return Source(self.res.ordinal(e), self.region, self.repeated)
 
-    def arguments(self, exprs, every: bool = True) -> Arguments:
+    def arguments(self, exprs: Sequence[ast.Expr], every: bool = True) -> Arguments:
         if exprs and isinstance(exprs[-1], (ast.Call, ast.MethodCall, ast.Vararg)):
             prefix = tuple(self.expr(e) for e in exprs[:-1])
             tail = self.every_result(exprs[-1]) if every else self.expression(exprs[-1])
@@ -740,7 +749,7 @@ class Lowerer:
             return Arguments(prefix, tail)
         return Arguments(tuple(self.expr(e) for e in exprs))
 
-    def every_result(self, e) -> Value:
+    def every_result(self, e: ast.Expr) -> Value:
         # a call whose every result is taken: a builtin that can give none must stay a call
         self.whole_results = True
         return self.expression(e)
@@ -756,23 +765,23 @@ class Lowerer:
         self.emit(Pick(result, args.tail, index - len(args.prefix)))
         return result
 
-    def expr(self, e) -> Value:
+    def expr(self, e: ast.Expr) -> Value:
         value = self.expression(e)
         if isinstance(e, (ast.Call, ast.MethodCall, ast.Vararg)):
             return self.pick(Arguments((), value), 0)
         return value
 
-    def expression(self, e) -> Value:
+    def expression(self, e: ast.Expr) -> Value:
         result = self._expression(e)
         self.expressions[self.res.ordinal(e)] = result
         return result
 
-    def _expression(self, e) -> Value:
+    def _expression(self, e: ast.Expr) -> Value:
         match e:
             case ast.Nil():
                 return self.constant()
-            case ast.Number(_, value) | ast.String(_, value) | ast.Bool(_, value):
-                return self.constant(value)
+            case ast.Number(_, literal) | ast.String(_, literal) | ast.Bool(_, literal):
+                return self.constant(literal)
             case ast.Name():
                 binding = self.res.binding(e)
                 if isinstance(binding, GlobalRef) and is_constant_glyph(self.res, binding.name):
@@ -784,8 +793,8 @@ class Lowerer:
                 result = self.value()
                 self.emit(Variadic(result))
                 return result
-            case ast.Index(_, owner, key):
-                obj, index = self.expr(owner), self.expr(key)
+            case ast.Index(_, owner, indexed):
+                obj, index = self.expr(owner), self.expr(indexed)
                 result = self.value()
                 self.emit(LoadIndex(result, obj, index, IndexMode.LUA))
                 return result
@@ -862,7 +871,7 @@ class Lowerer:
                 self.emit(Phi(result, ((before, lhs), (after, value))))
                 return result
             case ast.BinOp(_, "..", _, _):
-                parts = []
+                parts: list[Value] = []
                 self.concatenated(e, parts)
                 if len(parts) == 1:
                     return parts[0]
@@ -890,7 +899,7 @@ class Lowerer:
                 return result
         raise AssertionError(f"unhandled lowered expression {e!r}")
 
-    def concatenated(self, e, parts: list[Value]):
+    def concatenated(self, e: ast.Expr, parts: list[Value]) -> None:
         # only a chain of nothing but string literals joins here: with any other operand, __concat must see
         # each piece in the order Lua evaluates them
         literal = literal_string(e)
@@ -905,8 +914,9 @@ class Lowerer:
     def call(self, e: ast.Call) -> Value:
         whole_results, self.whole_results = self.whole_results, False
         discarded, self.discarded = self.discarded, False
-        callee = self.known_globals.get(e.func.name) \
+        global_name = e.func.name \
             if isinstance(e.func, ast.Name) and isinstance(self.res.binding(e.func), GlobalRef) else None
+        callee = self.known_globals.get(global_name) if global_name is not None else None
         function = self.expr(e.func)
         args = self.arguments(e.args)
         result = self.value()
@@ -917,10 +927,10 @@ class Lowerer:
             return result
         if builtin is not None and self.fold(e, args, result, lambda inputs: self.folder.fold(builtin, inputs)):
             return result
-        if callee is not None and self.folder.folds_function(e.func.name) \
-                and self.fold(e, args, result, lambda inputs: self.folder.fold_function(e.func.name, inputs)):
+        if global_name is not None and callee is not None and self.folder.folds_function(global_name) \
+                and self.fold(e, args, result, lambda inputs: self.folder.fold_function(global_name, inputs)):
             return result
-        action = BUILTIN_ACTIONS.get(builtin)
+        action = BUILTIN_ACTIONS.get(builtin) if builtin is not None else None
         # where every result counts, these give nothing back in cases an action's single result can't show:
         # rnd({}) and add() with no table, which the builtins themselves handle
         if action in (BuiltinAction.RANDOM, BuiltinAction.ADD) and whole_results:
@@ -963,7 +973,8 @@ class Lowerer:
                 self.each(result, args, self.res.ordinal(e))
         return result
 
-    def fold(self, e: ast.Call, args: Arguments, result: Value, evaluate) -> bool:
+    def fold(self, e: ast.Call, args: Arguments, result: Value,
+             evaluate: Callable[[tuple[Folded, ...]], Optional[Evaluation]]) -> bool:
         """Works the call out at compile time with `evaluate` if every argument is a constant, giving result as a
         bundle of its results; a table among the arguments is a folded call's own, which nothing else can have
         changed."""
@@ -1002,7 +1013,7 @@ class Lowerer:
         self.folded_tables[table] = (item, source, self.current.index, len(self.current.operations))
         return table
 
-    def started(self, start: StartFold, result: Value):
+    def started(self, start: StartFold, result: Value) -> None:
         """What a call at the start of _init worked out leaves where it was: the console calls it made, the
         globals it changed and its results, each table among them built once wherever it is held."""
         items = [arg for _, args in start.evaluation.console for arg in args] \
@@ -1011,7 +1022,7 @@ class Lowerer:
         given: list[FoldedTable] = []
         new: list[FoldedTable] = []
 
-        def count(item):
+        def count(item: Folded) -> None:
             if not isinstance(item, FoldedTable):
                 return
             held[id(item)] = held.get(id(item), 0) + 1
@@ -1067,7 +1078,7 @@ class Lowerer:
         constants would be lowered; a table within it that is in `built` is the value there."""
         operations: list[Operation] = []
 
-        def constant(item) -> Value:
+        def constant(item: Folded) -> Value:
             if isinstance(item, FoldedTable) and built is not None and id(item) in built:
                 return built[id(item)]
             value = self.value()
@@ -1080,10 +1091,11 @@ class Lowerer:
             return value
 
         keys = [key for key, _ in table.hash]
-        layout = not table.array and 0 < len(keys) <= MAX_KEYS and all(type(key) is bytes for key in keys)
+        names = tuple(key for key in keys if type(key) is bytes)
+        layout = not table.array and 0 < len(keys) <= MAX_KEYS and len(names) == len(keys)
         elements = 0 < len(table.array) <= MAX_ELEMENTS and not table.hash
         slotted = len(keys) if layout else len(table.array) if elements else 0
-        operations.append(Allocate(result, source, slotted, keys=tuple(keys) if layout else (),
+        operations.append(Allocate(result, source, slotted, keys=names if layout else (),
                                    array=0 if layout else len(table.array), hash=0 if layout else len(keys),
                                    construction=construction, sizes=table.sizes))
         slots = iter(range(slotted)) if slotted else None
@@ -1092,7 +1104,7 @@ class Lowerer:
             operations.append(StoreIndex(result, constant(key), constant(item), IndexMode.RAW, next(slots) if slots else None))
         return operations
 
-    def make_folded_tables(self):
+    def make_folded_tables(self) -> None:
         used = {value for block in self.blocks for item in list(block.operations) + ([block.end] if block.end else [])
                 for value in operands(item)}
         made = [(index, position, table) for table, (_, _, index, position) in self.folded_tables.items() if table in used]
@@ -1103,7 +1115,8 @@ class Lowerer:
             construction = Construction.DATA if self.info.node is None and not source.repeated else Construction.CODE
             self.blocks[index].operations[position:position] = self.constructor(table, source, folded, construction)
 
-    def prepare(self, target):
+    def prepare(self, target: ast.Target) -> Union[Binding, tuple[Value, Value]]:
+        """Where an assignment stores: a variable, or a table and key evaluated before the values assigned."""
         if isinstance(target, ast.Name):
             binding = self.res.binding(target)
             if isinstance(binding, EnvRef):
@@ -1111,13 +1124,14 @@ class Lowerer:
             return binding
         return self.expr(target.obj), self.expr(target.key)
 
-    def store(self, target, value):
+    def store(self, target: Union[Binding, tuple[Value, Value]], value: Value) -> None:
         if isinstance(target, tuple):
-            self.emit(StoreIndex(*target, value, IndexMode.LUA))
+            owner, key = target
+            self.emit(StoreIndex(owner, key, value, IndexMode.LUA))
         else:
             self.emit(Store(target, value))
 
-    def statements(self, body):
+    def statements(self, body: ast.Block) -> None:
         for stmt in body.stmts:
             if self.current.end is not None:
                 self.current = self.block()
@@ -1138,15 +1152,16 @@ class Lowerer:
                     self.emit(Store(binding, self.constant(), fresh=True))
                     self.emit(Store(binding, self.expr(function)))
                 case ast.Assign(_, targets, values):
-                    prepared = [self.prepare(t) for t in targets]
+                    stored = [self.prepare(t) for t in targets]
                     args = self.arguments(values, every=False)
-                    for i, target in enumerate(prepared):
+                    for i, target in enumerate(stored):
                         self.store(target, self.pick(args, i))
                 case ast.CompoundAssign(_, target, op, value):
                     prepared = self.prepare(target)
                     current = self.value()
                     if isinstance(prepared, tuple):
-                        self.emit(LoadIndex(current, *prepared, IndexMode.LUA))
+                        owner, key = prepared
+                        self.emit(LoadIndex(current, owner, key, IndexMode.LUA))
                     else:
                         self.emit(Load(current, prepared))
                     self.expressions[self.res.ordinal(target)] = current
@@ -1158,7 +1173,7 @@ class Lowerer:
                     # the call takes it first thing, before its arguments could see it
                     self.discarded = True
                     self.expr(call)
-                case ast.Return(_, (call,)) if id(stmt) in self.res.self_tail_calls:
+                case ast.Return(_, (ast.Call() as call,)) if id(stmt) in self.res.self_tail_calls:
                     self.restart_if_self(call)
                     self.current.end = Return(self.arguments((call,)), self.res.ordinal(call))
                 case ast.Return(_, values):
@@ -1206,9 +1221,10 @@ class Lowerer:
                     self.region = region
                     self.current = end
                 case ast.NumericFor(_, _, start, stop, step, nested):
-                    values = self.expr(start), self.expr(stop), self.expr(step) if step else self.constant(65536)
+                    first, last = self.expr(start), self.expr(stop)
+                    stride = self.expr(step) if step else self.constant(65536)
                     state = self.value()
-                    self.emit(NumericState(state, *values))
+                    self.emit(NumericState(state, first, last, stride))
                     header, body_block, end = self.block(), self.block(), self.block()
                     self.jump(header)
                     self.current = header
@@ -1226,18 +1242,18 @@ class Lowerer:
                     self.current.end = Jump(self.breaks[-1])
                 case ast.Goto():
                     self.has_goto = True
-                    target = self.res.goto_targets[id(stmt)]
-                    if id(target) not in self.labels:
-                        self.labels[id(target)] = self.block().index
-                    self.current.end = Jump(self.labels[id(target)])
+                    label = self.res.goto_targets[id(stmt)]
+                    if id(label) not in self.labels:
+                        self.labels[id(label)] = self.block().index
+                    self.current.end = Jump(self.labels[id(label)])
                 case ast.Label():
                     if id(stmt) not in self.labels:
                         self.labels[id(stmt)] = self.block().index
-                    target = self.blocks[self.labels[id(stmt)]]
-                    self.jump(target)
-                    self.current = target
+                    landing = self.blocks[self.labels[id(stmt)]]
+                    self.jump(landing)
+                    self.current = landing
 
-    def loop_body(self, stmt, nested, body, header, end):
+    def loop_body(self, stmt: ast.Stmt, nested: ast.Block, body: _Block, header: _Block, end: _Block) -> None:
         self.current = body
         region = self.region
         self.region += (self.res.ordinal(stmt),)
@@ -1248,11 +1264,11 @@ class Lowerer:
         self.region = region
         self.current = end
 
-    def iterator(self, stmt, exprs, nested):
+    def iterator(self, stmt: ast.GenericFor, exprs: tuple[ast.Expr, ...], nested: ast.Block) -> None:
         lone = exprs[0] if len(exprs) == 1 and isinstance(exprs[0], (ast.Call, ast.MethodCall)) else None
         args = self.arguments(exprs, every=False)
 
-        def body(step: Value):
+        def body(step: Value) -> None:
             for i, var in enumerate(self.res.declarations[id(stmt)]):
                 binding = LocalRef(var)
                 self.regions[binding] = self.region
@@ -1262,7 +1278,7 @@ class Lowerer:
             self.statements(nested)
         self.walk(self.res.ordinal(stmt), args, self.made_call(lone, args), body, IterationOrigin.FOR)
 
-    def made_call(self, lone, args: Arguments) -> Optional[tuple[Value, Value]]:
+    def made_call(self, lone: Optional[ast.Expr], args: Arguments) -> Optional[tuple[Value, Value]]:
         """The call whose results a for's expressions are, and its first argument: the lone call they are, unless
         an action or a fold made it something else."""
         if lone is None or args.prefix or args.tail is None or not self.current.operations:
@@ -1272,12 +1288,12 @@ class Lowerer:
             return None
         return last.result, self.pick(last.arguments, 0)
 
-    def each(self, call: Value, args: Arguments, loop: int):
+    def each(self, call: Value, args: Arguments, loop: int) -> None:
         """The loop the call just made is where value-flow finds it calls foreach: what follows the call in its
         block, and the blocks after it, are that loop's, which controlflow.walked drops where it is any other."""
         table, function = self.pick(args, 0), self.pick(args, 1)
 
-        def body(step: Value):
+        def body(step: Value) -> None:
             element = self.value()
             self.emit(IterationPick(element, step, 0))
             self.emit(Call(self.value(), Indirect(function), Arguments((element,)),
@@ -1285,7 +1301,7 @@ class Lowerer:
         self.walk(loop, Arguments((function, table)), (call, table), body, IterationOrigin.CALL)
 
     def walk(self, loop: int, args: Arguments, call: Optional[tuple[Value, Value]], body: Callable[[Value], None],
-             origin: IterationOrigin):
+             origin: IterationOrigin) -> None:
         """A generic for over what args give, whose body `body` lowers from the step's results."""
         function, invariant, control = (self.pick(args, i) for i in range(3))
         start = self.value()
@@ -1314,7 +1330,7 @@ class Lowerer:
         self.region = region
         self.current = end
 
-    def restart_if_self(self, call: ast.Call):
+    def restart_if_self(self, call: ast.Call) -> None:
         """`return f(...)` where f holds the function it's in: its arguments become the parameters and the
         function starts again, as Lua's tail call would leave no frame behind; otherwise the call is made.
         Reading f again for the call reads what was checked, as nothing runs in between."""
@@ -1331,23 +1347,25 @@ class Lowerer:
         self.jump(self.restart)
         self.current = other
 
-    def lower(self, body) -> Function:
+    def lower(self, body: ast.Block) -> Function:
         if any(id(node) in self.res.self_tail_calls for node in ast.own_nodes(body)):
             # the body is a loop its self tail calls go round, so what it makes in one run lives in that run only
             self.restart = self.block()
             self.jump(self.restart)
             self.current = self.restart
+            # only a function's own name makes a self tail call, which the main chunk has none of
+            assert self.info.node is not None
             self.region += (self.res.ordinal(self.info.node),)
         self.statements(body)
         self.make_folded_tables()
+        all_blocks = tuple(Block(b.index, tuple(b.operations), b.end or Return(Arguments(()))) for b in self.blocks)
         reachable, pending = set(), [0]
         while pending:
             index = pending.pop()
             if index in reachable:
                 continue
             reachable.add(index)
-            pending.extend(successors(self.blocks[index].end))
-        all_blocks = tuple(Block(b.index, tuple(b.operations), b.end or Return(Arguments(()))) for b in self.blocks)
+            pending.extend(successors(all_blocks[index].end))
         blocks = tuple(b for b in all_blocks if b.index in reachable)
         return Function(self.info.index, tuple(LocalRef(v) for v in self.info.params),
                         self.info.node is not None and self.info.node.is_vararg, blocks, self.regions, self.has_goto, self.expressions, self.calls,
@@ -1360,6 +1378,7 @@ def table_keyed_by_table(table: FoldedTable) -> bool:
         isinstance(item, FoldedTable) and table_keyed_by_table(item) for item in list(table.array) + [v for _, v in table.hash])
 
 
-def lower(res, functions, known_globals, is_builtin, folder: Folder, may_equal=True) -> dict[int, Function]:
+def lower(res: Resolution, functions: Sequence[tuple[FunctionInfo, ast.Block]], known_globals: dict[str, FunctionInfo],
+          is_builtin: Callable[[str], bool], folder: Folder, may_equal: bool = True) -> dict[int, Function]:
     return {info.index: Lowerer(res, info, known_globals, is_builtin, folder, may_equal).lower(body)
             for info, body in functions}

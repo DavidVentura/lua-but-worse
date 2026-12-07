@@ -6,6 +6,7 @@ same operation, otherwise compiling would change program behaviour.
 from dataclasses import dataclass
 import math
 from fractions import Fraction
+from typing import Callable
 
 
 def _wrap(value: int, bits: int) -> int:
@@ -93,7 +94,7 @@ def _mod(a: Fix32, b: Fix32) -> Fix32:
     return Fix32.wrapping(a.bits % abs(b.bits))
 
 
-ARITHMETIC = {
+ARITHMETIC: dict[str, Callable[[Fix32, Fix32], Fix32]] = {
     '+': lambda a, b: Fix32.wrapping(a.bits + b.bits),
     '-': lambda a, b: Fix32.wrapping(a.bits - b.bits),
     '*': _mul,
@@ -102,7 +103,7 @@ ARITHMETIC = {
     '\\': lambda a, b: _floor(_div(a, b)),
 }
 
-COMPARISON = {
+COMPARISON: dict[str, Callable[[Fix32, Fix32], bool]] = {
     '<': lambda a, b: a.bits < b.bits,
     '<=': lambda a, b: a.bits <= b.bits,
     '>': lambda a, b: a.bits > b.bits,
