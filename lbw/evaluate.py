@@ -102,6 +102,9 @@ class Evaluator:
         self.lib = library
         # where what the evaluator builds besides itself is kept: the carts it folds calls of
         self.cache = cache
+        # calls of a cart's functions whose fold ran out of time or crashed: what a compile gives then depends on the
+        # machine it ran on as well as on the cart
+        self.unanswered_folds = 0
         library.lbw_evaluate.restype = ctypes.c_bool
         library.lbw_evaluate.argtypes = [ctypes.c_void_p, ctypes.POINTER(_Value), ctypes.c_uint16,
                                          ctypes.POINTER(ctypes.POINTER(_Value)), ctypes.POINTER(ctypes.c_uint16)]

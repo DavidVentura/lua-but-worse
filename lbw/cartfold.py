@@ -455,6 +455,7 @@ class CartFolder:
             reply = None
         if reply is None:
             # it ran out of time or crashed: the cart makes the call when it runs
+            self.evaluator.unanswered_folds += 1
             self.close()
             return None
         unpickler = pickle.Unpickler(io.BytesIO(reply))
