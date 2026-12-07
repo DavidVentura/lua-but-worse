@@ -13,7 +13,8 @@ from .slots import SlotKind
 
 ROOT = Path(__file__).resolve().parent.parent
 SOURCES = (ROOT / "rt" / "rt.c", ROOT / "rt" / "builtins.c", ROOT / "fix32.c", Path(__file__).with_name("evaluate.c"))
-HEADERS = (ROOT / "rt" / "rt.h", ROOT / "rt" / "builtins.h", ROOT / "rt" / "cart.h", ROOT / "fix32.h")
+HEADERS = (ROOT / "rt" / "rt.h", ROOT / "rt" / "builtins.h", ROOT / "rt" / "cart.h", ROOT / "rt" / "slot_kinds.h",
+           ROOT / "fix32.h")
 COMPILE = ("gcc", "-std=gnu11", "-O1", "-fPIC", "-shared", f"-I{ROOT / 'rt'}", f"-I{ROOT}")
 
 
