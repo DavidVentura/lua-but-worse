@@ -3503,6 +3503,33 @@ void rt_debug_pool(void) {
 }
 #endif
 
+// The live tables' memory as this build lays it out, each block as the pools round it: what a change to the
+// representation is measured by. Tables in frame storage live in the arena and are left out.
+static void debug_tables(void) {
+    uint32_t keyed = 0, plain = 0;
+    size_t headers = 0, arrays = 0, hashes = 0;
+    for (uint16_t i = 0; i < tables.slots.cap; i++) {
+        if (!(tables.slots.used[i / 32] >> (i % 32) & 1)) continue;
+        rt_table* t = tables.items[i];
+        const rt_layout* layout = table_layout(t);
+        const rt_table_parts* parts = table_read_parts(t);
+        if (layout) {
+            keyed++;
+            headers += table_owns_block(t) ? pool_size(sizeof(rt_table) + layout->bytes) : sizeof(rt_table);
+            if (t->shaped.extra) headers += pool_size(sizeof(rt_table_parts));
+        } else {
+            plain++;
+            headers += sizeof(rt_table);
+        }
+        if (parts->arr_cap && !t->storage_array) arrays += pool_size(parts->arr_cap * element_size(t->elements));
+        if (parts->hash_cap) hashes += pool_size(parts->hash_cap * sizeof(rt_entry));
+    }
+    size_t handles = (size_t)table_hot_cap * (2 * sizeof(uint16_t) + sizeof(rt_value*));
+    printf("tables: %lu with a layout, %lu without; bytes: %lu headers and values, %lu arrays, %lu hash parts, "
+           "%lu by handle for %u handles\n", (unsigned long)keyed, (unsigned long)plain, (unsigned long)headers,
+           (unsigned long)arrays, (unsigned long)hashes, (unsigned long)handles, (unsigned)table_hot_cap);
+}
+
 void rt_debug_heap_use(void) {
     for (uint8_t k = 0; k < POOL_CLASSES; k++) {
         const PoolUse* u = &pool_use[k];
@@ -3518,6 +3545,7 @@ void rt_debug_heap_use(void) {
                (unsigned long)u->fresh, (unsigned long)u->freed, (unsigned long)u->live, (unsigned long)u->peak);
     }
     printf("heap use outside the pools: %lu blocks\n", (unsigned long)heap_direct);
+    debug_tables();
 }
 
 uint16_t rt_debug_tables_used(void) {
