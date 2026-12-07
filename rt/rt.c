@@ -969,6 +969,11 @@ static uint32_t low_bits(uint16_t n) {
     return n >= RELEASE_SLOTS ? UINT32_MAX : (1u << n) - 1u;
 }
 
+// the bits of a release mask from n on, moved down to bit 0
+static uint32_t bits_from(uint32_t mask, uint16_t n) {
+    return n >= RELEASE_SLOTS ? 0 : mask >> n;
+}
+
 
 rt_value* rt_shape_begin(const rt_layout* layout, rt_table_storage* storage, rt_value* table) {
     if (storage && storage->capacity < layout->n) rt_error("invalid local table storage");
@@ -1297,7 +1302,7 @@ static void parts_free(rt_table* t, uint16_t refs) {
     } else {
         // only the slots marked as holding something to release; the buffer is often in PSRAM, so not
         // reading it at all is what makes freeing cheap
-        for (uint32_t slots = t->release >> refs; slots; slots &= slots - 1) {
+        for (uint32_t slots = bits_from(t->release, refs); slots; slots &= slots - 1) {
             rt_entry* e = &parts->hash[__builtin_ctz(slots)];
             if (e->key.tag == RT_NIL || e->key.tag == RT_DEAD) continue;
             rt_decref(e->key);

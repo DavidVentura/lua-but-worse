@@ -86,7 +86,8 @@ def test_a_layout_table_iterates_its_array_then_its_slots_then_its_hash_while_ke
     assert keys[:4] == ["1", "2", "k00", "k01"] and sorted(keys[4:]) == ["0.5", "k03"]
 
 
-@pytest.mark.parametrize("slots, hashed", [(2, 4), (30, 40)], ids=["marked", "past the bits"])
+@pytest.mark.parametrize("slots, hashed", [(2, 4), (30, 40), (32, 0)],
+                         ids=["marked", "past the bits", "every bit a reference"])
 def test_release_bits_cover_the_layouts_references_and_then_the_hash_slots(tmp_path, runtime, slots, hashed):
     run_probe(tmp_path, runtime, r'''
     strings(64);
