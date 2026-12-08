@@ -917,10 +917,10 @@ def test_a_read_along_a_chain_of_more_index_tables_than_megamorphic_finds_the_la
 def test_collapsing_cycles_leaves_every_set_as_it_was(monkeypatch):
     tree = parse('''
     a={} b={}
-    function f(x, n) if n>0 then return g(x, n-1) end return x or {} end
-    function g(x, n) local y=x or {} while rnd(1)>0.5 do y=f(y, n) end y.v=x return y end
+    function f(x, y) while rnd(1)>0.5 do x, y = y, x end return x end
+    function g(x, n) local y=x or {} while rnd(1)>0.5 do y=f(y, x) end y.v=x return y end
     function main()
-      local p=f(a, 3)
+      local p=f(a, b)
       local q=g(b, 2)
       p.w=q q.w=p
       return 0

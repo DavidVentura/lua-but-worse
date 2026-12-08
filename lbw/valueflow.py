@@ -186,6 +186,20 @@ COROUTINE_CONTEXTS = 16
 # the nodes of a table site's sets the solved flow keeps by site, which a context's site gives its constructor's
 SITE_NODES = frozenset({"field", "fields", "elem", "strings", "others", "keys", "entries", "meta", "resized", "lengths",
                         "lookup", "scattered"})
+# the nodes of a site a clone of it (_Solver.clone) holds all of besides its own
+CLONED_NODES = SITE_NODES - {"entries", "lookup"}
+# the nodes a call's run keeps to itself, through which a table it made can't be reached once it has returned: one
+# reaching any other node can be reached by another route than what the call returns (_Solver.escape), as can one
+# reaching the arguments of the context that made it, as another run of that context can return it
+CALL_NODES = frozenset({"v", "param", "normal", "normal access", "normal operation", "normal return"})
+# the tables along a site's chains of __index or __newindex tables, its own included, any other held by a metatable
+# already; and the tables an access or operator calls a metamethod with, as a call's arguments are
+CHAIN_NODES = frozenset({"chain", "chains", "merged chain", "chained", "asking", "askings", "custom tables",
+                         "index tables", "newindex tables"})
+# what a write stores on its way into the tables it writes, each of which looks at what it gains for itself
+STORE_NODES = frozenset({"stored", "site stored", "slot written", "merged stored"})
+CALL_BUNDLES = frozenset({"b", "va", "ret", "args", "call args", "context args", "invoke args", "vals", "shift",
+                          "prepend", "receiver", "merged args", "merged result", "each"})
 # the node of what an access's __index or __newindex calls can call
 ACCESS_HANDLERS = {b"__index": "index handlers", b"__newindex": "newindex handlers"}
 # the key of the call every megamorphic call is merged into
@@ -903,6 +917,25 @@ class _Admit:
 
 
 @dataclass
+class _Relabelled:
+    """What a context of a factory hands back to one call site, with each table the context made as that call site's
+    clone of it: the bits passed on as they are, and those of each made table, among those looked at so far."""
+    context: "Context"
+    site: tuple[object, ...]
+    plain: int = 0
+    known: int = 0
+    clones: dict[int, int] = field(default_factory=dict)
+
+
+@final
+@dataclass(frozen=True)
+class _Relabel:
+    """A watcher passing on what a context's result gains to a call site's result, as relabelled names it there."""
+    target: int
+    relabelled: _Relabelled
+
+
+@dataclass
 class _KeyPart:
     """The source values one argument of a call holds, as its key takes them, kept up as the argument gains values."""
     values: set[KeyValue] = field(default_factory=set)
@@ -968,7 +1001,7 @@ class Shuffled:
 WorklistOrder = Worklist | Shuffled
 
 
-_Watcher = Callable[[frozenset[AbstractValue]], None] | _Without | _Within | _Admit
+_Watcher = Callable[[frozenset[AbstractValue]], None] | _Without | _Within | _Admit | _Relabel
 _Reaction = tuple[_Watcher, int]
 _CountReaction = tuple[Callable[[ResultCount], None], ResultCount]
 _Queued = TypeVar("_Queued")
@@ -1114,6 +1147,8 @@ class _Solver:
         # in them doesn't reach what another reads; numbered above the constructors, in the order the solve meets
         # them, and given back as the constructor's own site once solved (_finish), as one body builds them all
         self.context_sites: dict[tuple[int, Context], int] = {}
+        # how many sites are numbered from first_context_site: contexts' and their call sites' clones of them
+        self.later_sites = 0
         # by such a site, its constructor's
         self.constructors: dict[int, int] = {}
         self.first_context_site = max([GLOBALS, *(op.source.expression for lowered in self.functions.values()
@@ -1152,6 +1187,26 @@ class _Solver:
         self.relevance = relevance(functions)
         # by context keyed by facts, the calls that entered it
         self.context_calls: dict[Context, list[_KeyedCall]] = defaultdict(list)
+        # by table a factory's context keyed by facts made, that context: such a table goes back to each call site
+        # as a clone of its own (relabel), until it can be reached by another route (escape)
+        self.made_sites: dict[int, Context] = {}
+        # the bits of the tables made there that can't be reached by another route yet
+        self.guarded = 0
+        # by site and call site, its clone there; by clone, its site; by site, its clones; the sites reached by
+        # another route, whose clones are one with them
+        self.clones: dict[tuple[int, tuple[object, ...]], int] = {}
+        self.clone_parent: dict[int, int] = {}
+        self.site_clones: dict[int, list[int]] = {}
+        self.escaped: set[int] = set()
+        # by clone, what the factory's context hands back to the call site it is that of
+        self.clone_relabels: dict[int, _Relabelled] = {}
+        # by clone, the keys of its nodes, which an escaped site's are made one with
+        self.clone_keys: dict[int, list[tuple[object, ...]]] = defaultdict(list)
+        self.relabels: dict[tuple[Context, tuple[object, ...]], _Relabelled] = {}
+        # by node, whether a table it gains can be reached through it after the call that made the table returns
+        self.lasting: dict[int, bool] = {}
+        # the variables closures capture, which outlast the call that writes them
+        self.captured_vars: set[int] = set()
         # by syntactic call site, callee and entry, the call every context of the caller makes there
         self.site_calls: dict[tuple[object, ...], _KeyedCall] = {}
         # contexts keyed by facts: by function, entry and key, and the key, the admission and the argument nodes
@@ -1206,6 +1261,9 @@ class _Solver:
             owner = _node_context(key)
             if owner is not None:
                 self.context_nodes[owner].append(index)
+            if type(key[0]) is str and key[0] in CLONED_NODES and (key[1] in self.clone_parent
+                                                                   or key[1] in self.site_clones):
+                self.link_clone(key, index)
         return index
 
     def bits(self, values: Iterable[AbstractValue]) -> int:
@@ -1261,6 +1319,8 @@ class _Solver:
             node = self.find(node)
         new = bits & ~self.sets[node]
         if new:
+            if new & self.guarded:
+                self.guard(node, new & self.guarded)
             self.propagated += 1
             self.sets[node] |= new
             if not self.delta[node]:
@@ -1297,7 +1357,7 @@ class _Solver:
         self.watch(source, _Within(target, other))
         self.watch(other, _Within(target, source))
 
-    def watch(self, node: int, react: Callable[[frozenset], None] | _Without | _Within | _Admit):
+    def watch(self, node: int, react: _Watcher) -> None:
         """Calls react with what node holds now, and again with every value it gains."""
         if self.representative[node] != node:
             node = self.find(node)
@@ -1326,6 +1386,178 @@ class _Solver:
                 unknown ^= low
         return bits & admitted.passed
 
+    def relabel(self, relabelled: _Relabelled, bits: int) -> int:
+        unknown = bits & ~relabelled.known
+        if unknown:
+            relabelled.known |= unknown
+            while unknown:
+                low = unknown & -unknown
+                value = self.values[low.bit_length() - 1]
+                if isinstance(value, Table) and self.made_sites.get(value.site) is relabelled.context:
+                    clone = self.clone(value.site, relabelled.site)
+                    self.clone_relabels[clone] = relabelled
+                    relabelled.clones[low] = self.bits((Table(clone),))
+                else:
+                    relabelled.plain |= low
+                unknown ^= low
+        found = bits & relabelled.plain
+        made = bits & ~relabelled.plain
+        while made:
+            low = made & -made
+            found |= relabelled.clones[low]
+            made ^= low
+        return found
+
+    def clone(self, site: int, call: tuple[object, ...]) -> int:
+        """A call site's clone of a table a factory's context made: it holds what the table holds and what the call
+        site's own code writes to it after the call, which the factory's other call sites don't see. Its nodes are
+        made as it is read or written (link_clone)."""
+        found = self.clones.get((site, call))
+        if found is not None:
+            return found
+        constructor = self.constructors[site]
+        found = self.clones[site, call] = self.first_context_site + self.later_sites
+        self.later_sites += 1
+        self.constructors[found] = constructor
+        self.clone_parent[found] = site
+        self.site_clones.setdefault(site, []).append(found)
+        self.fact_sites[found] = self.fact_sites[site]
+        if site in self.constructed:
+            self.constructed[found] = set(self.constructed[site])
+        for sites in (self.metatabled, self.single_sites, self.dense_sites, self.keyed_sites):
+            if site in sites:
+                sites.add(found)
+        return found
+
+    def link_clone(self, key: tuple[object, ...], node: int) -> None:
+        """A clone's node holds its site's, with the tables the factory's context made as that call site's clones of
+        them, and once the site escaped, the site's holds the clone's too."""
+        family, site, rest = key[0], key[1], key[2:]
+        assert isinstance(family, str) and isinstance(site, int)
+        parent = self.clone_parent.get(site)
+        if parent is not None:
+            self.clone_keys[site].append(key)
+            parent_key = (family, parent) + rest
+            if parent in self.escaped:
+                parent_node = self.site_node(family, parent, rest)
+                self.watch(parent_node, _Relabel(node, self.clone_relabels[site]))
+                self.edge(node, parent_node)
+            elif parent_key in self.ids:
+                self.watch(self.ids[parent_key], _Relabel(node, self.clone_relabels[site]))
+        for clone in self.site_clones.get(site, ()):
+            clone_node = self.ids.get((family, clone) + rest)
+            if clone_node is None:
+                continue
+            self.watch(node, _Relabel(clone_node, self.clone_relabels[clone]))
+            if site in self.escaped:
+                self.edge(clone_node, node)
+
+    def site_node(self, family: str, site: int, rest: tuple[object, ...]) -> int:
+        """A site's node of family, made as the solve makes it: a field's makes the site's keys hold its name."""
+        if family == "field":
+            (name,) = rest
+            assert isinstance(name, bytes)
+            return self.field(site, name)
+        return self.node((family, site) + rest)
+
+    def lasts(self, node: int) -> bool:
+        """Whether a table the node gains can be reached through it once the call that made the table returned."""
+        found = self.lasting.get(node)
+        if found is not None:
+            return found
+        key = self.keys[node]
+        head = key[0]
+        if type(head) is tuple:
+            found = head[0] not in CALL_BUNDLES
+        elif head == "var":
+            found = key[1] in self.captured_vars
+        elif head == "binding":
+            found = not isinstance(key[3], LocalRef) or key[3].var.captured
+        else:
+            found = head not in CALL_NODES and head not in CHAIN_NODES and head not in STORE_NODES
+        self.lasting[node] = found
+        return found
+
+    def entering(self, node: int) -> Optional[Context]:
+        """The factory's context keyed by facts whose arguments the node is."""
+        bundle = self.keys[node][0]
+        if type(bundle) is not tuple or bundle[0] != "context args":
+            return None
+        context = bundle[1]
+        return context if isinstance(context, Context) and context in self.context_facts else None
+
+    def guard(self, node: int, bits: int) -> None:
+        if self.representative[node] != node:
+            node = self.find(node)
+        holder = self.holder(node)
+        if holder is not None:
+            self.hold(holder, bits)
+            return
+        if self.lasts(node):
+            self.escape_bits(bits)
+            return
+        context = self.entering(node)
+        if context is None:
+            return
+        while bits:
+            low = bits & -bits
+            value = self.values[low.bit_length() - 1]
+            assert isinstance(value, Table)
+            if self.made_sites[value.site] is context:
+                self.escape(value.site)
+            bits ^= low
+
+    def holder(self, node: int) -> Optional[int]:
+        """The table a factory's context made, not escaped, whose own node this is: its call sites' clones of it hold
+        their clones of what it holds (link_clone)."""
+        if node in self.merged_heads:
+            return None
+        key = self.keys[node]
+        family = key[0]
+        if type(family) is not str or family not in CLONED_NODES or len(key) < 2:
+            return None
+        site = key[1]
+        if type(site) is not int or site not in self.made_sites or site in self.escaped:
+            return None
+        return site
+
+    def hold(self, holder: int, bits: int) -> None:
+        """Tables a factory's context made, held by another the same context made: each call site's clone of the
+        holder holds the call site's clones of them, and once the holder escaped, each clone's holds what the others
+        do. One made elsewhere is reached by the route it came by."""
+        context = self.made_sites[holder]
+        while bits:
+            low = bits & -bits
+            value = self.values[low.bit_length() - 1]
+            assert isinstance(value, Table)
+            if self.made_sites[value.site] is not context:
+                self.escape(value.site)
+            bits ^= low
+
+    def escape_bits(self, bits: int) -> None:
+        while bits:
+            low = bits & -bits
+            value = self.values[low.bit_length() - 1]
+            assert isinstance(value, Table)
+            self.escape(value.site)
+            bits ^= low
+
+    def escape(self, site: int) -> None:
+        """A table a factory made can be reached by another route than what the factory hands back: its call sites'
+        clones of it are one with it from then on."""
+        if site in self.escaped:
+            return
+        self.escaped.add(site)
+        self.guarded &= ~self.bits((Table(site),))
+        for clone in self.site_clones.get(site, ()):
+            for key in list(self.clone_keys[clone]):
+                node = self.ids[key]
+                family = key[0]
+                assert isinstance(family, str)
+                # the site's node passes on to the clone's already, or does once made here (link_clone)
+                parent_node = self.site_node(family, site, key[2:])
+                self.edge(node, parent_node)
+
     def once(self, key) -> bool:
         if key in self.done:
             return False
@@ -1352,6 +1584,8 @@ class _Solver:
                     self.add_bits(react.target, values & self.bits_held(react.other))
                 elif type(react) is _Admit:
                     self.add_bits(react.target, self.admit(react.admitted, values))
+                elif type(react) is _Relabel:
+                    self.add_bits(react.target, self.relabel(react.relabelled, values))
                 else:
                     react(self.decode(values))
                 continue
@@ -1370,12 +1604,15 @@ class _Solver:
                 # add_bits for each, inline: when every table can be any other, a node can pass its values to most of
                 # the cart's accesses
                 sets, delta, representative, pending = self.sets, self.delta, self.representative, self.pending
+                guarded = new & self.guarded
                 gained = 0
                 for target in targets:
                     if representative[target] != target:
                         target = self.find(target)
                     unseen = new & ~sets[target]
                     if unseen:
+                        if unseen & guarded:
+                            self.guard(target, unseen & guarded)
                         gained += 1
                         sets[target] |= unseen
                         if not delta[target]:
@@ -1393,6 +1630,9 @@ class _Solver:
                         continue
                     if type(react) is _Admit:
                         self.add_bits(react.target, self.admit(react.admitted, new))
+                        continue
+                    if type(react) is _Relabel:
+                        self.add_bits(react.target, self.relabel(react.relabelled, new))
                         continue
                     if values is None:
                         values = self.decode(new)
@@ -1492,6 +1732,10 @@ class _Solver:
             self.edges[node] = None
             self.watchers[node] = None
         self.merged_heads.add(head)
+        lasting = any(self.lasts(node) or self.entering(node) is not None for node in component)
+        self.lasting[head] = lasting
+        if lasting and merged & self.guarded:
+            self.escape_bits(merged & self.guarded)
         self.sets[head] = merged
         self.edges[head] = targets or None
         self.watchers[head] = watchers or None
@@ -1533,6 +1777,8 @@ class _Solver:
         return node
 
     def var(self, var: Var) -> int:
+        if var.captured:
+            self.captured_vars.add(id(var))
         return self.node(("var", id(var)))
 
     def pos(self, bundle: tuple, position: int) -> int:
@@ -1760,15 +2006,16 @@ class _Solver:
                     self.add(self.pos(result, j), NIL_VALUE)
 
     def invoke_function(self, key: tuple, callee: Fn, args: list[int], result: tuple, through_value: bool):
-        """A call of a cart function runs in the context of what it is called with (invoke_keyed), or, for a function
-        handing back a table it built, of its syntactic call site, whichever context of the caller makes it: what
-        each makes the call with goes into the context's own arguments, and the context's results come back to each.
-        Only the context, not each caller's call, then hands its arguments to the parameters."""
+        """A call of a cart function runs in the context of what it is called with (invoke_keyed), or, for a factory
+        whose tables can be kept by another route than what it hands back, a coroutine's start or the merged call, of
+        its syntactic call site, whichever context of the caller makes it:
+        what each makes the call with goes into the context's own arguments, and the context's results come back to
+        each. Only the context, not each caller's call, then hands its arguments to the parameters."""
         function = callee.function
         entry = EntryMode.GENERIC if through_value else EntryMode.DIRECT
         # a coroutine's body yields to the coroutines its context runs in, which its starts tell apart; the merged
         # call runs each function in a context of its own (megamorphic), however its many callers' arguments differ
-        if function not in self.relevance.factories and key[0] != "start" and key != MERGED:
+        if function not in self.relevance.kept and key[0] != "start" and key != MERGED:
             self.invoke_keyed(key, callee, entry, args, result)
             return
 
@@ -1800,8 +2047,8 @@ class _Solver:
 
     def invoke_keyed(self, key: tuple[object, ...], callee: Fn, entry: EntryMode, args: list[int],
                      result: tuple[object, ...]) -> None:
-        """A call of a function that builds no table it hands back, in the context of what it is called with at the
-        positions it inspects: the calls passing the same source values there share one."""
+        """A call of a cart function in the context of what it is called with at the positions it inspects: the
+        calls passing the same source values there share one."""
         function = callee.function
         site = _syntactic(key)
         bundle = ("call args", site, callee, entry)
@@ -1827,7 +2074,7 @@ class _Solver:
             self.watch_count(bundle, lambda count: self.count_call(call, count))
         call.callers.append((key, result))
         for context in call.entered_contexts:
-            self.return_to(context, key, result)
+            self.return_to(context, call, key, result)
 
     def key_watcher(self, call: _KeyedCall, part: _KeyPart) -> Callable[[frozenset[AbstractValue]], None]:
         def react(new: frozenset[AbstractValue]) -> None:
@@ -1893,8 +2140,7 @@ class _Solver:
                     if isinstance(value, (Table, Iterator, Coroutine)) and value.site in self.fact_sites), default=0)
 
     def enter_by_site(self, call: _KeyedCall) -> None:
-        """A call whose key would name more than KEY_VALUES runs in a context of its call site from then on, as calls
-        of factories do."""
+        """A call whose key would name more than KEY_VALUES runs in a context of its call site from then on."""
         call.by_site = True
         for left in call.entered_contexts:
             if left not in self.retired and self.context_calls[left] == [call]:
@@ -1910,7 +2156,7 @@ class _Solver:
         call.entered_contexts.append(context)
         self.enter(context, given)
         for key, result in call.callers:
-            self.return_to(context, key, result)
+            self.return_to(context, call, key, result)
 
     def retire(self, context: Context) -> None:
         """Takes a context out of the solve: what it found is what the context of its call's call site finds too,
@@ -1958,14 +2204,22 @@ class _Solver:
         call.entered_contexts.append(context)
         self.enter(context, given)
         for key, result in call.callers:
-            self.return_to(context, key, result)
+            self.return_to(context, call, key, result)
 
-    def return_to(self, context: Context, key: tuple[object, ...], result: tuple[object, ...]) -> None:
+    def return_to(self, context: Context, call: _KeyedCall, key: tuple[object, ...],
+                  result: tuple[object, ...]) -> None:
         caller = self.frame(key)
         if caller is not None:
             self.link_frames(caller, context, key)
-        for j in range(REST + 1):
-            self.edge(self.pos(("ret", context), j), self.pos(result, j))
+        if context.site[0] == "facts" and context.function in self.relevance.factories:
+            relabelled = self.relabels.get((context, call.key))
+            if relabelled is None:
+                relabelled = self.relabels[context, call.key] = _Relabelled(context, call.key)
+            for j in range(REST + 1):
+                self.watch(self.pos(("ret", context), j), _Relabel(self.pos(result, j), relabelled))
+        else:
+            for j in range(REST + 1):
+                self.edge(self.pos(("ret", context), j), self.pos(result, j))
         self.edge(self.node(("normal return", context)), self.node(("normal", result)))
         self.watch_count(("ret", context), lambda count: self.add_count(result, count))
 
@@ -3852,10 +4106,14 @@ class _Solver:
         found = self.context_sites.get((constructor, context))
         if found is not None:
             return found
-        found = self.context_sites[constructor, context] = self.first_context_site + len(self.context_sites)
+        found = self.context_sites[constructor, context] = self.first_context_site + self.later_sites
+        self.later_sites += 1
         self.constructors[found] = constructor
         if context.site[0] == "facts":
             self.fact_sites[found] = self.context_depth[context]
+            if context.function in self.relevance.factories:
+                self.made_sites[found] = context
+                self.guarded |= self.bits((Table(found),))
         if constructor in self.constructed:
             self.constructed[found] = set(self.constructed[constructor])
         if constructor in self.metatabled:

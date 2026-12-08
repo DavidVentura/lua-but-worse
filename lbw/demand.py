@@ -6,8 +6,11 @@ operator, a builtin, a return or a table the function builds. A position whose v
 the function doesn't read back, upvalues or tables the function did not build goes to destinations every caller
 shares, so callers that differ there alone can share a context without any of them seeing more.
 
-Functions handing back a table they built keep a context per call site instead: their callers each get a table of
-their own, which a context shared by callers with the same arguments would give all of them.
+Functions handing back a table they built (factories) are keyed so too, and hand each call site a clone of the table
+(valueflow._Solver.clone): their callers each get a table of their own, which a context shared by callers with the same
+arguments would otherwise give all of them. A clone is one with its table once the table can be reached by another
+route, which would give every call site what each wrote: factories whose tables can be kept anywhere but in what they
+hand back keep a context per call site instead.
 """
 from __future__ import annotations
 
@@ -23,6 +26,14 @@ POSITIONS = 8
 REST = POSITIONS
 # builtins whose results can be a table of the call's own (valueflow._Solver.builtin)
 TABLE_BUILTINS = frozenset({"pack", "ls", "split"})
+# by builtin, the argument positions it reads without keeping what they hold anywhere the call can't reach once it
+# returned: a table there is one the builtin hands back at most, as setmetatable and assert do
+UNKEPT_ARGUMENTS = {"setmetatable": frozenset({0}), "getmetatable": frozenset({0}), "rawget": frozenset({0, 1}),
+                    "rawlen": frozenset({0}), "rawequal": frozenset({0, 1}), "type": frozenset({0}),
+                    "count": frozenset({0, 1}), "all": frozenset({0}), "pairs": frozenset({0}),
+                    "ipairs": frozenset({0}), "next": frozenset({0, 1}), "add": frozenset({0}),
+                    "del": frozenset({0, 1}), "deli": frozenset({0}), "unpack": frozenset({0}),
+                    "assert": frozenset({0}), "rawset": frozenset({0})}
 
 
 @dataclass(frozen=True)
@@ -31,6 +42,8 @@ class Relevance:
     positions: Mapping[int, frozenset[int]]
     # functions some return of which can be a table the function itself built
     factories: frozenset[int]
+    # factories a table of which can be kept by another route than what they hand back
+    kept: frozenset[int]
 
 
 @dataclass(frozen=True)
@@ -220,4 +233,123 @@ def relevance(functions: Mapping[int, ir.Function]) -> Relevance:
             if found != positions[index]:
                 positions[index] = found
                 changed = True
-    return Relevance(positions, factories)
+    return Relevance(positions, factories, _kept(functions, factories))
+
+
+@dataclass
+class _Keeping:
+    """How one function's values reach where they outlast its call: what each value comes from, the values kept, and
+    by direct call, its callee and the value passed at each position."""
+    sources: dict[_Node, set[_Node]]
+    kept: set[_Node]
+    passed: list[tuple[int, list[tuple[ir.Value, frozenset[int]]]]]
+    allocated: set[ir.Value]
+    returned: set[ir.Value]
+
+
+def _keeping(function: ir.Function) -> _Keeping:
+    sources: dict[_Node, set[_Node]] = defaultdict(set)
+    kept: set[_Node] = set()
+    passed: list[tuple[int, list[tuple[ir.Value, frozenset[int]]]]] = []
+    allocated: set[ir.Value] = set()
+    params = {binding: index for index, binding in enumerate(function.params)}
+    kept.update(_Position(_position(index)) for binding, index in params.items() if binding.var.captured)
+
+    def variable(binding: object) -> _Node:
+        if isinstance(binding, LocalRef) and binding in params:
+            return _Position(_position(params[binding]))
+        return _Variable(binding)
+
+    def spread(arguments: ir.Arguments) -> list[tuple[ir.Value, frozenset[int]]]:
+        found = [(value, frozenset({_position(index)})) for index, value in enumerate(arguments.prefix)]
+        if arguments.tail is not None:
+            found.append((arguments.tail, frozenset(range(_position(len(arguments.prefix)), REST + 1))))
+        return found
+
+    for block in function.blocks:
+        for op in block.operations:
+            match op:
+                case ir.Load(result, binding):
+                    sources[result].add(variable(binding))
+                case ir.Store(binding, value):
+                    sources[variable(binding)].add(value)
+                    # a local a closure captures, a global, an upvalue or a field of _ENV outlasts the call
+                    if not isinstance(binding, LocalRef) or binding.var.captured:
+                        kept.add(value)
+                case ir.Variadic(result):
+                    sources[result].update(_Position(index) for index in range(_position(len(function.params)), REST + 1))
+                case ir.Allocate(result):
+                    allocated.add(result)
+                case ir.Phi(result, incoming):
+                    sources[result].update(value for _, value in incoming)
+                case ir.Alias(result, value) | ir.Pick(result, value):
+                    sources[result].add(value)
+                case ir.LoadIndex() | ir.Random() | ir.Constant() | ir.Line() | ir.ReadMemory() | ir.NumericState() \
+                        | ir.NumericNext() | ir.CallsSelf() | ir.IteratorNext() | ir.IteratorState() \
+                        | ir.IteratorControl() | ir.IterationStep():
+                    pass
+                case ir.StoreIndex(_, key, value):
+                    kept.update((key, value))
+                case ir.Append(_, value):
+                    kept.add(value)
+                case ir.AppendResults(_, _, bundle):
+                    kept.add(bundle)
+                case ir.SetMetatable(result, owner, metatable):
+                    sources[result].add(owner)
+                    kept.add(metatable)
+                case ir.Closure(_, captures):
+                    kept.update(capture.value for capture in captures if isinstance(capture, ir.CaptureValue))
+                case ir.Call(result, ir.Direct(callee), arguments):
+                    # what the callee hands back can be what it was given
+                    sources[result].update(arguments.values())
+                    passed.append((callee, spread(arguments)))
+                case ir.Call(result, ir.Builtin(name), arguments):
+                    sources[result].update(arguments.values())
+                    unkept = UNKEPT_ARGUMENTS.get(name, frozenset())
+                    kept.update(value for index, value in enumerate(arguments.prefix) if index not in unkept)
+                    if arguments.tail is not None:
+                        kept.add(arguments.tail)
+                    if name in TABLE_BUILTINS:
+                        allocated.add(result)
+                case ir.IterationStart(_, _, _, _, call) if call is not None:
+                    # the call that gave the loop's function is a call of its own, which keeps what it keeps
+                    pass
+                case _:
+                    kept.update(ir.operands(op))
+    returned = {value for block in function.blocks if isinstance(block.end, ir.Return)
+                for value in block.end.values.values()}
+    return _Keeping(sources, kept, passed, allocated, returned)
+
+
+def _kept(functions: Mapping[int, ir.Function], factories: frozenset[int]) -> frozenset[int]:
+    """The factories a table of which can be kept where it outlasts their call, by the function or by a function it
+    passes the table to, as far as their code alone tells: these keep a context per call site, as the solve would make
+    each call site's clone one with the table (valueflow._Solver.escape). The solve finds the tables kept by routes
+    only it sees, such as metamethods."""
+    keeping = {index: _keeping(function) for index, function in functions.items()}
+    # by function, the argument positions whose values it can keep
+    keeps: dict[int, frozenset[int]] = {index: frozenset() for index in keeping}
+
+    def kept_values(index: int) -> set[_Node]:
+        found = set(keeping[index].kept)
+        for callee, arguments in keeping[index].passed:
+            wanted = keeps.get(callee, frozenset(range(REST + 1)))
+            found.update(value for value, landing in arguments if landing & wanted)
+        return found
+
+    changed = True
+    while changed:
+        changed = False
+        for index, keeper in keeping.items():
+            positions = frozenset(node.index for node in _origins(kept_values(index), keeper.sources)
+                                  if isinstance(node, _Position))
+            if positions != keeps[index]:
+                keeps[index] = positions
+                changed = True
+    found: set[int] = set()
+    for index in factories:
+        keeper = keeping[index]
+        handed = [value for value in keeper.allocated if _reaching({value}, keeper.sources) & keeper.returned]
+        if _reaching(handed, keeper.sources) & kept_values(index):
+            found.add(index)
+    return frozenset(found)

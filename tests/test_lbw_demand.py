@@ -1,7 +1,10 @@
-"""Which argument positions a function's contexts are keyed by, and which functions keep a context per call site."""
+"""Which argument positions a function's contexts are keyed by, and the clones of the tables factories hand back."""
+import pytest
+
 from lbw import valueflow
+from lbw.valueflow import Primitive, Str, Table
 from lbw.demand import relevance
-from test_lbw_valueflow import function, solved, solving, parse, resolve
+from test_lbw_valueflow import function, solved, solving, parse, resolve, variable
 
 
 def found(src: str):
@@ -125,3 +128,135 @@ def test_a_function_keyed_by_the_tables_its_own_contexts_make_has_few_contexts()
     function main() f({}, 10) end
     ''')
     assert len(flow.function_contexts[function(infos, "f").index]) <= 2 + valueflow.KEY_DEPTH
+
+
+def solved_in(src: str, order: valueflow.WorklistOrder):
+    tree = parse(src)
+    res = resolve(tree)
+    arguments = solving(tree, res, ())
+    return valueflow.solve(*arguments[:-1], order), valueflow._infos(res)
+
+
+ORDERS = (valueflow.Worklist.QUEUED, valueflow.Worklist.REVERSED, valueflow.Shuffled(1))
+
+
+@pytest.mark.parametrize("order", ORDERS)
+def test_calls_of_a_factory_with_the_same_arguments_share_a_context_and_each_get_their_own_table(order):
+    flow, infos = solved_in('''
+    function new(x) return {x=x} end
+    function main()
+      local p=new(1)
+      p.k="s"
+      local q=new(2)
+      local v=q.k
+      return p, v
+    end
+    ''', order)
+    assert [context.site[0] for context in flow.function_contexts[function(infos, "new").index]] == ["facts"]
+    assert flow.variable(variable(infos, "main", "v")) == {Primitive.NIL}
+
+
+KEPT = {
+    "global": "function new(x) local t={x=x} last=t return t end",
+    "global handed back": "function new(x) last={x=x} return last end",
+    "given table": "function new(x) local t={} add(given, t) return t end",
+    "closure": "function new(x) local t={} getter=function() return t end return t end",
+}
+
+
+@pytest.mark.parametrize("factory", KEPT.values(), ids=KEPT.keys())
+def test_a_factory_whose_tables_can_be_kept_elsewhere_keeps_a_context_per_call_site(factory):
+    src = factory + '''
+    given={}
+    function main()
+      local p=new(1)
+      p.k="s"
+      local q=new(2)
+      return p, q.k
+    end
+    '''
+    result, _ = found(src)
+    flow, infos = solved(src)
+    new = function(infos, "new").index
+    assert new in result.kept
+    assert [context.site[0] for context in flow.function_contexts[new]] == ["call", "call"]
+
+
+@pytest.mark.parametrize("order", ORDERS)
+def test_a_table_a_factory_table_holds_is_each_call_sites_own(order):
+    flow, infos = solved_in('''
+    function new() return {list={}} end
+    function main()
+      local p=new()
+      p.list.k="s"
+      local q=new()
+      local v=q.list.k
+      return p, v
+    end
+    ''', order)
+    assert [context.site[0] for context in flow.function_contexts[function(infos, "new").index]] == ["facts"]
+    assert flow.variable(variable(infos, "main", "v")) == {Primitive.NIL}
+
+
+@pytest.mark.parametrize("order", ORDERS)
+def test_a_table_a_factory_table_holds_escapes_with_it(order):
+    flow, infos = solved_in('''
+    mt={__newindex=function(t, k, v) last=t rawset(t, k, v) end}
+    function new() return setmetatable({list={}}, mt) end
+    function main()
+      local p=new()
+      p.x=1
+      last.list.k="s"
+      local v=p.list.k
+      return p, v
+    end
+    ''', order)
+    assert [context.site[0] for context in flow.function_contexts[function(infos, "new").index]] == ["facts"]
+    assert Str(b"s") in flow.variable(variable(infos, "main", "v"))
+
+
+@pytest.mark.parametrize("order", ORDERS)
+def test_a_factory_table_a_metamethod_keeps_is_one_with_each_call_sites_table(order):
+    # only the solve finds that the table's __newindex keeps it
+    flow, infos = solved_in('''
+    mt={__newindex=function(t, k, v) last=t rawset(t, k, v) end}
+    function new(x) local t=setmetatable({}, mt) t.x=x return t end
+    function main()
+      local p=new(1)
+      p.k="s"
+      local q=new(2)
+      local v, w=q.k, last.k
+      return p, v, w
+    end
+    ''', order)
+    assert [context.site[0] for context in flow.function_contexts[function(infos, "new").index]] == ["facts"]
+    assert Str(b"s") in flow.variable(variable(infos, "main", "v"))
+    assert Str(b"s") in flow.variable(variable(infos, "main", "w"))
+
+
+def test_a_table_a_factory_context_made_passed_back_into_that_context_is_one_with_its_clones(monkeypatch):
+    solvers = []
+    init = valueflow._Solver.__init__
+
+    def capture(self, *arguments):
+        solvers.append(self)
+        init(self, *arguments)
+    monkeypatch.setattr(valueflow._Solver, "__init__", capture)
+    # a key names every table by its constructor, so the context making one is the one its own tables enter
+    monkeypatch.setattr(valueflow, "KEY_DEPTH", 0)
+    solved('''
+    function f(t, n)
+      local u={}
+      if n==0 then return t end
+      local r=f(u, n-1)
+      r.k="s"
+      printh(u.k)
+      return u
+    end
+    function main() f("top", 3) end
+    ''')
+    solver = solvers[-1]
+    entered = [site for site, context in solver.made_sites.items()
+               if any(Table(site) in solver.held(node) for node in solver.positions(("context args", context)))]
+    assert entered
+    assert all(site in solver.escaped for site in entered)
