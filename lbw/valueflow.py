@@ -28,6 +28,7 @@ from .lattice import ARITHMETIC, BITWISE, BOOL, COMPARISON, FALSE, FUN, METAMETH
 from .bounds import Bound, Condition, Range, access_bounds
 from .construction import construction, metatable_givers
 from .demand import relevance
+from .heap import node_lasts
 from .resolve import EnvRef, FunctionInfo, GlobalRef, LocalRef, Resolution, UpvalueRef, Var
 from .lexer import GLYPH_GLOBALS, GLYPH_KEYS
 
@@ -188,18 +189,6 @@ SITE_NODES = frozenset({"field", "fields", "elem", "strings", "others", "keys", 
                         "lookup", "scattered"})
 # the nodes of a site a clone of it (_Solver.clone) holds all of besides its own
 CLONED_NODES = SITE_NODES - {"entries", "lookup"}
-# the nodes a call's run keeps to itself, through which a table it made can't be reached once it has returned: one
-# reaching any other node can be reached by another route than what the call returns (_Solver.escape), as can one
-# reaching the arguments of the context that made it, as another run of that context can return it
-CALL_NODES = frozenset({"v", "param", "normal", "normal access", "normal operation", "normal return"})
-# the tables along a site's chains of __index or __newindex tables, its own included, any other held by a metatable
-# already; and the tables an access or operator calls a metamethod with, as a call's arguments are
-CHAIN_NODES = frozenset({"chain", "chains", "merged chain", "chained", "asking", "askings", "custom tables",
-                         "index tables", "newindex tables"})
-# what a write stores on its way into the tables it writes, each of which looks at what it gains for itself
-STORE_NODES = frozenset({"stored", "site stored", "slot written", "merged stored"})
-CALL_BUNDLES = frozenset({"b", "va", "ret", "args", "call args", "context args", "invoke args", "vals", "shift",
-                          "prepend", "receiver", "merged args", "merged result", "each"})
 # the node of what an access's __index or __newindex calls can call
 ACCESS_HANDLERS = {b"__index": "index handlers", b"__newindex": "newindex handlers"}
 # the key of the call every megamorphic call is merged into
@@ -1465,16 +1454,7 @@ class _Solver:
         found = self.lasting.get(node)
         if found is not None:
             return found
-        key = self.keys[node]
-        head = key[0]
-        if type(head) is tuple:
-            found = head[0] not in CALL_BUNDLES
-        elif head == "var":
-            found = key[1] in self.captured_vars
-        elif head == "binding":
-            found = not isinstance(key[3], LocalRef) or key[3].var.captured
-        else:
-            found = head not in CALL_NODES and head not in CHAIN_NODES and head not in STORE_NODES
+        found = node_lasts(self.keys[node], self.captured_vars)
         self.lasting[node] = found
         return found
 
