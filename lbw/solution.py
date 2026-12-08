@@ -102,6 +102,8 @@ FAMILIES: dict[str, Family] = {
     "effects": Family(Order.MAY, Category.READS_AND_WRITES),
     "table writes": Family(Order.MAY, Category.READS_AND_WRITES),
     "placement": Family(Order.PLACEMENT, Category.PLACEMENT),
+    "result placement": Family(Order.PLACEMENT, Category.PLACEMENT),
+    "frame holders": Family(Order.MAY, Category.PLACEMENT),
     "native": Family(Order.NATIVE, Category.NATIVE_ENTRIES),
     # per site: a constructor's, joined over its contexts' sites, a builtin call's over its contexts', the globals'
     "field": Family(Order.VALUES, Category.VALUES),
@@ -443,6 +445,10 @@ def _pass_facts(facts: _Facts, names: _Names, cart: CartGen) -> None:
                 for op in block.operations:
                     if isinstance(op, ir.Allocate):
                         facts.one("placement", f"f{fid} {role} v{op.result.index}", PLACES[type(op.storage)])
+                    elif isinstance(op, (ir.Call, ir.Compute)):
+                        facts.one("result placement", f"f{fid} {role} v{op.result.index}",
+                                  PLACES[type(op.result_storage)])
+    facts.may("frame holders", "cart", (names.site(site) for site in cart.frame_holders))
     for fid, entry in cart.native_functions.items():
         facts.one("native", f"f{fid}", entry.result.name)
 
