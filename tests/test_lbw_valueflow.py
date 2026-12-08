@@ -1250,3 +1250,30 @@ def test_the_tables_of_every_chain_whose_index_can_be_a_function_are_found_in_on
     solver = solvers[-1]
     handled = [key for key in solver.ids if key[0] in ("functions handled", "function handled")]
     assert len(handled) <= 2, handled
+
+
+def test_what_getmetatable_gives_is_found_once_for_each_metatable(monkeypatch):
+    # each table here can have each metatable, and taken apart for every pair what each metatable shows is gathered
+    # again for every table
+    solvers = []
+    init = valueflow._Solver.__init__
+
+    def capture(self, *arguments):
+        solvers.append(self)
+        init(self, *arguments)
+    monkeypatch.setattr(valueflow._Solver, "__init__", capture)
+    metas, objects = 8, 40
+    made = "\n".join(f"add(objects, setmetatable({{n = {i}}}, metas[flr(rnd({metas})) + 1]))" for i in range(objects))
+    flow, _ = solved(f"""
+    metas = {{{{__metatable = "locked"}}, {", ".join("{}" for _ in range(metas - 1))}}}
+    objects = {{}}
+    function main()
+        {made}
+        for o in all(objects) do shown = getmetatable(o) end
+    end
+    """)
+    shown = flow.global_("shown")
+    assert Str(b"locked") in shown and sum(isinstance(value, Table) for value in shown) == metas - 1, shown
+    solver = solvers[-1]
+    filters = [key for key in solver.done if isinstance(key, tuple) and key[0] == "without"]
+    assert len(filters) <= 2 * metas + objects, len(filters)

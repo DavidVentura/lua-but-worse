@@ -1802,23 +1802,30 @@ class _Solver:
 
         def metatables(new):
             self.add(node, {value for value in new if not isinstance(value, Table)})
-            for meta in new:
-                if isinstance(meta, Table):
-                    self.show(meta.site, node)
+            # the metatables a site's tables gain come in the same batches for the many sites their values reach
+            metas = frozenset(meta.site for meta in new if isinstance(meta, Table))
+            if metas:
+                self.edge(self.batch_union(("metatables shown",), metas, self.shows), node)
         self.watch(self.metatable(site), metatables)
         return node
 
-    def show(self, meta: int, node: int):
+    def shows(self, meta: int) -> int:
+        """What getmetatable gives for a table whose metatable is one of meta's tables, the same for every table that
+        has it."""
+        node = self.node(("shows", meta))
+        if not self.once(("shows", meta)):
+            return node
         protection, strings = self.field(meta, b"__metatable"), self.strings(meta)
         self.edge_without(protection, node, NIL_VALUE)
         self.edge_without(strings, node, NIL_VALUE)
         itself = {Table(meta)}
         if b"__metatable" not in self.constructed.get(meta, ()):
             self.add(node, itself)
-            return
+            return node
         # a constructor's field is there until a write takes it away, by its name or by a key the flow can't name
         self.watch(protection, lambda new: self.add(node, itself) if Primitive.NIL in new else None)
         self.watch(strings, lambda new: self.add(node, itself))
+        return node
 
     def handlers(self, site: int, name: bytes) -> int:
         """Every value site's metatables hold under name, gathered once for all who look it up."""
