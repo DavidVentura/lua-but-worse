@@ -194,7 +194,6 @@ GlobalReads = frozenset[str] | EveryGlobal
 
 GLOBALS = 0
 NIL_VALUE = frozenset({Primitive.NIL})
-NO_POINTS: ir.Points[ir.Solved] = ir.Points(frozenset())
 NUMBER = frozenset({Primitive.NUMBER})
 BOOLEAN = frozenset({Primitive.FALSE, Primitive.TRUE})
 STRING = frozenset({Primitive.STRING})
@@ -693,9 +692,6 @@ class ValueFlow:
         return ir.Points(frozenset().union(*(self.context_points[context].positions
                                              for context in self.body_contexts(function, body)
                                              if context in self.context_points)))
-
-    def context_reached(self, context: Context) -> ir.Points[ir.Solved]:
-        return self.context_points.get(context, NO_POINTS)
 
     def edges(self, function: int, body: Body) -> frozenset[tuple[int, int]]:
         return frozenset().union(*(self.context_edges.get(context, ()) for context in self.body_contexts(function, body)))

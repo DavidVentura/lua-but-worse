@@ -113,3 +113,29 @@ def run_cart(runtime: Runtime):
 EVALUATOR = load_evaluator(evaluator_cache())
 # these tests look at lowering itself: no builtin is worked out at compile time
 NO_FOLDING = Folder(EVALUATOR, {})
+
+
+def lowered_analyses(res, solved, summaries):
+    """The analyses of solved functions as compiling lowers them, and the lowered functions."""
+    from lbw.controlflow import executable
+    from lbw.types import FunctionAnalyses
+    code = {fid: executable(function, summaries.flow, summaries.facts) for fid, function in solved.items()}
+    lowered = {fid: found.function for fid, found in code.items()}
+    return FunctionAnalyses(res, lowered, summaries, {fid: found.reach for fid, found in code.items()}), lowered
+
+
+def unlowered_analyses(res, functions, summaries):
+    """The analyses of functions taken as their own lowered code, each operation run where the solve ran it, so
+    that what is looked at is what the solve found rather than what compiling keeps."""
+    from lbw.flow_facts import Ran, operation_key
+    from lbw.lattice import Body
+    from lbw.types import FunctionAnalyses
+    flow = summaries.flow
+    reach = {fid: {context: Ran(frozenset(operation_key(op) for op in points.operations(function)),
+                                frozenset(block.index for block in function.blocks if points.at(block, 0)),
+                                frozenset(block.index for block in function.blocks
+                                          if points.at(block, len(block.operations))))
+                   for context in flow.body_contexts(fid, Body.GENERIC)
+                   if (points := flow.context_points.get(context)) is not None}
+             for fid, function in functions.items()}
+    return FunctionAnalyses(res, functions, summaries, reach)

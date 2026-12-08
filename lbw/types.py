@@ -13,24 +13,27 @@ of calls into Lua code.
 """
 from dataclasses import dataclass, replace
 from types import MappingProxyType
-from typing import Callable, Iterable, Optional
+from typing import Callable, Iterable, Mapping, Optional
 
 from . import ast, ir
 from .resolve import FunctionInfo, GlobalRef, Resolution
 from .effect_facts import builtin_effects
 from .invocation import Invocations
 from .lattice import ANY, TypeSummaries, ANY_SHAPE, Body
-from .flow_facts import FunctionFacts, OperationKey, operation_key, project_body
+from .flow_facts import FunctionFacts, OperationKey, Reach, operation_key, project_body
 from .layout import MAX_KEYS
 from .valueflow import AbstractValue, EveryGlobal, Fn, GlobalReads, Iterator, Native
 
 
 class FunctionAnalyses:
-    def __init__(self, res: Resolution, functions: dict[int, ir.Function[ir.Lowered]], summaries: TypeSummaries):
+    def __init__(self, res: Resolution, functions: dict[int, ir.Function[ir.Lowered]], summaries: TypeSummaries,
+                 reach: Mapping[int, Reach]):
         valid = {res.main.index} | {info.index for info in res.functions.values()}
         if functions.keys() - valid:
             raise ValueError('function is not part of the resolution')
         self.summaries = summaries
+        # what the solve ran of each function, which every rewrite of the lowered code keeps (flow_facts.Reach)
+        self.reach = reach
         self.functions: dict[int, ir.Function[ir.Lowered]] = {}
         self.bodies: dict[tuple[int, Body], FunctionFacts] = {}
         self.rewrite(functions)
@@ -46,10 +49,10 @@ class FunctionAnalyses:
                 continue
             generic = flow.body_contexts(fid, Body.GENERIC)
             direct = flow.body_contexts(fid, Body.DIRECT)
-            self.bodies[fid, Body.GENERIC] = project_body(function, self.summaries, Body.GENERIC)
+            self.bodies[fid, Body.GENERIC] = project_body(function, self.summaries, Body.GENERIC, self.reach[fid])
             if direct:
                 self.bodies[fid, Body.DIRECT] = self.bodies[fid, Body.GENERIC] if direct == generic \
-                    else project_body(function, self.summaries, Body.DIRECT)
+                    else project_body(function, self.summaries, Body.DIRECT, self.reach[fid])
             else:
                 self.bodies.pop((fid, Body.DIRECT), None)
         self.functions = dict(functions)

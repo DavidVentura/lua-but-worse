@@ -9,9 +9,9 @@ from .effect_facts import (Effects, FreshTable, Key, KeyClass, Origins, Paramete
 from .lattice import NUM, FunctionRecord, TypeSummaries
 from .loops import domains
 from .types import FunctionAnalyses
-from .flow_facts import FunctionFacts, operation_key
+from .flow_facts import FunctionFacts, Reach, operation_key
 from .effect_flow import EffectFlow, EffectInputs, Running, solve_effects
-from .valueflow import GLOBALS, AbstractValue, Context, Primitive, Str, Table, ValueFlow, kinds
+from .valueflow import GLOBALS, AbstractValue, Primitive, Str, Table, ValueFlow, kinds
 
 
 if TYPE_CHECKING:
@@ -171,14 +171,13 @@ class FunctionEffects:
         return Effects()
 
 
-def infer_effects(lowered: dict[int, ir.Function[ir.Lowered]], analyses: FunctionAnalyses,
-                  solved: Mapping[int, ir.Function[ir.Solved]]) -> tuple[dict[int, FunctionRecord], EffectSummaries]:
-    """What each function and call of lowered does; solved is the code the solve ran, lowered's before compiling
-    rewrote it."""
+def infer_effects(lowered: dict[int, ir.Function[ir.Lowered]],
+                  analyses: FunctionAnalyses) -> tuple[dict[int, FunctionRecord], EffectSummaries]:
+    """What each function and call of lowered does."""
     types = analyses.summaries
     assert types.flow is not None
     scans = {fid: FunctionEffects(function, analyses.body(fid), types) for fid, function in lowered.items()}
-    summaries = EffectSummaries(scans, types.flow, _solved_effects(lowered, solved, scans, types))
+    summaries = EffectSummaries(scans, types.flow, _solved_effects(lowered, analyses.reach, scans, types))
     found = {fid: replace(record, effect=summaries.record(fid) if fid in scans else Effects())
              for fid, record in types.functions.items()}
     return found, summaries
@@ -196,22 +195,15 @@ def write_key(value: AbstractValue) -> Key:
     return KeyClass.ANY
 
 
-def _solved_effects(lowered: dict[int, ir.Function[ir.Lowered]], solved: Mapping[int, ir.Function[ir.Solved]],
+def _solved_effects(lowered: dict[int, ir.Function[ir.Lowered]], reach: Mapping[int, Reach],
                     scans: Mapping[int, "FunctionEffects"], types: TypeSummaries) -> EffectFlow:
     """What effect_flow finds each context does, from the operations it ran that the compiled code keeps: compiling
     drops the loads, picks and calls whose values nothing uses, and folds others, which do nothing then."""
     flow = types.flow
     assert flow is not None
-    kept = {fid: {operation_key(op): op for block in function.blocks for op in block.operations}
-            for fid, function in lowered.items()}
-    ran: dict[Context, list[ir.Operation[ir.Lowered]]] = {}
-    for context, points in flow.context_points.items():
-        operations = kept.get(context.function)
-        if operations is None:
-            continue
-        # the solve's points are positions in the code it ran
-        ran[context] = [operations[key] for op in points.operations(solved[context.function])
-                        if (key := operation_key(op)) in operations]
+    ran = {context: [op for block in lowered[fid].blocks for op in block.operations
+                     if operation_key(op) in found.operations]
+           for fid, contexts in reach.items() for context, found in contexts.items()}
     ran_keys = {(context, operation_key(op)) for context, found in ran.items() for op in found}
     calls = {key: call for key, call in flow.own_calls.items() if key in ran_keys}
     entered = {key: callees for key, callees in flow.entered.items() if key in ran_keys}

@@ -1,8 +1,8 @@
 from collections import deque
 from collections.abc import Mapping
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from types import MappingProxyType
-from typing import Optional, TypeGuard, TypeVar, cast
+from typing import Optional, Sequence, TypeGuard, TypeVar, cast
 
 from . import ir
 from .builtin_facts import Builtin
@@ -10,42 +10,85 @@ from .known import settle
 from .lattice import Body, Shapes
 from .resolve import Binding, LocalRef
 from .table_facts import Access, TableFacts
-from .flow_facts import OperationKey, lowered_as_solved, operation_key
+from .flow_facts import OperationKey, Ran, Reach, body_ran, operation_key
 from .table_writes import KeyClass, OperationEffect, OperationEffects, TableWrites, Writes
-from .valueflow import Primitive, Table, ValueFlow
+from .valueflow import Context, Primitive, Table, ValueFlow
 
 
-def executable(function: ir.Function[ir.Solved], flow: ValueFlow, facts: Mapping[str, Builtin],
-               body: Body = Body.GENERIC) -> ir.Function[ir.Lowered]:
-    reached, edges = flow.reached(function.index, body), flow.edges(function.index, body)
-    blocks = []
-    for block in function.blocks:
-        if not reached.at(block, 0):
-            continue
-        operations = tuple(op for position, op in enumerate(block.operations) if reached.at(block, position))
-        operations = tuple(replace(op, incoming=tuple((source, value) for source, value in op.incoming
-                                                     if (source, block.index) in edges))
-                           if isinstance(op, ir.Phi) else op for op in operations)
-        end = block.end
-        if not reached.at(block, len(block.operations)):
-            end = ir.Unreachable()
-        elif isinstance(end, ir.Branch):
-            targets = tuple(target for target in ir.successors(end) if (block.index, target) in edges)
-            if not targets:
-                end = ir.Unreachable()
-            elif len(set(targets)) == 1:
-                end = ir.Jump(targets[0])
-        blocks.append(replace(block, operations=operations, end=end))
+@dataclass(frozen=True)
+class ExecutableCode:
+    function: ir.Function[ir.Lowered]
+    reach: Reach
+
+
+def executable(function: ir.Function[ir.Solved], flow: ValueFlow, facts: Mapping[str, Builtin]) -> ExecutableCode:
+    reached, edges = flow.reached(function.index, Body.GENERIC), flow.edges(function.index, Body.GENERIC)
+    blocks = [_pruned(block, tuple(op for position, op in enumerate(block.operations) if reached.at(block, position)),
+                      reached.at(block, len(block.operations)), edges)
+              for block in function.blocks if reached.at(block, 0)]
     if not blocks:
         blocks = [ir.Block(function.blocks[0].index, (), ir.Unreachable())]
-    lowered, walking_calls = walked(function, blocks, flow)
+    lowered, walking_calls, made = walked(function, blocks, flow)
     lowered = without_unfinished_constructors(reverse_postorder(lowered))
+    settled = settle(ir.Function(index=function.index, params=function.params, variadic=function.variadic,
+                                 blocks=tuple(lowered), regions=function.regions, has_goto=function.has_goto,
+                                 expressions=function.expressions, calls=function.calls | walking_calls,
+                                 frame_storage=function.frame_storage, result_storage=function.result_storage),
+                     flow, Body.GENERIC, facts).function
+    return ExecutableCode(settled, _reach(function, flow, made))
+
+
+def _reach(function: ir.Function[ir.Solved], flow: ValueFlow,
+           made: Mapping[int, Sequence[ir.Operation[ir.Lowered]]]) -> Reach:
+    # what lowering made in place of an operation runs where that one ran; what settle, growing constructors,
+    # forwarding and storage make later keeps the operation_key of the operation it replaces
+    found: dict[frozenset[tuple[int, int]], Ran] = {}
+    reach: dict[Context, Ran] = {}
+    for context in flow.body_contexts(function.index, Body.GENERIC):
+        points = flow.context_points.get(context)
+        if points is None:
+            continue
+        ran = found.get(points.positions)
+        if ran is None:
+            ran = found[points.positions] = Ran(
+                frozenset(key for op in points.operations(function)
+                          for key in ([operation_key(new) for new in made[id(op)]] if id(op) in made
+                                      else [operation_key(op)])),
+                frozenset(block.index for block in function.blocks if points.at(block, 0)),
+                frozenset(block.index for block in function.blocks if points.at(block, len(block.operations))))
+        reach[context] = ran
+    return reach
+
+
+def specialised(function: ir.Function[ir.Lowered], reach: Reach, flow: ValueFlow, facts: Mapping[str, Builtin],
+                body: Body) -> ir.Function[ir.Lowered]:
+    ran = body_ran(reach, flow.body_contexts(function.index, body))
+    edges = flow.edges(function.index, body)
+    blocks = [_pruned(block, tuple(op for op in block.operations if operation_key(op) in ran.operations),
+                      block.index in ran.finished, edges)
+              for block in function.blocks if block.index in ran.entered]
+    if not blocks:
+        blocks = [ir.Block(function.blocks[0].index, (), ir.Unreachable())]
+    blocks = without_unfinished_constructors(reverse_postorder(blocks))
     # a body of known kinds can run less than the generic one storage was planned for
-    return settle(ir.Function(index=function.index, params=function.params, variadic=function.variadic,
-                              blocks=tuple(lowered), regions=function.regions, has_goto=function.has_goto,
-                              expressions=function.expressions, calls=function.calls | walking_calls,
-                              frame_storage=function.frame_storage, result_storage=function.result_storage),
-                  flow, body, facts).function
+    return settle(replace(function, blocks=tuple(blocks), unreachable=()), flow, body, facts).function
+
+
+def _pruned(block: ir.Block[ir.Stage], operations: tuple[ir.Operation[ir.Stage], ...], finished: bool,
+            edges: frozenset[tuple[int, int]]) -> ir.Block[ir.Stage]:
+    operations = tuple(replace(op, incoming=tuple((source, value) for source, value in op.incoming
+                                                 if (source, block.index) in edges))
+                       if isinstance(op, ir.Phi) else op for op in operations)
+    end = block.end
+    if not finished:
+        end = ir.Unreachable()
+    elif isinstance(end, ir.Branch):
+        targets = tuple(target for target in ir.successors(end) if (block.index, target) in edges)
+        if not targets:
+            end = ir.Unreachable()
+        elif len(set(targets)) == 1:
+            end = ir.Jump(targets[0])
+    return replace(block, operations=operations, end=end)
 
 
 def _kept(op: ir.Operation[ir.Solved]) -> ir.Operation[ir.Lowered]:
@@ -55,17 +98,19 @@ def _kept(op: ir.Operation[ir.Solved]) -> ir.Operation[ir.Lowered]:
 
 
 def walked(function: ir.Function[ir.Solved], blocks: list[ir.Block[ir.Solved]],
-           flow: ValueFlow) -> tuple[list[ir.Block[ir.Lowered]], dict[int, ir.Invocation]]:
+           flow: ValueFlow) -> tuple[list[ir.Block[ir.Lowered]], dict[int, ir.Invocation],
+                                     dict[int, list[ir.Operation[ir.Lowered]]]]:
     """The blocks with each generic for made the loop value-flow found it to be (ValueFlow.walk): a builtin's loop
     walking its table, or the call of its function at each step. A loop all(), pairs() or ipairs() start walks the
     call's first argument without the call being made, and the values it gave are then the loop's own. What goes
     comes after the last call of its block, the loop's builtin that always returns, so the operations after it keep
     the points the flow reached them at. A call that is foreach's loop is that loop, and the call its body makes
-    is then the one of its source; any other call keeps none of its loop. Also gives those calls by source."""
+    is then the one of its source; any other call keeps none of its loop. Also gives those calls by source, and by
+    id, what each operation it replaced became."""
     fid = function.index
     starts = {op.result: op for block in blocks for op in block.operations if isinstance(op, ir.IterationStart)}
     if not starts:
-        return [ir.Block(block.index, tuple(map(_kept, block.operations)), block.end) for block in blocks], {}
+        return [ir.Block(block.index, tuple(map(_kept, block.operations)), block.end) for block in blocks], {}, {}
     walks = {value: flow.walk(fid, start.loop) for value, start in starts.items()}
     definitions = {result: op for block in blocks for op in block.operations for result in ir.results(op)}
     uses: dict[ir.Value, int] = {}
@@ -152,7 +197,7 @@ def walked(function: ir.Function[ir.Solved], blocks: list[ir.Block[ir.Solved]],
                                                 kind == ir.IteratorKind.ALL and op.may_equal, op.loop))
     return [ir.Block(block.index, tuple(new for op in block.operations for new in made.get(id(op), (_kept(op),))),
                      ends.get(block.index, block.end))
-            for block in blocks if block.index not in gone], walking_calls
+            for block in blocks if block.index not in gone], walking_calls, made
 
 
 def without_unfinished_constructors(blocks: list[ir.Block[ir.Lowered]]) -> list[ir.Block[ir.Lowered]]:
@@ -358,11 +403,9 @@ class _Forwarding:
         return None
 
     def run(self) -> dict[tuple[int, int], ir.Value]:
-        reached = self.flow.reached(self.fid, Body.GENERIC)
+        # every operation of the lowered code is one some context ran (executable)
         blocks = {block.index: block for block in self.function.blocks}
         entry = self.function.blocks[0].index
-        if not reached.at(lowered_as_solved(self.function.blocks[0]), 0):
-            return {}
         # the executable blocks end only where the flow went, and a call that is no loop goes on past what the
         # flow saw as its loop's blocks
         successors = {index: set(ir.successors(block.end)) for index, block in blocks.items()}
@@ -390,9 +433,7 @@ class _Forwarding:
             ins[index] = known
             mentioned = self.mentioned(known)
             known = self.copy(known)
-            for position, op in enumerate(blocks[index].operations):
-                if not reached.at(lowered_as_solved(blocks[index]), position):
-                    break
+            for op in blocks[index].operations:
                 self.step(op, known, mentioned)
             if outs.get(index) == known:
                 continue
@@ -405,8 +446,6 @@ class _Forwarding:
             mentioned = self.mentioned(known)
             known = self.copy(known)
             for position, op in enumerate(blocks[index].operations):
-                if not reached.at(lowered_as_solved(blocks[index]), position):
-                    break
                 alias = self.step(op, known, mentioned)
                 if alias is not None:
                     replacements[index, position] = alias.value

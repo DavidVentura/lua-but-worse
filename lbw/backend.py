@@ -18,11 +18,11 @@ from .results import ResultCount
 from .frame_tables import whole_call
 from .ownership import Lifetime, Ownership, classify, lifetime_of
 from .fix32 import reads_as_number
-from .flow_facts import lowered_as_solved, operation_key
+from .flow_facts import operation_key
 from .presize import Growth
 from .table_writes import METATABLE_KEYS, Keys, OperationEffect
 from .calls import Invocation, known_passed, passed
-from .controlflow import executable
+from .controlflow import specialised
 from .construction import first_metatables
 from .valueflow import kind as value_kind
 from .slots import Bound, Counting, Handle, Holds, Kept, Layout, Placement, Repr as SlotRepr, SlotKind, joined, written_as
@@ -252,7 +252,7 @@ class FunctionEmitter:
         self.cart = cart
         self.info = info
         self.c_name = c_name
-        self.function = executable(lowered_as_solved(function), cart.flow, cart.facts, body)
+        self.function = specialised(function, cart.reach[info.index], cart.flow, cart.facts, body)
         self.first_metatables = first_metatables(self.function)
         self.res = cart.res
         self.resumable = info.index in cart.resumable

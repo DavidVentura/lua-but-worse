@@ -4,12 +4,11 @@ from enum import Enum, auto
 
 from lbw.cartfold import Folding
 from lbw import ir, valueflow
-from lbw.types import FunctionAnalyses
 from lbw.parser import parse
 from lbw.resolve import resolve
 from lbw.results import ResultCount
 from lbw.valueflow import EntryMode, ExplicitRoot, Fn, solve_roots
-from conftest import EVALUATOR, NO_FOLDING
+from conftest import EVALUATOR, NO_FOLDING, unlowered_analyses
 
 
 def infer(src: str):
@@ -39,7 +38,7 @@ def analyze_function(res, is_builtin, summaries, known, function, parameters=Non
         flow = solve_roots(res, {function.index: function}, is_builtin, summaries.direct, summaries.facts,
                            (root,), frozenset())
         summaries = replace(summaries, flow=flow)
-    analyses = FunctionAnalyses(res, {function.index: function}, summaries)
+    analyses = unlowered_analyses(res, {function.index: function}, summaries)
     return analyses.body(function.index)
 
 

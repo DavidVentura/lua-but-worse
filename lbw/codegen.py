@@ -430,9 +430,12 @@ class CartGen:
                 functions.close()
         flow = valueflow.solve(res, solved, self.is_builtin, self.direct, self.facts, entry_points,
                                defined.get("_init"), host_calls, order)
-        self.lowered_functions = {fid: executable(function, flow, self.facts) for fid, function in solved.items()}
+        executables = {fid: executable(function, flow, self.facts) for fid, function in solved.items()}
+        del solved
+        self.lowered_functions = {fid: code.function for fid, code in executables.items()}
+        self.reach = {fid: code.reach for fid, code in executables.items()}
         self.type_summaries = valueflow.type_summaries(flow, res, self.lowered_functions, self.direct, self.facts)
-        self.analyses = FunctionAnalyses(res, self.lowered_functions, self.type_summaries)
+        self.analyses = FunctionAnalyses(res, self.lowered_functions, self.type_summaries, self.reach)
         self.flow = flow
         # a grown key starts nil, as an absent one reads, so growing changes no value the flow found and growing
         # again would find nothing more
@@ -454,8 +457,7 @@ class CartGen:
         self.slot_contents = valueflow.slot_contents(flow, self.type_summaries.shape_keys)
         # functions no call reaches keep only their closures, which can still be stored, compared and printed
         self.unreached = frozenset(fid for fid in self.lowered_functions if fid != res.main.index and fid not in flow.invoked)
-        records, self.effects = infer_effects(self.lowered_functions, self.analyses, solved)
-        del solved
+        records, self.effects = infer_effects(self.lowered_functions, self.analyses)
         # an operator's metamethod runs through the runtime's call, which can't suspend
         self.resumable = resumable_functions({fid: {op.result: scan.callees[op.result] for op in scan.calls
                                                     if isinstance(op, ir.Call)}

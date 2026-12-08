@@ -6,9 +6,8 @@ from lbw import ir
 from lbw.lattice import NIL, NUM, STR, Body, TypeSummaries
 from lbw.resolve import FunctionInfo, LocalRef, Resolution, Var
 from lbw.results import ResultCount
-from lbw.types import FunctionAnalyses
 from lbw.valueflow import EntryMode, ExplicitRoot, Primitive, Str, solve_roots
-from conftest import EVALUATOR
+from conftest import EVALUATOR, lowered_analyses
 
 
 @pytest.fixture
@@ -25,8 +24,8 @@ def contextual():
              ExplicitRoot(info.index, (frozenset({Str(b'text')}),), EntryMode.GENERIC, ResultCount(1)))
     flow = solve_roots(resolution, {info.index: function}, lambda _: False, {}, {}, roots, frozenset())
     summaries = TypeSummaries(flow=flow)
-    analyses = FunctionAnalyses(resolution, {info.index: function}, summaries)
-    return function, analyses, summaries, value, resolution
+    analyses, lowered = lowered_analyses(resolution, {info.index: function}, summaries)
+    return lowered[info.index], analyses, summaries, value, resolution
 
 
 def test_repeated_consumers_share_the_solved_body_without_running_solver(contextual, monkeypatch):
@@ -55,7 +54,7 @@ def test_body_contracts_project_matching_contexts_and_reject_mismatches(contextu
 def test_new_generation_or_ir_revision_replaces_the_projected_body(contextual):
     function, analyses, summaries, _, resolution = contextual
     first = analyses.body(function.index)
-    next_generation = FunctionAnalyses(resolution, {function.index: function}, summaries)
+    next_generation, _ = lowered_analyses(resolution, {function.index: function}, summaries)
     assert next_generation.body(function.index) is not first
     rewritten = replace(function)
     analyses.rewrite({function.index: rewritten})
@@ -74,7 +73,7 @@ def test_unreached_body_has_no_fabricated_entry_or_values():
     resolution = Resolution(main, {1: child}, {}, {}, set(), {})
     root = ExplicitRoot(main.index, (), EntryMode.GENERIC, ResultCount(0))
     flow = solve_roots(resolution, {main.index: caller, child.index: unused}, lambda _: False, {}, {}, (root,), frozenset())
-    analyses = FunctionAnalyses(resolution, {main.index: caller, child.index: unused}, TypeSummaries(flow=flow))
+    analyses, _ = lowered_analyses(resolution, {main.index: caller, child.index: unused}, TypeSummaries(flow=flow))
     empty = analyses.body(child.index)
     assert not empty.initial and not empty.values and not empty.var_types
     with pytest.raises(KeyError):
@@ -90,7 +89,7 @@ def test_nonreturning_call_has_no_fabricated_cardinality():
     resolution = Resolution(info, {}, {}, {}, set(), {})
     root = ExplicitRoot(info.index, (), EntryMode.DIRECT, ResultCount(0))
     flow = solve_roots(resolution, {info.index: function}, lambda _: False, {}, {}, (root,), frozenset())
-    analyses = FunctionAnalyses(resolution, {info.index: function}, TypeSummaries(flow=flow))
+    analyses, _ = lowered_analyses(resolution, {info.index: function}, TypeSummaries(flow=flow))
     facts = analyses.body(info.index)
     assert facts.counts[value] is None
     with pytest.raises(ValueError, match='nonreturning'):
@@ -111,7 +110,9 @@ def test_bundle_arguments_use_each_cfe_result_position():
     resolution = Resolution(main, {1: callee}, {}, {}, set(), {})
     root = ExplicitRoot(main.index, (), EntryMode.DIRECT, ResultCount(0))
     flow = solve_roots(resolution, {main.index: caller, callee.index: target}, lambda _: False, {}, {}, (root,), frozenset())
-    analyses = FunctionAnalyses(resolution, {main.index: caller, callee.index: target}, TypeSummaries(flow=flow))
+    analyses, lowered = lowered_analyses(resolution, {main.index: caller, callee.index: target},
+                                         TypeSummaries(flow=flow))
+    caller, target = lowered[main.index], lowered[callee.index]
     facts = analyses.body(main.index)
     assert facts.count(call) == ResultCount(2)
     assert facts.arguments(ir.Arguments((), call), 3) == [NUM, STR, NIL]
