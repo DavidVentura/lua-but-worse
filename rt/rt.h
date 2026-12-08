@@ -416,8 +416,8 @@ struct rt_table_storage {
     // its place plus one among the tables in frame storage whose parts came from the pool, 0 if they didn't
     uint16_t grown;
     rt_table_counts counts;
-    // aligned past the counts, so the storage is the size the compiler's frame budget counts on every 32-bit
-    // target, checking lifetimes or not, and its values follow the header as a heap table's do
+    // aligned past the counts, so the storage has one layout on every 32-bit target, checking lifetimes or not,
+    // and its values follow the header as a heap table's do
     _Alignas(8) rt_table header;
     rt_value values[];
 };

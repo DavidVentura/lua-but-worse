@@ -2,7 +2,7 @@ import pytest
 
 from lbw.cartfold import Folding
 from lbw import ir
-from lbw.allocation import FrameBudget, plan_allocations
+from lbw.allocation import plan_allocations
 from lbw.codegen import CartGen
 from lbw.compile import builtins_from
 from lbw.evaluate import LuaSizes
@@ -13,14 +13,14 @@ from conftest import EVALUATOR
 
 
 
-def planned_function(fields, budget=FrameBudget(), returned=frozenset(), disabled=False):
+def planned_function(fields, returned=frozenset(), disabled=False):
     operations = tuple(ir.Allocate(ir.Value(i + 1), ir.Source(100 + i, ()), n, sizes=LuaSizes(0, 0)) for i, n in enumerate(fields))
     function = ir.Function(1, (), False, (ir.Block(0, operations, ir.Return(ir.Arguments(()))),), {}, False)
     summary = FunctionStorage(local={op.source.expression: op.fields for op in operations
                                      if op.source.expression not in returned},
                               arena={}, returned=returned, result_fields=max(fields) if returned else 0, disabled=disabled)
     entries = frozenset({1}) if returned else frozenset()
-    return function, plan_allocations({1: function}, {1: summary}, entries, {1: {}}, budget)[1]
+    return function, plan_allocations({1: function}, {1: summary}, entries, {1: {}})[1]
 
 
 def targets(function):
@@ -37,20 +37,15 @@ def cart(source):
 
 
 def test_planning_assigns_buffers_before_emission_without_changing_logical_ir():
-    original, plan = planned_function([2, 2, 2], FrameBudget(limit=112))
+    original, plan = planned_function([2, 2, 2])
     assert targets(original) == [ir.HEAP_STORAGE] * 3
-    assert targets(plan.normal) == [ir.FrameStorage(0, 2), ir.FrameStorage(1, 2), ir.HEAP_STORAGE]
-    assert plan.normal.frame_storage == (ir.FrameStorage(0, 2), ir.FrameStorage(1, 2))
+    assert targets(plan.normal) == [ir.FrameStorage(0, 2), ir.FrameStorage(1, 2), ir.FrameStorage(2, 2)]
+    assert plan.normal.frame_storage == (ir.FrameStorage(0, 2), ir.FrameStorage(1, 2), ir.FrameStorage(2, 2))
     assert plan.caller is None
 
 
-def test_frame_budget_can_fit_a_later_smaller_allocation():
-    _, plan = planned_function([10, 2], FrameBudget(limit=56))
-    assert targets(plan.normal) == [ir.HEAP_STORAGE, ir.FrameStorage(0, 2)]
-
-
 def test_normal_and_caller_variants_have_independent_placement():
-    _, plan = planned_function([2, 2], FrameBudget(limit=56), frozenset({101}))
+    _, plan = planned_function([2, 2], frozenset({101}))
     assert targets(plan.normal) == [ir.FrameStorage(0, 2), ir.HEAP_STORAGE]
     assert plan.caller is not None
     assert plan.caller.result_storage == ir.CallerStorage(2)
@@ -138,15 +133,6 @@ def test_c_generation_only_renders_the_completed_allocation_plan(monkeypatch):
     monkeypatch.setattr(compiler.storage, 'function_id', unexpected_analysis)
     generated = compiler.generate('cart_exports')
     assert '_make_value(rt_table_storage* table_storage' in generated and '_make_local' not in generated
-
-
-def test_zero_frame_budget_is_a_planner_decision():
-    compiler = cart('function main() local p={x=1} printh(p.x) end')
-    compiler.allocations = plan_allocations(compiler.lowered_functions, compiler.storage.summaries,
-                                           frozenset(fid for fid, entry in compiler.native_functions.items() if entry.storage),
-                                           compiler.direct_calls, FrameBudget(limit=0))
-    main = next(info for info in compiler.res.functions.values() if info.node is not None and info.node.name == 'main')
-    assert set(targets(compiler.allocations[main.index].normal)) == {ir.HEAP_STORAGE}
 
 
 def test_positional_constructors_take_frame_and_caller_storage():

@@ -6,16 +6,6 @@ from .storage import FunctionStorage
 
 
 @dataclass(frozen=True)
-class FrameBudget:
-    limit: int = 512
-    value_bytes: int = 8
-    overhead_bytes: int = 32
-
-    def __post_init__(self) -> None:
-        assert self.limit >= 0 and self.value_bytes > 0 and self.overhead_bytes > 0
-
-
-@dataclass(frozen=True)
 class AllocationPlan:
     normal: ir.Function
     caller: Optional[ir.Function]
@@ -23,12 +13,11 @@ class AllocationPlan:
 
 class _Planner:
     def __init__(self, function: ir.Function, summary: FunctionStorage, caller_entries: frozenset[int],
-                 budget: FrameBudget, result: Optional[ir.CallerStorage], direct_calls: dict[ir.Value, int]):
+                 result: Optional[ir.CallerStorage], direct_calls: dict[ir.Value, int]):
         self.function, self.summary, self.caller_entries = function, summary, caller_entries
         self.direct_calls = direct_calls
-        self.budget, self.result = budget, result
+        self.result = result
         self.frame: list[ir.FrameStorage] = []
-        self.frame_bytes = 0
 
     def target(self, expression: int) -> ir.StorageTarget:
         if self.summary.disabled:
@@ -40,12 +29,8 @@ class _Planner:
         fields = self.summary.local.get(expression, 0)
         if not fields:
             return ir.HEAP_STORAGE
-        size = fields * self.budget.value_bytes + self.budget.overhead_bytes
-        if self.frame_bytes + size > self.budget.limit:
-            return ir.HEAP_STORAGE
         target = ir.FrameStorage(len(self.frame), fields)
         self.frame.append(target)
-        self.frame_bytes += size
         return target
 
     def block(self, block: ir.Block) -> ir.Block:
@@ -72,15 +57,15 @@ class _Planner:
 
 
 def plan_allocations(functions: dict[int, ir.Function], summaries: dict[int, FunctionStorage],
-                     caller_entries: frozenset[int], direct_calls: dict[int, dict[ir.Value, int]], budget: FrameBudget = FrameBudget()) -> dict[int, AllocationPlan]:
+                     caller_entries: frozenset[int], direct_calls: dict[int, dict[ir.Value, int]]) -> dict[int, AllocationPlan]:
     plans = {}
     for fid, function in functions.items():
         summary = summaries[fid]
-        normal = _Planner(function, summary, caller_entries, budget, None, direct_calls[fid]).plan()
+        normal = _Planner(function, summary, caller_entries, None, direct_calls[fid]).plan()
         caller = None
         if fid in caller_entries:
             assert not summary.disabled and summary.result_fields
             result = ir.CallerStorage(summary.result_fields)
-            caller = _Planner(function, summary, caller_entries, budget, result, direct_calls[fid]).plan()
+            caller = _Planner(function, summary, caller_entries, result, direct_calls[fid]).plan()
         plans[fid] = AllocationPlan(normal, caller)
     return plans
