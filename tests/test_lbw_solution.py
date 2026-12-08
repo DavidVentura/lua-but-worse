@@ -7,7 +7,8 @@ import sys
 import pytest
 
 from conftest import EVALUATOR
-from lbw.solution import FAMILIES, Category, Direction, Solution, compare, dump, from_json, main, to_json, widened
+from lbw.solution import (FAMILIES, ONE_FAMILIES, SET_FAMILIES, Category, Direction, Solution, compare, dump, from_json,
+                          main, to_json, widened)
 from lbw.valueflow import MEGAMORPHIC, Shuffled, Worklist
 from test_lbw_cases import ROOT
 from test_lbw_deterministic import cart_lua
@@ -56,23 +57,32 @@ end
 def test_an_access_past_megamorphic_reads_any_string_whichever_key_took_it_past():
     for order in (Worklist.QUEUED, Worklist.REVERSED, Shuffled(1), Shuffled(2)):
         found = dump(EVALUATOR, PAST_MEGAMORPHIC, "keys", [], order)
-        assert any(key.endswith(" string LUA") for key in found.facts["lookup"]), order
+        assert any(key.endswith(" string LUA") for key in found.sets["lookup"]), order
 
 
 def test_facts_are_named_by_the_source_and_joined_over_contexts():
     found = dump(EVALUATOR, POINTS, "points", [], Worklist.QUEUED)
-    fields = {key: values for key, values in found.facts["field"].items() if key.endswith(" s:x")}
+    fields = {key: values for key, values in found.sets["field"].items() if key.endswith(" s:x")}
     # both calls of point build their own site, which the dump joins into the constructor's
     assert len(fields) == 1 and set(next(iter(fields.values()))) == {"number", "string"}
-    assert set(found.facts["walk"].values()) == {frozenset({"walk:ALL"})}
-    assert "frame" in found.facts["placement"].values() or "heap" in found.facts["placement"].values()
+    assert set(found.sets["walk"].values()) == {frozenset({"walk:ALL"})}
+    assert "frame" in found.ones["placement"].values() or "heap" in found.ones["placement"].values()
     assert found.places["f0"] == "main chunk"
     assert from_json(to_json(found)) == found
 
 
 def solution(facts: dict[str, dict[str, frozenset[str] | str]]) -> Solution:
-    return Solution("cart", {family: dict(facts.get(family, {})) for family in FAMILIES},
-                    {"f1": "point at line 2", "f1 v3": "line 2"})
+    sets: dict[str, dict[str, frozenset[str]]] = {family: {} for family in SET_FAMILIES}
+    ones: dict[str, dict[str, str]] = {family: {} for family in ONE_FAMILIES}
+    for family, held in facts.items():
+        for key, fact in held.items():
+            if FAMILIES[family].holds_sets:
+                assert isinstance(fact, frozenset), (family, key)
+                sets[family][key] = fact
+            else:
+                assert isinstance(fact, str), (family, key)
+                ones[family][key] = fact
+    return Solution("cart", sets, ones, {"f1": "point at line 2", "f1 v3": "line 2"})
 
 
 @pytest.mark.parametrize("old, new, expected", [

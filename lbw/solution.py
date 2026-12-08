@@ -79,6 +79,12 @@ class Family:
     order: Order
     category: Category
 
+    @property
+    def holds_sets(self) -> bool:
+        """Whether its facts are sets of names, or one value of a lattice that isn't a set (a count, a placement, a
+        kept kind, a native entry's result)."""
+        return self.order in (Order.VALUES, Order.MAY, Order.MUST)
+
 
 FAMILIES: dict[str, Family] = {
     # per function, joined over its contexts: per body where codegen reads them per body
@@ -131,15 +137,17 @@ FAMILIES: dict[str, Family] = {
     "cart names": Family(Order.MAY, Category.VALUES),
 }
 
-# a set, or one value of a lattice that isn't a set (a count, a placement, a kept kind, a native entry's result)
-Fact = frozenset[str] | str
+SET_FAMILIES = [family for family, kind in FAMILIES.items() if kind.holds_sets]
+ONE_FAMILIES = [family for family, kind in FAMILIES.items() if not kind.holds_sets]
 
 
 @dataclass(frozen=True)
 class Solution:
     cart: str
-    # by family, then by what holds the fact, named by the source
-    facts: dict[str, dict[str, Fact]]
+    # by family, then by what holds the fact, named by the source: the families whose facts are sets of names
+    sets: dict[str, dict[str, frozenset[str]]]
+    # and the families whose facts are one value each
+    ones: dict[str, dict[str, str]]
     # where in the source each function, constructor and value is, by its name, for reading a comparison
     places: dict[str, str]
 
@@ -254,7 +262,8 @@ class _Names:
 
 class _Facts:
     def __init__(self) -> None:
-        self.facts: dict[str, dict[str, Fact]] = {family: {} for family in FAMILIES}
+        self.sets: dict[str, dict[str, frozenset[str]]] = {family: {} for family in SET_FAMILIES}
+        self.ones: dict[str, dict[str, str]] = {family: {} for family in ONE_FAMILIES}
 
     def may(self, family: str, key: str, names: Iterable[str]) -> None:
         """A set that is empty unless found, so an empty one is left out: a fact a solve didn't find is no fact."""
@@ -262,19 +271,17 @@ class _Facts:
         found = frozenset(names)
         if not found:
             return
-        held = self.facts[family].get(key)
-        assert held is None or isinstance(held, frozenset)
-        self.facts[family][key] = found if held is None else held | found
+        held = self.sets[family].get(key)
+        self.sets[family][key] = found if held is None else held | found
 
     def must(self, family: str, key: str, names: Iterable[str]) -> None:
         assert FAMILIES[family].order == Order.MUST, family
-        assert key not in self.facts[family], (family, key)
-        self.facts[family][key] = frozenset(names)
+        assert key not in self.sets[family], (family, key)
+        self.sets[family][key] = frozenset(names)
 
     def one(self, family: str, key: str, fact: str) -> None:
-        assert FAMILIES[family].order not in (Order.VALUES, Order.MAY, Order.MUST), family
-        assert self.facts[family].get(key, fact) == fact, (family, key, fact)
-        self.facts[family][key] = fact
+        assert self.ones[family].get(key, fact) == fact, (family, key, fact)
+        self.ones[family][key] = fact
 
 
 def _lines(function: ir.Function[ir.Lowered]) -> dict[ir.Value, int]:
@@ -463,7 +470,7 @@ def solution(cart: CartGen, name: str) -> Solution:
     _function_facts(facts, names, cart, flow)
     _site_facts(facts, names, cart, flow)
     _pass_facts(facts, names, cart)
-    return Solution(name, facts.facts, _places(cart, cart.lowered_functions.values()))
+    return Solution(name, facts.sets, facts.ones, _places(cart, cart.lowered_functions.values()))
 
 
 def dump(evaluator: Evaluator, source: str, name: str, apis: Sequence[tuple[Path, str, str, str]],
@@ -481,8 +488,11 @@ def to_json(found: Solution) -> str:
     """JSON with a line for each fact, so two dumps diff fact by fact too."""
     def entries(held: Mapping[str, object]) -> str:
         return ",\n".join(f"  {json.dumps(key)}: {json.dumps(value)}" for key, value in sorted(held.items()))
-    families = ",\n".join(f"{json.dumps(family)}: {{\n{entries({key: sorted(fact) if isinstance(fact, frozenset) else fact for key, fact in held.items()})}\n}}"
-                          for family, held in found.facts.items())
+    def held(family: str) -> Mapping[str, object]:
+        if FAMILIES[family].holds_sets:
+            return {key: sorted(names) for key, names in found.sets[family].items()}
+        return found.ones[family]
+    families = ",\n".join(f"{json.dumps(family)}: {{\n{entries(held(family))}\n}}" for family in FAMILIES)
     return (f'{{"format": {FORMAT}, "cart": {json.dumps(found.cart)},\n"facts": {{\n{families}\n}},\n'
             f'"places": {{\n{entries(found.places)}\n}}}}\n')
 
@@ -497,11 +507,13 @@ def _strings(held: object, what: str) -> dict[str, object]:
     return {str(key): value for key, value in held.items()}
 
 
-def _fact(family: str, held: object, what: str) -> Fact:
-    if FAMILIES[family].order in (Order.VALUES, Order.MAY, Order.MUST):
-        if not isinstance(held, list) or not all(isinstance(name, str) for name in held):
-            raise DumpError(f"{what} is not a list of names")
-        return frozenset(str(name) for name in held)
+def _names(held: object, what: str) -> frozenset[str]:
+    if not isinstance(held, list) or not all(isinstance(name, str) for name in held):
+        raise DumpError(f"{what} is not a list of names")
+    return frozenset(str(name) for name in held)
+
+
+def _name(held: object, what: str) -> str:
     if not isinstance(held, str):
         raise DumpError(f"{what} is not a name")
     return held
@@ -518,11 +530,12 @@ def from_json(text: str) -> Solution:
     if families.keys() != FAMILIES.keys():
         raise DumpError(f"the dump has families {sorted(families.keys() - FAMILIES.keys())} besides and lacks "
                         f"{sorted(FAMILIES.keys() - families.keys())}")
-    facts = {family: {key: _fact(family, held, f"{family} {key}")
-                      for key, held in _strings(families[family], family).items()}
-             for family in FAMILIES}
+    sets = {family: {key: _names(held, f"{family} {key}") for key, held in _strings(families[family], family).items()}
+            for family in SET_FAMILIES}
+    ones = {family: {key: _name(held, f"{family} {key}") for key, held in _strings(families[family], family).items()}
+            for family in ONE_FAMILIES}
     places = {key: place for key, place in _strings(top.get("places"), "the places").items() if isinstance(place, str)}
-    return Solution(cart, facts, places)
+    return Solution(cart, sets, ones, places)
 
 
 # ---- comparing ----
@@ -599,32 +612,38 @@ def _kept_within(narrow: Elements, wide: Elements) -> bool:
 PLACEMENT_RANKS = {"frame": 0, "arena": 1, "caller": 1, "heap": 2}
 
 
-def _compare_one(order: Order, old: Optional[Fact], new: Optional[Fact]) -> Optional[tuple[Direction, Optional[Category], str]]:
-    """How a fact changed, with the category it changed in where its family's isn't it, or None if it didn't."""
+Compared = Optional[tuple[Direction, Optional[Category], str]]
+
+
+def _compare_sets(order: Order, old: Optional[frozenset[str]], new: Optional[frozenset[str]]) -> Compared:
+    """How a set fact changed, with the category it changed in where its family's isn't it, or None if it didn't."""
     if old == new:
         return None
-    if order in (Order.VALUES, Order.MAY, Order.MUST):
-        if order == Order.MUST and (old is None or new is None):
-            return Direction.UNMATCHED, Category.UNMATCHED, "only in the old" if new is None else "only in the new"
-        before = old if isinstance(old, frozenset) else frozenset()
-        after = new if isinstance(new, frozenset) else frozenset()
-        # a constant string is among a set holding any string
-        gained = frozenset(k for k in after - before if not (k.startswith("s:") and "string" in before))
-        lost = frozenset(k for k in before - after if not (k.startswith("s:") and "string" in after))
-        if not gained and not lost:
-            return Direction.MOVED, None, _set_detail(after - before, before - after)
-        detail = _set_detail(gained, lost)
-        widens = bool(lost) if order == Order.MUST else bool(gained)
-        direction = Direction.WIDER if widens else Direction.NARROWER
-        if order != Order.VALUES:
-            return direction, None, detail
-        changed = gained if widens else lost
-        kinds = _value_kinds(changed) & ~_value_kinds(before if widens else after)
-        if kinds:
-            return direction, Category.KINDS, f"{'+' if widens else '-'}{_kind_names(kinds)}: {detail}"
+    if order == Order.MUST and (old is None or new is None):
+        return Direction.UNMATCHED, Category.UNMATCHED, "only in the old" if new is None else "only in the new"
+    before = old or frozenset()
+    after = new or frozenset()
+    # a constant string is among a set holding any string
+    gained = frozenset(k for k in after - before if not (k.startswith("s:") and "string" in before))
+    lost = frozenset(k for k in before - after if not (k.startswith("s:") and "string" in after))
+    if not gained and not lost:
+        return Direction.MOVED, None, _set_detail(after - before, before - after)
+    detail = _set_detail(gained, lost)
+    widens = bool(lost) if order == Order.MUST else bool(gained)
+    direction = Direction.WIDER if widens else Direction.NARROWER
+    if order != Order.VALUES:
         return direction, None, detail
-    assert old is None or isinstance(old, str)
-    assert new is None or isinstance(new, str)
+    changed = gained if widens else lost
+    kinds = _value_kinds(changed) & ~_value_kinds(before if widens else after)
+    if kinds:
+        return direction, Category.KINDS, f"{'+' if widens else '-'}{_kind_names(kinds)}: {detail}"
+    return direction, None, detail
+
+
+def _compare_ones(order: Order, old: Optional[str], new: Optional[str]) -> Compared:
+    """How a fact holding one value changed, as _compare_sets says of a set."""
+    if old == new:
+        return None
     detail = f"{old or '(none)'} -> {new or '(none)'}"
     match order:
         case Order.COUNT:
@@ -655,7 +674,7 @@ def _seen_by_name(solution: Solution, family: str, key: str) -> Optional[frozens
     """What a read by a constant string sees of a field or lookup fact of key: what writes put under any string
     besides the name's own field, and what a read of any string finds where there is no lookup of the name. A solve
     can keep a name to itself or take it as any string, so it's this two solves are compared by."""
-    facts = solution.facts
+    facts = solution.sets
     if family == "field":
         site = key.partition(" ")[0]
         return facts["field"].get(key, frozenset()) | facts["strings"].get(site, frozenset())
@@ -672,14 +691,18 @@ def compare(old: Solution, new: Solution) -> list[Change]:
     those that only moved between a name and any string as MOVED."""
     changes = []
     for family, kind in FAMILIES.items():
-        before, after = old.facts[family], new.facts[family]
-        for key in sorted(before.keys() | after.keys()):
-            changed = _compare_one(kind.order, before.get(key), after.get(key))
+        keys = (old.sets[family].keys() | new.sets[family].keys() if kind.holds_sets
+                else old.ones[family].keys() | new.ones[family].keys())
+        for key in sorted(keys):
+            if kind.holds_sets:
+                changed = _compare_sets(kind.order, old.sets[family].get(key), new.sets[family].get(key))
+            else:
+                changed = _compare_ones(kind.order, old.ones[family].get(key), new.ones[family].get(key))
             if changed is None:
                 continue
             direction, category, detail = changed
             if family in ("field", "lookup"):
-                seen = _compare_one(kind.order, _seen_by_name(old, family, key), _seen_by_name(new, family, key))
+                seen = _compare_sets(kind.order, _seen_by_name(old, family, key), _seen_by_name(new, family, key))
                 if seen is None:
                     direction = Direction.MOVED
                 else:
