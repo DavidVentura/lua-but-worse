@@ -195,3 +195,20 @@ def test_a_result_nothing_wants_is_released_in_whichever_branch_made_it(tmp_path
     main = function_body(compile_source(EVALUATOR, source, test_hooks=True), "main")
     assert main.count("idx == CL_") == 1 and "rt_release(&r[" in main
     check(source, tmp_path, run_cart, kind_checks, ['3'])
+
+
+# a call the flow finds only ever errors ends its block, and a checked build stops there should a wrong fact let the
+# call return, where a trusted build would run on into whatever code follows
+def test_the_code_after_a_call_that_can_only_error_stops_a_checked_build():
+    source = '''
+    function main()
+        local f=nil
+        f()
+        printh(1)
+    end
+    '''
+    checked = function_body(compile_source(EVALUATOR, source, test_hooks=True, kind_checks=KindChecks.CHECKED), "main")
+    trusted = function_body(compile_source(EVALUATOR, source, test_hooks=True, kind_checks=KindChecks.TRUSTED), "main")
+    assert re.search(r"rt_error\(\"%s: reached code the compiler proved can't be reached\", \"cart\.lua:4 in f\d+_main\"\);"
+                     r"\n\s*__builtin_unreachable\(\);", checked)
+    assert "rt_error(" not in trusted and "__builtin_unreachable();" in trusted

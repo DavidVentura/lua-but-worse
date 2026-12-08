@@ -1515,6 +1515,10 @@ class FunctionEmitter:
         dying = self.with_sources(used | self.phi_inputs(block)) - self.live_out[block.index]
         match end:
             case ir.Unreachable():
+                if self.cart.kind_checks == KindChecks.CHECKED:
+                    # the flow found what comes before can't return, so arriving here means a fact it relied on
+                    # was wrong, which would otherwise run on into whatever code follows
+                    self.emit(f"rt_error(\"%s: reached code the compiler proved can't be reached\", {self.where()});")
                 self.emit("__builtin_unreachable();")
             case ir.Jump(target):
                 for line in self.edge(block, target, dying):
