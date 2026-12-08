@@ -1040,6 +1040,100 @@ class _CallsApart:
     still_apart: Callable[[], bool]
 
 
+class _GlobalsReach:
+    """The tables whose chain of __index tables reaches the global table, as bits over the solver's values: a table
+    reaches it when one of its metatables leads to it, and a metatable leads to it when one of its __index tables
+    reaches it. The links are the solver's own sets, taken as they are: through a table to each of its metatables'
+    handlers instead, a cart whose every table can have every metatable has as many links as tables times
+    metatables times handlers. The solve only adds to those sets, so what reaches is kept across the start order's
+    rounds, and each round goes from what the sets gained since."""
+
+    # backwards from the global table along the links from a table to its __index tables, once for every
+    # table: following each table's chain on its own goes again over the chains they share
+
+    def __init__(self, solver: _Solver):
+        self.solver = solver
+        self.values_seen = 0
+        # the solver's indexes of its tables with their sites, and of those that are some table's metatable
+        self.sites: dict[int, int] = {}
+        self.tables: list[int] = []
+        self.table_bits = 0
+        self.metatables: list[int] = []
+        self.metatable_bits = 0
+        # what each table's metatables and each metatable's __index tables held when last looked at
+        self.metatables_seen: dict[int, int] = {}
+        self.handlers_seen: dict[int, int] = {}
+        # those not reaching it yet, and those not leading to it yet, which are all that can come to
+        self.apart: list[int] = []
+        self.idle: list[int] = []
+        self.reaching = 0
+        self.leading = 0
+
+    def bits(self) -> tuple[int, int]:
+        """The global table and the tables reaching it, as they are now."""
+        solver = self.solver
+        reached = 0
+        for index in range(self.values_seen, len(solver.values)):
+            value = solver.values[index]
+            if not isinstance(value, Table):
+                continue
+            self.sites[index] = value.site
+            self.tables.append(index)
+            self.apart.append(index)
+            self.table_bits |= 1 << index
+            if value.site == GLOBALS:
+                reached |= 1 << index
+        self.values_seen = len(solver.values)
+        for table in self.tables:
+            new = self.gained(self.metatables_seen, table, ("meta", self.sites[table])) & self.table_bits
+            unseen = new & ~self.metatable_bits
+            self.metatable_bits |= unseen
+            while unseen:
+                low = unseen & -unseen
+                self.metatables.append(low.bit_length() - 1)
+                self.idle.append(low.bit_length() - 1)
+                unseen ^= low
+            if new & self.leading:
+                reached |= 1 << table
+        led = 0
+        for meta in self.metatables:
+            site = self.sites[meta]
+            if self.gained(self.handlers_seen, meta, ("field", site, b"__index"), ("strings", site)) & self.reaching:
+                led |= 1 << meta
+        self.reach(reached, led)
+        own = solver.index.get(Table(GLOBALS))
+        return 0 if own is None else 1 << own, self.reaching
+
+    def gained(self, seen: dict[int, int], index: int, *keys: tuple[object, ...]) -> int:
+        """What the nodes of keys hold that seen didn't have for index, which then has it."""
+        held = 0
+        for key in keys:
+            node = self.solver.ids.get(key)
+            if node is not None:
+                held |= self.solver.bits_held(node)
+        before = seen.get(index, 0)
+        if before & ~held:
+            raise AssertionError(f"{keys} lost values the reach to the global table followed")
+        seen[index] = held
+        return held & ~before
+
+    def reach(self, tables: int, metatables: int) -> None:
+        """Takes tables as reaching the global table and metatables as leading to it, and so every table having one
+        of those metatables and every metatable having one of those tables under __index."""
+        while True:
+            metatables &= ~self.leading
+            if metatables:
+                self.leading |= metatables
+                self.idle = [meta for meta in self.idle if not self.leading & 1 << meta]
+                tables |= sum(1 << table for table in self.apart if self.metatables_seen.get(table, 0) & metatables)
+            tables &= ~self.reaching
+            if not tables:
+                return
+            self.reaching |= tables
+            self.apart = [table for table in self.apart if not self.reaching & 1 << table]
+            metatables = sum(1 << meta for meta in self.idle if self.handlers_seen[meta] & tables)
+
+
 class _Solver:
     def __init__(self, res: Resolution, functions: dict[int, ir.Function], infos: dict[int, FunctionInfo],
                  is_builtin: Callable[[str], bool], direct: dict, facts: dict[str, Builtin], initialized: set[str],
@@ -2410,7 +2504,7 @@ class _Solver:
                 self.edge(self.strings(meta), node)
         self.edge(node, target)
 
-    def table_global_reads(self) -> Callable[[int, ir.Operation], GlobalReads]:
+    def table_global_reads(self, reach: _GlobalsReach) -> Callable[[int, ir.Operation], GlobalReads]:
         """What each operation of a function reads of the globals through the global table held as a value: a
         read of it, or of a table whose chain of __index tables reaches it, reads the global its key names, and
         any other use but holding it, storing it or passing it to the cart's own functions can read them all."""
@@ -2440,35 +2534,7 @@ class _Solver:
 
         def reaching_tables() -> tuple[int, int]:
             if not reaching_bits:
-                # backwards from the global table along the links from a table to its __index tables, once for every
-                # table: following each table's chain on its own goes again over the chains they share
-                handlers: dict[int, list[int]] = {}
-                before: dict[int, list[int]] = defaultdict(list)
-                for value in self.index:
-                    if not isinstance(value, Table):
-                        continue
-                    for meta in held(("meta", value.site)):
-                        if not isinstance(meta, Table):
-                            continue
-                        found_handlers = handlers.get(meta.site)
-                        if found_handlers is None:
-                            found_handlers = handlers[meta.site] = [
-                                handler.site for handler in held(("field", meta.site, b"__index")) | held(("strings", meta.site))
-                                if isinstance(handler, Table)]
-                        for handler in found_handlers:
-                            before[handler].append(value.site)
-                reaching, pending = {GLOBALS}, [GLOBALS]
-                while pending:
-                    for site in before[pending.pop()]:
-                        if site not in reaching:
-                            reaching.add(site)
-                            pending.append(site)
-                found = 0
-                for value, index in self.index.items():
-                    if isinstance(value, Table) and value.site in reaching:
-                        found |= 1 << index
-                own = self.index.get(Table(GLOBALS))
-                reaching_bits.extend((0 if own is None else 1 << own, found))
+                reaching_bits.extend(reach.bits())
             return reaching_bits[0], reaching_bits[1]
 
         def indexed(fid: int, owner: ir.Value, key: Callable[[], GlobalReads], mode: ir.IndexMode) -> GlobalReads:
@@ -4495,10 +4561,11 @@ def solve(res: Resolution, functions: dict[int, ir.Function], is_builtin: Callab
     # finds it nil, every value the cart handles is one the solve found, so every call reaches what the start
     # order followed, which shows that global assigned before that read: no such read exists
     start_order = _start_order(res, functions, facts, solver.callees, solver.handled)
+    reach = _GlobalsReach(solver)
     while True:
         solver.run()
         initialized = start_order.initialized(res.main.index, init.index if init is not None else None,
-                                              solver.table_global_reads())
+                                              solver.table_global_reads(reach))
         if initialized == solver.initialized:
             break
         if not initialized <= solver.initialized:

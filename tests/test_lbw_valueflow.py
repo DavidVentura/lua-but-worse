@@ -1002,7 +1002,7 @@ def test_reads_through_the_global_table_are_told_from_the_bits_of_what_their_tab
     end
     """)
     solver = solvers[-1]
-    reads = solver.table_global_reads()
+    reads = solver.table_global_reads(valueflow._GlobalsReach(solver))
     decoded = []
     decode = solver.decode
     monkeypatch.setattr(solver, "decode", lambda bits: decoded.append(bits) or decode(bits))
@@ -1029,7 +1029,7 @@ def test_the_tables_whose_chain_reaches_the_global_table_are_found_going_over_ea
     made = [f"local o{i} = setmetatable({{}}, c{levels - 1}) printh(o{i}.speed)" for i in range(objects)]
     solved("speed = 1\nfunction main()\n" + "\n".join(chain + made) + "\nend")
     solver = solvers[-1]
-    reads = solver.table_global_reads()
+    reads = solver.table_global_reads(valueflow._GlobalsReach(solver))
     asked = []
     held = solver.held
     monkeypatch.setattr(solver, "held", lambda node: asked.append(node) or held(node))
@@ -1038,6 +1038,46 @@ def test_the_tables_whose_chain_reaches_the_global_table_are_found_going_over_ea
     assert found.count(frozenset({"speed"})) == objects
     # each table's metatables once, and each metatable's __index tables once
     assert len(asked) <= 2 * (objects + levels) + 3 * levels + 10
+
+
+def test_the_tables_reaching_the_global_table_kept_across_rounds_are_those_found_afresh(monkeypatch):
+    # the start order's rounds keep what reached the global table and follow only the links the solve added since
+    solvers = []
+    init = valueflow._Solver.__init__
+
+    def capture(self, *arguments):
+        solvers.append(self)
+        init(self, *arguments)
+    monkeypatch.setattr(valueflow._Solver, "__init__", capture)
+    solved("""
+    speed = 1
+    function main()
+        local mt = {__index = _ENV}
+        local o = setmetatable({}, mt)
+        local p, q = {}, {}
+        q.__index = nil
+        printh(o.speed, p.x, q.x, getmetatable(p), getmetatable(mt))
+    end
+    """)
+    solver = solvers[-1]
+    reach = valueflow._GlobalsReach(solver)
+    globals_table, reaching = reach.bits()
+    tables = [value.site for value in solver.values if isinstance(value, Table) and value.site != valueflow.GLOBALS]
+    found = [site for site in tables if reaching & 1 << solver.index[Table(site)]]
+    assert reaching & globals_table and len(found) == 1
+    meta = next(m.site for m in solver.held(solver.metatable(found[0])) if isinstance(m, Table))
+    p, q = [site for site in tables if site not in (found[0], meta)][:2]
+
+    def grown(node: int, value: valueflow.AbstractValue) -> int:
+        # the solve is over, so what a node gains is as good as passed on, though it can't make new nodes
+        solver.add(node, {value})
+        kept = reach.bits()
+        assert kept == valueflow._GlobalsReach(solver).bits()
+        return kept[1]
+    # a metatable before it leads, a handler of one that then does, and a metatable that already leads
+    assert not grown(solver.metatable(p), Table(q)) & 1 << solver.index[Table(p)]
+    assert grown(solver.field(q, b"__index"), Table(found[0])) & 1 << solver.index[Table(p)]
+    assert grown(solver.metatable(meta), Table(q)) & 1 << solver.index[Table(meta)]
 
 
 def test_a_call_made_in_every_context_of_its_caller_hands_its_callee_the_arguments_once(monkeypatch):
