@@ -8,18 +8,19 @@ asks for what the caller asks of the call's result; a store into a table asks fo
 call, a demand reaches what the callee builds at that call site alone: what the callee hands back takes the storage
 the call passes, and each caller asks of its own call's result. Each function sums up what it asks of its arguments
 for its callers, bottom up."""
+from collections import deque
 from dataclasses import dataclass
 from enum import Enum
 from typing import AbstractSet, Callable, Iterator, Mapping, Optional
 
 from . import ir
 from .builtin_facts import Builtin, Retains
-from .calls import Callees, Invocation, passed
+from .calls import Callees, Invocation, call_components, passed
 from .flow_facts import FunctionFacts, operation_key
 from .heap import binding_lasts
 from .lattice import Body
 from .layout import MAX_KEYS
-from .resolve import LocalRef
+from .resolve import Binding, LocalRef
 from .valueflow import REST, Table, ValueFlow
 
 Region = tuple[int, ...]
@@ -153,39 +154,67 @@ ENTRY = _Start.ENTRY
 def _reaching(function: ir.Function) -> dict[ir.Value, frozenset[ir.Value | _Start]]:
     """By load of a local binding, the values stored to it that the load can read, and ENTRY where it can read what
     the binding held as the function started."""
-    State = dict[object, frozenset[ir.Value | _Start]]
     blocks = {block.index: block for block in function.blocks}
     entry = function.blocks[0].index
-    incoming: dict[int, State] = {entry: {}}
-    found: dict[ir.Value, frozenset[ir.Value | _Start]] = {}
+    # the blocks the function's start leads to, by the predecessors among them
+    predecessors: dict[int, list[int]] = {entry: []}
     pending = [entry]
     while pending:
         index = pending.pop()
-        state = dict(incoming[index])
-        block = blocks[index]
-        for op in block.operations:
-            match op:
-                case ir.Load(result, binding) if not binding_lasts(binding):
-                    found[result] = state.get(binding, frozenset({ENTRY}))
-                case ir.Store(binding, value) if not binding_lasts(binding):
-                    state[binding] = frozenset({value})
-        for successor in ir.successors(block.end):
+        for successor in ir.successors(blocks[index].end):
             if successor not in blocks:
                 continue
-            before = incoming.get(successor)
-            if before is None:
-                incoming[successor] = state
+            if successor not in predecessors:
+                predecessors[successor] = []
                 pending.append(successor)
+            predecessors[successor].append(index)
+    found: dict[ir.Value, frozenset[ir.Value | _Start]] = {}
+    # by block, the last value it stores to each binding; by binding, the loads reading what it held as their block
+    # began, with their blocks
+    last: dict[int, dict[Binding | ir.Cell, ir.Value]] = {}
+    exposed: dict[Binding | ir.Cell, list[tuple[ir.Value, int]]] = {}
+    for index in predecessors:
+        stored: dict[Binding | ir.Cell, ir.Value] = {}
+        for op in blocks[index].operations:
+            match op:
+                case ir.Load(result, binding) if not binding_lasts(binding):
+                    if binding in stored:
+                        found[result] = frozenset({stored[binding]})
+                    else:
+                        exposed.setdefault(binding, []).append((result, index))
+                case ir.Store(binding, value) if not binding_lasts(binding):
+                    stored[binding] = value
+        last[index] = stored
+    # each binding apart, over the blocks between its loads and the stores reaching them: a state of every binding at
+    # every block costs the bindings times the blocks, which a long main chunk of many locals makes too much
+    for binding, loads in exposed.items():
+        held: dict[int, set[ir.Value | _Start]] = {}
+        successors: dict[int, list[int]] = {}
+        pending = [index for _, index in loads]
+        while pending:
+            index = pending.pop()
+            if index in held:
                 continue
-            # a binding missing from one side holds what it held on entry there
-            joined = {binding: before.get(binding, frozenset({ENTRY})) | state.get(binding, frozenset({ENTRY}))
-                      for binding in before.keys() | state.keys()}
-            if joined != before:
-                incoming[successor] = joined
-                pending.append(successor)
+            held[index] = {ENTRY} if index == entry else set()
+            for predecessor in predecessors[index]:
+                stores = last[predecessor]
+                if binding in stores:
+                    held[index].add(stores[binding])
+                    continue
+                successors.setdefault(predecessor, []).append(index)
+                pending.append(predecessor)
+        pending = list(held)
+        while pending:
+            index = pending.pop()
+            for successor in successors.get(index, ()):
+                if not held[index] <= held[successor]:
+                    held[successor] |= held[index]
+                    pending.append(successor)
+        for result, index in loads:
+            found[result] = frozenset(held[index])
     # a block the function's start doesn't lead to never runs, so its loads read nothing
     for block in function.blocks:
-        if block.index not in incoming:
+        if block.index not in predecessors:
             for op in block.operations:
                 if isinstance(op, ir.Load) and not binding_lasts(op.binding):
                     found[op.result] = frozenset()
@@ -271,6 +300,11 @@ class _Body:
         self.params = {binding: min(index, REST) for index, binding in enumerate(function.params)}
         self.variadic = range(min(len(function.params), REST), REST + 1)
         self.reaching = _reaching(function)
+        # the values read out of a table or a bundle that can be tables, which alone ask anything of what they were
+        # read from: the solve's facts, the same at every round of the summaries
+        self.read_tables = frozenset(op.result for op in self.operations
+                                     if isinstance(op, (ir.Pick, ir.LoadIndex, ir.Random))
+                                     and analysis.constructors(function.index, op.result))
         self.origins: dict[ir.Value, frozenset[Origin]] = {}
         self.demands: dict[tuple[int, Node], Demand] = {}
 
@@ -406,7 +440,7 @@ class _Body:
                 copy(value, result)
             case ir.Pick(result, bundle):
                 # only a table picked asks anything of the bundle, which can be what a table holds
-                if self.analysis.constructors(self.function.index, result):
+                if result in self.read_tables:
                     copy(bundle, result)
             case ir.SetMetatable(result, owner, metatable):
                 copy(owner, result)
@@ -415,7 +449,7 @@ class _Body:
                 ask(metatable, HEAP)
             case ir.LoadIndex(result, owner, key):
                 # only a table read asks anything of what it was read from
-                if self.analysis.constructors(self.function.index, result):
+                if result in self.read_tables:
                     read(owner, result)
                 # an __index function is handed the table and the key, and can keep them
                 if self.facts.operation_facts[operation_key(op)].invokes:
@@ -435,7 +469,7 @@ class _Body:
             case ir.AppendResults(owner, _, bundle):
                 store(bundle, owner)
             case ir.Random(result, owner):
-                if self.analysis.constructors(self.function.index, result):
+                if result in self.read_tables:
                     read(owner, result)
             case ir.Closure(_, captures):
                 # a captured variable outlasts the call
@@ -819,30 +853,32 @@ class StorageAnalysis:
     def summarise(self, bodies: Mapping[int, _Body]) -> dict[int, Summary]:
         """Each function's summary, from its callees' up, until none changes."""
         summaries = {index: Summary() for index in bodies}
+        calling = {index: [callee for callees in body.callees.values() for callee in callees.functions]
+                   for index, body in bodies.items()}
         callers: dict[int, set[int]] = {}
-        for index, body in bodies.items():
-            for callees in body.callees.values():
-                for callee in callees.functions:
-                    callers.setdefault(callee, set()).add(index)
-        pending = sorted(bodies, reverse=True)
-        queued = set(pending)
-        while pending:
-            index = pending.pop()
-            queued.discard(index)
-            body = bodies[index]
-            body.find_origins(summaries)
-            body.find_demands(summaries)
-            summary = body.summary()
-            if summary == summaries[index]:
-                continue
-            summaries[index] = summary
-            for caller in sorted(callers.get(index, ())):
-                if caller not in queued:
+        for index, callees in calling.items():
+            for callee in callees:
+                callers.setdefault(callee, set()).add(index)
+        # callees before their callers, each call cycle in rounds: a function is summed up again only after a change
+        # of a callee on its cycle, and once for all the changes of a round, rather than at once for each, which on a
+        # cycle of most of the cart's functions sums each up again for every other
+        for component in call_components(self.functions, calling):
+            members = frozenset(component.members)
+            pending = deque(component.members)
+            queued = set(members)
+            while pending:
+                index = pending.popleft()
+                queued.discard(index)
+                body = bodies[index]
+                body.find_origins(summaries)
+                body.find_demands(summaries)
+                summary = body.summary()
+                if summary == summaries[index]:
+                    continue
+                summaries[index] = summary
+                for caller in sorted(callers.get(index, set()) & members - queued):
                     queued.add(caller)
                     pending.append(caller)
-        for body in bodies.values():
-            body.find_origins(summaries)
-            body.find_demands(summaries)
         return summaries
 
     def holders(self, frames: Mapping[int, _Frame]) -> frozenset[int]:
