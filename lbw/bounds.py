@@ -126,7 +126,7 @@ class Bounds:
     conditions: dict[ir.Value | int, frozenset[Condition]]
 
 
-def access_bounds(function: ir.Function) -> Bounds:
+def access_bounds(function: ir.Function[ir.Stage]) -> Bounds:
     definitions = {result: op for block in function.blocks for op in block.operations for result in ir.results(op)}
     # each steady local's stores: its declaration's, or each step's for a loop variable
     stores: dict[Var, list[ir.Value]] = {}
@@ -168,7 +168,7 @@ def access_bounds(function: ir.Function) -> Bounds:
                     walked[pick] = ((op.loop, kind), walked_local)
                     break
 
-    def loop(domain: Domain) -> Optional[Bound]:
+    def loop(domain: Domain[ir.Stage]) -> Optional[Bound]:
         """What a loop's key can be, from the keys its domain visits."""
         match domain.visit:
             case ir.Visit.COUNT:
@@ -182,7 +182,7 @@ def access_bounds(function: ir.Function) -> Bounds:
         # pairs gives any key, and all() gives none
         return None
 
-    def counted(state: ir.NumericState) -> Optional[Bound]:
+    def counted(state: ir.NumericState[ir.Stage]) -> Optional[Bound]:
         """What a numeric for's variable can be: start plus whole steps, so an integer when start is, never past
         stop."""
         step, start = _integer(constant(state.step)), range_of(state.start)

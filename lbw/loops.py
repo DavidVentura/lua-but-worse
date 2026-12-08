@@ -7,20 +7,20 @@ times it runs, to presize the tables its body grows (presize.py). What stays by 
 the body may change under it, which ir.IteratorKind and the backend's step functions hold.
 """
 from dataclasses import dataclass
-from typing import Callable, Optional
+from typing import Callable, Generic, Optional
 
 from . import ir
 
 
 @dataclass(frozen=True)
-class Domain:
+class Domain(Generic[ir.Stage]):
     # the for statement's ordinal (Resolution.ordinal)
     loop: int
-    header: ir.Block
+    header: ir.Block[ir.Stage]
     visit: ir.Visit
-    step: ir.IteratorNext | ir.NumericNext
+    step: ir.IteratorNext[ir.Stage] | ir.NumericNext[ir.Stage]
     # a numeric for's start, stop and step; nothing for a loop walking a table
-    count: Optional[ir.NumericState]
+    count: Optional[ir.NumericState[ir.Stage]]
     # the table walked, before any metamethod could take the loop over; nothing for a numeric for
     source: Optional[ir.Value]
     # what the body sees of each step, where it uses it: the key, and the element read with it
@@ -28,13 +28,13 @@ class Domain:
     element: Optional[ir.Value]
     # the blocks each step runs, reached from the header without going back through it or leaving the loop; a
     # break or a return ends a path
-    body: tuple[ir.Block, ...]
+    body: tuple[ir.Block[ir.Stage], ...]
     # the loop's exit, where the header goes once the steps end; nothing where pruning left the header no branch
     exit: Optional[int]
 
 
-def _body(blocks: dict[int, ir.Block], header: ir.Block, entered: Callable[[ir.Block], bool]) \
-        -> tuple[tuple[ir.Block, ...], Optional[int]]:
+def _body(blocks: dict[int, ir.Block[ir.Stage]], header: ir.Block[ir.Stage], entered: Callable[[ir.Block[ir.Stage]], bool]) \
+        -> tuple[tuple[ir.Block[ir.Stage], ...], Optional[int]]:
     # pruning leaves a jump when the loop never exits or never runs its body, and nothing when no step returns;
     # the body is told apart by its first operations taking the step's values
     exit: Optional[int]
@@ -58,7 +58,7 @@ def _body(blocks: dict[int, ir.Block], header: ir.Block, entered: Callable[[ir.B
     return tuple(body), exit
 
 
-def domains(function: ir.Function) -> tuple[Domain, ...]:
+def domains(function: ir.Function[ir.Stage]) -> tuple[Domain[ir.Stage], ...]:
     blocks = {block.index: block for block in function.blocks}
     states = {op.result: op for block in function.blocks for op in block.operations
               if isinstance(op, (ir.IteratorState, ir.NumericState))}

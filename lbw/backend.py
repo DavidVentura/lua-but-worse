@@ -18,7 +18,7 @@ from .results import ResultCount
 from .frame_tables import whole_call
 from .ownership import Lifetime, Ownership, classify, lifetime_of
 from .fix32 import reads_as_number
-from .flow_facts import operation_key
+from .flow_facts import lowered_as_solved, operation_key
 from .presize import Growth
 from .table_writes import METATABLE_KEYS, Keys, OperationEffect
 from .calls import Invocation, known_passed, passed
@@ -158,7 +158,7 @@ ValueSource = Binding | ir.Cell | FieldSource | GlobalSource | ir.Value
 # what liveness follows: values, and the bindings a frame holds references in
 Live = ir.Value | Binding | ir.Cell
 # what a block runs: its operations, then its end
-Node = ir.Operation | ir.Terminator
+Node = ir.Operation[ir.Lowered] | ir.Terminator
 
 
 @dataclass(frozen=True)
@@ -193,9 +193,9 @@ class Taken:
 class DataRun:
     """Tables built once whose stores, right after them, give constants and each other (ir.Construction.DATA),
     built from the cart's data where the first of them is."""
-    tables: tuple[ir.Allocate, ...]
+    tables: tuple[ir.Allocate[ir.Lowered], ...]
     # each table's stores, in order
-    stores: dict[ir.Value, tuple[ir.StoreIndex, ...]]
+    stores: dict[ir.Value, tuple[ir.StoreIndex[ir.Lowered], ...]]
     # what its stores give that the run doesn't make: tables built before it
     inputs: tuple[ir.Value, ...]
 
@@ -213,13 +213,14 @@ def _present(values: Sequence[Optional[ir.Value]]) -> list[ir.Value]:
     return present
 
 
-def holders_last(tables: list[ir.Allocate], stores: dict[ir.Value, list[ir.StoreIndex]]) -> tuple[ir.Allocate, ...]:
+def holders_last(tables: list[ir.Allocate[ir.Lowered]],
+                 stores: dict[ir.Value, list[ir.StoreIndex[ir.Lowered]]]) -> tuple[ir.Allocate[ir.Lowered], ...]:
     """The tables each after the tables it holds, which a constructor makes after its own Allocate."""
     allocates = {table.result: table for table in tables}
-    ordered: list[ir.Allocate] = []
+    ordered: list[ir.Allocate[ir.Lowered]] = []
     placed: set[ir.Value] = set()
 
-    def place(table: ir.Allocate, holding: frozenset[ir.Value]) -> None:
+    def place(table: ir.Allocate[ir.Lowered], holding: frozenset[ir.Value]) -> None:
         assert table.result not in holding, "a folded table within itself"
         if table.result in placed:
             return
@@ -246,12 +247,12 @@ CONSTANT_DATA_LEAST = 4
 
 
 class FunctionEmitter:
-    def __init__(self, cart: "CartGen", info: FunctionInfo, c_name: str, function: ir.Function, body: Body):
+    def __init__(self, cart: "CartGen", info: FunctionInfo, c_name: str, function: ir.Function[ir.Lowered], body: Body):
         from .codegen import ArgumentLayout, ReturnKind
         self.cart = cart
         self.info = info
         self.c_name = c_name
-        self.function = executable(function, cart.flow, cart.facts, body)
+        self.function = executable(lowered_as_solved(function), cart.flow, cart.facts, body)
         self.first_metatables = first_metatables(self.function)
         self.res = cart.res
         self.resumable = info.index in cart.resumable
@@ -385,7 +386,7 @@ class FunctionEmitter:
         self.blocks = {block.index: block for block in self.function.blocks}
         self.walks = self.find_walks()
         self.order = [block.index for block in self.function.blocks]
-        self.definitions: dict[ir.Value, tuple[int, int, ir.Operation]] = {}
+        self.definitions: dict[ir.Value, tuple[int, int, ir.Operation[ir.Lowered]]] = {}
         for block in self.function.blocks:
             for i, op in enumerate(block.operations):
                 for value in ir.results(op):
@@ -456,7 +457,7 @@ class FunctionEmitter:
         assert not pending, "a constructor's stores never finish"
         return found
 
-    def operation_inputs(self, op: ir.Operation) -> list[ir.Value]:
+    def operation_inputs(self, op: ir.Operation[ir.Lowered]) -> list[ir.Value]:
         if id(op) in self.folded:
             return []
         if id(op) in self.data_runs:
@@ -558,7 +559,7 @@ class FunctionEmitter:
 
     def binding_kinds(self) -> None:
         self.kinds: dict[Live, str] = {}
-        stored: dict[LocalRef | ir.Cell, list[ir.Store]] = {}
+        stored: dict[LocalRef | ir.Cell, list[ir.Store[ir.Lowered]]] = {}
         for block in self.function.blocks + self.function.unreachable:
             for op in block.operations:
                 if isinstance(op, ir.Store) and self.is_local_binding(op.binding):
@@ -586,7 +587,7 @@ class FunctionEmitter:
             else:
                 self.kinds[binding] = "slot"
 
-    def borrowed_element(self, binding: LocalRef, stores: Sequence[ir.Store]) -> bool:
+    def borrowed_element(self, binding: LocalRef, stores: Sequence[ir.Store[ir.Lowered]]) -> bool:
         # a loop variable lends what the iterator gave until its next step overwrites it
         if binding.var.reassigned or len(stores) != 1:
             return False
@@ -599,17 +600,17 @@ class FunctionEmitter:
             return True
         return False
 
-    def is_loop_step(self, op: ir.Call) -> bool:
+    def is_loop_step(self, op: ir.Call[ir.Lowered]) -> bool:
         # the call a generic for makes reads its control variable from the loop's cell
         control = op.arguments.prefix[1] if len(op.arguments.prefix) == 2 else None
         source = self.definitions_of(control) if control is not None else None
         return isinstance(source, ir.Load) and isinstance(source.binding, ir.Cell)
 
-    def definitions_of(self, value: ir.Value) -> Optional[ir.Operation]:
+    def definitions_of(self, value: ir.Value) -> Optional[ir.Operation[ir.Lowered]]:
         found = self.definitions.get(value)
         return found[2] if found is not None else None
 
-    def allocation(self, table: ir.Value) -> ir.Allocate:
+    def allocation(self, table: ir.Value) -> ir.Allocate[ir.Lowered]:
         found = self.definitions_of(table)
         assert isinstance(found, ir.Allocate), "a table built here is an Allocate's"
         return found
@@ -671,11 +672,11 @@ class FunctionEmitter:
         assert all(id(op) in in_runs for block in self.function.blocks for op in block.operations
                    if isinstance(op, ir.StoreIndex) and op.owner in built), "a folded table's stores are apart from it"
 
-    def data_run(self, block: ir.Block, start: int, built: set[ir.Value]) -> tuple[DataRun, int]:
+    def data_run(self, block: ir.Block[ir.Lowered], start: int, built: set[ir.Value]) -> tuple[DataRun, int]:
         """The run of folded tables whose first Allocate is at `start`, and where its last operation is: the
         constants among its operations are the only others it takes in."""
-        tables: list[ir.Allocate] = []
-        stores: dict[ir.Value, list[ir.StoreIndex]] = {}
+        tables: list[ir.Allocate[ir.Lowered]] = []
+        stores: dict[ir.Value, list[ir.StoreIndex[ir.Lowered]]] = {}
         end = start
         for position in range(start, len(block.operations)):
             op = block.operations[position]
@@ -876,7 +877,7 @@ class FunctionEmitter:
         self.live_in, self.live_out = solve([self.blocks[index] for index in self.order], use_sets, def_sets,
                                             lambda target, live: live - self.phi_results(target))
 
-    def binding_uses(self, op: ir.Operation) -> set[Live]:
+    def binding_uses(self, op: ir.Operation[ir.Lowered]) -> set[Live]:
         # a box is in use while anything reads it, writes through it or a closure captures it
         match op:
             case ir.Load(result, binding) if self.is_local_binding(binding) and result in self.uses:
@@ -889,7 +890,7 @@ class FunctionEmitter:
                 return {c.binding for c in captures if isinstance(c, ir.CaptureCell) and self.is_local_binding(c.binding)}
         return set()
 
-    def binding_definitions(self, op: ir.Operation) -> set[Live]:
+    def binding_definitions(self, op: ir.Operation[ir.Lowered]) -> set[Live]:
         if isinstance(op, ir.Store) and self.is_local_binding(op.binding) \
                 and (op.fresh or self.kinds.get(op.binding) != "box"):
             return {op.binding}
@@ -903,21 +904,21 @@ class FunctionEmitter:
 
     # ---- what operations can do to borrowed values ----
 
-    def effect(self, op: ir.Operation) -> OperationEffect:
+    def effect(self, op: ir.Operation[ir.Lowered]) -> OperationEffect:
         return self.cart.operation_effects[self.function.index][operation_key(op)]
 
-    def invokes(self, op: Node) -> TypeGuard[Invocation]:
+    def invokes(self, op: Node) -> TypeGuard[Invocation[ir.Lowered]]:
         """Whether op is a call, or an operator that may run a metamethod, which effects.py follows as one."""
         return isinstance(op, ir.Call) or isinstance(op, ir.Compute) \
             and op.result in self.cart.effects.scans[self.function.index].callees
 
-    def runs_code(self, op: ir.Operation) -> bool:
+    def runs_code(self, op: ir.Operation[ir.Lowered]) -> bool:
         # running cart code can reassign globals and boxes or free any table
         if self.invokes(op):
             return not self.effect(op).effects.preserves_values
         return self.flow.operation_facts[operation_key(op)].invokes
 
-    def frees(self, op: ir.Operation) -> bool:
+    def frees(self, op: ir.Operation[ir.Lowered]) -> bool:
         if self.runs_code(op):
             return True
         match op:
@@ -960,7 +961,7 @@ class FunctionEmitter:
                 return Disturbance.BINDING
         return None
 
-    def disturbs(self, op: ir.Operation, source: Optional[ValueSource]) -> Optional[Disturbance]:
+    def disturbs(self, op: ir.Operation[ir.Lowered], source: Optional[ValueSource]) -> Optional[Disturbance]:
         """Why op can free a value read from source, if it can: a field's by writing that key of a table it can have
         been read from, or by freeing that table; a global's by assigning it. What the table writes and effects
         analyses can't place is freed by any operation that frees anything."""
@@ -983,7 +984,7 @@ class FunctionEmitter:
                 return Disturbance.GLOBAL if binding in effect.global_writes else None
         return self.unfollowed(op) if self.frees(op) else None
 
-    def unfollowed(self, op: ir.Operation) -> Disturbance:
+    def unfollowed(self, op: ir.Operation[ir.Lowered]) -> Disturbance:
         """Why the analyses can't tell what op does to a borrowed value: it calls what the flow can't name, or they
         lose track of it."""
         if self.invokes(op):
@@ -993,7 +994,7 @@ class FunctionEmitter:
             return Disturbance.UNKNOWN if named else Disturbance.DYNAMIC
         return Disturbance.DYNAMIC if self.runs_code(op) else Disturbance.UNKNOWN
 
-    def owner_disturbed(self, op: ir.Operation, owner: ir.Value) -> Optional[Disturbance]:
+    def owner_disturbed(self, op: ir.Operation[ir.Lowered], owner: ir.Value) -> Optional[Disturbance]:
         """Why op can free the table a value was read from: what holds it is overwritten. A value borrowed from it
         keeps it live (with_sources), so only where it was itself borrowed from matters."""
         e = self.values[owner]
@@ -1229,7 +1230,7 @@ class FunctionEmitter:
         candidates = frozenset(v for v in flow.variable(binding.var) if value_kind(v) & t)
         return classify(t, lifetime_of(candidates, self.cart.captured_functions, self.cart.framed, self.cart.pinned))
 
-    def block_liveness(self, block: ir.Block, uses_at: list[set[Live]]) -> Iterator[tuple[set[Live], set[Live]]]:
+    def block_liveness(self, block: ir.Block[ir.Lowered], uses_at: list[set[Live]]) -> Iterator[tuple[set[Live], set[Live]]]:
         """What is live after each operation, and before it, in order."""
         count = len(block.operations)
         live = self.live_out[block.index] | self.phi_inputs(block)
@@ -1266,7 +1267,7 @@ class FunctionEmitter:
                     pending.append(source)
         return result
 
-    def release_after(self, op: ir.Operation, live_after: set[Live], used: set[Live]) -> None:
+    def release_after(self, op: ir.Operation[ir.Lowered], live_after: set[Live], used: set[Live]) -> None:
         defined = self.binding_definitions(op)
         # what wasn't live before this operation holds nothing, unless the operation filled it: a local's slot
         # isn't, since a store nothing reads is skipped
@@ -1276,7 +1277,7 @@ class FunctionEmitter:
                  or item in defined and self.kinds.get(item) != "slot"}
         self.release_set(items - live_after - self.taken_here)
 
-    def edge(self, source: ir.Block, target: int, dying: set[Live]) -> list[str]:
+    def edge(self, source: ir.Block[ir.Lowered], target: int, dying: set[Live]) -> list[str]:
         # phis take their values before what the target doesn't need is released
         saved, self.lines = self.lines, []
         leaving = (self.live_out[source.index] - self.live_in[target]) | (dying - self.live_in[target])
@@ -1508,7 +1509,7 @@ class FunctionEmitter:
         self.bindings[binding] = (kind, name)
         return kind, name
 
-    def terminator(self, block: ir.Block, used: set[Live]) -> None:
+    def terminator(self, block: ir.Block[ir.Lowered], used: set[Live]) -> None:
         end = block.end
         # what dies with this block goes on its edges, after any phi there has read it
         dying = self.with_sources(used | self.phi_inputs(block)) - self.live_out[block.index]
@@ -1547,7 +1548,7 @@ class FunctionEmitter:
                 slots.add(self.slot_ref(e.owned))
         return slots
 
-    def phi_inputs(self, block: ir.Block) -> set[Live]:
+    def phi_inputs(self, block: ir.Block[ir.Lowered]) -> set[Live]:
         inputs: set[Live] = set()
         for successor in ir.successors(block.end):
             for op in self.blocks[successor].operations:
@@ -1564,7 +1565,7 @@ class FunctionEmitter:
 
     # ---- operations ----
 
-    def operation(self, op: ir.Operation) -> None:
+    def operation(self, op: ir.Operation[ir.Lowered]) -> None:
         from .codegen import CodegenError
         # reads and allocations nothing uses have no effect worth keeping
         if isinstance(op, UNUSED_SKIPPED) and op.result not in self.uses:
@@ -1724,7 +1725,7 @@ class FunctionEmitter:
             case _:
                 raise AssertionError(f"unhandled binding {binding!r}")
 
-    def append_string(self, op: ir.Store) -> None:
+    def append_string(self, op: ir.Store[ir.Lowered]) -> None:
         if op.binding not in self.live_here:
             return
         _, name = self.binding_c(op.binding)
@@ -2203,7 +2204,7 @@ class FunctionEmitter:
         self.values[result] = Emitted(Repr.VALUE, target, owned=slot)
         self.pin(result)
 
-    def keep_sizes(self, allocate: ir.Allocate, table: str) -> None:
+    def keep_sizes(self, allocate: ir.Allocate[ir.Lowered], table: str) -> None:
         """A table of a site that keeps Lua's sizes starts keeping them once begun, before anything stores into it
         through rt_rawset."""
         if self.cart.keeps_sizes(allocate.source.expression):
@@ -2215,7 +2216,7 @@ class FunctionEmitter:
         if handle is not None:
             self.emit(f"rt_pin_table(&{self.values[table].c}, {handle});")
 
-    def lent_fields(self, allocate: ir.Allocate, values: list[ir.Value]) -> frozenset[int]:
+    def lent_fields(self, allocate: ir.Allocate[ir.Lowered], values: list[ir.Value]) -> frozenset[int]:
         """Of a constructor's values, by position, those a table in this frame's storage holds without a reference
         of its own: each kept alive for the whole call by something else, under a key nothing else writes, so the
         table neither takes a reference when built nor releases one when it dies."""
@@ -2304,7 +2305,8 @@ class FunctionEmitter:
                 continue
             self.store_unboxed(elements, Placement(kept, str(kind.facts.repr.unboxed_size * i), 0), value)
 
-    def construct_array(self, result: ir.Value, allocate: ir.Allocate, values: list[ir.Value], checked: list[int]) -> None:
+    def construct_array(self, result: ir.Value, allocate: ir.Allocate[ir.Lowered], values: list[ir.Value],
+                        checked: list[int]) -> None:
         storage = self.storage_target(allocate.storage)
         slot = self.slot()
         target = self.slot_ref(slot)
@@ -2368,7 +2370,7 @@ class FunctionEmitter:
                 return f"(rt_table_storage*)rt_arena_take(&ARENA, RT_STORAGE_BYTES({fields}))"
         raise AssertionError(target)
 
-    def compute(self, op: ir.Compute) -> None:
+    def compute(self, op: ir.Compute[ir.Lowered]) -> None:
         operator, inputs, result = op.operator.value, op.inputs, op.result
         t = self.flow.get(result)
         dispatch = self.cart.dispatches[self.info.index].get(result)
@@ -2413,7 +2415,7 @@ class FunctionEmitter:
             return
         self.operator_into(op, self.result_slot(result))
 
-    def compared_c(self, op: ir.Compute) -> str:
+    def compared_c(self, op: ir.Compute[ir.Lowered]) -> str:
         """The runtime's comparison of a comparing operator's operands, which asks their metamethod where it needs
         one: whether they are equal for == and !=, or ordered as the operator asks."""
         operator, (a, b) = op.operator.value, op.inputs
@@ -2424,7 +2426,7 @@ class FunctionEmitter:
             return f"rt_{'lt' if operator == '<' else 'le'}_fast({x}, {y})"
         return f"rt_{'lt' if operator == '>' else 'le'}_fast({y}, {x})"
 
-    def operator_into(self, op: ir.Compute, out: str) -> None:
+    def operator_into(self, op: ir.Compute[ir.Lowered], out: str) -> None:
         """The runtime's operator other than a comparison, into the slot out, which asks a metamethod where the
         operands need one."""
         operator, inputs = op.operator.value, op.inputs
@@ -2448,7 +2450,7 @@ class FunctionEmitter:
             code = "\\\\" if operator == "\\" else operator
             self.emit(f"rt_arith(&{out}, '{code}', {x}, {y});")
 
-    def dispatched_operator(self, op: ir.Compute, dispatch: "Dispatch") -> None:
+    def dispatched_operator(self, op: ir.Compute[ir.Lowered], dispatch: "Dispatch") -> None:
         """An operator calling its metamethod straight through its native entry, as codegen's Dispatch decided: a
         comparison's result is whether what the metamethod gave is true."""
         item, = self.dispatched_call(op, dispatch, 1)
@@ -2472,7 +2474,7 @@ class FunctionEmitter:
             item.owned = None
         return truth
 
-    def set_metatable(self, op: ir.SetMetatable) -> None:
+    def set_metatable(self, op: ir.SetMetatable[ir.Lowered]) -> None:
         result, owner, metatable = op.result, op.owner, op.metatable
         # setmetatable gives back the table it was given, so only a result something reads takes a reference
         if result not in self.uses:
@@ -2494,14 +2496,14 @@ class FunctionEmitter:
         self.give_up(taken)
         self.values[result] = Emitted(Repr.VALUE, self.slot_ref(slot), owned=slot)
 
-    def puts_metatable(self, op: ir.SetMetatable) -> bool:
+    def puts_metatable(self, op: ir.SetMetatable[ir.Lowered]) -> bool:
         """Whether a setmetatable gives a table just built, which has none, a metatable that is a table of the heap
         or nil: nothing it checks can fail and there is nothing to release, so the metatable goes straight in."""
         meta = self.flow.shape(op.metatable)
         return id(op) in self.first_metatables and only(self.flow.get(op.metatable), TAB | NIL) \
             and not meta.unknown and not any(site in self.cart.fields.framed for site in meta.sites)
 
-    def store_metatable(self, op: ir.SetMetatable, table: str) -> None:
+    def store_metatable(self, op: ir.SetMetatable[ir.Lowered], table: str) -> None:
         """Sets the metatable of a table, given as its C, as rt_setmetatable puts it there where puts_metatable."""
         if not self.puts_metatable(op):
             self.emit(f"rt_setmetatable({table}, {self.value_c(op.metatable)});")
@@ -2510,7 +2512,7 @@ class FunctionEmitter:
         struct = f"rt_heap_table_of(&TV, {table})" if heap else f"rt_table_of(&TV, {table})"
         self.emit(f"rt_meta_put({struct}, {self.value_c(op.metatable)});")
 
-    def append(self, op: ir.Append) -> None:
+    def append(self, op: ir.Append[ir.Lowered]) -> None:
         # add() picks its form by how many arguments it really gets, which a trailing call decides
         count = self.argument_count(op.arguments) if op.arguments is not None else ResultCount(2 + (op.position is not None))
         if count.value is None:
@@ -2679,7 +2681,7 @@ class FunctionEmitter:
 
     # ---- results of calls and varargs ----
 
-    def wanted(self, op: ir.Call) -> ResultCount:
+    def wanted(self, op: ir.Call[ir.Lowered]) -> ResultCount:
         bundle = self.bundles[op.result]
         if bundle.consumer is not None:
             return self.flow.count(op.result)
@@ -2843,7 +2845,7 @@ class FunctionEmitter:
 
     # ---- calls ----
 
-    def call(self, op: ir.Call) -> None:
+    def call(self, op: ir.Call[ir.Lowered]) -> None:
         wanted = self.wanted(op).value
         bundle = self.bundles[op.result]
         if id(op) in self.returning_calls and self.can_suspend(op):
@@ -2890,7 +2892,8 @@ class FunctionEmitter:
         self.call_into(op, f"&{self.slot_ref(base)}", str(wanted))
         self.bundle_items[op.result] = [Emitted(Repr.VALUE, self.slot_ref(base + i), owned=base + i) for i in range(wanted)]
 
-    def dispatched_call(self, op: ir.Call | ir.Compute, dispatch: "Dispatch", wanted: int) -> list[Emitted]:
+    def dispatched_call(self, op: ir.Call[ir.Lowered] | ir.Compute[ir.Lowered], dispatch: "Dispatch",
+                        wanted: int) -> list[Emitted]:
         """A call through a value, or an operator calling its metamethod, made straight to what it can reach
         (codegen's Dispatch): to its one target, or to the one of several whose closure the value is, or to an
         operator's when its operand is a table, and through the dynamic call or the runtime's operator otherwise.
@@ -2958,7 +2961,7 @@ class FunctionEmitter:
             self.emit(f"rt_decref({held});")
         return [out] if out is not None else []
 
-    def dispatch_out(self, op: ir.Call | ir.Compute, wanted: int) -> Optional[Emitted]:
+    def dispatch_out(self, op: ir.Call[ir.Lowered] | ir.Compute[ir.Lowered], wanted: int) -> Optional[Emitted]:
         """Where every branch of a dispatch that tells its targets apart gives its result: a comparison's truth, an
         operator's value, a call's one result."""
         if isinstance(op, ir.Call):
@@ -2970,7 +2973,7 @@ class FunctionEmitter:
         self.result_slot(op.result)
         return self.values[op.result]
 
-    def handler_test(self, op: ir.Compute, dispatch: "Dispatch") -> str:
+    def handler_test(self, op: ir.Compute[ir.Lowered], dispatch: "Dispatch") -> str:
         """Whether an operator calls the metamethod its dispatch targets: when the operand that holds it is a table,
         and for equality only between two tables that aren't one."""
         assert dispatch.handler_of is not None, "an operator's dispatch names the operand holding its handler"
@@ -2980,7 +2983,7 @@ class FunctionEmitter:
         a, b = (self.value_c(value) for value in op.inputs)
         return f"rt_is_table({a}) && rt_is_table({b}) && !rt_std_rawequal({a}, {b}).b"
 
-    def method_disturbed(self, op: ir.Call) -> Optional[Disturbance]:
+    def method_disturbed(self, op: ir.Call[ir.Lowered]) -> Optional[Disturbance]:
         """Why a method call can free the closure it found before the method returns, if it can."""
         assert isinstance(op.target, ir.Method)
         receiver = op.arguments.prefix[0]
@@ -2988,7 +2991,7 @@ class FunctionEmitter:
         sites = self.cart.read_sites(writes.sites(self.function.index, receiver))
         return self.disturbs(op, FieldSource(receiver, frozenset({op.target.name}) | METATABLE_KEYS | {b"__index"}, sites))
 
-    def dispatched_callee(self, op: ir.Call | ir.Compute, dispatch: "Dispatch") -> Optional[str]:
+    def dispatched_callee(self, op: ir.Call[ir.Lowered] | ir.Compute[ir.Lowered], dispatch: "Dispatch") -> Optional[str]:
         """The C of the closure a dispatched call is through, when it tests it or passes a target its captures; a
         method's is what the planned read of it gives. An operator tests its operand instead."""
         if isinstance(op, ir.Compute):
@@ -3017,7 +3020,8 @@ class FunctionEmitter:
             return f"{closure} != NULL && {closure}->fn == {name}"
         return f"{value}.tag == RT_FUN_PINNED && {value}.idx == {self.cart.closure_handle(name)}"
 
-    def dispatch_target(self, op: ir.Call | ir.Compute, target: int | str, closure: Optional[str], wanted: int) -> Emitted:
+    def dispatch_target(self, op: ir.Call[ir.Lowered] | ir.Compute[ir.Lowered], target: int | str,
+                        closure: Optional[str], wanted: int) -> Emitted:
         """One target of a dispatched call called with its arguments: a cart function through its native entry,
         a builtin through the entry a call naming it would take."""
         if isinstance(target, int):
@@ -3051,7 +3055,7 @@ class FunctionEmitter:
             return
         self.emit(f"{out.c} = {self.value_of(item)};")
 
-    def joined_number(self, op: ir.Call, wanted: Optional[int]) -> None:
+    def joined_number(self, op: ir.Call[ir.Lowered], wanted: Optional[int]) -> None:
         from .codegen import ReturnKind
         parts = self.joined_numbers[id(op)]
         array = self.new_label("cat")
@@ -3062,7 +3066,7 @@ class FunctionEmitter:
             return
         self.bundle_items[op.result] = [item] if wanted >= 1 else []
 
-    def optional_result(self, op: ir.Call) -> Optional[Emitted]:
+    def optional_result(self, op: ir.Call[ir.Lowered]) -> Optional[Emitted]:
         """The call through a native entry whose nil stands for no result, made, if it has one."""
         from .codegen import NATIVE_BUILTINS
         if not isinstance(op.target, ir.Builtin) or op.target.name in self.cart.direct \
@@ -3123,7 +3127,7 @@ class FunctionEmitter:
         slot = self.slot()
         return Emitted(Repr.VALUE, self.slot_ref(slot), owned=slot)
 
-    def call_into(self, op: ir.Call, out: str, nout: str) -> None:
+    def call_into(self, op: ir.Call[ir.Lowered], out: str, nout: str) -> None:
         self.prepare_tail(op.arguments)
         match op.target:
             case ir.Method(name):
@@ -3173,12 +3177,12 @@ class FunctionEmitter:
     def calls_returned(self) -> frozenset[int]:
         """The calls whose function returns straight after them what they gave, or never gets past them: a call
         known to give nothing that the function returns nothing after (at its end, say) gives what it would have."""
-        def emits(op: ir.Operation) -> bool:
+        def emits(op: ir.Operation[ir.Lowered]) -> bool:
             # as operation() leaves out
             unused = isinstance(op, (ir.Load, ir.Pick, ir.Alias, ir.Closure, ir.Constant)) and op.result not in self.uses
             return not (unused or isinstance(op, ir.Line))
 
-        def ending(block: ir.Block) -> ir.Jump | ir.Branch | ir.Return | ir.Unreachable:
+        def ending(block: ir.Block[ir.Lowered]) -> ir.Jump | ir.Branch | ir.Return | ir.Unreachable:
             while isinstance(block.end, ir.Jump):
                 following = self.blocks[block.end.target]
                 if any(map(emits, following.operations)):
@@ -3200,7 +3204,7 @@ class FunctionEmitter:
                     found.add(id(last))
         return frozenset(found)
 
-    def can_suspend(self, op: ir.Call) -> bool:
+    def can_suspend(self, op: ir.Call[ir.Lowered]) -> bool:
         match op.target:
             case ir.Method() | ir.Indirect():
                 return True
@@ -3208,7 +3212,7 @@ class FunctionEmitter:
                 return function in self.cart.resumable
         return False
 
-    def resumable_tail_call(self, op: ir.Call) -> None:
+    def resumable_tail_call(self, op: ir.Call[ir.Lowered]) -> None:
         """`return f(...)` that can suspend, which leaves this function's frame before f starts as Lua's tail call
         would: f's frame takes its place in the coroutine, so a coroutine whose functions hand on to each other
         this way, as a game's modes do, keeps one frame for them rather than one more each time."""
@@ -3250,7 +3254,8 @@ class FunctionEmitter:
         self.lines.append(f"resume_{k}:;")
         self.emit(f"if ({call}) {{ F->base.resume_at = {k}; return; }}")
 
-    def native_call(self, op: ir.Call | ir.Compute, target: Optional[ir.Direct | ir.Indirect | ir.Method | ir.Builtin] = None,
+    def native_call(self, op: ir.Call[ir.Lowered] | ir.Compute[ir.Lowered],
+                    target: Optional[ir.Direct | ir.Indirect | ir.Method | ir.Builtin] = None,
                     closure: Optional[str] = None) -> Optional[Emitted]:
         """The call made through a native entry or straight to numeric code, if it has one: its single result
         (an empty item for calls that give none). A call through a value, or an operator calling its metamethod,
@@ -3398,7 +3403,7 @@ class FunctionEmitter:
         self.fill(self.slot_ref(slot), call)
         return Emitted(Repr.VALUE, self.slot_ref(slot), owned=slot)
 
-    def numeric_call(self, op: ir.Call) -> Optional[Emitted]:
+    def numeric_call(self, op: ir.Call[ir.Lowered]) -> Optional[Emitted]:
         if not isinstance(op.target, ir.Builtin) or op.arguments.tail is not None:
             return None
         name = op.target.name
@@ -3461,7 +3466,7 @@ class FunctionEmitter:
         assert isinstance(found, CalledLoop), "a loop that neither all() nor a walk steps calls what it was given"
         return found
 
-    def iterator_state(self, op: ir.IteratorState) -> None:
+    def iterator_state(self, op: ir.IteratorState[ir.Lowered]) -> None:
         state: IteratorSlots
         if op.called is not None:
             # calling nil errors before the arguments are looked at, with the message the dynamic call gives
@@ -3524,7 +3529,7 @@ class FunctionEmitter:
         """How many elements a checked table walked by all() or ipairs has, nil walking as none."""
         return f"({table}.tag == RT_NIL ? 0 : rt_rawlen({table}))"
 
-    def iterator_next(self, op: ir.IteratorNext) -> None:
+    def iterator_next(self, op: ir.IteratorNext[ir.Lowered]) -> None:
         state = self.iterators[op.state]
         wanted = max(self.bundles[op.result].picks, 1)
         if isinstance(state, AllLoop):
@@ -3560,7 +3565,7 @@ class FunctionEmitter:
         self.emit(f"rt_call(&{self.slot_ref(results)}, {wanted}, {self.slot_ref(base)}, {array}, 2);")
         self.bundle_items[op.result] = [Emitted(Repr.VALUE, self.slot_ref(results + i), owned=results + i) for i in range(wanted)]
 
-    def pairs_next(self, op: ir.IteratorNext, state: WalkLoop, wanted: int) -> None:
+    def pairs_next(self, op: ir.IteratorNext[ir.Lowered], state: WalkLoop, wanted: int) -> None:
         table, cursor = self.slot_ref(state.table), f"&{state.cursor}"
         key = self.new_label("k", op.result)
         if self.walks[op.state] == WalkStep.LENT:
@@ -3581,7 +3586,7 @@ class FunctionEmitter:
         self.declare(CType.VALUE, key, f"rt_pairs_next({table}, {cursor}, {last}, &{self.slot_ref(slot)})")
         self.bundle_items[op.result] = [Emitted(Repr.VALUE, key), Emitted(Repr.VALUE, self.slot_ref(slot), owned=slot)]
 
-    def ipairs_next(self, op: ir.IteratorNext, state: WalkLoop, wanted: int) -> None:
+    def ipairs_next(self, op: ir.IteratorNext[ir.Lowered], state: WalkLoop, wanted: int) -> None:
         table, cursor = self.slot_ref(state.table), f"&{state.cursor}"
         key = self.new_label("k", op.result)
         if wanted == 1:

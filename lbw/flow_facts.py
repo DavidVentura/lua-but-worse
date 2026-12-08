@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 from functools import reduce
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Mapping, Optional, Sequence, TypeVar
+from typing import TYPE_CHECKING, Mapping, Optional, Sequence, TypeVar, cast, overload
 
 from . import ast, ir
 from .bounds import Bound, access_bounds
@@ -84,18 +84,34 @@ class OperationFacts:
     sites_access: Optional[Indexing] = None
 
 
-# what an operation is known by among a function's facts: its first result, or its id if it gives none
+# what an operation is known by among a function's facts: its first result, or its id if it gives none. Compiling
+# keeps both for an operation it keeps (controlflow.executable), so this is how a fact the solve found of an operation
+# of the solved code is read for the operation of the lowered code it became
 OperationKey = ir.Value | int
 
 
-def operation_key(op: ir.Operation) -> OperationKey:
+def operation_key(op: ir.Operation[ir.Stage]) -> OperationKey:
     results = ir.results(op)
     return results[0] if results else id(op)
 
 
+@overload
+def lowered_as_solved(code: ir.Function[ir.Lowered]) -> ir.Function[ir.Solved]: ...
+
+
+@overload
+def lowered_as_solved(code: ir.Block[ir.Lowered]) -> ir.Block[ir.Solved]: ...
+
+
+# the wrong bridge: the solve's positions read against lowered code, where compiling dropped and moved operations,
+# for the passes that still do so
+def lowered_as_solved(code: ir.Function[ir.Lowered] | ir.Block[ir.Lowered]) -> ir.Function[ir.Solved] | ir.Block[ir.Solved]:
+    return cast(ir.Function[ir.Solved] | ir.Block[ir.Solved], code)
+
+
 @dataclass(frozen=True)
 class FunctionFacts(FlowQueries):
-    function: ir.Function
+    function: ir.Function[ir.Lowered]
     values: Mapping[ir.Value, int]
     shapes: Mapping[ir.Value, Shapes]
     var_types: Mapping[int, int]
@@ -106,7 +122,7 @@ class FunctionFacts(FlowQueries):
     bundles: Mapping[ir.Value, tuple[Contents, ...]]
     direct: Mapping[str, tuple['DirectCall', ...]]
     shape_keys: Mapping[int, tuple[bytes, ...]]
-    operations: tuple[ir.Operation, ...]
+    operations: tuple[ir.Operation[ir.Lowered], ...]
     operation_facts: Mapping[ir.Value | int, OperationFacts]
     expression_types: Mapping[int, int]
     read_types: Mapping[int, int]
@@ -133,7 +149,7 @@ class FunctionFacts(FlowQueries):
         return self.expression_types[res.ordinal(expression)]
 
 
-def project_body(function: ir.Function, summaries: TypeSummaries, body: Body) -> FunctionFacts:
+def project_body(function: ir.Function[ir.Lowered], summaries: TypeSummaries, body: Body) -> FunctionFacts:
     flow = summaries.flow
     assert flow is not None
     contexts = flow.body_contexts(function.index, body)
@@ -141,7 +157,7 @@ def project_body(function: ir.Function, summaries: TypeSummaries, body: Body) ->
         raise ValueError('cannot project an unreached function body')
     reached = flow.reached(function.index, body)
     operations = tuple(op for block in function.blocks for position, op in enumerate(block.operations)
-                       if (block.index, position) in reached)
+                       if reached.at(lowered_as_solved(block), position))
     definitions = {value: op for op in operations for value in ir.results(op)}
     held = {value: flow.body_value(function.index, body, value) for value in definitions}
     values = {value: kinds(sources) for value, sources in held.items()}
@@ -166,9 +182,11 @@ def project_body(function: ir.Function, summaries: TypeSummaries, body: Body) ->
     bundles = {}
     for block in function.blocks:
         for position, op in enumerate(block.operations):
-            if (block.index, position) not in reached or not isinstance(op, (ir.Call, ir.IteratorNext, ir.Variadic)):
+            if not reached.at(lowered_as_solved(block), position) \
+                    or not isinstance(op, (ir.Call, ir.IteratorNext, ir.Variadic)):
                 continue
-            observed = [seen for context in contexts if (context, block.index, position) in flow.points
+            observed = [seen for context in contexts
+                        if flow.context_reached(context).at(lowered_as_solved(block), position)
                         if (seen := flow.call_count(context, op.result)) is not None]
             count = reduce(ResultCount.join, observed) if observed else None
             counts[op.result] = count

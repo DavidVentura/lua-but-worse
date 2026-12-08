@@ -6,7 +6,7 @@ from .resolve import LocalRef, Var
 T = TypeVar("T")
 
 
-def solve(blocks: Sequence[ir.Block], uses: dict[int, set[T]], definitions: dict[int, set[T]],
+def solve(blocks: Sequence[ir.Block[ir.Stage]], uses: dict[int, set[T]], definitions: dict[int, set[T]],
           arriving: Callable[[int, set[T]], set[T]]) -> tuple[dict[int, set[T]], dict[int, set[T]]]:
     live_in: dict[int, set[T]] = {block.index: set() for block in blocks}
     live_out: dict[int, set[T]] = {block.index: set() for block in blocks}
@@ -22,7 +22,7 @@ def solve(blocks: Sequence[ir.Block], uses: dict[int, set[T]], definitions: dict
     return live_in, live_out
 
 
-def color_locals(function: ir.Function, variables: frozenset[Var]) -> dict[Var, int]:
+def color_locals(function: ir.Function[ir.Stage], variables: frozenset[Var]) -> dict[Var, int]:
     blocks = function.blocks + function.unreachable
     uses: dict[int, set[Var]] = {}
     definitions: dict[int, set[Var]] = {}

@@ -194,6 +194,7 @@ GlobalReads = frozenset[str] | EveryGlobal
 
 GLOBALS = 0
 NIL_VALUE = frozenset({Primitive.NIL})
+NO_POINTS: ir.Points[ir.Solved] = ir.Points(frozenset())
 NUMBER = frozenset({Primitive.NUMBER})
 BOOLEAN = frozenset({Primitive.FALSE, Primitive.TRUE})
 STRING = frozenset({Primitive.STRING})
@@ -298,7 +299,7 @@ class Narrowing:
         return Narrowing(self.mask & other.mask, self.tests + other.tests)
 
 
-def loop_free_blocks(function: ir.Function) -> frozenset[int]:
+def loop_free_blocks(function: ir.Function[ir.Stage]) -> frozenset[int]:
     """The blocks of a function that no path leads back to once they have run."""
     blocks = {block.index: block for block in function.blocks}
     found = set()
@@ -318,14 +319,14 @@ def loop_free_blocks(function: ir.Function) -> frozenset[int]:
 _LENGTH_STORE_QUIET = (ir.Constant, ir.Load, ir.Alias, ir.Allocate, ir.Closure, ir.Line)
 
 
-def length_stores(function: ir.Function) -> frozenset[int]:
+def length_stores(function: ir.Function[ir.Solved]) -> frozenset[int]:
     """id() of the stores t[#t] = v and t[#t+1] = v whose v is made without anything that can change t, so the key
     is the last of t or just past it when written, and neither a value nor a nil there leaves a hole. The table is
     the same value, or read from one variable nothing assigns in between."""
     found: set[int] = set()
     one = 1 << 16
 
-    def length_at(at: dict, value: ir.Value) -> Optional[tuple[int, ir.Compute]]:
+    def length_at(at: dict, value: ir.Value) -> Optional[tuple[int, ir.Compute[ir.Solved]]]:
         q, measured = at.get(value, (None, None))
         return (q, measured) if isinstance(measured, ir.Compute) and measured.operator == ir.Operator.LENGTH else None
 
@@ -370,7 +371,7 @@ def length_stores(function: ir.Function) -> frozenset[int]:
     return frozenset(found)
 
 
-def trailing_elements(function: ir.Function) -> frozenset[int]:
+def trailing_elements(function: ir.Function[ir.Solved]) -> frozenset[int]:
     """id() of the stores of the last element of constructors of only positional values: a nil there makes no hole,
     as the table ends before it."""
     last = {op.result: op.fields - 1 for block in function.blocks for op in block.operations
@@ -379,7 +380,7 @@ def trailing_elements(function: ir.Function) -> frozenset[int]:
                      if isinstance(op, ir.StoreIndex) and op.slot is not None and last.get(op.owner) == op.slot)
 
 
-def loop_free_allocations(function: ir.Function) -> list[ir.Allocate]:
+def loop_free_allocations(function: ir.Function[ir.Stage]) -> list[ir.Allocate[ir.Stage]]:
     """The constructors of a function that no path leads back to once they have run."""
     loop_free = loop_free_blocks(function)
     return [op for block in function.blocks if block.index in loop_free for op in block.operations
@@ -617,7 +618,8 @@ class ValueFlow:
         points: dict[Context, list[tuple[int, int]]] = defaultdict(list)
         for context, block, position in self.points:
             points[context].append((block, position))
-        self.context_points = {context: frozenset(found) for context, found in points.items()}
+        self.context_points: dict[Context, ir.Points[ir.Solved]] = {
+            context: ir.Points(frozenset(found)) for context, found in points.items()}
         edges: dict[Context, list[tuple[int, int]]] = defaultdict(list)
         for context, source, target in self.executable_edges:
             edges[context].append((source, target))
@@ -687,8 +689,13 @@ class ValueFlow:
                 if body == Body.GENERIC or context.entry == EntryMode.DIRECT)
         return found
 
-    def reached(self, function: int, body: Body) -> frozenset[tuple[int, int]]:
-        return frozenset().union(*(self.context_points.get(context, ()) for context in self.body_contexts(function, body)))
+    def reached(self, function: int, body: Body) -> ir.Points[ir.Solved]:
+        return ir.Points(frozenset().union(*(self.context_points[context].positions
+                                             for context in self.body_contexts(function, body)
+                                             if context in self.context_points)))
+
+    def context_reached(self, context: Context) -> ir.Points[ir.Solved]:
+        return self.context_points.get(context, NO_POINTS)
 
     def edges(self, function: int, body: Body) -> frozenset[tuple[int, int]]:
         return frozenset().union(*(self.context_edges.get(context, ()) for context in self.body_contexts(function, body)))
@@ -1183,12 +1190,12 @@ class _GlobalsReach:
 
 
 class _Solver:
-    def __init__(self, res: Resolution, functions: dict[int, ir.Function], infos: dict[int, FunctionInfo],
+    def __init__(self, res: Resolution, functions: dict[int, ir.Function[ir.Solved]], infos: dict[int, FunctionInfo],
                  is_builtin: Callable[[str], bool], direct: dict, facts: dict[str, Builtin], initialized: set[str],
                  order: WorklistOrder = Worklist.QUEUED):
         self.res, self.is_builtin = res, is_builtin
         # by function, and by each context of one as well
-        self.functions: dict[int | Context, ir.Function] = {index: function for index, function in functions.items()}
+        self.functions: dict[int | Context, ir.Function[ir.Solved]] = {index: function for index, function in functions.items()}
         self.infos: dict[int | Context, FunctionInfo] = {index: info for index, info in infos.items()}
         self.direct, self.facts, self.initialized = direct, facts, initialized
         self.ids: dict[tuple, int] = {}
@@ -1295,12 +1302,12 @@ class _Solver:
         self.bundles: set[tuple[int, ir.Value]] = set()
         # (context, result) of the generic for steps, and by function and result their starts
         self.steps: set[tuple[Context, ir.Value]] = set()
-        self.starts: dict[tuple[int, ir.Value], ir.IterationStart] = {
+        self.starts: dict[tuple[int, ir.Value], ir.IterationStart[ir.Solved]] = {
             (index, op.result): op for index, lowered in functions.items() for block in lowered.blocks
             for op in block.operations if isinstance(op, ir.IterationStart)}
         # by function and result, the calls made where the IR has them, which a generic for's start looks up
-        self.made: dict[int, dict[ir.Value, ir.Call]] = {}
-        self.block_definitions: dict[tuple[Context, int], ir.Block] = {}
+        self.made: dict[int, dict[ir.Value, ir.Call[ir.Solved]]] = {}
+        self.block_definitions: dict[tuple[Context, int], ir.Block[ir.Solved]] = {}
         self.block_bindings: dict[tuple[int, int], dict] = {}
         self.exit_bindings: dict[tuple[int, int], dict] = {}
         self.load_bindings: dict[tuple[Context, ir.Value], tuple] = {}
@@ -2603,7 +2610,7 @@ class _Solver:
                 self.edge(self.strings(meta), node)
         self.edge(node, target)
 
-    def table_global_reads(self, reach: _GlobalsReach) -> Callable[[int, ir.Operation], GlobalReads]:
+    def table_global_reads(self, reach: _GlobalsReach) -> Callable[[int, ir.Operation[ir.Solved]], GlobalReads]:
         """What each operation of a function reads of the globals through the global table held as a value: a
         read of it, or of a table whose chain of __index tables reaches it, reads the global its key names, and
         any other use but holding it, storing it or passing it to the cart's own functions can read them all."""
@@ -2645,11 +2652,11 @@ class _Solver:
                 return key()
             return frozenset()
 
-        def passed(fid: int, call: ir.Call) -> bool:
+        def passed(fid: int, call: ir.Call[ir.Solved]) -> bool:
             return any(Table(GLOBALS) in held(((("args", context, call.result)), j))
                        for context in contexts[fid] for j in range(REST + 1))
 
-        def reads(fid: int, op: ir.Operation) -> GlobalReads:
+        def reads(fid: int, op: ir.Operation[ir.Solved]) -> GlobalReads:
             match op:
                 case ir.LoadIndex(_, owner, key, mode):
                     return indexed(fid, owner, lambda: keyed(fid, key), mode)
@@ -3221,7 +3228,7 @@ class _Solver:
         """ValueFlow.scattered"""
         return self.node(("scattered", site))
 
-    def stores_at_end(self, function: int, op: ir.StoreIndex) -> bool:
+    def stores_at_end(self, function: int, op: ir.StoreIndex[ir.Solved]) -> bool:
         found = self.end_store_ops.get(function)
         if found is None:
             lowered = self.functions[function]
@@ -3461,7 +3468,7 @@ class _Solver:
             for result in self.start_reads.pop(name, ()):
                 self.add(result, self.unassigned(name))
 
-    def load(self, function: int, op: ir.Load):
+    def load(self, function: int, op: ir.Load[ir.Solved]):
         result = self.v(function, op.result)
         binding = op.binding
         node = self.binding_node(function, binding)
@@ -3489,7 +3496,7 @@ class _Solver:
             case _:
                 raise AssertionError(binding)
 
-    def store(self, function: int, op: ir.Store):
+    def store(self, function: int, op: ir.Store[ir.Solved]):
         value = self.v(function, op.value)
         node = self.binding_node(function, op.binding)
         if node is not None:
@@ -3504,7 +3511,7 @@ class _Solver:
             case _:
                 raise AssertionError(op.binding)
 
-    def call(self, function: int, op: ir.Call):
+    def call(self, function: int, op: ir.Call[ir.Solved]):
         key = ("call", function, op.result)
         result = ("b", function, op.result)
         args = self.spread(function, op.arguments, ("args", function, op.result))
@@ -3545,7 +3552,7 @@ class _Solver:
                 arity = ResultCount(len(op.arguments.prefix)) if op.arguments.tail is None else VARYING
                 self.builtin(name, args, result, key, arity)
 
-    def compute(self, function: int, op: ir.Compute):
+    def compute(self, function: int, op: ir.Compute[ir.Solved]):
         result = self.v(function, op.result)
         operator = op.operator.value
         inputs = [self.v(function, value) for value in op.inputs]
@@ -3596,7 +3603,7 @@ class _Solver:
             arguments, ("operator handlers", "operator", function, op.result, 0), None, 0)
         self.compute_operands(function, op, [self.v(function, value) for value in arguments.prefix], result, 0)
 
-    def compute_operands(self, function: int, op: ir.Compute, inputs: list[int], result: int, step: int):
+    def compute_operands(self, function: int, op: ir.Compute[ir.Solved], inputs: list[int], result: int, step: int):
         operator = op.operator.value
         if operator in COMPARISON:
             gives = BOOLEAN
@@ -3653,7 +3660,7 @@ class _Solver:
         else:
             self.edge(self.pos(bundle, 0), result)
 
-    def callee_node(self, function: Context, call: ir.Call) -> int:
+    def callee_node(self, function: Context, call: ir.Call[ir.Solved]) -> int:
         """What the call can call."""
         match call.target:
             case ir.Indirect(value):
@@ -3666,7 +3673,7 @@ class _Solver:
                 return self.constant_node(frozenset({Fn(callee)}))
         raise AssertionError(call.target)
 
-    def start_iteration(self, function: Context, op: ir.IterationStart):
+    def start_iteration(self, function: Context, op: ir.IterationStart[ir.Solved]):
         """Finds in this context which loop the generic for is, from what its values can be (walk_of), and gives its
         start the table such a loop walks."""
         lowered = self.functions[function]
@@ -3707,7 +3714,7 @@ class _Solver:
                     self.add(controls, NUMBER | NIL_VALUE)
         self.watch(walking, walked)
 
-    def step_iteration(self, function: Context, op: ir.IterationStep):
+    def step_iteration(self, function: Context, op: ir.IterationStep[ir.Solved]):
         """A generic for's step: the loop of each builtin it was found to be in this context, and the call of its
         function in every context once it was found to be anything else anywhere."""
         start = self.starts[self.functions[function].index, op.start]
@@ -4108,7 +4115,7 @@ class _Solver:
         outcomes = raw_equality(metatables, compared, self.single_sites)
         return (Primitive.TRUE if test.equal else Primitive.FALSE) in outcomes
 
-    def function_layout(self, lowered: ir.Function):
+    def function_layout(self, lowered: ir.Function[ir.Solved]):
         """Each value's operation and block, and each block's predecessors, made once for every context of the
         function and every branch in it."""
         layout = self.layouts.get(lowered.index)
@@ -4718,7 +4725,7 @@ def _infos(res: Resolution) -> dict[int, FunctionInfo]:
     return found
 
 
-def _start_order(res: Resolution, functions: dict[int, ir.Function], facts: dict[str, Builtin],
+def _start_order(res: Resolution, functions: dict[int, ir.Function[ir.Solved]], facts: dict[str, Builtin],
                  callees: dict[tuple[int, ir.Value], set[AbstractValue]],
                  handled: dict[tuple[int, ir.Value | int], set[AbstractValue]]) -> "_StartOrder":
     """The globals that hold what they were assigned by the time anything but the main chunk reads them, asked once
@@ -4734,7 +4741,7 @@ def _start_order(res: Resolution, functions: dict[int, ir.Function], facts: dict
     return _StartOrder(functions, summaries, frozenset(res.assigned_globals), callees, handled)
 
 
-def solve(res: Resolution, functions: dict[int, ir.Function], is_builtin: Callable[[str], bool],
+def solve(res: Resolution, functions: dict[int, ir.Function[ir.Solved]], is_builtin: Callable[[str], bool],
           direct: dict, facts: dict[str, Builtin], entry_points: Iterable[str], init: Optional[FunctionInfo] = None,
           host_calls: Iterable[str] = (), order: WorklistOrder = Worklist.QUEUED) -> ValueFlow:
     """Every set in the cart; entry_points are the globals the engine calls, with no arguments, after the main
@@ -4801,7 +4808,7 @@ def solve(res: Resolution, functions: dict[int, ir.Function], is_builtin: Callab
     return _finish(solver)
 
 
-def solve_roots(res: Resolution, functions: dict[int, ir.Function], is_builtin: Callable[[str], bool],
+def solve_roots(res: Resolution, functions: dict[int, ir.Function[ir.Solved]], is_builtin: Callable[[str], bool],
                 direct: dict, facts: dict[str, Builtin], roots: tuple[ExplicitRoot, ...],
                 initialized: frozenset[str]) -> ValueFlow:
     infos = _infos(res)
@@ -4830,7 +4837,7 @@ def _metatabled(solver: _Solver) -> frozenset[int]:
     handed straight to a function that gives them one (`envtable{x=1}`, `Player:new{x=1}`) are too."""
     functions = {fid: function for fid, function in solver.functions.items() if isinstance(fid, int)}
 
-    def callees(fid: int, call: ir.Call) -> Optional[frozenset[int]]:
+    def callees(fid: int, call: ir.Call[ir.Solved]) -> Optional[frozenset[int]]:
         match call.target:
             case ir.Direct(callee):
                 return frozenset({callee})
@@ -4842,8 +4849,8 @@ def _metatabled(solver: _Solver) -> frozenset[int]:
         return frozenset(callee.function for callee in reached)
     givers = metatable_givers(functions, callees)
 
-    def given(function: ir.Function) -> Callable[[ir.Call], frozenset[int]]:
-        def gives(call: ir.Call) -> frozenset[int]:
+    def given(function: ir.Function[ir.Solved]) -> Callable[[ir.Call[ir.Solved]], frozenset[int]]:
+        def gives(call: ir.Call[ir.Solved]) -> frozenset[int]:
             reached = callees(function.index, call)
             if not reached:
                 return frozenset()
@@ -4982,7 +4989,7 @@ def element_contents(flow: ValueFlow) -> dict[int, frozenset]:
     return {key[1]: flow._get(key) for key in flow.bits if key[0] == "elem"}
 
 
-def type_summaries(flow: ValueFlow, res: Resolution, functions: dict[int, ir.Function],
+def type_summaries(flow: ValueFlow, res: Resolution, functions: dict[int, ir.Function[ir.Lowered]],
                    direct: dict, facts: dict[str, Builtin]) -> TypeSummaries:
     """The solved sets in the form the per-function flow and the backend read. They are coarser than the sets
     themselves, which the flow narrows each value to (TypeSummaries.flow)."""

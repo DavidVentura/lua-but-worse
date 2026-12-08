@@ -1,7 +1,7 @@
 from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from functools import cached_property
-from typing import Callable, Optional, Sequence, Union
+from typing import Callable, Generic, Optional, Sequence, TypeVar, Union
 
 from . import ast, p8scii
 from .evaluate import Evaluation, Folded, FoldedTable, LuaSizes, constructor_sizes
@@ -13,6 +13,20 @@ from .lexer import GLYPH_GLOBALS
 from .resolve import Binding, EnvRef, FunctionInfo, GlobalRef, LocalRef, Resolution, UpvalueRef, Var, \
     is_constant_glyph
 from .results import ResultCount
+
+
+# What IR code is, as a type only: the code lowering the syntax gives, which value flow solves, or the code compiling
+# makes of that, which drops, folds and rewrites operations. A fact found on one is wrong on the other wherever an
+# operation moved, so a pass names the one it reads.
+class Solved:
+    pass
+
+
+class Lowered:
+    pass
+
+
+Stage = TypeVar("Stage", Solved, Lowered)
 
 
 @dataclass(frozen=True)
@@ -165,19 +179,19 @@ class Arguments:
 
 
 @dataclass(frozen=True)
-class Constant:
+class Constant(Generic[Stage]):
     result: Value
     value: bytes | int | bool | None
 
 
 @dataclass(frozen=True)
-class Load:
+class Load(Generic[Stage]):
     result: Value
     binding: Binding | Cell
 
 
 @dataclass(frozen=True)
-class Store:
+class Store(Generic[Stage]):
     binding: Binding | Cell
     value: Value
     # a declaration starts a new instance of the variable: a closure made earlier keeps the old one
@@ -185,12 +199,12 @@ class Store:
 
 
 @dataclass(frozen=True)
-class Line:
+class Line(Generic[Stage]):
     number: int
 
 
 @dataclass(frozen=True)
-class Variadic:
+class Variadic(Generic[Stage]):
     result: Value
 
 
@@ -239,7 +253,7 @@ class Construction(Enum):
 
 
 @dataclass(frozen=True)
-class Allocate:
+class Allocate(Generic[Stage]):
     result: Value
     source: Source
     fields: int
@@ -263,7 +277,7 @@ class Allocate:
 
 
 @dataclass(frozen=True)
-class LoadIndex:
+class LoadIndex(Generic[Stage]):
     result: Value
     owner: Value
     key: Value
@@ -271,7 +285,7 @@ class LoadIndex:
 
 
 @dataclass(frozen=True)
-class StoreIndex:
+class StoreIndex(Generic[Stage]):
     owner: Value
     key: Value
     value: Value
@@ -281,7 +295,7 @@ class StoreIndex:
 
 
 @dataclass(frozen=True)
-class Compute:
+class Compute(Generic[Stage]):
     result: Value
     operator: Operator
     inputs: tuple[Value, ...]
@@ -305,26 +319,26 @@ class Compute:
 
 
 @dataclass(frozen=True)
-class ReadMemory:
+class ReadMemory(Generic[Stage]):
     result: Value
     address: Value
     width: MemoryWidth
 
 
 @dataclass(frozen=True)
-class Phi:
+class Phi(Generic[Stage]):
     result: Value
     incoming: tuple[tuple[int, Value], ...]
 
 
 @dataclass(frozen=True)
-class Alias:
+class Alias(Generic[Stage]):
     result: Value
     value: Value
 
 
 @dataclass(frozen=True)
-class Append:
+class Append(Generic[Stage]):
     owner: Value
     value: Value
     position: Optional[Value] = None
@@ -332,27 +346,27 @@ class Append:
 
 
 @dataclass(frozen=True)
-class AppendResults:
+class AppendResults(Generic[Stage]):
     owner: Value
     start: int
     bundle: Value
 
 
 @dataclass(frozen=True)
-class Random:
+class Random(Generic[Stage]):
     result: Value
     owner: Value
 
 
 @dataclass(frozen=True)
-class SetMetatable:
+class SetMetatable(Generic[Stage]):
     result: Value
     owner: Value
     metatable: Value
 
 
 @dataclass(frozen=True)
-class Pick:
+class Pick(Generic[Stage]):
     result: Value
     bundle: Value
     index: int
@@ -361,7 +375,7 @@ class Pick:
 # A value of a for-in step taken inside the loop's body, which only runs once the step's first value passed the
 # end test: none of its values is the nil that ends iteration. The header's own pick, the one tested, can be.
 @dataclass(frozen=True)
-class IterationPick(Pick):
+class IterationPick(Pick[Stage]):
     pass
 
 
@@ -376,14 +390,14 @@ class CaptureCell:
 
 
 @dataclass(frozen=True)
-class Closure:
+class Closure(Generic[Stage]):
     result: Value
     captures: tuple[CaptureValue | CaptureCell, ...]
     function: int
 
 
 @dataclass(frozen=True)
-class Retain:
+class Retain(Generic[Stage]):
     values: tuple[Value, ...]
 
 
@@ -409,7 +423,7 @@ class Builtin:
 
 
 @dataclass(frozen=True)
-class Call:
+class Call(Generic[Stage]):
     result: Value
     target: Direct | Indirect | Method | Builtin
     arguments: Arguments
@@ -418,7 +432,7 @@ class Call:
 
 
 @dataclass(frozen=True)
-class IteratorNext:
+class IteratorNext(Generic[Stage]):
     result: Value
     kind: IteratorKind
     state: Value
@@ -428,7 +442,7 @@ class IteratorNext:
 
 
 @dataclass(frozen=True)
-class IteratorState:
+class IteratorState(Generic[Stage]):
     result: Value
     kind: IteratorKind
     table: Value
@@ -440,14 +454,14 @@ class IteratorState:
 # whether calling the value runs the function this operation is in, with the same upvalues: a tail call of it is
 # then a jump back to the function's start (resolve.Resolution.self_tail_calls)
 @dataclass(frozen=True)
-class CallsSelf:
+class CallsSelf(Generic[Stage]):
     result: Value
     function: Value
 
 
 # the control value a pairs or ipairs loop starts from: the third of what pairs or ipairs gave
 @dataclass(frozen=True)
-class IteratorControl:
+class IteratorControl(Generic[Stage]):
     result: Value
     kind: IteratorKind
     state: Value
@@ -461,7 +475,7 @@ class IteratorControl:
 # A call's start (IterationOrigin.CALL) has the function its loop calls with each value, the table it walks as
 # invariant and argument, and nil as control.
 @dataclass(frozen=True)
-class IterationStart:
+class IterationStart(Generic[Stage]):
     result: Value
     function: Value
     invariant: Value
@@ -474,7 +488,7 @@ class IterationStart:
 
 # A generic for's step, from its start and the control value the step before left, at the for statement's source
 @dataclass(frozen=True)
-class IterationStep:
+class IterationStep(Generic[Stage]):
     result: Value
     start: Value
     control: Value
@@ -483,13 +497,13 @@ class IterationStep:
     source: Source
 
 
-def step_call(start: IterationStart, step: IterationStep) -> Call:
+def step_call(start: IterationStart[Solved], step: IterationStep[Solved]) -> Call[Stage]:
     """The call a generic for's step makes when its function is no builtin's loop."""
     return Call(step.result, Indirect(start.function), Arguments((start.invariant, step.control)), step.source)
 
 
 @dataclass(frozen=True)
-class NumericState:
+class NumericState(Generic[Stage]):
     result: Value
     start: Value
     stop: Value
@@ -497,17 +511,21 @@ class NumericState:
 
 
 @dataclass(frozen=True)
-class NumericNext:
+class NumericNext(Generic[Stage]):
     state: Value
     value: Value
     valid: Value
     loop: int
 
 
-Operation = Line | Constant | Load | Store | Variadic | Allocate | LoadIndex | StoreIndex | Compute | ReadMemory | Phi | Alias | Append | AppendResults | Random | SetMetatable | Pick | Closure | Retain | Call | IteratorNext | IteratorState | IteratorControl | IterationStart | IterationStep | NumericState | NumericNext | CallsSelf
+Operation = (Line[Stage] | Constant[Stage] | Load[Stage] | Store[Stage] | Variadic[Stage] | Allocate[Stage] |
+             LoadIndex[Stage] | StoreIndex[Stage] | Compute[Stage] | ReadMemory[Stage] | Phi[Stage] | Alias[Stage] |
+             Append[Stage] | AppendResults[Stage] | Random[Stage] | SetMetatable[Stage] | Pick[Stage] | Closure[Stage] |
+             Retain[Stage] | Call[Stage] | IteratorNext[Stage] | IteratorState[Stage] | IteratorControl[Stage] |
+             IterationStart[Stage] | IterationStep[Stage] | NumericState[Stage] | NumericNext[Stage] | CallsSelf[Stage])
 
 
-def operands(item: Union[Operation, "Terminator"]) -> tuple[Value, ...]:
+def operands(item: Union[Operation[Stage], "Terminator"]) -> tuple[Value, ...]:
     produced = set(results(item)) if not isinstance(item, (Jump, Branch, Return, Unreachable)) else set()
     found = []
 
@@ -528,7 +546,7 @@ def operands(item: Union[Operation, "Terminator"]) -> tuple[Value, ...]:
     return tuple(found)
 
 
-def results(op: Operation) -> tuple[Value, ...]:
+def results(op: Operation[Stage]) -> tuple[Value, ...]:
     match op:
         case Line() | Store() | StoreIndex() | Append() | AppendResults() | Retain():
             return ()
@@ -574,9 +592,9 @@ Terminator = Jump | Branch | Return | Unreachable
 
 
 @dataclass(frozen=True)
-class Block:
+class Block(Generic[Stage]):
     index: int
-    operations: tuple[Operation, ...]
+    operations: tuple[Operation[Stage], ...]
     end: Terminator
 
 
@@ -588,16 +606,16 @@ class Invocation:
 
 
 @dataclass(frozen=True)
-class Function:
+class Function(Generic[Stage]):
     index: int
     params: tuple[LocalRef, ...]
     variadic: bool
-    blocks: tuple[Block, ...]
+    blocks: tuple[Block[Stage], ...]
     regions: dict[Binding | Cell, tuple[int, ...]]
     has_goto: bool
     expressions: dict[int, Value] = field(default_factory=dict)
     calls: dict[int, Invocation] = field(default_factory=dict)
-    unreachable: tuple[Block, ...] = ()
+    unreachable: tuple[Block[Stage], ...] = ()
     frame_storage: tuple[FrameStorage, ...] = ()
     result_storage: Optional[CallerStorage] = None
 
@@ -605,6 +623,23 @@ class Function:
     def constants(self) -> dict[Value, bytes | int | bool | None]:
         return {op.result: op.value for block in self.blocks + self.unreachable for op in block.operations
                 if isinstance(op, Constant)}
+
+
+# positions, (block index, operation index), in code of one stage: compiling drops and moves operations, so a
+# position read against code of another stage names some other operation
+class Points(Generic[Stage]):
+    __slots__ = ("positions",)
+
+    def __init__(self, positions: frozenset[tuple[int, int]]):
+        self.positions = positions
+
+    def at(self, block: Block[Stage], position: int) -> bool:
+        return (block.index, position) in self.positions
+
+    def operations(self, function: Function[Stage]) -> list[Operation[Stage]]:
+        blocks = {block.index: block for block in function.blocks}
+        return [blocks[index].operations[position] for index, position in sorted(self.positions)
+                if position < len(blocks[index].operations)]
 
 
 class BuiltinAction(Enum):
@@ -645,7 +680,7 @@ def literal_string(e: ast.Expr) -> Optional[bytes]:
 class _Block:
     def __init__(self, index: int):
         self.index = index
-        self.operations: list[Operation] = []
+        self.operations: list[Operation[Solved]] = []
         self.end: Optional[Jump | Branch | Return] = None
 
 
@@ -689,7 +724,7 @@ class Lowerer:
         self.values += 1
         return Value(self.values)
 
-    def emit(self, operation: Operation) -> None:
+    def emit(self, operation: Operation[Solved]) -> None:
         self.current.operations.append(operation)
 
     def constant(self, value: ConstantValue = None) -> Value:
@@ -1073,10 +1108,10 @@ class Lowerer:
         self.spread[result] = tuple(value_of(item) for item in start.evaluation.results)
 
     def constructor(self, result: Value, source: Source, table: FoldedTable, construction: Construction,
-                    built: Optional[dict[int, Value]] = None) -> list[Operation]:
+                    built: Optional[dict[int, Value]] = None) -> list[Operation[Solved]]:
         """The operations of a constructor that makes a folded table, as the cart's own constructor of those
         constants would be lowered; a table within it that is in `built` is the value there."""
-        operations: list[Operation] = []
+        operations: list[Operation[Solved]] = []
 
         def constant(item: Folded) -> Value:
             if isinstance(item, FoldedTable) and built is not None and id(item) in built:
@@ -1347,7 +1382,7 @@ class Lowerer:
         self.jump(self.restart)
         self.current = other
 
-    def lower(self, body: ast.Block) -> Function:
+    def lower(self, body: ast.Block) -> Function[Solved]:
         if any(id(node) in self.res.self_tail_calls for node in ast.own_nodes(body)):
             # the body is a loop its self tail calls go round, so what it makes in one run lives in that run only
             self.restart = self.block()
@@ -1379,6 +1414,6 @@ def table_keyed_by_table(table: FoldedTable) -> bool:
 
 
 def lower(res: Resolution, functions: Sequence[tuple[FunctionInfo, ast.Block]], known_globals: dict[str, FunctionInfo],
-          is_builtin: Callable[[str], bool], folder: Folder, may_equal: bool = True) -> dict[int, Function]:
+          is_builtin: Callable[[str], bool], folder: Folder, may_equal: bool = True) -> dict[int, Function[Solved]]:
     return {info.index: Lowerer(res, info, known_globals, is_builtin, folder, may_equal).lower(body)
             for info, body in functions}

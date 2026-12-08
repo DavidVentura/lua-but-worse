@@ -108,7 +108,7 @@ class Origin:
     """Where a value can come from: a table this run builds, by an Allocate or by a call building it in storage the
     run passes; an argument position; a binding that outlasts every call; or anything else, which this function
     doesn't place."""
-    op: Optional[ir.Allocate | ir.Call | ir.Compute] = None
+    op: Optional[ir.Allocate[ir.Lowered] | ir.Call[ir.Lowered] | ir.Compute[ir.Lowered]] = None
     position: Optional[int] = None
     lasting: bool = False
 
@@ -151,7 +151,7 @@ class _Start(Enum):
 ENTRY = _Start.ENTRY
 
 
-def _reaching(function: ir.Function) -> dict[ir.Value, frozenset[ir.Value | _Start]]:
+def _reaching(function: ir.Function[ir.Lowered]) -> dict[ir.Value, frozenset[ir.Value | _Start]]:
     """By load of a local binding, the values stored to it that the load can read, and ENTRY where it can read what
     the binding held as the function started."""
     blocks = {block.index: block for block in function.blocks}
@@ -290,7 +290,7 @@ class _Demands:
 class _Body:
     """One function's values: where they come from, and what their uses ask of them, given its callees' summaries."""
 
-    def __init__(self, analysis: "StorageAnalysis", function: ir.Function):
+    def __init__(self, analysis: "StorageAnalysis", function: ir.Function[ir.Lowered]):
         self.analysis = analysis
         self.function = function
         self.facts = analysis.invocations[function.index]
@@ -308,17 +308,17 @@ class _Body:
         self.origins: dict[ir.Value, frozenset[Origin]] = {}
         self.demands: dict[tuple[int, Node], Demand] = {}
 
-    def lookup(self, op: Invocation) -> bool:
+    def lookup(self, op: Invocation[ir.Lowered]) -> bool:
         return isinstance(op, ir.Call) and bool(self.facts.operation_facts[operation_key(op)].lookup)
 
-    def known(self, op: Invocation) -> Optional[frozenset[int]]:
+    def known(self, op: Invocation[ir.Lowered]) -> Optional[frozenset[int]]:
         """The cart functions a call reaches, where it reaches nothing else."""
         callees = self.callees[op.result]
         if callees.unknown or callees.builtins or self.lookup(op) or passed(op) is None:
             return None
         return callees.functions
 
-    def retaining(self, op: Invocation) -> bool:
+    def retaining(self, op: Invocation[ir.Lowered]) -> bool:
         """Whether a call can keep what it is handed where the solve doesn't follow."""
         callees = self.callees[op.result]
         return callees.unknown or self.lookup(op) or any(
@@ -384,7 +384,7 @@ class _Body:
                     changed = True
         self.origins = origins
 
-    def given(self, op: Invocation, summaries: Mapping[int, Summary], sources: dict[ir.Value, list[ir.Value]]) \
+    def given(self, op: Invocation[ir.Lowered], summaries: Mapping[int, Summary], sources: dict[ir.Value, list[ir.Value]]) \
             -> set[Origin]:
         """Where a call's result comes from: the tables its callees build, as this call's, and what they hand back
         of what the call passes."""
@@ -419,7 +419,7 @@ class _Body:
     def demand(self, node: Node, depth: int = 0) -> Demand:
         return self.demands.get((depth, node), NOTHING)
 
-    def operation(self, op: ir.Operation, summaries: Mapping[int, Summary], demands: _Demands) -> None:
+    def operation(self, op: ir.Operation[ir.Lowered], summaries: Mapping[int, Summary], demands: _Demands) -> None:
         ask, copy, read, store = demands.ask, demands.copy, demands.read, demands.store
         match op:
             case ir.Load(result, binding) if not binding_lasts(binding):
@@ -504,7 +504,7 @@ class _Body:
             case ir.Call() | ir.Compute() if op.result in self.callees:
                 self.call(op, summaries, demands)
 
-    def call(self, op: Invocation, summaries: Mapping[int, Summary], demands: _Demands) -> None:
+    def call(self, op: Invocation[ir.Lowered], summaries: Mapping[int, Summary], demands: _Demands) -> None:
         ask = demands.ask
         arguments = passed(op)
         functions = self.known(op)
@@ -653,7 +653,7 @@ class _Frame:
         function = body.function
         self.disabled = function.index in analysis.resumable or function.has_goto
         # by expression, the operations building tables this frame can keep, with the fields they take
-        self.builds: dict[int, tuple[ir.Allocate | ir.Call | ir.Compute, int]] = {}
+        self.builds: dict[int, tuple[ir.Allocate[ir.Lowered] | ir.Call[ir.Lowered] | ir.Compute[ir.Lowered], int]] = {}
         for op in body.operations:
             if isinstance(op, ir.Allocate):
                 self.builds[op.source.expression] = (op, op.fields if op.fields <= MAX_KEYS else 0)
@@ -709,11 +709,11 @@ class _Frame:
         cyclic = _cyclic(holds)
         return frozenset(expression for expression, constructors in made.items() if constructors & cyclic)
 
-    def is_direct(self, op: Invocation) -> bool:
+    def is_direct(self, op: Invocation[ir.Lowered]) -> bool:
         return isinstance(op, ir.Call) and isinstance(op.target, ir.Direct) \
             or op.result in self.body.analysis.direct_calls[self.body.function.index]
 
-    def taken(self, op: Invocation, storages: Mapping[int, FunctionStorage]) -> int:
+    def taken(self, op: Invocation[ir.Lowered], storages: Mapping[int, FunctionStorage]) -> int:
         """The fields the storage a call passes for its result takes, 0 where its callee takes none."""
         functions = self.body.known(op)
         if functions is None or len(functions) != 1:
@@ -823,7 +823,8 @@ class _Frame:
 
 
 class StorageAnalysis:
-    def __init__(self, functions: dict[int, ir.Function], resumable: AbstractSet[int], invocations: dict[int, FunctionFacts],
+    def __init__(self, functions: dict[int, ir.Function[ir.Lowered]], resumable: AbstractSet[int],
+                 invocations: dict[int, FunctionFacts],
                  callees: dict[int, dict[ir.Value, Callees]], facts: dict[str, Builtin],
                  direct_calls: dict[int, dict[ir.Value, int]], flow: ValueFlow):
         self.functions = functions

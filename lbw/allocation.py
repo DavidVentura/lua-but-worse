@@ -7,12 +7,12 @@ from .storage import FunctionStorage
 
 @dataclass(frozen=True)
 class AllocationPlan:
-    normal: ir.Function
-    caller: Optional[ir.Function]
+    normal: ir.Function[ir.Lowered]
+    caller: Optional[ir.Function[ir.Lowered]]
 
 
 class _Planner:
-    def __init__(self, function: ir.Function, summary: FunctionStorage, caller_entries: frozenset[int],
+    def __init__(self, function: ir.Function[ir.Lowered], summary: FunctionStorage, caller_entries: frozenset[int],
                  result: Optional[ir.CallerStorage], direct_calls: dict[ir.Value, int]):
         self.function, self.summary, self.caller_entries = function, summary, caller_entries
         self.direct_calls = direct_calls
@@ -33,7 +33,7 @@ class _Planner:
         self.frame.append(target)
         return target
 
-    def block(self, block: ir.Block) -> ir.Block:
+    def block(self, block: ir.Block[ir.Lowered]) -> ir.Block[ir.Lowered]:
         operations = []
         for op in block.operations:
             if isinstance(op, ir.Allocate):
@@ -49,14 +49,14 @@ class _Planner:
             operations.append(op)
         return replace(block, operations=tuple(operations))
 
-    def plan(self) -> ir.Function:
+    def plan(self) -> ir.Function[ir.Lowered]:
         blocks = tuple(self.block(block) for block in self.function.blocks)
         unreachable = tuple(self.block(block) for block in self.function.unreachable)
         return replace(self.function, blocks=blocks, unreachable=unreachable,
                        frame_storage=tuple(self.frame), result_storage=self.result)
 
 
-def plan_allocations(functions: dict[int, ir.Function], summaries: dict[int, FunctionStorage],
+def plan_allocations(functions: dict[int, ir.Function[ir.Lowered]], summaries: dict[int, FunctionStorage],
                      caller_entries: frozenset[int], direct_calls: dict[int, dict[ir.Value, int]]) -> dict[int, AllocationPlan]:
     plans = {}
     for fid, function in functions.items():

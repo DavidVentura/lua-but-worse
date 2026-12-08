@@ -25,7 +25,7 @@ from .resolve import Binding, GlobalRef, LocalRef, UpvalueRef
 from .table_writes import NUMBER_KEYS, OperationEffect, TableWrites, Writes
 
 _ONE = 1 << 16
-_Definitions = Mapping[ir.Value, ir.Operation]
+_Definitions = Mapping[ir.Value, ir.Operation[ir.Lowered]]
 _Stores = Mapping[Binding | ir.Cell, list[ir.Value]]
 
 
@@ -49,10 +49,10 @@ class Presize:
 class _Write:
     binding: Binding
     growth: Growth
-    op: ir.Operation
+    op: ir.Operation[ir.Lowered]
 
 
-def presized_loops(function: ir.Function, facts: FunctionFacts, writes: TableWrites,
+def presized_loops(function: ir.Function[ir.Lowered], facts: FunctionFacts, writes: TableWrites,
                    operations: Mapping[OperationKey, OperationEffect]) -> dict[ir.Value, tuple[Presize, ...]]:
     """The tables each loop of the function grows, by the loop's state value; `operations` holds what each operation
     of the function may do, its callees' effects included."""
@@ -72,7 +72,8 @@ def presized_loops(function: ir.Function, facts: FunctionFacts, writes: TableWri
     return found
 
 
-def _presized(domain: Domain, enclosing: tuple[Domain, ...], function: ir.Function, facts: FunctionFacts,
+def _presized(domain: Domain[ir.Lowered], enclosing: tuple[Domain[ir.Lowered], ...],
+              function: ir.Function[ir.Lowered], facts: FunctionFacts,
               writes: TableWrites, operations: Mapping[OperationKey, OperationEffect], definitions: _Definitions,
               stores: _Stores) -> tuple[Presize, ...]:
     if domain.visit == ir.Visit.ENTRIES or not domain.body or domain.exit is None:
@@ -126,14 +127,14 @@ def _presized(domain: Domain, enclosing: tuple[Domain, ...], function: ir.Functi
     return tuple(found)
 
 
-def _owner(op: ir.Operation) -> ir.Value:
+def _owner(op: ir.Operation[ir.Lowered]) -> ir.Value:
     match op:
         case ir.Append(owner, _, _, _) | ir.StoreIndex(owner, _, _, _):
             return owner
     raise AssertionError(op)
 
 
-def _growing(op: ir.Operation, domain: Domain, function: ir.Function, facts: FunctionFacts,
+def _growing(op: ir.Operation[ir.Lowered], domain: Domain[ir.Lowered], function: ir.Function[ir.Lowered], facts: FunctionFacts,
              definitions: _Definitions, stores: _Stores) -> Optional[_Write]:
     """The table an operation grows by one element, if it's add(t,v), t[#t+1]=v or t[i]=v with i the loop's key
     from 1, with v never nil, on a table only (or nil, which add leaves alone)."""
@@ -183,7 +184,7 @@ def _is_length_plus_one(key: ir.Value, owner: ir.Value, facts: FunctionFacts, de
     return False
 
 
-def _is_key(key: ir.Value, domain: Domain, function: ir.Function, definitions: _Definitions,
+def _is_key(key: ir.Value, domain: Domain[ir.Lowered], function: ir.Function[ir.Lowered], definitions: _Definitions,
             stores: _Stores) -> bool:
     """Whether the key is the loop's own, in a domain that visits 1, 2, ... up to its count."""
     if domain.key is None:
@@ -204,11 +205,11 @@ def _is_key(key: ir.Value, domain: Domain, function: ir.Function, definitions: _
     return False
 
 
-def _stored(binding: Binding, domain: Domain) -> bool:
+def _stored(binding: Binding, domain: Domain[ir.Lowered]) -> bool:
     return any(isinstance(op, ir.Store) and op.binding == binding for block in domain.body for op in block.operations)
 
 
-def _invariant(binding: Binding, body: dict[int, ir.Block],
+def _invariant(binding: Binding, body: dict[int, ir.Block[ir.Lowered]],
                effects: Effects) -> TypeGuard[LocalRef | UpvalueRef | GlobalRef]:
     """Whether every step finds the same table in the variable: nothing in the loop assigns it."""
     if any(isinstance(op, ir.Store) and op.binding == binding for block in body.values() for op in block.operations):
@@ -223,7 +224,7 @@ def _invariant(binding: Binding, body: dict[int, ir.Block],
     return False
 
 
-def _per_step(domain: Domain, body: dict[int, ir.Block], counted: set[int]) -> Optional[tuple[int, int]]:
+def _per_step(domain: Domain[ir.Lowered], body: dict[int, ir.Block[ir.Lowered]], counted: set[int]) -> Optional[tuple[int, int]]:
     """The fewest and most of the counted writes a step makes, over every path from the body's start back to the
     header; nothing when one is in a loop of its own within the body, whose own domain counts it instead."""
     own = {index: sum(id(op) in counted for op in block.operations) for index, block in body.items()}

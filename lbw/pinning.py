@@ -16,7 +16,7 @@ from .resolve import GlobalRef
 from .valueflow import GLOBALS, Table, ValueFlow, loop_free_allocations, loop_free_blocks
 
 
-def pinned_sites(functions: Mapping[int, ir.Function], starts: Iterable[int], flow: ValueFlow,
+def pinned_sites(functions: Mapping[int, ir.Function[ir.Lowered]], starts: Iterable[int], flow: ValueFlow,
                  framed: frozenset[int]) -> tuple[int, ...]:
     """The constructor sites whose tables are pinned, in the order the functions that run once are found and their
     operations: each one's handle is its place here. `starts` are the main chunk and an _init only the engine calls,
@@ -37,7 +37,7 @@ def pinned_sites(functions: Mapping[int, ir.Function], starts: Iterable[int], fl
     return tuple(found)
 
 
-def run_once(functions: Mapping[int, ir.Function], starts: Iterable[int], flow: ValueFlow) -> list[int]:
+def run_once(functions: Mapping[int, ir.Function[ir.Lowered]], starts: Iterable[int], flow: ValueFlow) -> list[int]:
     """The functions that run once at most, each after the one calling it."""
     calls: dict[int, list[tuple[int, int]]] = defaultdict(list)
     for fid, function in functions.items():
@@ -54,7 +54,7 @@ def run_once(functions: Mapping[int, ir.Function], starts: Iterable[int], flow: 
     return found
 
 
-def held_by_folded_table(function: ir.Function, table: ir.Value) -> bool:
+def held_by_folded_table(function: ir.Function[ir.Lowered], table: ir.Value) -> bool:
     """Whether a folded table is stored into another of its run's, which then holds it before anything else could
     pin it."""
     folded = {op.result for block in function.blocks for op in block.operations
@@ -72,13 +72,14 @@ class GlobalStore:
     name: str
 
 
-def global_stores(function: ir.Function) -> list[GlobalStore]:
+def global_stores(function: ir.Function[ir.Lowered]) -> list[GlobalStore]:
     return [GlobalStore(block.index, position, op.value, op.binding.name)
             for block in function.blocks for position, op in enumerate(block.operations)
             if isinstance(op, ir.Store) and isinstance(op.binding, GlobalRef)]
 
 
-def kept_forever(function: ir.Function, allocate: ir.Allocate, store: GlobalStore, flow: ValueFlow) -> bool:
+def kept_forever(function: ir.Function[ir.Lowered], allocate: ir.Allocate[ir.Lowered], store: GlobalStore,
+                 flow: ValueFlow) -> bool:
     """Whether the store assigns the constructor's table, on every path from it out of the function, to a global
     that holds nothing else ever."""
     table = frozenset({Table(allocate.source.expression)})
@@ -89,7 +90,7 @@ def kept_forever(function: ir.Function, allocate: ir.Allocate, store: GlobalStor
     return passes_through(function, allocate, store.block, store.position)
 
 
-def passes_through(function: ir.Function, allocate: ir.Allocate, block: int, position: int) -> bool:
+def passes_through(function: ir.Function[ir.Lowered], allocate: ir.Allocate[ir.Lowered], block: int, position: int) -> bool:
     """Whether every path from the constructor that leaves the function goes through the operation at `position`
     of `block`. The constructor runs once, so a path never comes back to it; one that ends in an error stops the
     cart, which then holds on to everything until it is reset."""

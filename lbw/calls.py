@@ -9,7 +9,7 @@ if TYPE_CHECKING:
     from .flow_facts import FunctionFacts
 
 # what calls the cart's code: a call, or an operator that may run a metamethod
-Invocation = ir.Call | ir.Compute
+Invocation = ir.Call[ir.Stage] | ir.Compute[ir.Stage]
 
 
 @dataclass(frozen=True)
@@ -19,7 +19,7 @@ class Callees:
     unknown: bool = False
 
 
-def passed(op: Invocation) -> Optional[ir.Arguments]:
+def passed(op: Invocation[ir.Stage]) -> Optional[ir.Arguments]:
     """What a call passes its callee, or an operator the metamethod it calls; None where that isn't values of the
     function's own (handler_arguments)."""
     if isinstance(op, ir.Compute):
@@ -27,7 +27,7 @@ def passed(op: Invocation) -> Optional[ir.Arguments]:
     return op.arguments
 
 
-def known_passed(op: Invocation) -> ir.Arguments:
+def known_passed(op: Invocation[ir.Stage]) -> ir.Arguments:
     """What a call passes the callees resolve found for it."""
     arguments = passed(op)
     # resolve finds no callee for an operator whose metamethod isn't passed values of the function's own
@@ -35,7 +35,7 @@ def known_passed(op: Invocation) -> ir.Arguments:
     return arguments
 
 
-def resolve(function: int, call: Invocation, flow: ValueFlow, facts: "FunctionFacts") -> Callees:
+def resolve(function: int, call: Invocation[ir.Stage], flow: ValueFlow, facts: "FunctionFacts") -> Callees:
     match call:
         case ir.Compute(result, _, inputs):
             # a table whose site the types lost can have any handler, which the flow found for none
@@ -65,7 +65,7 @@ class Component:
     recursive: bool
 
 
-def call_components(functions: Mapping[int, ir.Function], calling: Mapping[int, Iterable[int]]) -> list[Component]:
+def call_components(functions: Mapping[int, ir.Function[ir.Stage]], calling: Mapping[int, Iterable[int]]) -> list[Component]:
     """The strongly connected components of the call graph (Tarjan's), each after every one its functions call,
     their members in the order of the functions."""
     position = {function: index for index, function in enumerate(functions)}

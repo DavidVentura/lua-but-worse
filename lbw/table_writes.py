@@ -109,7 +109,7 @@ class Summary:
 
 
 class TableWrites:
-    def __init__(self, functions: dict[int, ir.Function], effects: EffectSummaries, flow: ValueFlow):
+    def __init__(self, functions: dict[int, ir.Function[ir.Lowered]], effects: EffectSummaries, flow: ValueFlow):
         self.functions, self.scans, self.flow, self.solved_flow = functions, effects.scans, flow, effects.solved_flow
         self.held: dict[tuple[int, ir.Value], frozenset[int]] = {}
         # one object for each write of the same keys to the same sites, and for each set of writes effect_flow found,
@@ -121,7 +121,7 @@ class TableWrites:
         self.unfollowed = {fid: self.not_followed(fid, function) for fid, function in functions.items()}
         self.summaries = {fid: self.summarize(fid) for fid in functions}
 
-    def not_followed(self, fid: int, function: ir.Function) -> tuple[bool, SiteKeys]:
+    def not_followed(self, fid: int, function: ir.Function[ir.Lowered]) -> tuple[bool, SiteKeys]:
         """What a function's own operations may write that the solve doesn't follow: anything, when one runs code it
         doesn't, and the tables along __newindex chains a write goes on to."""
         scan = self.scans[fid]
@@ -199,7 +199,7 @@ class TableWrites:
                                           _merged(sites for _, sites in functions))
         return found
 
-    def operation(self, fid: int, op: ir.Operation) -> Writes:
+    def operation(self, fid: int, op: ir.Operation[ir.Lowered]) -> Writes:
         """What an operation of the function may write, with the tables it passes to calls as its own values."""
         scan = self.scans[fid]
         match op:
@@ -225,7 +225,7 @@ class TableWrites:
                 return Writes(anything=scan.runs_code(op), writes=(self.written(fid, owner, METATABLE_KEYS),))
         return Writes(anything=scan.runs_code(op))
 
-    def through(self, fid: int, callees: Callees, op: Invocation) -> Writes:
+    def through(self, fid: int, callees: Callees, op: Invocation[ir.Lowered]) -> Writes:
         """What a call writes through what it calls: its builtins, and what effect_flow found its functions write."""
         found = self.builtins(fid, callees, op)
         if not callees.functions:
@@ -237,7 +237,7 @@ class TableWrites:
             writes.append(Write(argument, self.solved(self.solved_flow.get("written", fid, ("call", op.result, index)))))
         return found.join(Writes(callees.unknown or anything, tuple(writes)))
 
-    def builtins(self, fid: int, callees: Callees, op: Invocation) -> Writes:
+    def builtins(self, fid: int, callees: Callees, op: Invocation[ir.Lowered]) -> Writes:
         return Writes.joined(self.builtin(fid, name, known_passed(op)) for name in callees.builtins)
 
     def builtin(self, fid: int, name: str, arguments: ir.Arguments) -> Writes:
@@ -290,13 +290,13 @@ class OperationEffect:
 OperationEffects = Mapping[int, Mapping[OperationKey, OperationEffect]]
 
 
-def operation_effects(functions: Mapping[int, ir.Function], effects: EffectSummaries,
+def operation_effects(functions: Mapping[int, ir.Function[ir.Lowered]], effects: EffectSummaries,
                       writes: TableWrites) -> OperationEffects:
     """What each operation of functions does, by function and operation_key, which codegen reads of it."""
     # most operations do nothing to anything else, which one object says for all of them
     nothing = OperationEffect(Effects(), Writes())
 
-    def projected(fid: int, op: ir.Operation) -> OperationEffect:
+    def projected(fid: int, op: ir.Operation[ir.Lowered]) -> OperationEffect:
         found = OperationEffect(effects.operation(fid, op), writes.operation(fid, op))
         return nothing if found == nothing else found
     return {fid: {operation_key(op): projected(fid, op) for block in function.blocks for op in block.operations}

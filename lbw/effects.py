@@ -35,7 +35,7 @@ class EffectSummaries:
         # most tables
         self.calls: dict[Effects, Effects] = {}
 
-    def operation(self, function: int, op: ir.Operation) -> Effects:
+    def operation(self, function: int, op: ir.Operation[ir.Lowered]) -> Effects:
         """What op does, its callees' effects included."""
         scan = self.scans[function]
         if not isinstance(op, (ir.Call, ir.Compute)) or op.result not in scan.callees:
@@ -75,13 +75,13 @@ def _unfollowed(local: Effects) -> Effects:
 
 
 class FunctionEffects:
-    def __init__(self, function: ir.Function, analysis: FunctionFacts, summaries: TypeSummaries):
+    def __init__(self, function: ir.Function[ir.Lowered], analysis: FunctionFacts, summaries: TypeSummaries):
         self.flow = analysis
         self.origins = table_origins(function)
         operations = [op for block in function.blocks for op in block.operations]
         assert summaries.flow is not None
         # an operator that may run a metamethod calls what the flow found it can, with what handler_arguments says
-        self.calls: list[Invocation] = [op for op in operations if isinstance(op, ir.Call)
+        self.calls: list[Invocation[ir.Lowered]] = [op for op in operations if isinstance(op, ir.Call)
                                         or isinstance(op, ir.Compute) and self.runs_code(op)]
         self.callees = {op.result: resolve_callees(function.index, op, summaries.flow, analysis) for op in self.calls}
         names = {'add', 'rnd', 'setmetatable'} | {kind.builtin for kind in ir.IteratorKind}
@@ -99,19 +99,19 @@ class FunctionEffects:
                        table_writes=passed_origins(effects.table_writes, arguments, self.get),
                        array_writes=passed_origins(effects.array_writes, arguments, self.get))
 
-    def runs_code(self, op: ir.Operation) -> bool:
+    def runs_code(self, op: ir.Operation[ir.Lowered]) -> bool:
         return self.flow.operation_facts[operation_key(op)].invokes
 
     def builtin(self, name: str, *arguments: ir.Value) -> Effects:
         return self.instantiate(self.builtins[name], ir.Arguments(arguments))
 
-    def call_local(self, op: Invocation) -> Effects:
+    def call_local(self, op: Invocation[ir.Lowered]) -> Effects:
         made = self.local_calls.get(op.result)
         if made is None:
             made = self.local_calls[op.result] = self.local_call(op)
         return made
 
-    def local_call(self, op: Invocation) -> Effects:
+    def local_call(self, op: Invocation[ir.Lowered]) -> Effects:
         callees = self.callees[op.result]
         result = Effects(unknown=callees.unknown, may_error=True,
                          callbacks=isinstance(op, ir.Call) and self.flow.operation_facts[operation_key(op)].lookup)
@@ -119,7 +119,7 @@ class FunctionEffects:
             result = result.join(self.instantiate(self.builtins[name], known_passed(op)))
         return result
 
-    def effect(self, op: ir.Operation) -> Effects:
+    def effect(self, op: ir.Operation[ir.Lowered]) -> Effects:
         match op:
             case ir.Load(_, GlobalRef() as binding):
                 return Effects(global_reads=frozenset({binding}))
@@ -171,8 +171,8 @@ class FunctionEffects:
         return Effects()
 
 
-def infer_effects(lowered: dict[int, ir.Function], analyses: FunctionAnalyses,
-                  solved: Mapping[int, ir.Function]) -> tuple[dict[int, FunctionRecord], EffectSummaries]:
+def infer_effects(lowered: dict[int, ir.Function[ir.Lowered]], analyses: FunctionAnalyses,
+                  solved: Mapping[int, ir.Function[ir.Solved]]) -> tuple[dict[int, FunctionRecord], EffectSummaries]:
     """What each function and call of lowered does; solved is the code the solve ran, lowered's before compiling
     rewrote it."""
     types = analyses.summaries
@@ -196,7 +196,7 @@ def write_key(value: AbstractValue) -> Key:
     return KeyClass.ANY
 
 
-def _solved_effects(lowered: dict[int, ir.Function], solved: Mapping[int, ir.Function],
+def _solved_effects(lowered: dict[int, ir.Function[ir.Lowered]], solved: Mapping[int, ir.Function[ir.Solved]],
                     scans: Mapping[int, "FunctionEffects"], types: TypeSummaries) -> EffectFlow:
     """What effect_flow finds each context does, from the operations it ran that the compiled code keeps: compiling
     drops the loads, picks and calls whose values nothing uses, and folds others, which do nothing then."""
@@ -204,18 +204,14 @@ def _solved_effects(lowered: dict[int, ir.Function], solved: Mapping[int, ir.Fun
     assert flow is not None
     kept = {fid: {operation_key(op): op for block in function.blocks for op in block.operations}
             for fid, function in lowered.items()}
-    # the solve's points are positions in the code it ran
-    keys = {fid: {(block.index, position): operation_key(op)
-                  for block in solved[fid].blocks for position, op in enumerate(block.operations)}
-            for fid in lowered}
-    ran: dict[Context, list[ir.Operation]] = {}
+    ran: dict[Context, list[ir.Operation[ir.Lowered]]] = {}
     for context, points in flow.context_points.items():
         operations = kept.get(context.function)
         if operations is None:
             continue
-        at = keys[context.function]
-        ran[context] = [operations[key] for point in sorted(points)
-                        if (key := at.get(point)) is not None and key in operations]
+        # the solve's points are positions in the code it ran
+        ran[context] = [operations[key] for op in points.operations(solved[context.function])
+                        if (key := operation_key(op)) in operations]
     ran_keys = {(context, operation_key(op)) for context, found in ran.items() for op in found}
     calls = {key: call for key, call in flow.own_calls.items() if key in ran_keys}
     entered = {key: callees for key, callees in flow.entered.items() if key in ran_keys}
@@ -241,7 +237,7 @@ def _solved_effects(lowered: dict[int, ir.Function], solved: Mapping[int, ir.Fun
 
 
 def borrowed_loops(writes: "TableWrites", operations: "Mapping[OperationKey, OperationEffect]",
-                   function: ir.Function) -> frozenset[int]:
+                   function: ir.Function[ir.Lowered]) -> frozenset[int]:
     # a loop whose body can't write the keys of the walked table its steps visit keeps every element there, so each
     # one can be lent to the body without counting a reference: all() and ipairs visit its integer keys; pairs
     # walks every key, so its body mustn't write any, which also leaves each entry where the next step looks for it

@@ -30,7 +30,7 @@ _EQUALITY = (ir.Operator.EQUAL, ir.Operator.NOT_EQUAL)
 
 @dataclass(frozen=True)
 class Settled:
-    function: ir.Function
+    function: ir.Function[ir.Lowered]
     # operations made the constant they give, those dropped as nothing observed what they did (constants and locals'
     # loads and stores aside), and the tables among them
     constants: int
@@ -48,7 +48,7 @@ class _Quiet:
     def values(self, value: ir.Value) -> frozenset[AbstractValue]:
         return self.flow.body_value(self.fid, self.body, value)
 
-    def __call__(self, op: ir.Operation, constants: Mapping[ir.Value, object]) -> bool:
+    def __call__(self, op: ir.Operation[ir.Lowered], constants: Mapping[ir.Value, object]) -> bool:
         match op:
             case ir.Constant() | ir.Alias() | ir.Phi() | ir.Closure() | ir.Load():
                 return True
@@ -84,7 +84,7 @@ class _Quiet:
         below.discard(site)
         return ends
 
-    def operator(self, op: ir.Compute) -> bool:
+    def operator(self, op: ir.Compute[ir.Lowered]) -> bool:
         operands = [self.values(value) for value in op.inputs]
         if not all(operands):
             return False
@@ -117,7 +117,7 @@ def _constant(values: frozenset[AbstractValue]) -> Union[ir.ConstantValue, froze
     return values
 
 
-def settle(function: ir.Function, flow: ValueFlow, body: Body, facts: Mapping[str, Builtin]) -> Settled:
+def settle(function: ir.Function[ir.Lowered], flow: ValueFlow, body: Body, facts: Mapping[str, Builtin]) -> Settled:
     quiet = _Quiet(function.index, flow, body, facts)
     constants = {op.result: op.value for block in function.blocks for op in block.operations
                  if isinstance(op, ir.Constant)}
@@ -166,26 +166,26 @@ class _Unobserved:
     returning it or keying by it. A local nothing reads is stored to by nothing, which can leave a table only it held
     unobserved; a result local starts as nil, so a local held is one every store gives the table or nil."""
 
-    def __init__(self, blocks: list[ir.Block], quiet: _Quiet, constants: Mapping[ir.Value, object],
+    def __init__(self, blocks: list[ir.Block[ir.Lowered]], quiet: _Quiet, constants: Mapping[ir.Value, object],
                  first: frozenset[int]):
         self.quiet, self.constants, self.first = quiet, constants, first
         operations = [op for block in blocks for op in block.operations]
         self.definitions = {value: op for op in operations for value in ir.results(op)}
-        self.stores: dict[LocalRef, list[ir.Store]] = {}
+        self.stores: dict[LocalRef, list[ir.Store[ir.Lowered]]] = {}
         for op in operations:
             if isinstance(op, ir.Store) and _plain(op.binding):
                 self.stores.setdefault(op.binding, []).append(op)
         self.held: dict[LocalRef, ir.Value] = {}
         self.hold()
         # by table, what only stores into it
-        self.attached: dict[ir.Value, list[ir.Operation]] = {}
+        self.attached: dict[ir.Value, list[ir.Operation[ir.Lowered]]] = {}
         for op in operations:
             table = self.attached_to(op)
             if table is not None:
                 self.attached.setdefault(table, []).append(op)
         self.live: set[int] = set()
         self.live_locals: set[LocalRef] = set()
-        self.pending: list[ir.Operation] = []
+        self.pending: list[ir.Operation[ir.Lowered]] = []
         for op in operations:
             if not self.removable(op):
                 self.reached(op)
@@ -207,7 +207,7 @@ class _Unobserved:
         self.dropped = sum(not isinstance(op, (ir.Constant, ir.Load, ir.Store)) for op in dropped)
         self.tables = sum(isinstance(op, ir.Allocate) for op in dropped)
 
-    def reached(self, op: ir.Operation) -> None:
+    def reached(self, op: ir.Operation[ir.Lowered]) -> None:
         if id(op) not in self.live:
             self.live.add(id(op))
             self.pending.append(op)
@@ -245,7 +245,7 @@ class _Unobserved:
                     held[binding] = table
                     changed = True
 
-    def attached_to(self, op: ir.Operation) -> Optional[ir.Value]:
+    def attached_to(self, op: ir.Operation[ir.Lowered]) -> Optional[ir.Value]:
         """The table op only stores into, where it can't fail and nothing but the table sees what it does."""
         match op:
             case ir.StoreIndex(owner, key, _, mode):
@@ -283,7 +283,7 @@ class _Unobserved:
         # a local holding the table can still be nil where it is read
         return self.quiet.values(owner) == frozenset({Table(self.site(table))})
 
-    def removable(self, op: ir.Operation) -> bool:
+    def removable(self, op: ir.Operation[ir.Lowered]) -> bool:
         match op:
             case ir.Allocate():
                 return True

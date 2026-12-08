@@ -46,14 +46,14 @@ _State = Optional[_Fresh]
 
 
 # by call, the positions among its arguments whose tables every function it can call gives a metatable
-Given = Callable[[ir.Call], frozenset[int]]
+Given = Callable[[ir.Call[ir.Stage]], frozenset[int]]
 
 
-def _nothing_given(_call: ir.Call) -> frozenset[int]:
+def _nothing_given(_call: ir.Call[ir.Stage]) -> frozenset[int]:
     return frozenset()
 
 
-def _given_by(op: ir.Call, state: _Fresh, given: Given) -> bool:
+def _given_by(op: ir.Call[ir.Stage], state: _Fresh, given: Given[ir.Stage]) -> bool:
     """Whether the table escapes into a call that gives it a metatable before anything else can see it: passed
     only where every callee gives the table there one, and held nowhere code could find it first."""
     if state.exposed or isinstance(op.target, ir.Indirect) and op.target.value in state.values:
@@ -64,9 +64,10 @@ def _given_by(op: ir.Call, state: _Fresh, given: Given) -> bool:
     return bool(passed) and passed <= given(op)
 
 
-def _transfer(state: _State, block: ir.Block, allocation: Optional[ir.Allocate], position: Optional[int],
+def _transfer(state: _State, block: ir.Block[ir.Stage], allocation: Optional[ir.Allocate[ir.Stage]], position: Optional[int],
               constants: Mapping[ir.Value, ir.ConstantValue], uses: dict[int, tuple[ir.Value, ...]], escape: Callable[[_Fresh], None],
-              given: Given = _nothing_given, first: Callable[[ir.SetMetatable], None] = lambda _op: None) -> _State:
+              given: Given[ir.Stage] = _nothing_given,
+              first: Callable[[ir.SetMetatable[ir.Stage]], None] = lambda _op: None) -> _State:
     """`position` is where the constructor is in the block, if it's there; first is told of each setmetatable that
     gives the table its first metatable on every path."""
     operations = block.operations
@@ -151,9 +152,9 @@ def _met(states: list[_Fresh]) -> _Fresh:
                   any(state.exposed for state in states), any(state.metatabled for state in states))
 
 
-def _escapes(function: ir.Function, allocation: ir.Allocate, at: int, position: int,
-             uses: dict[int, tuple[ir.Value, ...]], given: Given = _nothing_given,
-             first: Callable[[ir.SetMetatable], None] = lambda _op: None) -> list[_Fresh]:
+def _escapes(function: ir.Function[ir.Stage], allocation: ir.Allocate[ir.Stage], at: int, position: int,
+             uses: dict[int, tuple[ir.Value, ...]], given: Given[ir.Stage] = _nothing_given,
+             first: Callable[[ir.SetMetatable[ir.Stage]], None] = lambda _op: None) -> list[_Fresh]:
     """What was done to the table the constructor at `position` in block `at` builds at each point where it can
     escape, given the values each operation and block end of the function uses by its id; first is told of each
     setmetatable giving it its first metatable."""
@@ -190,7 +191,7 @@ def _escapes(function: ir.Function, allocation: ir.Allocate, at: int, position: 
         pass
 
     def transfer(state: _State, index: int, escape: Callable[[_Fresh], None],
-                 told: Callable[[ir.SetMetatable], None] = lambda _op: None) -> _State:
+                 told: Callable[[ir.SetMetatable[ir.Stage]], None] = lambda _op: None) -> _State:
         return _transfer(state, blocks[index], allocation, position if index == at else None, function.constants,
                          uses, escape, given, told)
 
@@ -212,8 +213,8 @@ def _escapes(function: ir.Function, allocation: ir.Allocate, at: int, position: 
     return found
 
 
-def _gives_metatable(function: ir.Function, parameter: LocalRef, uses: dict[int, tuple[ir.Value, ...]],
-                     given: Given) -> bool:
+def _gives_metatable(function: ir.Function[ir.Stage], parameter: LocalRef, uses: dict[int, tuple[ir.Value, ...]],
+                     given: Given[ir.Stage]) -> bool:
     """Whether the function gives the table passed as this parameter a metatable before anything else can see it,
     on every path: wherever the table escapes, and by the time it returns. The table is fresh as it comes in, as the
     callers only count a call that gets it so."""
@@ -265,18 +266,18 @@ def _gives_metatable(function: ir.Function, parameter: LocalRef, uses: dict[int,
     return all(state.metatable for state in found)
 
 
-def metatable_givers(functions: dict[int, ir.Function],
-                     callees: Callable[[int, ir.Call], Optional[frozenset[int]]]) -> dict[int, frozenset[int]]:
+def metatable_givers(functions: dict[int, ir.Function[ir.Stage]],
+                     callees: Callable[[int, ir.Call[ir.Stage]], Optional[frozenset[int]]]) -> dict[int, frozenset[int]]:
     """By function, the positions of the parameters whose tables it gives a metatable before anything else can see
     them (`function new(o) return setmetatable(o, mt) end`). callees gives the functions a call can reach, None
     when it can reach what isn't one of them. A function proven so only proves more of its callers, so these grow
     from none until no function gains a parameter."""
-    uses = {fid: {id(item): ir.operands(item) for block in function.blocks for item in (*block.operations, block.end)}
+    uses = {fid: {id(item): ir.operands(item) for block in function.blocks for item in block.operations + (block.end,)}
             for fid, function in functions.items()}
     found: dict[int, frozenset[int]] = {fid: frozenset() for fid in functions}
 
-    def given_in(fid: int) -> Given:
-        def given(call: ir.Call) -> frozenset[int]:
+    def given_in(fid: int) -> Given[ir.Stage]:
+        def given(call: ir.Call[ir.Stage]) -> frozenset[int]:
             reached = callees(fid, call)
             if not reached:
                 return frozenset()
@@ -295,12 +296,12 @@ def metatable_givers(functions: dict[int, ir.Function],
     return found
 
 
-def first_metatables(function: ir.Function) -> frozenset[int]:
+def first_metatables(function: ir.Function[ir.Stage]) -> frozenset[int]:
     """The setmetatable calls, by id, that give a table its first metatable while nothing but the code that built it
     can see it, so it has none to release and nothing else can have given it one."""
     if not any(isinstance(op, ir.SetMetatable) for block in function.blocks for op in block.operations):
         return frozenset()
-    uses = {id(item): ir.operands(item) for block in function.blocks for item in (*block.operations, block.end)}
+    uses = {id(item): ir.operands(item) for block in function.blocks for item in block.operations + (block.end,)}
     found: set[int] = set()
     for block in function.blocks:
         for position, op in enumerate(block.operations):
@@ -319,14 +320,15 @@ class Construction:
     metatabled: set[int]
 
 
-def construction(functions: Iterable[ir.Function], givers: Callable[[ir.Function], Given] = lambda _: _nothing_given
+def construction(functions: Iterable[ir.Function[ir.Stage]],
+                 givers: Callable[[ir.Function[ir.Stage]], Given[ir.Stage]] = lambda _: _nothing_given
                  ) -> Construction:
     """givers gives, for a function, what its calls give a metatable (metatable_givers)."""
     found: dict[int, set[bytes]] = {}
     given: dict[int, bool] = {}
     for function in functions:
         uses = {id(item): ir.operands(item) for block in function.blocks
-                for item in (*block.operations, block.end)}
+                for item in block.operations + (block.end,)}
         gives = givers(function)
         for block in function.blocks:
             for position, op in enumerate(block.operations):

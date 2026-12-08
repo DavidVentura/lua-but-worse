@@ -236,7 +236,7 @@ def passed_origins(origins: Origins, arguments: ir.Arguments, of: Callable[[ir.V
     return frozenset(result)
 
 
-def table_origins(function: ir.Function) -> dict[ir.Value, Origins]:
+def table_origins(function: ir.Function[ir.Lowered]) -> dict[ir.Value, Origins]:
     """Where each value's tables can come from, as the function's own code says: a parameter, a field of one, a
     global or captured variable, a constructor of its own, or anywhere (UNKNOWN_TABLE)."""
     origins: dict[ir.Value, Origins] = {}
@@ -249,7 +249,7 @@ def table_origins(function: ir.Function) -> dict[ir.Value, Origins]:
     def put(value: ir.Value, found: Origins) -> None:
         origins[value] = get(value) | found
 
-    def follow(op: ir.Operation) -> None:
+    def follow(op: ir.Operation[ir.Lowered]) -> None:
         match op:
             case ir.Load(result, GlobalRef() as binding):
                 put(result, frozenset({GlobalTable(binding)}))

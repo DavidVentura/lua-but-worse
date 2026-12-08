@@ -80,7 +80,7 @@ class _Graph:
     returned: set[ir.Value]
 
 
-def _graph(function: ir.Function) -> _Graph:
+def _graph(function: ir.Function[ir.Solved]) -> _Graph:
     sources: dict[_Node, set[_Node]] = defaultdict(set)
     inspected: set[_Node] = set()
     passed: list[tuple[int, list[tuple[ir.Value, frozenset[int]]]]] = []
@@ -211,7 +211,7 @@ def _origins(ends: Iterable[_Node], sources: Mapping[_Node, set[_Node]]) -> set[
     return reached
 
 
-def relevance(functions: Mapping[int, ir.Function]) -> Relevance:
+def relevance(functions: Mapping[int, ir.Function[ir.Solved]]) -> Relevance:
     graphs = {index: _graph(function) for index, function in functions.items()}
     factories = frozenset(index for index, graph in graphs.items() if graph.returned & graph.built)
     # what each function inspects of its own, before what it passes to the functions it calls directly
@@ -247,7 +247,7 @@ class _Keeping:
     returned: set[ir.Value]
 
 
-def _keeping(function: ir.Function) -> _Keeping:
+def _keeping(function: ir.Function[ir.Solved]) -> _Keeping:
     sources: dict[_Node, set[_Node]] = defaultdict(set)
     kept: set[_Node] = set()
     passed: list[tuple[int, list[tuple[ir.Value, frozenset[int]]]]] = []
@@ -321,7 +321,7 @@ def _keeping(function: ir.Function) -> _Keeping:
     return _Keeping(sources, kept, passed, allocated, returned)
 
 
-def _kept(functions: Mapping[int, ir.Function], factories: frozenset[int]) -> frozenset[int]:
+def _kept(functions: Mapping[int, ir.Function[ir.Solved]], factories: frozenset[int]) -> frozenset[int]:
     """The factories a table of which can be kept where it outlasts their call, by the function or by a function it
     passes the table to, as far as their code alone tells: these keep a context per call site, as the solve would make
     each call site's clone one with the table (valueflow._Solver.escape). The solve finds the tables kept by routes

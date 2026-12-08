@@ -26,16 +26,16 @@ from .valueflow import AbstractValue, EveryGlobal, Fn, GlobalReads, Iterator, Na
 
 
 class FunctionAnalyses:
-    def __init__(self, res: Resolution, functions: dict[int, ir.Function], summaries: TypeSummaries):
+    def __init__(self, res: Resolution, functions: dict[int, ir.Function[ir.Lowered]], summaries: TypeSummaries):
         valid = {res.main.index} | {info.index for info in res.functions.values()}
         if functions.keys() - valid:
             raise ValueError('function is not part of the resolution')
         self.summaries = summaries
-        self.functions: dict[int, ir.Function] = {}
+        self.functions: dict[int, ir.Function[ir.Lowered]] = {}
         self.bodies: dict[tuple[int, Body], FunctionFacts] = {}
         self.rewrite(functions)
 
-    def rewrite(self, functions: dict[int, ir.Function]) -> None:
+    def rewrite(self, functions: dict[int, ir.Function[ir.Lowered]]) -> None:
         flow = self.summaries.flow
         if flow is None:
             raise ValueError('function projection requires a solved control-flow graph')
@@ -54,7 +54,7 @@ class FunctionAnalyses:
                 self.bodies.pop((fid, Body.DIRECT), None)
         self.functions = dict(functions)
 
-    def grown(self, functions: dict[int, ir.Function], summaries: TypeSummaries) -> None:
+    def grown(self, functions: dict[int, ir.Function[ir.Lowered]], summaries: TypeSummaries) -> None:
         """The analyses once constructors grew slots, given the summaries with the keys they now have: only the
         functions with grown constructors are projected again, as nothing but the keys their facts carry changed for
         the others."""
@@ -111,13 +111,13 @@ class _StartOrder:
     again only the operations those changed, and sums up again only the functions whose operations changed or whose
     callees gave something else."""
 
-    def __init__(self, functions: dict[int, ir.Function], summaries: TypeSummaries, tracked: frozenset[str],
+    def __init__(self, functions: dict[int, ir.Function[ir.Solved]], summaries: TypeSummaries, tracked: frozenset[str],
                  callees: dict[tuple[int, ir.Value], set[AbstractValue]],
                  handled: dict[tuple[int, OperationKey], set[AbstractValue]]):
         self.functions, self.summaries, self.tracked = functions, summaries, tracked
         self.callees, self.handled = callees, handled
-        self.global_reads: Callable[[int, ir.Operation], GlobalReads]
-        self.invocations: dict[int, Invocations] = {}
+        self.global_reads: Callable[[int, ir.Operation[ir.Solved]], GlobalReads]
+        self.invocations: dict[int, Invocations[ir.Solved]] = {}
         # an operation is asked again whenever its callees grow, and an operator a cart's degenerate values reach can
         # run every builtin as its metamethod
         self.builtin_runs: dict[str, bool] = {}
@@ -142,7 +142,7 @@ class _StartOrder:
             runs = self.builtin_runs[name] = effect.callbacks or effect.unknown
         return runs
 
-    def runs_unknown(self, fid: int, op: ir.Operation) -> bool:
+    def runs_unknown(self, fid: int, op: ir.Operation[ir.Solved]) -> bool:
         if isinstance(op, ir.IterationStep):
             # what the loop turns out to be is only known once solved: a builtin's walk can take __pairs, __ipairs
             # or __eq, and a call runs what it reached
@@ -171,7 +171,7 @@ class _StartOrder:
                 function.constants)
         return invocations.runs_code(op)
 
-    def asked(self, fid: int, op: ir.Operation) -> int:
+    def asked(self, fid: int, op: ir.Operation[ir.Solved]) -> int:
         """How many callees or handlers the solve has found for op, which is all of the solve its step asks but
         what it reads through the global table."""
         if isinstance(op, ir.IterationStep) or isinstance(op, ir.Call) and isinstance(op.target, (ir.Indirect, ir.Method)):
@@ -180,12 +180,12 @@ class _StartOrder:
             return len(self.handled.get((fid, operation_key(op)), ()))
         return 0
 
-    def through_table(self, fid: int, op: ir.Operation) -> frozenset[str]:
+    def through_table(self, fid: int, op: ir.Operation[ir.Solved]) -> frozenset[str]:
         """The globals op reads through the global table held as a value."""
         reads = self.global_reads(fid, op)
         return self.tracked if reads is EveryGlobal.EVERY else reads
 
-    def called(self, fid: int, op: ir.Operation) -> list[int]:
+    def called(self, fid: int, op: ir.Operation[ir.Solved]) -> list[int]:
         if isinstance(op, (ir.Compute, ir.LoadIndex, ir.StoreIndex)):
             return [handler.function for handler in self.handled.get((fid, operation_key(op)), ())
                     if isinstance(handler, Fn)]
@@ -200,7 +200,7 @@ class _StartOrder:
             return [callee.function for callee in self.callees.get((fid, op.result), ()) if isinstance(callee, Fn)]
         return []
 
-    def step(self, fid: int, op: ir.Operation, through: frozenset[str]) -> _Step:
+    def step(self, fid: int, op: ir.Operation[ir.Solved], through: frozenset[str]) -> _Step:
         reads = self.tracked | through if self.runs_unknown(fid, op) else through
         if isinstance(op, ir.Load) and isinstance(op.binding, GlobalRef) and op.binding.name not in reads:
             reads = reads | {op.binding.name}
@@ -391,7 +391,7 @@ class _StartOrder:
         return summary
 
     def initialized(self, main: int, init: Optional[int],
-                    global_reads: Callable[[int, ir.Operation], GlobalReads]) -> set[str]:
+                    global_reads: Callable[[int, ir.Operation[ir.Solved]], GlobalReads]) -> set[str]:
         self.global_reads = global_reads
         self.refresh()
         self.cache, self.active, self.read, self.given = {}, set(), set(), {}
@@ -440,14 +440,14 @@ def escaping_functions(res: Resolution, chunk: ast.Block, known_globals: dict[st
     return escaping
 
 
-def constructor_keys(functions: dict[int, ir.Function]) -> dict[int, tuple[bytes, ...]]:
+def constructor_keys(functions: dict[int, ir.Function[ir.Lowered]]) -> dict[int, tuple[bytes, ...]]:
     # an empty constructor is a shape with no keys yet, which writes after it can grow
     return {op.source.expression: op.keys + op.grown for function in functions.values()
             for block in function.blocks + function.unreachable for op in block.operations
             if isinstance(op, ir.Allocate) and (op.keys or op.array == op.hash == 0)}
 
 
-def grown_keys(functions: dict[int, ir.Function], analyses: FunctionAnalyses) -> dict[int, set[bytes]]:
+def grown_keys(functions: dict[int, ir.Function[ir.Lowered]], analyses: FunctionAnalyses) -> dict[int, set[bytes]]:
     summaries = analyses.summaries
     found: dict[int, set[bytes]] = {}
     for fid in functions:
@@ -466,7 +466,7 @@ def grown_keys(functions: dict[int, ir.Function], analyses: FunctionAnalyses) ->
     return found
 
 
-def named_accesses(functions: dict[int, ir.Function], analyses: FunctionAnalyses) -> Iterable[frozenset[int]]:
+def named_accesses(functions: dict[int, ir.Function[ir.Lowered]], analyses: FunctionAnalyses) -> Iterable[frozenset[int]]:
     """The constructor sites of the tables each access by a constant string key can find, method calls' receivers
     among them, for the accesses whose tables are all known."""
     for fid in functions:
@@ -482,10 +482,11 @@ def named_accesses(functions: dict[int, ir.Function], analyses: FunctionAnalyses
                 yield shapes.sites
 
 
-def grow_constructors(functions: dict[int, ir.Function], grown: dict[int, set[bytes]]) -> dict[int, ir.Function]:
+def grow_constructors(functions: dict[int, ir.Function[ir.Lowered]], grown: dict[int, set[bytes]]) -> dict[int,
+                      ir.Function[ir.Lowered]]:
     """The functions with each constructor given slots for the keys written after it. Only the allocations
     change, so every value and program point keeps its identity, and what the value flow found still holds."""
-    def grow(op: ir.Operation) -> ir.Operation:
+    def grow(op: ir.Operation[ir.Lowered]) -> ir.Operation[ir.Lowered]:
         if not isinstance(op, ir.Allocate) or op.source.expression not in grown:
             return op
         keys = op.keys + tuple(sorted(grown[op.source.expression]))
@@ -493,11 +494,11 @@ def grow_constructors(functions: dict[int, ir.Function], grown: dict[int, set[by
             return op
         return replace(op, fields=len(keys), grown=keys[len(op.keys):])
 
-    def block(b: ir.Block) -> ir.Block:
+    def block(b: ir.Block[ir.Lowered]) -> ir.Block[ir.Lowered]:
         operations = tuple(grow(op) for op in b.operations)
         return b if operations == b.operations else replace(b, operations=operations)
 
-    result: dict[int, ir.Function] = {}
+    result: dict[int, ir.Function[ir.Lowered]] = {}
     for fid, function in functions.items():
         blocks, unreachable = tuple(map(block, function.blocks)), tuple(map(block, function.unreachable))
         changed = blocks != function.blocks or unreachable != function.unreachable

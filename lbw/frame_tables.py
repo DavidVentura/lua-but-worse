@@ -47,7 +47,7 @@ def frame_table(flow: ValueFlow, site: int, layout_keys: Optional[frozenset[byte
     return FrameTable.COUNTED
 
 
-def takes_arena(function: ir.Function) -> bool:
+def takes_arena(function: ir.Function[ir.Lowered]) -> bool:
     """Whether a function's tables in frame storage, or any it builds as it goes, come from the frame arena."""
     if function.frame_storage:
         return True
@@ -56,7 +56,8 @@ def takes_arena(function: ir.Function) -> bool:
                for block in function.blocks for op in block.operations)
 
 
-def calling_into_arena(emitted: dict[int, list[ir.Function]], scans: Mapping[int, "FunctionEffects"]) -> frozenset[int]:
+def calling_into_arena(emitted: dict[int, list[ir.Function[ir.Lowered]]],
+                       scans: Mapping[int, "FunctionEffects"]) -> frozenset[int]:
     """The functions some call of which can take from the frame arena: a call of a function that takes from it or
     calls into it, or of code the flow can't name, as a builtin calling back or a metamethod can be."""
     callees: dict[int, set[int]] = {}
@@ -82,7 +83,8 @@ def calling_into_arena(emitted: dict[int, list[ir.Function]], scans: Mapping[int
     return frozenset(fid for fid, called in callees.items() if fid in unnamed or called & touching)
 
 
-def written_after_building(functions: Mapping[int, ir.Function], operations: OperationEffects) -> Optional[dict[int, Keys]]:
+def written_after_building(functions: Mapping[int, ir.Function[ir.Lowered]],
+                           operations: OperationEffects) -> Optional[dict[int, Keys]]:
     """By allocation site, the keys anything but the constructor that builds a table may write to it, or None when
     some code the flow can't follow may write any table."""
     found: list[Writes] = []
@@ -97,7 +99,8 @@ def written_after_building(functions: Mapping[int, ir.Function], operations: Ope
     return Writes.joined(found).sites()
 
 
-def whole_call(definitions: Callable[[ir.Value], Optional[ir.Operation]], kind_of: Callable[[LocalRef], Optional[str]],
+def whole_call(definitions: Callable[[ir.Value], Optional[ir.Operation[ir.Lowered]]],
+               kind_of: Callable[[LocalRef], Optional[str]],
                value: ir.Value) -> bool:
     """Whether the value is one the frame doesn't own and that something else keeps alive for the whole call: a
     parameter the backend borrows from the caller, or an upvalue never assigned, which the closure holds."""
@@ -119,10 +122,10 @@ def lendable(written: Optional[dict[int, Keys]], site: int, key: bytes) -> bool:
     return written is not None and not overlaps(written.get(site, frozenset()), frozenset({key}))
 
 
-def own_frame_sites(plans: Mapping[int, list[ir.Function]]) -> dict[int, ir.Allocate]:
+def own_frame_sites(plans: Mapping[int, list[ir.Function[ir.Lowered]]]) -> dict[int, ir.Allocate[ir.Lowered]]:
     """The constructor sites every plan of every function builds in that frame's own storage, by their constructor:
     never on the heap, nor where a caller says, which can be the heap."""
-    found: dict[int, ir.Allocate] = {}
+    found: dict[int, ir.Allocate[ir.Lowered]] = {}
     elsewhere: set[int] = set()
     for functions in plans.values():
         for op in (op for function in functions for block in function.blocks for op in block.operations):

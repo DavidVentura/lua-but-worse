@@ -2,7 +2,7 @@ from collections import deque
 from collections.abc import Mapping
 from dataclasses import replace
 from types import MappingProxyType
-from typing import Optional, TypeGuard, TypeVar
+from typing import Optional, TypeGuard, TypeVar, cast
 
 from . import ir
 from .builtin_facts import Builtin
@@ -10,23 +10,24 @@ from .known import settle
 from .lattice import Body, Shapes
 from .resolve import Binding, LocalRef
 from .table_facts import Access, TableFacts
-from .flow_facts import OperationKey, operation_key
+from .flow_facts import OperationKey, lowered_as_solved, operation_key
 from .table_writes import KeyClass, OperationEffect, OperationEffects, TableWrites, Writes
 from .valueflow import Primitive, Table, ValueFlow
 
 
-def executable(function: ir.Function, flow: ValueFlow, facts: Mapping[str, Builtin], body: Body = Body.GENERIC) -> ir.Function:
+def executable(function: ir.Function[ir.Solved], flow: ValueFlow, facts: Mapping[str, Builtin],
+               body: Body = Body.GENERIC) -> ir.Function[ir.Lowered]:
     reached, edges = flow.reached(function.index, body), flow.edges(function.index, body)
     blocks = []
     for block in function.blocks:
-        if (block.index, 0) not in reached:
+        if not reached.at(block, 0):
             continue
-        operations = tuple(op for position, op in enumerate(block.operations) if (block.index, position) in reached)
+        operations = tuple(op for position, op in enumerate(block.operations) if reached.at(block, position))
         operations = tuple(replace(op, incoming=tuple((source, value) for source, value in op.incoming
                                                      if (source, block.index) in edges))
                            if isinstance(op, ir.Phi) else op for op in operations)
         end = block.end
-        if (block.index, len(block.operations)) not in reached:
+        if not reached.at(block, len(block.operations)):
             end = ir.Unreachable()
         elif isinstance(end, ir.Branch):
             targets = tuple(target for target in ir.successors(end) if (block.index, target) in edges)
@@ -37,14 +38,24 @@ def executable(function: ir.Function, flow: ValueFlow, facts: Mapping[str, Built
         blocks.append(replace(block, operations=operations, end=end))
     if not blocks:
         blocks = [ir.Block(function.blocks[0].index, (), ir.Unreachable())]
-    blocks, walking_calls = walked(function, blocks, flow)
-    blocks = without_unfinished_constructors(reverse_postorder(blocks))
+    lowered, walking_calls = walked(function, blocks, flow)
+    lowered = without_unfinished_constructors(reverse_postorder(lowered))
     # a body of known kinds can run less than the generic one storage was planned for
-    return settle(replace(function, blocks=tuple(blocks), unreachable=(), calls=function.calls | walking_calls),
+    return settle(ir.Function(index=function.index, params=function.params, variadic=function.variadic,
+                              blocks=tuple(lowered), regions=function.regions, has_goto=function.has_goto,
+                              expressions=function.expressions, calls=function.calls | walking_calls,
+                              frame_storage=function.frame_storage, result_storage=function.result_storage),
                   flow, body, facts).function
 
 
-def walked(function: ir.Function, blocks: list[ir.Block], flow: ValueFlow) -> tuple[list[ir.Block], dict[int, ir.Invocation]]:
+def _kept(op: ir.Operation[ir.Solved]) -> ir.Operation[ir.Lowered]:
+    # lowering keeps the very operation where it changes nothing, so what the solve found of it by its first result
+    # or by its id (flow_facts.operation_key) still holds
+    return cast(ir.Operation[ir.Lowered], op)
+
+
+def walked(function: ir.Function[ir.Solved], blocks: list[ir.Block[ir.Solved]],
+           flow: ValueFlow) -> tuple[list[ir.Block[ir.Lowered]], dict[int, ir.Invocation]]:
     """The blocks with each generic for made the loop value-flow found it to be (ValueFlow.walk): a builtin's loop
     walking its table, or the call of its function at each step. A loop all(), pairs() or ipairs() start walks the
     call's first argument without the call being made, and the values it gave are then the loop's own. What goes
@@ -54,7 +65,7 @@ def walked(function: ir.Function, blocks: list[ir.Block], flow: ValueFlow) -> tu
     fid = function.index
     starts = {op.result: op for block in blocks for op in block.operations if isinstance(op, ir.IterationStart)}
     if not starts:
-        return blocks, {}
+        return [ir.Block(block.index, tuple(map(_kept, block.operations)), block.end) for block in blocks], {}
     walks = {value: flow.walk(fid, start.loop) for value, start in starts.items()}
     definitions = {result: op for block in blocks for op in block.operations for result in ir.results(op)}
     uses: dict[ir.Value, int] = {}
@@ -62,12 +73,12 @@ def walked(function: ir.Function, blocks: list[ir.Block], flow: ValueFlow) -> tu
         for op in list(block.operations) + [block.end]:
             for value in ir.operands(op):
                 uses[value] = uses.get(value, 0) + 1
-    made: dict[int, list[ir.Operation]] = {}
+    made: dict[int, list[ir.Operation[ir.Lowered]]] = {}
 
     def nil_called(value: ir.Value) -> Optional[ir.Value]:
         return value if Primitive.NIL in flow.value(fid, value) else None
 
-    def becomes(op: ir.Operation, *operations: ir.Operation) -> None:
+    def becomes(op: ir.Operation[ir.Solved], *operations: ir.Operation[ir.Lowered]) -> None:
         made[id(op)] = list(operations)
 
     lowered = {block.index: block for block in function.blocks}
@@ -126,20 +137,25 @@ def walked(function: ir.Function, blocks: list[ir.Block], flow: ValueFlow) -> tu
             assert isinstance(definitions[picked], ir.Pick) and uses[picked] == 1, "a loop's own value used elsewhere"
             becomes(definitions[picked])
         becomes(definitions[start.control], ir.IteratorState(start.result, kind, start.argument, called))
-        becomes(start, ir.IteratorControl(start.control, kind, start.result) if kind.metamethod is not None
-                else ir.Constant(start.control, None))
+        if kind.metamethod is not None:
+            becomes(start, ir.IteratorControl(start.control, kind, start.result))
+        else:
+            becomes(start, ir.Constant(start.control, None))
     for block in blocks:
         for op in block.operations:
             if isinstance(op, ir.IterationStep) and block.index not in gone:
                 start, kind = starts[op.start], walks[op.start]
-                becomes(op, ir.step_call(start, op) if kind is None else ir.IteratorNext(
-                    op.result, kind, start.result, op.control, kind == ir.IteratorKind.ALL and op.may_equal, op.loop))
-    return [replace(block, operations=tuple(new for op in block.operations for new in made.get(id(op), (op,))),
-                    end=ends.get(block.index, block.end))
+                if kind is None:
+                    becomes(op, ir.step_call(start, op))
+                else:
+                    becomes(op, ir.IteratorNext(op.result, kind, start.result, op.control,
+                                                kind == ir.IteratorKind.ALL and op.may_equal, op.loop))
+    return [ir.Block(block.index, tuple(new for op in block.operations for new in made.get(id(op), (_kept(op),))),
+                     ends.get(block.index, block.end))
             for block in blocks if block.index not in gone], walking_calls
 
 
-def without_unfinished_constructors(blocks: list[ir.Block]) -> list[ir.Block]:
+def without_unfinished_constructors(blocks: list[ir.Block[ir.Lowered]]) -> list[ir.Block[ir.Lowered]]:
     """The blocks without the constructors whose last store never runs: a field value that always fails leaves a
     table nothing but the constructor's own stores ever sees."""
     needed = {op.result: len(op.keys) or op.fields for block in blocks for op in block.operations
@@ -159,7 +175,7 @@ def without_unfinished_constructors(blocks: list[ir.Block]) -> list[ir.Block]:
     return kept
 
 
-def reverse_postorder(blocks: list[ir.Block]) -> list[ir.Block]:
+def reverse_postorder(blocks: list[ir.Block[ir.Lowered]]) -> list[ir.Block[ir.Lowered]]:
     """The blocks with each after every block that dominates it. Code is emitted in this order, and once paths
     that never run are gone, a block can be dominated by one the lowering made after it: the arm of an `if` whose
     other arm always fails dominates the code after the `if`."""
@@ -187,7 +203,8 @@ Known = tuple[Fields, Locals, dict[ir.Value, ir.Value]]
 
 
 class _Forwarding:
-    def __init__(self, fid: int, function: ir.Function, writes: TableWrites, operations: Mapping[OperationKey, OperationEffect],
+    def __init__(self, fid: int, function: ir.Function[ir.Lowered], writes: TableWrites,
+                 operations: Mapping[OperationKey, OperationEffect],
                  flow: ValueFlow):
         self.fid, self.function, self.flow, self.writes, self.operations = fid, function, flow, writes, operations
         self.constants = {op.result: op.value for block in function.blocks for op in block.operations
@@ -245,7 +262,7 @@ class _Forwarding:
             return None
         return same.get(owner, owner), constant, ir.IndexMode.RAW
 
-    def written(self, op: ir.Operation) -> Writes:
+    def written(self, op: ir.Operation[ir.Lowered]) -> Writes:
         return self.operations[operation_key(op)].writes
 
     def kept(self, fields: Fields, writes: Writes) -> None:
@@ -289,7 +306,7 @@ class _Forwarding:
         found.update(same.values())
         return found
 
-    def step(self, op: ir.Operation, known: Known, mentioned: set[ir.Value]) -> Optional[ir.Alias]:
+    def step(self, op: ir.Operation[ir.Lowered], known: Known, mentioned: set[ir.Value]) -> Optional[ir.Alias[ir.Lowered]]:
         """Steps the state over the operation, changing it in place: a block runs on a copy of its own, as copying
         every field known at each operation of a long block would take time growing with its square. `mentioned` is
         what the state the block started from mentions."""
@@ -344,7 +361,7 @@ class _Forwarding:
         reached = self.flow.reached(self.fid, Body.GENERIC)
         blocks = {block.index: block for block in self.function.blocks}
         entry = self.function.blocks[0].index
-        if (entry, 0) not in reached:
+        if not reached.at(lowered_as_solved(self.function.blocks[0]), 0):
             return {}
         # the executable blocks end only where the flow went, and a call that is no loop goes on past what the
         # flow saw as its loop's blocks
@@ -374,7 +391,7 @@ class _Forwarding:
             mentioned = self.mentioned(known)
             known = self.copy(known)
             for position, op in enumerate(blocks[index].operations):
-                if (index, position) not in reached:
+                if not reached.at(lowered_as_solved(blocks[index]), position):
                     break
                 self.step(op, known, mentioned)
             if outs.get(index) == known:
@@ -388,7 +405,7 @@ class _Forwarding:
             mentioned = self.mentioned(known)
             known = self.copy(known)
             for position, op in enumerate(blocks[index].operations):
-                if (index, position) not in reached:
+                if not reached.at(lowered_as_solved(blocks[index]), position):
                     break
                 alias = self.step(op, known, mentioned)
                 if alias is not None:
@@ -415,7 +432,7 @@ def _common(maps: list[dict[K, ir.Value]]) -> dict[K, ir.Value]:
     return {item: value for item, value in first.items() if all(other.get(item) == value for other in rest)}
 
 
-def forwarding(functions: dict[int, ir.Function], writes: TableWrites, operations: OperationEffects,
+def forwarding(functions: dict[int, ir.Function[ir.Lowered]], writes: TableWrites, operations: OperationEffects,
                flow: ValueFlow) -> Mapping[int, Mapping[tuple[int, int], ir.Value]]:
     return MappingProxyType({fid: MappingProxyType(_Forwarding(fid, function, writes, operations[fid], flow).run())
                              for fid, function in functions.items()})

@@ -18,8 +18,9 @@ from . import ir
 from collections.abc import Mapping
 
 
-def forward_fields(functions: dict[int, ir.Function], facts: Mapping[int, Mapping[tuple[int, int], ir.Value]]) -> dict[int, ir.Function]:
-    def forwarded(op: ir.Operation, value: ir.Value) -> ir.Alias:
+def forward_fields(functions: dict[int, ir.Function[ir.Lowered]],
+                   facts: Mapping[int, Mapping[tuple[int, int], ir.Value]]) -> dict[int, ir.Function[ir.Lowered]]:
+    def forwarded(op: ir.Operation[ir.Lowered], value: ir.Value) -> ir.Alias[ir.Lowered]:
         (result,) = ir.results(op)
         return ir.Alias(result, value)
 

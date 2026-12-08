@@ -346,7 +346,8 @@ def site_tables(flow: valueflow.ValueFlow, shape_keys: dict[int, tuple[bytes, ..
                   fixed, valueflow.GLOBALS if globals_by_slot else None)
 
 
-def frame_built(functions: Iterable[tuple[int, ir.Function]], direct_calls: dict[int, dict[ir.Value, int]]) -> frozenset[int]:
+def frame_built(functions: Iterable[tuple[int, ir.Function[ir.Lowered]]],
+                direct_calls: dict[int, dict[ir.Value, int]]) -> frozenset[int]:
     """The constructor sites whose tables can be built in a frame's storage: those whose own frame keeps them, and
     those built where the caller says when some call, or operator calling its metamethod, passes a frame's."""
     functions = list(functions)
@@ -423,14 +424,12 @@ class CartGen:
             functions, starts = self.function_folder(builtins, runtime, builtin_folder, defined)
         folder = replace(builtin_folder, functions=functions, starts=starts)
         try:
-            self.lowered_functions = lower_functions(self.res, self.function_bodies(), self.known_globals,
-                                                     self.is_builtin, folder)
+            solved = lower_functions(self.res, self.function_bodies(), self.known_globals, self.is_builtin, folder)
         finally:
             if functions is not None:
                 functions.close()
-        flow = valueflow.solve(res, self.lowered_functions, self.is_builtin, self.direct, self.facts, entry_points,
+        flow = valueflow.solve(res, solved, self.is_builtin, self.direct, self.facts, entry_points,
                                defined.get("_init"), host_calls, order)
-        solved = self.lowered_functions
         self.lowered_functions = {fid: executable(function, flow, self.facts) for fid, function in solved.items()}
         self.type_summaries = valueflow.type_summaries(flow, res, self.lowered_functions, self.direct, self.facts)
         self.analyses = FunctionAnalyses(res, self.lowered_functions, self.type_summaries)
@@ -560,7 +559,8 @@ class CartGen:
         return frozenset(name for name, info in self.known_globals.items()
                          if name not in escaping and name not in loaded and not info.upvalues)
 
-    def call_dispatch(self, function: int, facts: FunctionFacts, op: ir.Call | ir.Compute) -> Optional[Dispatch]:
+    def call_dispatch(self, function: int, facts: FunctionFacts,
+                      op: ir.Call[ir.Lowered] | ir.Compute[ir.Lowered]) -> Optional[Dispatch]:
         """How a call through a value, a method call or an operator that may run a metamethod reaches what the flow
         shows it can call, when some of that can be called straight through a native entry: a resumable function's
         calls stay the runtime's, which can resume them."""
@@ -624,7 +624,7 @@ class CartGen:
         return dispatch
 
     @staticmethod
-    def handler_operand(facts: FunctionFacts, op: ir.Compute) -> Optional[ir.Value]:
+    def handler_operand(facts: FunctionFacts, op: ir.Compute[ir.Lowered]) -> Optional[ir.Value]:
         """The operand whose metatable an operator that may run a metamethod takes it from, when every table it can
         be is one the flow knows: the runtime takes the first's, as handler_arguments orders them, and the second's
         when the first isn't a table."""
@@ -879,7 +879,7 @@ class CartGen:
             self.function_names[key] = f"f{len(self.function_names)}_{self.global_safe(base.replace('.', '_').replace(':', '_'))}"
         return self.function_names[key]
 
-    def emitted_bodies(self) -> list[tuple[FunctionInfo, ir.Function, Body]]:
+    def emitted_bodies(self) -> list[tuple[FunctionInfo, ir.Function[ir.Lowered], Body]]:
         emitted = []
         pending = [self.res.main]
         while pending:
@@ -911,7 +911,7 @@ class CartGen:
                                         and engine_runs_init_once(self.chunk, self.res, self.init) else [])
         pinned = pinned_sites(self.lowered_functions, once, self.flow, framed)
         self.pinned = {site: handle for handle, site in enumerate(pinned)}
-        plans: dict[int, list[ir.Function]] = {}
+        plans: dict[int, list[ir.Function[ir.Lowered]]] = {}
         for info, function, _ in emitted:
             plans.setdefault(info.index, []).append(function)
         self.own_frame_sites = own_frame_sites(plans)

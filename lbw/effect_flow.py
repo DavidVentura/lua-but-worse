@@ -57,8 +57,8 @@ class EffectInputs:
     """What the solve found that the stratum asks: of the functions as compiled, the operations each context ran,
     each call's own callees, and of each function's values the sites of their tables, the keys they can write under
     and whether they can be numbers."""
-    functions: Mapping[int, ir.Function]
-    ran: Mapping["Context", list[ir.Operation]]
+    functions: Mapping[int, ir.Function[ir.Lowered]]
+    ran: Mapping["Context", list[ir.Operation[ir.Lowered]]]
     # by function, where the tables of each of its values come from (table_origins)
     origins: Mapping[int, Mapping[ir.Value, Origins]]
     calls: Mapping[tuple["Context", ir.Value], OwnCall]
@@ -302,7 +302,7 @@ class _Stratum:
     def own_targets(self, context: "Context") -> tuple[int, int]:
         return self.of("parameter effects", context), self.of("effects", context)
 
-    def operation(self, context: "Context", op: ir.Operation) -> None:
+    def operation(self, context: "Context", op: ir.Operation[ir.Lowered]) -> None:
         """What op does to captured variables, globals and tables, which each call of context does too."""
         function = context.function
         match op:

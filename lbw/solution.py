@@ -277,7 +277,7 @@ class _Facts:
         self.facts[family][key] = fact
 
 
-def _lines(function: ir.Function) -> dict[ir.Value, int]:
+def _lines(function: ir.Function[ir.Lowered]) -> dict[ir.Value, int]:
     """The source line each value of the function is made on."""
     found = {}
     line = 0
@@ -290,7 +290,7 @@ def _lines(function: ir.Function) -> dict[ir.Value, int]:
     return found
 
 
-def _places(cart: CartGen, functions: Iterable[ir.Function]) -> dict[str, str]:
+def _places(cart: CartGen, functions: Iterable[ir.Function[ir.Lowered]]) -> dict[str, str]:
     places = {}
     for info in [cart.res.main, *cart.res.functions.values()]:
         places[f"f{info.index}"] = "main chunk" if info.node is None else \
@@ -339,7 +339,8 @@ def _function_facts(facts: _Facts, names: _Names, cart: CartGen, flow: ValueFlow
             for index in range(len(info.params)):
                 facts.may("parameter", f"f{fid} {body.value} p{index}",
                           names.values(value for context in contexts for value in flow.context_parameter(context, index)))
-            facts.may("reached", f"f{fid} {body.value}", (f"b{block}.{position}" for block, position in flow.reached(fid, body)))
+            facts.may("reached", f"f{fid} {body.value}",
+                      (f"b{block}.{position}" for block, position in flow.reached(fid, body).positions))
             facts.may("edges", f"f{fid} {body.value}", (f"b{source}>b{target}" for source, target in flow.edges(fid, body)))
             returned = flow.return_count(fid, body)
             if returned is not None:
@@ -416,7 +417,7 @@ def _table_writes(names: _Names, summary: Summary) -> list[str]:
     return found
 
 
-def _store(op: ir.StoreIndex) -> str:
+def _store(op: ir.StoreIndex[ir.Lowered]) -> str:
     return f"v{op.owner.index}[v{op.key.index}]=v{op.value.index}"
 
 
