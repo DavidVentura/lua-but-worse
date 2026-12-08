@@ -2279,12 +2279,14 @@ class _Solver:
 
     # ---- reading and writing tables ----
 
-    def keys_of(self, field_key: int, new: frozenset) -> frozenset:
+    def keys_of(self, field_key: int, new: frozenset, named: bool) -> frozenset:
         """The keys an access uses: past MEGAMORPHIC constant strings, any string, which every field answers to,
-        so that one access isn't followed once per name the cart has."""
-        if self.bits_held(field_key).bit_count() > MEGAMORPHIC:
-            return frozenset(Primitive.STRING if isinstance(k, Str) else k for k in new)
-        return new
+        so that one access isn't followed once per name the cart has. named is whether the access has had a
+        constant string: past MEGAMORPHIC it uses any string then, whichever key took it past."""
+        if self.bits_held(field_key).bit_count() <= MEGAMORPHIC:
+            return new
+        found = frozenset(k for k in new if not isinstance(k, Str))
+        return found | {Primitive.STRING} if named else found
 
     def tables_and_keys(self, owner: int, field_key: int, first: Callable[[tuple[int, ...]], None],
                         react: Callable[[int, frozenset], None], project: Callable[[AbstractValue], AbstractValue]):
@@ -2294,6 +2296,7 @@ class _Solver:
         reaction for every table."""
         sites: list[int] = []
         seen: set[AbstractValue] = set()
+        named = False
         # every site has had these: one that came later had all seen keys then, as keys_of gave them
         sent: set[AbstractValue] = set()
 
@@ -2306,13 +2309,15 @@ class _Solver:
                 return
             first(found)
             for site in found:
-                react(site, frozenset(map(project, self.keys_of(field_key, frozenset(seen)))))
+                react(site, frozenset(map(project, self.keys_of(field_key, frozenset(seen), named))))
 
         def keys(new):
+            nonlocal named
             fresh = not seen
             seen.update(new)
+            named = named or any(isinstance(k, Str) for k in new)
             # most keys an access gains past MEGAMORPHIC, or that aren't strings or numbers, are one to the tables
-            projected = frozenset(map(project, self.keys_of(field_key, new))) - sent
+            projected = frozenset(map(project, self.keys_of(field_key, new, named))) - sent
             sent.update(projected)
             if fresh and sites:
                 first(tuple(sites))

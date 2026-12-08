@@ -8,7 +8,7 @@ import pytest
 
 from conftest import EVALUATOR
 from lbw.solution import FAMILIES, Category, Direction, Solution, compare, dump, from_json, main, to_json, widened
-from lbw.valueflow import Shuffled, Worklist
+from lbw.valueflow import MEGAMORPHIC, Shuffled, Worklist
 from test_lbw_cases import ROOT
 from test_lbw_deterministic import cart_lua
 
@@ -38,6 +38,25 @@ def test_what_the_solve_finds_is_the_same_in_any_order_it_takes_its_work_in(cart
         other = dump(EVALUATOR, lua, cart.stem, [CONSOLE], order)
         assert compare(queued, other) == [], order
         assert to_json(other) == to_json(queued), order
+
+
+# names and the nil a miss gives fill an access's keys up to MEGAMORPHIC, and a number takes them past it
+NAMES = ",".join(f'"k{i}"' for i in range(MEGAMORPHIC - 1))
+PAST_MEGAMORPHIC = f'''
+names={{{NAMES}}}
+function _init()
+    local t={{k0=1, k1="a"}}
+    local k=names[flr(rnd(#names))+1]
+    if rnd(1)<0.5 then k=flr(rnd(2)) end
+    print(t[k])
+end
+'''
+
+
+def test_an_access_past_megamorphic_reads_any_string_whichever_key_took_it_past():
+    for order in (Worklist.QUEUED, Worklist.REVERSED, Shuffled(1), Shuffled(2)):
+        found = dump(EVALUATOR, PAST_MEGAMORPHIC, "keys", [], order)
+        assert any(key.endswith(" string LUA") for key in found.facts["lookup"]), order
 
 
 def test_facts_are_named_by_the_source_and_joined_over_contexts():
