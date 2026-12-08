@@ -437,6 +437,7 @@ class FunctionEmitter:
                 variables = frozenset(b.var for b, k in self.kinds.items() if k == kind and isinstance(b, LocalRef))
                 for var, color in color_locals(self.function, variables).items():
                     self.colors[var] = f"{prefix}{color}"
+        self.uses_at = self.block_uses()
         self.liveness()
 
     def find_constructors(self) -> dict[int, tuple[ir.Value, int]]:
@@ -861,19 +862,15 @@ class FunctionEmitter:
         return uses
 
     def liveness(self) -> None:
-        used_at: dict[int, dict[int, set[Live]]] = {b: {} for b in self.blocks}
-        for value, positions in self.uses.items():
-            for b, position in positions:
-                used_at[b].setdefault(position, set()).add(value)
         use_sets, def_sets = {}, {}
         for block in self.function.blocks:
             used, defined = set(), set()
             for i, op in enumerate(block.operations):
-                for item in self.with_sources(used_at[block.index].get(i, set()) | self.binding_uses(op)):
+                for item in self.with_sources(self.uses_at[block.index][i] | self.binding_uses(op)):
                     if item not in defined:
                         used.add(item)
                 defined |= set(ir.results(op)) | self.binding_definitions(op)
-            end = self.with_sources(used_at[block.index].get(len(block.operations), set()))
+            end = self.with_sources(self.uses_at[block.index][len(block.operations)])
             used |= end - defined
             use_sets[block.index], def_sets[block.index] = used, defined
         # a phi's result is defined on entry to its block, so predecessors don't keep it alive
@@ -960,7 +957,7 @@ class FunctionEmitter:
             if validity == Validity.MUTABLE and isinstance(source, ir.Value) and source in self.bundles \
                     and op is self.bundles[source].consumer and i < last:
                 return Disturbance.UNKNOWN
-            if validity == Validity.BINDING and self.runs_code(op) and isinstance(source, LocalRef) and source.var.boxed:
+            if validity == Validity.BINDING and isinstance(source, LocalRef) and source.var.boxed and self.runs_code(op):
                 return Disturbance.BINDING
         return None
 
@@ -1369,7 +1366,7 @@ class FunctionEmitter:
             scoped = not self.resumable
             if scoped:
                 self.emit("{")
-            uses_at = self.block_uses(block)
+            uses_at = self.uses_at[block.index]
             self.c_locals.begin_statement()
             for (i, op), (live_after, live_before) in zip(enumerate(block.operations),
                                                           self.block_liveness(block, uses_at), strict=True):
@@ -1403,12 +1400,12 @@ class FunctionEmitter:
     def where(self) -> str:
         return self.cart.c_string(f"{self.cart.source_name}:{self.line} in {self.c_name}".encode())
 
-    def block_uses(self, block: ir.Block) -> list[set[Live]]:
-        uses_at: list[set[Live]] = [set() for _ in range(len(block.operations) + 1)]
+    def block_uses(self) -> dict[int, list[set[Live]]]:
+        uses_at: dict[int, list[set[Live]]] = {block.index: [set() for _ in range(len(block.operations) + 1)]
+                                               for block in self.function.blocks}
         for value, positions in self.uses.items():
             for b, p in positions:
-                if b == block.index:
-                    uses_at[p].add(value)
+                uses_at[b][p].add(value)
         return uses_at
 
     def parameters(self) -> None:
