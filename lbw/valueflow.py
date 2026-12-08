@@ -17,7 +17,7 @@ from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, field
 from enum import Enum, auto
 from functools import cache
-from typing import Callable, Iterable, Optional, TypeVar
+from typing import Callable, Iterable, Optional, TypeVar, final
 
 from . import ir, p8scii
 from .fix32 import reads_as_number
@@ -821,6 +821,16 @@ class _Without:
     excluded: int
 
 
+@final
+@dataclass(frozen=True)
+class _Within:
+    """A watcher passing on what its node gains that other holds too. Two of them, one on each node, give target
+    what both nodes hold: the tables of a chain that answer a name with a function, say, without a node or an edge
+    for each table of each chain."""
+    target: int
+    other: int
+
+
 @dataclass
 class _ChainFollowers:
     """What follows a site's chain of __index or __newindex tables: for each key read or written along it, what
@@ -856,7 +866,7 @@ class Shuffled:
 WorklistOrder = Worklist | Shuffled
 
 
-_Watcher = Callable[[frozenset[AbstractValue]], None] | _Without
+_Watcher = Callable[[frozenset[AbstractValue]], None] | _Without | _Within
 _Reaction = tuple[_Watcher, int]
 _CountReaction = tuple[Callable[[ResultCount], None], ResultCount]
 _Queued = TypeVar("_Queued")
@@ -1151,7 +1161,12 @@ class _Solver:
             targets.add(target)
         self.add_bits(target, self.sets[source])
 
-    def watch(self, node: int, react: Callable[[frozenset], None] | _Without):
+    def edge_within(self, source: int, other: int, target: int) -> None:
+        """target gets what source and other both hold."""
+        self.watch(source, _Within(target, other))
+        self.watch(other, _Within(target, source))
+
+    def watch(self, node: int, react: Callable[[frozenset], None] | _Without | _Within):
         """Calls react with what node holds now, and again with every value it gains."""
         if self.representative[node] != node:
             node = self.find(node)
@@ -1187,6 +1202,8 @@ class _Solver:
                 react, values = self.next_reaction()
                 if type(react) is _Without:
                     self.add_bits(react.target, values & ~react.excluded)
+                elif type(react) is _Within:
+                    self.add_bits(react.target, values & self.bits_held(react.other))
                 else:
                     react(self.decode(values))
                 continue
@@ -1222,6 +1239,9 @@ class _Solver:
                 for react in self.watchers_in_order(self.watchers[node]):
                     if type(react) is _Without:
                         self.add_bits(react.target, new & ~react.excluded)
+                        continue
+                    if type(react) is _Within:
+                        self.add_bits(react.target, new & self.bits_held(react.other))
                         continue
                     if values is None:
                         values = self.decode(new)
@@ -2052,8 +2072,7 @@ class _Solver:
         be a function."""
         node = self.node(("chain functions", site, name))
         if self.once(("chain functions", site, name)):
-            self.each_batch(self.chain(site, name), lambda tables: self.edge(
-                self.batch_union(("functions handled", name), tables, lambda c: self.function_handled(c, name)), node))
+            self.handled_tables(self.chain(site, name), name, node)
         return node
 
     def chain(self, site: int, name: bytes) -> int:
@@ -2066,13 +2085,17 @@ class _Solver:
             self.batch_union(("chains", name), handlers, lambda handler: self.chain(handler, name)), chain))
         return chain
 
-    def function_handled(self, site: int, name: bytes) -> int:
-        """site's own table once its name can be a function, for every chain it's on."""
-        node = self.node(("function handled", site, name))
-        if self.once(("function handled", site, name)):
-            self.watch(self.handlers(site, name), lambda new: self.add(node, {Table(site)})
-                       if not self.bits_held(node) and any(_functions(f) for f in new) else None)
-        return node
+    def handled_tables(self, tables: int, name: bytes, target: int) -> None:
+        """target gets the tables among tables, which hold tables along chains of name tables, whose name can be a
+        function. Which tables those are is found once for every chain: most chains share most of their tables with
+        many others, and a node of each chain's own for each batch of tables it gains is rarely another chain's."""
+        chained = self.node(("chained", name))
+        handled = self.node(("functions handled", name))
+        self.edge(tables, chained)
+        if self.once(("chained", name)):
+            self.each_table(chained, lambda site: self.watch(self.handlers(site, name), lambda new: self.add(
+                handled, {Table(site)}) if any(_functions(f) for f in new) else None))
+        self.edge_within(tables, handled, target)
 
     def index_call(self, key: tuple, site: int, keys: int) -> int:
         """What the __index functions of the tables an access reads give it, called with any of keys. They are one
@@ -2289,8 +2312,7 @@ class _Solver:
         function, which every access of the same range from site's tables shares."""
         node = self.node(("asking functions", bound, site))
         if self.once(("asking functions", bound, site)):
-            self.each_batch(self.asking(bound, site), lambda tables: self.edge(self.batch_union(
-                ("functions handled", b"__index"), tables, lambda c: self.function_handled(c, b"__index")), node))
+            self.handled_tables(self.asking(bound, site), b"__index", node)
         return node
 
     def bounded_lookup(self, bound: Range, site: int, k: AbstractValue, mode: ir.IndexMode) -> int:

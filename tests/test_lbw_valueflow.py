@@ -1230,3 +1230,23 @@ def test_an_access_calls_the_index_and_newindex_functions_of_every_table_it_reac
     x = flow.variable(variable(infos, "main", "x"))
     assert Primitive.NUMBER in x and {Primitive.STRING, Str(b"s")} & x and Primitive.TRUE in x, x
     assert Primitive.FALSE in flow.variable(variable(infos, "main", "w"))
+
+
+def test_the_tables_of_every_chain_whose_index_can_be_a_function_are_found_in_one_node(monkeypatch):
+    # each object's chain is its own batch of tables, which a node of each chain's own for each batch gathered again
+    solvers = []
+    init = valueflow._Solver.__init__
+
+    def capture(self, *arguments):
+        solvers.append(self)
+        init(self, *arguments)
+    monkeypatch.setattr(valueflow._Solver, "__init__", capture)
+    levels, objects = 6, 40
+    chain = ["local c0 = setmetatable({}, {__index = function(t, k) return 'found' end}) c0.__index = c0"] + [
+        f"local c{i} = setmetatable({{}}, c{i - 1}) c{i}.__index = c{i}" for i in range(1, levels)]
+    made = [f"local o{i} = setmetatable({{}}, {{__index = c{i % levels}}}) x = o{i}.missing" for i in range(objects)]
+    flow, _ = solved("function main()\n" + "\n".join(chain + made) + "\nend")
+    assert Str(b"found") in flow.global_("x")
+    solver = solvers[-1]
+    handled = [key for key in solver.ids if key[0] in ("functions handled", "function handled")]
+    assert len(handled) <= 2, handled
