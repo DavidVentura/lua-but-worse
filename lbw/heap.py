@@ -16,7 +16,8 @@ CALL_NODES = frozenset({"v", "param", "normal", "normal access", "normal operati
 CHAIN_NODES = frozenset({"chain", "chains", "merged chain", "chained", "asking", "askings", "custom tables",
                          "index tables", "newindex tables"})
 # what a write stores on its way into the tables it writes, each of which looks at what it gains for itself
-STORE_NODES = frozenset({"stored", "site stored", "slot written", "merged stored"})
+STORE_NODES = frozenset({"site stored", "sites stored", "slot written", "merged stored", "number stored",
+                         "numbers stored", "number chained", "numbers chained", "tables keys"})
 CALL_BUNDLES = frozenset({"b", "va", "ret", "args", "call args", "context args", "invoke args", "vals", "shift",
                           "prepend", "receiver", "merged args", "merged result", "each"})
 

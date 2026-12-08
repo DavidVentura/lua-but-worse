@@ -163,6 +163,32 @@ class EveryGlobal(Enum):
     EVERY = "every global"
 
 
+class Reach(Enum):
+    """What an operation reaching a value records it as: a call's callee, or a metamethod an operator or access
+    runs."""
+    CALLEES = "callees"
+    HANDLED = "handled"
+
+
+class Flow(Enum):
+    """Which way values go between a read or write along a chain and what it does along every merged chain."""
+    INTO = "into"
+    OUT = "out"
+
+
+class Sizing(Enum):
+    """How a write with number keys changes the length of the tables it writes, but for a bounded one's: one
+    building a table keeps it, any other may resize it."""
+    KEPT = "kept"
+    RESIZES = "resizes"
+
+
+class NumberStore(Enum):
+    """Where a write with number keys puts its element: at the end of the tables (t[#t+1]), or anywhere."""
+    AT_END = "at end"
+    ANYWHERE = "anywhere"
+
+
 # the globals an operation can read through the global table, held as a value
 GlobalReads = frozenset[str] | EveryGlobal
 
@@ -982,10 +1008,11 @@ class _KeyedCall:
 @dataclass
 class _ChainFollowers:
     """What follows a site's chain of __index or __newindex tables: for each key read or written along it, what
-    takes each table of the chain and what takes its merge, and what of the chain they have taken."""
-    followers: list[tuple[Callable[[int], None], Callable[[], None]]]
+    takes each batch of the tables the site's metatables hold under the name and what takes the chain's merge, the
+    batches they have taken, and the constructors along the chain until it merges."""
+    followers: list[tuple[Callable[[frozenset[int]], None], Callable[[], None]]]
     constructors: set[int] = field(default_factory=set)
-    seen: list[int] = field(default_factory=list)
+    seen: list[frozenset[int]] = field(default_factory=list)
     merged: bool = False
 
 
@@ -1220,7 +1247,8 @@ class _Solver:
         # the accesses whose bound stopped holding once a loop it needed was found to be another, and the sites
         # the writes among them kept the length of while it held
         self.lapsed: set[tuple] = set()
-        self.kept_lengths: dict[tuple, set[int]] = defaultdict(set)
+        # by bounded access writing number keys, the tables it reached as the bound held, how and where
+        self.bounded_stores: dict[tuple, list[tuple[frozenset[int], NumberStore, ir.IndexMode]]] = defaultdict(list)
         # sites whose tables are built at a known length with no holes, unless an element can be nil: split calls
         # and constructors of only positional values
         self.dense_sites: set[int] = set()
@@ -1809,17 +1837,33 @@ class _Solver:
         """Makes the first of component, nodes that are their own representatives, the representative of all.
         What each has passed on so far, it passes on what the others hold besides, so every edge and watcher sees each
         value once as before."""
-        merged = 0
-        for node in component:
-            merged |= self.sets[node]
         head = component[0]
         members = set(component)
-        targets: set[int] = set()
-        watchers: list[Callable] = []
+        merged = 0
+        passed = []
         for node in component:
-            missed = merged & ~(self.sets[node] & ~self.delta[node])
+            merged |= self.sets[node]
+            passed.append(self.sets[node] & ~self.delta[node])
+        for node in component:
+            self.representative[node] = head
+        # the head keeps its own edges and watchers: joining a node to one that passes its values to many (join)
+        # costs what the node has, rather than going over all the head's
+        found = self.edges[head]
+        targets: set[int] = set() if found is None else {found} if isinstance(found, int) else found
+        targets.difference_update(members)
+        watchers: list[Callable] = self.watchers[head] or []
+        self.sets[head] = merged
+        self.delta[head] = 0
+        missed = merged & ~passed[0]
+        if missed:
+            for target in tuple(targets):
+                self.add_bits(target, missed)
+            for react in watchers:
+                self.reactions.append((react, missed))
+        for node, before in zip(component[1:], passed[1:]):
+            missed = merged & ~before
             for target in _targets(self.edges[node], self.find):
-                if target in members:
+                if target == head:
                     continue
                 targets.add(target)
                 if missed:
@@ -1828,7 +1872,6 @@ class _Solver:
                 watchers.append(react)
                 if missed:
                     self.reactions.append((react, missed))
-            self.representative[node] = head
             self.delta[node] = 0
             self.sets[node] = 0
             self.edges[node] = None
@@ -1838,7 +1881,6 @@ class _Solver:
         self.lasting[head] = lasting
         if lasting and merged & self.guarded:
             self.escape_bits(merged & self.guarded)
-        self.sets[head] = merged
         self.edges[head] = targets or None
         self.watchers[head] = watchers or None
 
@@ -2355,17 +2397,34 @@ class _Solver:
 
     def reached(self, key: tuple, callee: AbstractValue):
         """Records that the call, operator or access of key can reach callee."""
+        if key == MERGED:
+            self.add(self.node(("merged reached",)), {callee})
+            return
+        record = self.reach_record(key)
+        if record is not None:
+            self.recorded_reach(record).add(callee)
+
+    @staticmethod
+    def reach_record(key: tuple) -> Optional[tuple[Reach, int, ir.Value | int]]:
+        """Where what the call, operator or access of key can reach is recorded: by its function and operation,
+        whichever context it runs in."""
         match key:
             case ("call", Context() as caller, ir.Value() as call):
-                self.callees[caller.function, call].add(callee)
+                return Reach.CALLEES, caller.function, call
             case ("call", *_):
                 raise AssertionError(f"a call outside a context: {key}")
             case ("operator", Context() as caller, ir.Value() as operation, _) | \
                     ("index", ("load", Context() as caller, ir.Value() as operation)) | \
                     ("newindex", ("store", Context() as caller, int() as operation)):
-                self.handled[caller.function, operation].add(callee)
-            case ("megamorphic",):
-                self.add(self.node(("merged reached",)), {callee})
+                return Reach.HANDLED, caller.function, operation
+        return None
+
+    def recorded_reach(self, record: tuple[Reach, int, ir.Value | int]) -> set[AbstractValue]:
+        reach, function, operation = record
+        if reach == Reach.CALLEES:
+            assert isinstance(operation, ir.Value)
+            return self.callees[function, operation]
+        return self.handled[function, operation]
 
     def method_call(self, key: tuple, access: tuple, receivers: int, name: bytes, method: int, args: list[int],
                     result: tuple):
@@ -2391,6 +2450,9 @@ class _Solver:
         self.watch(self.node(("index results", access)), lambda new: call(new, args))
 
         def sites(new):
+            # merged, the call takes every receiver at once, and a site's own is followed for nothing
+            if merged:
+                return
             for o in new:
                 if isinstance(o, Table):
                     given = [self.receiver(args, o.site)] + args[1:]
@@ -2454,7 +2516,10 @@ class _Solver:
             self.edge(self.pos(("merged result",), j), self.pos(result, j))
         callees = self.node(("merged callees",))
         self.watch(callee, lambda new: self.add(callees, [c for c in new if accept(c)]))
-        self.watch(self.node(("merged reached",)), lambda new: [self.reached(key, c) for c in new])
+        # what the merged call reaches is recorded once for each operation, however many contexts it runs in
+        record = self.reach_record(key)
+        if record is not None and self.once(("merged reached", record)):
+            self.watch(self.node(("merged reached",)), lambda new: self.recorded_reach(record).update(new))
         caller = self.frame(key)
         if caller is not None:
             self.link_frames(caller, MERGED, key)
@@ -2481,10 +2546,6 @@ class _Solver:
         elements = self.node(("stepped", key))
         self.edge(self.elements(site), elements)
         self.compared(("step",) + key, elements)
-
-    def metamethod(self, key: tuple, site: int, name: bytes, react: Callable[[AbstractValue], None]):
-        """Calls react with each value that a metatable of site's tables holds under name."""
-        self.watch(self.handlers(site, name), lambda new: [react(f) for f in new])
 
     def shown(self, site: int) -> int:
         """What getmetatable gives for site's tables once they have a metatable or nil: a metatable holding
@@ -2629,28 +2690,31 @@ class _Solver:
         found = frozenset(k for k in new if not isinstance(k, Str))
         return found | {Primitive.STRING} if named else found
 
-    def tables_and_keys(self, owner: int, field_key: int, first: Callable[[tuple[int, ...]], None],
-                        react: Callable[[int, frozenset], None], project: Callable[[AbstractValue], AbstractValue]):
-        """Calls react with each site whose tables owner can hold and the keys field_key gains, as project tells
-        them apart, once for each pair, and first with the sites as they come in once it has a key. An access can
+    def tables_and_keys(self, owner: int, field_key: int, first: Callable[[frozenset[int]], None],
+                        react: Callable[[frozenset[int], frozenset], None],
+                        project: Callable[[AbstractValue], AbstractValue]):
+        """Calls react with each batch of sites whose tables owner gains together and the keys field_key gains, as
+        project tells them apart, once for each pair, and first with each batch once it has a key. An access can
         reach hundreds of tables with as many keys, so what it keeps is what it has seen of each rather than a
-        reaction for every table."""
-        sites: list[int] = []
+        reaction for every table. The tables a node gains come in the same batches for the many accesses the same
+        values reach, so what reading or writing a key does to a batch is gathered once, for every access gaining
+        it, rather than by each access for each table: once calls are merged (megamorphic), most of the cart's
+        accesses reach most of its tables."""
+        batches: list[frozenset[int]] = []
         seen: set[AbstractValue] = set()
         named = False
         # every site has had these: one that came later had all seen keys then, as keys_of gave them
         sent: set[AbstractValue] = set()
 
         def tables(new):
-            found = tuple(o.site for o in new if isinstance(o, Table))
+            found = frozenset(o.site for o in new if isinstance(o, Table))
             if not found:
                 return
-            sites.extend(found)
+            batches.append(found)
             if not seen:
                 return
             first(found)
-            for site in found:
-                react(site, frozenset(map(project, self.keys_of(field_key, frozenset(seen), named))))
+            react(found, frozenset(map(project, self.keys_of(field_key, frozenset(seen), named))))
 
         def keys(new):
             nonlocal named
@@ -2660,12 +2724,13 @@ class _Solver:
             # most keys an access gains past MEGAMORPHIC, or that aren't strings or numbers, are one to the tables
             projected = frozenset(map(project, self.keys_of(field_key, new, named))) - sent
             sent.update(projected)
-            if fresh and sites:
-                first(tuple(sites))
+            if fresh:
+                for batch in tuple(batches):
+                    first(batch)
             if not projected:
                 return
-            for site in tuple(sites):
-                react(site, projected)
+            for batch in tuple(batches):
+                react(batch, projected)
         self.watch(owner, tables)
         self.watch(field_key, keys)
 
@@ -2677,12 +2742,12 @@ class _Solver:
             if mode == ir.IndexMode.LUA and not bounded:
                 self.chain_calls(b"__index", key, sites, field_key, result)
 
-        def react(site, keys):
+        def react(sites, keys):
             for k in keys:
-                self.read_site(key, site, k, result, mode)
+                self.read_sites(key, sites, k, result, mode)
             if bounded and mode == ir.IndexMode.LUA and any(k != Primitive.NUMBER for k in keys) \
-                    and self.once(("unbounded keys", key, site)):
-                self.chain_calls(b"__index", key, (site,), field_key, result)
+                    and self.once(("unbounded keys", key, sites)):
+                self.chain_calls(b"__index", key, sites, field_key, result)
         self.tables_and_keys(owner, field_key, first, react, _layout_key)
         if mode != ir.IndexMode.LUA:
             return
@@ -2713,15 +2778,16 @@ class _Solver:
                 self.add(result, NIL_VALUE)
         self.watch(owner, strings)
 
-    def read_site(self, key: tuple, site: int, k: AbstractValue, result: int, mode: ir.IndexMode):
+    def read_sites(self, key: tuple, sites: frozenset[int], k: AbstractValue, result: int, mode: ir.IndexMode):
         self.add(self.node(("normal access", key)), {Primitive.TRUE})
         k = _layout_key(k)
         if k == Primitive.NUMBER and key in self.bounded:
-            self.bounded_read(key, site, k, result, mode)
+            self.bounded_read(key, sites, k, result, mode)
             return
-        self.edge(self.site_lookup(site, k, mode), result)
+        self.edge(self.batch_union(("site lookups", k, mode), sites, lambda site: self.site_lookup(site, k, mode)),
+                  result)
 
-    def chain_calls(self, name: bytes, key: tuple, sites: tuple[int, ...], field_key: int, target: int):
+    def chain_calls(self, name: bytes, key: tuple, sites: frozenset[int], field_key: int, target: int):
         """Calls, for the read (__index) or write (__newindex) of key with sites' tables, the functions name holds
         in the metatables along their chain of name tables. Only these calls are the access's own: what the
         tables and those along their chain hold is read and written the same by every access (site_lookup,
@@ -2734,10 +2800,9 @@ class _Solver:
         if self.once(("access chain functions", name, key)):
             # only once a function is there: most tables have none, and would build the call for nothing
             self.watch(functions, lambda _new: self.chain_call(name, key, functions, field_key, target))
-        batch = frozenset(sites)
-        self.edge(self.batch_union(("chains functions", name), batch, lambda site: self.chain_functions(site, name)),
+        self.edge(self.batch_union(("chains functions", name), sites, lambda site: self.chain_functions(site, name)),
                   functions)
-        self.edge(self.batch_union(("chains handlers", name), batch, lambda site: self.chain_handlers(site, name)),
+        self.edge(self.batch_union(("chains handlers", name), sites, lambda site: self.chain_handlers(site, name)),
                   self.node((ACCESS_HANDLERS[name], key)))
 
     def chain_call(self, name: bytes, key: tuple, functions: int, field_key: int, target: int):
@@ -2834,13 +2899,40 @@ class _Solver:
         if mode != ir.IndexMode.LUA:
             self.edge(self.site_slots(site, k), node)
             return node
-        # what each table along the chain holds itself, rather than what reading it gives: when every table's
-        # __index can be every other table, the chains are one cycle, which each value would go around. A table
-        # missing k gives nil only where the chain can end at it: past it, the read goes on to its __index table.
-        self.chain_tables(site, b"__index", lambda c: (self.edge(self.chain_member(c, k), node),
-                                                       self.site_lookup(c, k, mode)),
-                          lambda: self.edge(self.merged_lookup(k, mode), node))
+        # what the table holds itself, and what reading each of its __index tables gives: a table missing k gives
+        # nil only where the chain can end at it, and past it the read goes on to its __index table. When every
+        # table's __index can be every other table, the reads of k from them are one cycle, which the solve
+        # merges into one node (collapse_cycles), where a read of each table joining what each table along its
+        # chain holds would keep an edge for each pair of them for each key.
+        if not self.chain_merged(site, b"__index"):
+            self.edge(self.chain_member(site, k), node)
+        self.follow_chain(site, b"__index", lambda handlers: self.edge(self.batch_union(
+            ("site lookups", k, mode), handlers, lambda handler: self.site_lookup(handler, k, mode)), node),
+                          lambda: self.join(node, self.merged_lookup(k, mode), Flow.INTO))
         return node
+
+    def chain_merged(self, site: int, name: bytes) -> bool:
+        """Whether site's chain of name tables has merged (follow_chain), past which what reading or writing along
+        it does at site's own tables is what it does at every merged chain's."""
+        following = self.chain_followers.get((site, name))
+        return following is not None and following.merged
+
+    def join(self, node: int, merged: int, flow: Flow):
+        """Makes node, a read or write along a chain that merged, one with what reading or writing the key along
+        every merged chain does: it gains all that does, and holds and gives no more, as every table along its chain
+        is along theirs. Each table along a merged chain would otherwise hold a node of every value the cart has for
+        each key read or written with it. A node merged with others on a cycle (collapse_cycles) stands for nodes
+        that hold more, a table's field say, so it only takes from (a read) or gives to (a write) what merged
+        does, as flow tells."""
+        if self.representative[node] != node or node in self.merged_heads:
+            if flow == Flow.INTO:
+                self.edge(merged, node)
+            else:
+                self.edge(node, merged)
+            return
+        merged = self.find(merged)
+        if node != merged:
+            self.merge([merged, node])
 
     def chain_member(self, site: int, k: AbstractValue) -> int:
         """What a read of k going along a chain of __index tables finds at site's tables: what they hold but nil, and
@@ -2891,49 +2983,64 @@ class _Solver:
         return node
 
     def merged_lookup(self, k: AbstractValue, mode: ir.IndexMode) -> int:
-        """What reading k from the tables of every merged chain of __index tables (chain_tables) gives."""
+        """What reading k from the tables of every merged chain of __index tables (follow_chain) gives."""
         node = self.node(("merged lookup", k, mode))
         if self.once(("merged lookup", k, mode)):
             self.each_table(self.node(("merged chain", b"__index")), lambda c: (
                 self.edge(self.site_slots(c, k), node), self.site_lookup(c, k, mode)))
         return node
 
-    def chain_tables(self, site: int, name: bytes, react: Callable[[int], None], merged: Callable[[], None]):
-        """Calls react with each table along site's chain of name tables, or once there are more than MEGAMORPHIC
-        of them, merges the chain with every other such chain and calls merged instead: a chain that long is every
-        table's metatable answering name with every other table, and the accesses of each key of each of them
-        following each would grow with the cube of the cart's tables."""
-        # whether the chain merges depends on the chain alone, so every key read or written along it shares one
-        # count of its constructors and one watcher of it, which a key joining later catches up with
+    def follow_chain(self, site: int, name: bytes, follow: Callable[[frozenset[int]], None],
+                     merged: Callable[[], None]):
+        """Calls follow with each batch of tables site's metatables hold under name, which a read or write of a key
+        goes on to, or once there are more than MEGAMORPHIC tables along site's chain of name tables, merges the
+        chain with every other such chain and calls merged instead: a chain that long is every table's metatable
+        answering name with every other table, and the accesses of each key of each of them following each would
+        grow with the cube of the cart's tables."""
+        # whether the chain merges depends on the chain alone, and its tables' metatables are the same for every
+        # key, so every key read or written along it shares one count of its constructors and one watcher of each,
+        # which a key joining later catches up with
         following = self.chain_followers.get((site, name))
         if following is not None:
-            following.followers.append((react, merged))
+            following.followers.append((follow, merged))
             if following.merged:
                 merged()
                 return
-            for c in tuple(following.seen):
-                react(c)
+            for batch in tuple(following.seen):
+                follow(batch)
             return
-        following = self.chain_followers[site, name] = _ChainFollowers([(react, merged)])
+        following = self.chain_followers[site, name] = _ChainFollowers([(follow, merged)])
         chain = self.chain(site, name)
 
+        def counted(sites: Iterable[int]) -> bool:
+            """Counts the constructors of sites, along the chain, and merges it once they're too many."""
+            following.constructors.update(self.constructors.get(c, c) for c in sites)
+            if len(following.constructors) <= MEGAMORPHIC:
+                return False
+            following.merged = True
+            self.edge(chain, self.node(("merged chain", name)))
+            for _, merge in tuple(following.followers):
+                merge()
+            return True
+
         def tables(new):
+            if not following.merged:
+                counted(t.site for t in new if isinstance(t, Table))
+
+        def handlers(new):
             if following.merged:
                 return
-            found = [t.site for t in new if isinstance(t, Table)]
-            following.constructors.update(self.constructors.get(c, c) for c in found)
-            if len(following.constructors) > MEGAMORPHIC:
-                following.merged = True
-                self.edge(chain, self.node(("merged chain", name)))
-                for _, merge in tuple(following.followers):
-                    merge()
+            batch = frozenset(t.site for t in new if isinstance(t, Table))
+            # the metatables' tables are along the chain too, and when they're too many already the chain merges
+            # before they're followed, rather than as the chain catches up with them
+            if not batch or counted(batch):
                 return
             # a key joining while these are followed catches up with them from seen, and isn't among those followed
-            following.seen.extend(found)
-            for follow, _ in tuple(following.followers):
-                for c in found:
-                    follow(c)
+            following.seen.append(batch)
+            for go_on, _ in tuple(following.followers):
+                go_on(batch)
         self.watch(chain, tables)
+        self.watch(self.handlers(site, name), handlers)
 
     def site_slots(self, site: int, k: AbstractValue) -> int:
         """What reading k from site's tables finds in them, a missing element's nil included."""
@@ -2971,13 +3078,14 @@ class _Solver:
                 self.edge(self.others(site), node)
                 self.add(node, NIL_VALUE)
 
-    def bounded_read(self, key: tuple, site: int, k: AbstractValue, result: int, mode: ir.IndexMode):
-        """What a bounded read of an element from site's tables gives at this access, following __index chains, into
+    def bounded_read(self, key: tuple, sites: frozenset[int], k: AbstractValue, result: int, mode: ir.IndexMode):
+        """What a bounded read of an element from sites' tables gives at this access, following __index chains, into
         result. What the access's __index calls give comes in once any table it reads asks a function, and the
         functions along the chains of all of them are gathered for the access: an access reading many tables would
         otherwise keep a node and its watchers for each, holding what every one of them can find."""
         bound = self.bounded[key].range()
-        self.edge(self.bounded_lookup(bound, site, k, mode), result)
+        self.edge(self.batch_union(("bounded lookups", bound, k, mode), sites,
+                                   lambda site: self.bounded_lookup(bound, site, k, mode)), result)
         if mode != ir.IndexMode.LUA:
             return
         read_keys = self.node(("read keys", key))
@@ -2991,9 +3099,13 @@ class _Solver:
             self.watch(functions, lambda _new: self.index_call(key, functions, read_keys))
             results = self.node(("index results", key))
             self.watch(asked, lambda _new: self.edge(results, result))
-        self.edge(self.chain_functions(site, b"__index"), functions)
-        self.edge(self.chain_handlers(site, b"__index"), self.node((ACCESS_HANDLERS[b"__index"], key)))
-        self.edge(self.asking_functions(bound, site), asked)
+        self.edge(self.batch_union(("chains functions", b"__index"), sites,
+                                   lambda site: self.chain_functions(site, b"__index")), functions)
+        self.edge(self.batch_union(("chains handlers", b"__index"), sites,
+                                   lambda site: self.chain_handlers(site, b"__index")),
+                  self.node((ACCESS_HANDLERS[b"__index"], key)))
+        self.edge(self.batch_union(("askings functions", bound), sites,
+                                   lambda site: self.asking_functions(bound, site)), asked)
 
     def asking_functions(self, bound: Range, site: int) -> int:
         """The tables a read of an element bound holds for asks __index of (asking) whose __index can be a
@@ -3091,27 +3203,14 @@ class _Solver:
             if mode == ir.IndexMode.LUA:
                 self.chain_calls(b"__index", key, sites, field_key, result)
 
-        def react(site, keys):
+        def react(sites, keys):
             if Primitive.NUMBER in keys:
-                self.edge(self.site_lookup(site, Primitive.NUMBER, mode), result)
+                self.edge(self.batch_union(("site lookups", Primitive.NUMBER, mode), sites,
+                                           lambda site: self.site_lookup(site, Primitive.NUMBER, mode)), result)
         self.tables_and_keys(owner, field_key, first, react, _layout_key)
         if mode == ir.IndexMode.LUA:
             self.watch(owner, lambda new: self.add(result, NIL_VALUE)
                        if any(isinstance(o, Str) or o == Primitive.STRING for o in new) else None)
-
-    def resize_unless_within(self, key: tuple, site: int):
-        """A write of a number key resizes site's tables unless every key it can write is within every length they
-        can have: a value written there replaces one, and if it's nil the elements can be nil, which within() sees."""
-        bound = self.bounded.get(key)
-        if bound is None or key in self.lapsed or site not in self.dense_sites:
-            self.resize(key, site)
-            return
-        self.kept_lengths[key].add(site)
-        def check(_new):
-            if not all(bound.within(length.n) for length in self.held(self.node(("lengths", site)))):
-                self.resize(key, site)
-        self.watch(self.node(("lengths", site)), check)
-        check(frozenset())
 
     def resized(self, site: int) -> int:
         """Whether anything writes number keys to site's tables after they're built, or a builtin changes their
@@ -3129,10 +3228,10 @@ class _Solver:
             found = self.end_store_ops[function] = length_stores(lowered) | trailing_elements(lowered)
         return id(op) in found
 
-    def resize(self, key: tuple, site: int):
+    def resize(self, site: int, ends: NumberStore):
         """A write that may change the length of site's tables: past their end unless it's at the end."""
         self.add(self.resized(site), {Primitive.TRUE})
-        if key not in self.end_stores:
+        if ends == NumberStore.ANYWHERE:
             self.add(self.scattered(site), {Primitive.TRUE})
 
     def holes_with_nil(self, node: int, site: int):
@@ -3144,21 +3243,109 @@ class _Solver:
             if mode == ir.IndexMode.LUA:
                 self.chain_calls(b"__newindex", key, sites, field_key, value)
         self.tables_and_keys(owner, field_key, first,
-                             lambda site, keys: [self.store_site(key, site, k, value, mode) for k in keys],
+                             lambda sites, keys: [self.store_sites(key, sites, k, value, mode) for k in keys],
                              lambda k: k)
 
-    def store_site(self, key: tuple, site: int, k: AbstractValue, value: int, mode: ir.IndexMode):
+    def store_sites(self, key: tuple, sites: frozenset[int], k: AbstractValue, value: int, mode: ir.IndexMode):
         if k == Primitive.NIL:
             return
-        if site == GLOBALS and (isinstance(k, Str) or k == Primitive.STRING):
+        if GLOBALS in sites and (isinstance(k, Str) or k == Primitive.STRING):
             self.record_write(key, {k})
         self.add(self.node(("normal access", key)), {Primitive.TRUE})
         if _layout_key(k) == OTHER_KEYS:
-            self.add(self.table_keys(site), {k})
+            self.add(self.batch_spread(("tables keys",), sites, self.table_keys), {k})
         if k == Primitive.NUMBER:
-            self.stored(key, site, mode, value)
+            self.stored_numbers(key, sites, mode, value)
             return
-        self.edge(value, self.site_stored(site, _layout_key(k), mode))
+        self.edge(value, self.batch_spread(("sites stored", _layout_key(k), mode), sites,
+                                           lambda site: self.site_stored(site, _layout_key(k), mode)))
+
+    def stored_numbers(self, key: tuple, sites: frozenset[int], mode: ir.IndexMode, value: int):
+        """What a write with number keys at this access stores in sites' tables. Every access writing at their end
+        or not, as the same sizing (number_sizing), shares one node for each batch of tables it gains
+        (numbers_stored): once calls are merged (megamorphic), most of the cart's accesses reach most of its
+        tables."""
+        if self.number_writes.setdefault(key, value) != value:
+            raise AssertionError(f"an access writing number keys stores more than one value: {key}")
+        # the __newindex functions along the chains are the access's own call (chain_calls), as for any other key
+        if mode == ir.IndexMode.LUA:
+            self.add(self.node(("written keys", key)), NUMBER)
+        ends = NumberStore.AT_END if key in self.end_stores else NumberStore.ANYWHERE
+        sizing = self.number_sizing(key)
+        if isinstance(sizing, Bound):
+            self.bounded_stores[key].append((sites, ends, mode))
+        self.edge(value, self.numbers_stored(sites, ends, mode, sizing))
+
+    def number_sizing(self, key: tuple) -> "Sizing | Bound":
+        """How a write with number keys at the access of key changes the length of the tables it writes: one
+        building a table never does, a bounded one unless its bound is within their length, and any other may."""
+        if key in self.construction_stores:
+            return Sizing.KEPT
+        bound = self.bounded.get(key)
+        if bound is None or key in self.lapsed:
+            return Sizing.RESIZES
+        return bound
+
+    def lapse_store(self, key: tuple):
+        """A write whose bound lapsed may resize every table it reached."""
+        for sites, ends, mode in self.bounded_stores.pop(key, ()):
+            self.edge(self.number_writes[key], self.numbers_stored(sites, ends, mode, Sizing.RESIZES))
+
+    def numbers_stored(self, sites: frozenset[int], ends: NumberStore, mode: ir.IndexMode,
+                       sizing: "Sizing | Bound") -> int:
+        """What writes with number keys store in sites' tables, following __newindex tables, where ends tells
+        whether they write at their end and sizing how they change their length (size_elements). Every access
+        writing the same way joins the node, as each that does writes all of sites' tables."""
+        return self.batch_spread(("numbers stored", ends, mode, sizing), sites,
+                                 lambda site: self.number_stored(site, ends, mode, sizing))
+
+    def number_stored(self, site: int, ends: NumberStore, mode: ir.IndexMode, sizing: "Sizing | Bound") -> int:
+        """What writes with number keys store in site's tables, as numbers_stored: anywhere but at their end, a nil
+        leaves a hole."""
+        key = ("number stored", site, ends, mode, sizing)
+        fresh = key not in self.ids
+        node = self.node(key)
+        if not fresh:
+            return node
+        self.edge(node, self.elements(site))
+        self.add(self.table_keys(site), NUMBER)
+        # one that may resize anywhere leaves them scattered already
+        if ends == NumberStore.ANYWHERE and sizing != Sizing.RESIZES:
+            self.holes_with_nil(node, site)
+        self.size_elements(site, ends, sizing)
+        if mode == ir.IndexMode.LUA:
+            self.each_batch(self.handlers(site, b"__newindex"), lambda handlers: self.edge(node, self.batch_spread(
+                ("numbers chained", ends, mode, sizing), handlers,
+                lambda handler: self.number_chained(handler, ends, mode, sizing))))
+        return node
+
+    def number_chained(self, site: int, ends: NumberStore, mode: ir.IndexMode, sizing: "Sizing | Bound") -> int:
+        """What writes with number keys store in site's tables as a table along the __newindex chain of those they
+        write: it's scattered whichever, as #t+1 is past the end of t, not of the table its __newindex takes the
+        write to."""
+        key = ("number chained", site, ends, mode, sizing)
+        fresh = key not in self.ids
+        node = self.node(key)
+        if fresh:
+            self.add(self.scattered(site), {Primitive.TRUE})
+            self.edge(node, self.number_stored(site, ends, mode, sizing))
+        return node
+
+    def size_elements(self, site: int, ends: NumberStore, sizing: "Sizing | Bound"):
+        """A write of a number key resizes site's tables unless it builds them, or every key it can write is
+        within every length they can have: a value written there replaces one, and if it's nil the elements can be
+        nil, which within() sees."""
+        if sizing == Sizing.KEPT:
+            return
+        if sizing == Sizing.RESIZES or site not in self.dense_sites:
+            self.resize(site, ends)
+            return
+        assert isinstance(sizing, Bound)
+        if not self.once(("sized within", sizing, ends, site)):
+            return
+        lengths = self.node(("lengths", site))
+        self.watch(lengths, lambda _new: None if all(sizing.within(length.n) for length in self.held(lengths))
+                   else self.resize(site, ends))
 
     def site_stored(self, site: int, k: AbstractValue, mode: ir.IndexMode) -> int:
         """What writes with k other than a number store in site's tables, following __newindex tables."""
@@ -3169,8 +3356,11 @@ class _Solver:
             self.edge(node, self.slot_written(site, k))
             return node
         # into each table along the chain itself, as site_lookup reads them
-        self.chain_tables(site, b"__newindex", lambda c: self.edge(node, self.slot_written(c, k)),
-                          lambda: self.edge(node, self.merged_stored(k)))
+        if not self.chain_merged(site, b"__newindex"):
+            self.edge(node, self.slot_written(site, k))
+        self.follow_chain(site, b"__newindex", lambda handlers: self.edge(node, self.batch_spread(
+            ("sites stored", k, mode), handlers, lambda handler: self.site_stored(handler, k, mode))),
+                          lambda: self.join(node, self.merged_stored(k), Flow.OUT))
         return node
 
     def merged_stored(self, k: AbstractValue) -> int:
@@ -3196,42 +3386,6 @@ class _Solver:
                 self.edge(node, self.others(site))
         return node
 
-    def stored(self, key: tuple, site: int, mode: ir.IndexMode, value: int) -> int:
-        """What writes with number keys at this access store, following __newindex chains: whether they change the
-        length of the tables they reach depends on the access (resize_unless_within). Whichever table along the
-        chains the access reaches, it stores its one value: each takes it from value rather than from the table
-        before it, so the access holds one edge for each table it reaches rather than one for each link of the
-        chains between them."""
-        node = self.node(("stored", key, site, mode))
-        self.edge(value, node)
-        if not self.once(("stored", key, site, mode)):
-            return node
-        if self.number_writes.setdefault(key, value) != value:
-            raise AssertionError(f"an access writing number keys stores more than one value: {key}")
-        self.edge(node, self.elements(site))
-        self.add(self.table_keys(site), NUMBER)
-        if key not in self.end_stores:
-            self.holes_with_nil(node, site)
-        if key not in self.construction_stores:
-            self.resize_unless_within(key, site)
-        if mode == ir.IndexMode.LUA:
-            # #t+1 is past the end of t, not of the table its __newindex takes the write to
-            self.metamethod(("newindex", site, Primitive.NUMBER), site, b"__newindex", lambda handler: (
-                self.add(self.scattered(handler.site), {Primitive.TRUE}),
-                self.stored(key, handler.site, mode, value)) if isinstance(handler, Table) else None)
-            self.add(self.node(("written keys", key)), NUMBER)
-            handlers = self.handlers(site, b"__newindex")
-            self.watch(handlers, lambda new: self.newindex_store(key, site, handlers, value)
-                       if any(_functions(f) for f in new) else None)
-        return node
-
-    def newindex_store(self, key: tuple, site: int, handlers: int, value: int):
-        """A number-key write calls the __newindex functions of site's tables, one of those it stores to."""
-        tables = self.node(("newindex tables", key))
-        self.add(tables, {Table(site)})
-        self.edge(handlers, self.node((ACCESS_HANDLERS[b"__newindex"], key)))
-        self.newindex_call(key, tables, self.node(("written keys", key)), value)
-
     def each_table(self, node: int, react: Callable[[int], None]):
         self.watch(node, lambda new: [react(t.site) for t in new if isinstance(t, Table)])
 
@@ -3242,6 +3396,19 @@ class _Solver:
             if sites:
                 react(sites)
         self.watch(node, tables)
+
+    def batch_spread(self, family: tuple, sites: frozenset[int], member: Callable[[int], int]) -> int:
+        """A node whose values go to member's node of each of sites, made once for the batch (batch_union)."""
+        if len(sites) == 1:
+            (site,) = sites
+            return member(site)
+        key = family + (sites,)
+        fresh = key not in self.ids
+        node = self.node(key)
+        if fresh:
+            for site in sorted(sites):
+                self.edge(node, member(site))
+        return node
 
     def batch_union(self, family: tuple, sites: frozenset[int], member: Callable[[int], int]) -> int:
         """What member's node of each of sites holds, gathered once for the batch: the tables a node gains come in
@@ -3471,8 +3638,10 @@ class _Solver:
                 return
             for i, group in groups.items():
                 untabled[i] = untabled[i] or any(not isinstance(value, Table) for value in group)
-                for site in {value.site for value in group if isinstance(value, Table)}:
-                    self.edge(self.handlers(site, name), handlers)
+                sites = frozenset(value.site for value in group if isinstance(value, Table))
+                if sites:
+                    self.edge(self.batch_union(("tables handlers", name), sites,
+                                               lambda site: self.handlers(site, name)), handlers)
             # # of a table is its length unless __len answers
             if not gave and not equality and (operator == "#" or all(untabled)):
                 gave = True
@@ -3664,8 +3833,7 @@ class _Solver:
                     self.construction_stores.add(("store", function, id(op)))
                 else:
                     access = ("store", function, id(op))
-                    self.take_bound(function, id(op), access, lambda: [
-                        self.resize(access, site) for site in self.kept_lengths[access]])
+                    self.take_bound(function, id(op), access, lambda: self.lapse_store(access))
                 self.write(("store", function, id(op)), self.v(function, owner), self.v(function, key), self.v(function, value), mode)
             case ir.Compute():
                 self.compute(function, op)
