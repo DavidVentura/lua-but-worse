@@ -17,7 +17,7 @@ from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, field
 from enum import Enum, auto
 from functools import cache
-from typing import Callable, Iterable, Optional, TypeVar, final
+from typing import TYPE_CHECKING, Callable, Iterable, Optional, TypeVar, final
 
 from . import ir, p8scii
 from .fix32 import reads_as_number
@@ -31,6 +31,9 @@ from .demand import relevance
 from .heap import node_lasts
 from .resolve import EnvRef, FunctionInfo, GlobalRef, LocalRef, Resolution, UpvalueRef, Var
 from .lexer import GLYPH_GLOBALS, GLYPH_KEYS
+
+if TYPE_CHECKING:
+    from .types import _StartOrder
 
 
 class Primitive(Enum):
@@ -4423,11 +4426,11 @@ def _infos(res: Resolution) -> dict[int, FunctionInfo]:
     return found
 
 
-def _initialized(res: Resolution, functions: dict[int, ir.Function], facts: dict[str, Builtin],
-                 init: Optional[FunctionInfo], callees: dict[tuple[int, ir.Value], set[AbstractValue]],
-                 handled: dict[tuple[int, ir.Value | int], set[AbstractValue]],
-                 global_reads: Callable[[int, ir.Operation], GlobalReads]) -> set[str]:
-    """The globals that hold what they were assigned by the time anything but the main chunk reads them."""
+def _start_order(res: Resolution, functions: dict[int, ir.Function], facts: dict[str, Builtin],
+                 callees: dict[tuple[int, ir.Value], set[AbstractValue]],
+                 handled: dict[tuple[int, ir.Value | int], set[AbstractValue]]) -> "_StartOrder":
+    """The globals that hold what they were assigned by the time anything but the main chunk reads them, asked once
+    the solve settles each round."""
     from .types import _StartOrder
     # without setmetatable no operator or index can run the cart's code, so only calls can
     metatables = "setmetatable" in res.assigned_globals or any(
@@ -4436,8 +4439,7 @@ def _initialized(res: Resolution, functions: dict[int, ir.Function], facts: dict
         for function in functions.values() for block in function.blocks for op in block.operations)
     summaries = TypeSummaries(fields=None if metatables else {}, metamethods=frozenset(METAMETHODS) if metatables else frozenset(),
                               facts=facts)
-    order = _StartOrder(functions, summaries, set(res.assigned_globals), callees, handled, global_reads)
-    return order.initialized(res.main.index, init.index if init is not None else None)
+    return _StartOrder(functions, summaries, frozenset(res.assigned_globals), callees, handled)
 
 
 def solve(res: Resolution, functions: dict[int, ir.Function], is_builtin: Callable[[str], bool],
@@ -4492,10 +4494,11 @@ def solve(res: Resolution, functions: dict[int, ir.Function], is_builtin: Callab
     # first gain nil, until nothing changes. Up to the first read of a global still taken to be initialized that
     # finds it nil, every value the cart handles is one the solve found, so every call reaches what the start
     # order followed, which shows that global assigned before that read: no such read exists
+    start_order = _start_order(res, functions, facts, solver.callees, solver.handled)
     while True:
         solver.run()
-        initialized = _initialized(res, functions, facts, init, solver.callees, solver.handled,
-                                   solver.table_global_reads())
+        initialized = start_order.initialized(res.main.index, init.index if init is not None else None,
+                                              solver.table_global_reads())
         if initialized == solver.initialized:
             break
         if not initialized <= solver.initialized:

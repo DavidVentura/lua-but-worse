@@ -11,7 +11,7 @@ C variables.
 Expressions whose type isn't known here are ANY: parameters, upvalues, globals, table fields and the results
 of calls into Lua code.
 """
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import Callable, Iterable, Optional
 
@@ -68,32 +68,72 @@ class FunctionAnalyses:
         return self.bodies[function, role]
 
 
+@dataclass(frozen=True)
+class _Step:
+    """What an operation does to the start order: the globals it can read, the one it assigns and the functions it
+    calls."""
+    reads: frozenset[str]
+    store: Optional[str]
+    called: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class _Operation:
+    # how many callees or handlers the solve had found for it, which only grow, and what it read through the global
+    # table: its step is asked again only once either changes
+    asked: int
+    through: frozenset[str]
+    step: _Step
+
+
+@dataclass(frozen=True)
+class _Active:
+    reads: frozenset[str]
+
+
+@dataclass(frozen=True)
+class _Summary:
+    writes: frozenset[str]
+    reads: frozenset[str]
+    returns: bool
+    # the globals it assigns anywhere it gets to, which a main chunk that never returns leaves assigned
+    assigns: frozenset[str]
+    # what each function it calls gave it, in the order it first asked them: a function still being followed
+    # further up gives only what it can read, so which of a cycle's functions is followed first changes what the
+    # others sum up to, and a summary holds in a later round only where each gives what it gave
+    given: tuple[tuple[int, '_Summary | _Active'], ...]
+
+
 # builtins that run the cart's own code before they return, through the functions they're given. menuitem
 # only keeps its callback for the pause menu, which can't open before _init.
 class _StartOrder:
-    def __init__(self, functions: dict[int, ir.Function], summaries: TypeSummaries, tracked: set[str],
+    """Kept across the rounds of the solve, as each round only adds callees, handlers and global reads: a round asks
+    again only the operations those changed, and sums up again only the functions whose operations changed or whose
+    callees gave something else."""
+
+    def __init__(self, functions: dict[int, ir.Function], summaries: TypeSummaries, tracked: frozenset[str],
                  callees: dict[tuple[int, ir.Value], set[AbstractValue]],
-                 handled: dict[tuple[int, OperationKey], set[AbstractValue]],
-                 global_reads: Callable[[int, ir.Operation], GlobalReads]):
-        self.functions, self.summaries, self.tracked, self.callees = functions, summaries, tracked, callees
-        self.handled, self.global_reads = handled, global_reads
-        self.table_reads: dict[tuple[int, int], frozenset[str]] = {}
-        self.invocations = {fid: Invocations(summaries, lambda _: ANY, lambda _: ANY_SHAPE,
-                                            {value: op for block in function.blocks for op in block.operations
-                                             for value in ir.results(op)}, function.constants)
-                            for fid, function in functions.items()}
-        self.read: set[str] = set()
-        self.active: set[int] = set()
-        self.local_reads: dict[int, set[str]] = {}
-        self.cache: dict[int, tuple[frozenset[str], frozenset[str]]] = {}
-        self.written: set[str] = set()
-        self.nonreturning: set[int] = set()
-        # an operation is asked again on every pass over its function, and an operator a cart's degenerate values
-        # reach can run every builtin as its metamethod
+                 handled: dict[tuple[int, OperationKey], set[AbstractValue]]):
+        self.functions, self.summaries, self.tracked = functions, summaries, tracked
+        self.callees, self.handled = callees, handled
+        self.global_reads: Callable[[int, ir.Operation], GlobalReads]
+        self.invocations: dict[int, Invocations] = {}
+        # an operation is asked again whenever its callees grow, and an operator a cart's degenerate values reach can
+        # run every builtin as its metamethod
         self.builtin_runs: dict[str, bool] = {}
-        self.unknowns: dict[tuple[int, int], bool] = {}
+        self.operations: dict[int, list[_Operation]] = {}
+        # by block, the steps that do anything
+        self.programs: dict[int, tuple[tuple[_Step, ...], ...]] = {}
         # each function's own part of reads_of, which every function that reaches it shares
         self.own: dict[int, tuple[frozenset[str], frozenset[int]]] = {}
+        self.callers: dict[int, set[int]] = defaultdict(set)
+        self.local_reads: dict[int, frozenset[str]] = {}
+        self.previous: dict[int, _Summary] = {}
+        self.changed: set[int] = set()
+        self.cache: dict[int, _Summary] = {}
+        self.active: set[int] = set()
+        self.read: set[str] = set()
+        self.given: dict[int, _Summary | _Active] = {}
 
     def runs_builtin_code(self, name: str) -> bool:
         runs = self.builtin_runs.get(name)
@@ -101,13 +141,6 @@ class _StartOrder:
             effect = builtin_effects(name, self.summaries)
             runs = self.builtin_runs[name] = effect.callbacks or effect.unknown
         return runs
-
-    def unknown(self, fid: int, op: ir.Operation) -> bool:
-        key = (fid, id(op))
-        found = self.unknowns.get(key)
-        if found is None:
-            found = self.unknowns[key] = self.runs_unknown(fid, op)
-        return found
 
     def runs_unknown(self, fid: int, op: ir.Operation) -> bool:
         if isinstance(op, ir.IterationStep):
@@ -129,16 +162,28 @@ class _StartOrder:
             # an operator or index runs the metamethods the solve found it ran, as a call runs what it reached
             return any(isinstance(handler, Native) and self.runs_builtin_code(handler.name)
                        for handler in self.handled.get((fid, operation_key(op)), ()))
-        return self.invocations[fid].runs_code(op)
+        invocations = self.invocations.get(fid)
+        if invocations is None:
+            function = self.functions[fid]
+            invocations = self.invocations[fid] = Invocations(
+                self.summaries, lambda _: ANY, lambda _: ANY_SHAPE,
+                {value: op for block in function.blocks for op in block.operations for value in ir.results(op)},
+                function.constants)
+        return invocations.runs_code(op)
+
+    def asked(self, fid: int, op: ir.Operation) -> int:
+        """How many callees or handlers the solve has found for op, which is all of the solve its step asks but
+        what it reads through the global table."""
+        if isinstance(op, ir.IterationStep) or isinstance(op, ir.Call) and isinstance(op.target, (ir.Indirect, ir.Method)):
+            return len(self.callees.get((fid, op.result), ()))
+        if isinstance(op, (ir.Compute, ir.LoadIndex, ir.StoreIndex)):
+            return len(self.handled.get((fid, operation_key(op)), ()))
+        return 0
 
     def through_table(self, fid: int, op: ir.Operation) -> frozenset[str]:
         """The globals op reads through the global table held as a value."""
-        key = (fid, id(op))
-        found = self.table_reads.get(key)
-        if found is None:
-            reads = self.global_reads(fid, op)
-            found = self.table_reads[key] = frozenset(self.tracked) if reads is EveryGlobal.EVERY else reads
-        return found
+        reads = self.global_reads(fid, op)
+        return self.tracked if reads is EveryGlobal.EVERY else reads
 
     def called(self, fid: int, op: ir.Operation) -> list[int]:
         if isinstance(op, (ir.Compute, ir.LoadIndex, ir.StoreIndex)):
@@ -155,25 +200,76 @@ class _StartOrder:
             return [callee.function for callee in self.callees.get((fid, op.result), ()) if isinstance(callee, Fn)]
         return []
 
+    def step(self, fid: int, op: ir.Operation, through: frozenset[str]) -> _Step:
+        reads = self.tracked | through if self.runs_unknown(fid, op) else through
+        if isinstance(op, ir.Load) and isinstance(op.binding, GlobalRef) and op.binding.name not in reads:
+            reads = reads | {op.binding.name}
+        store = op.binding.name if isinstance(op, ir.Store) and isinstance(op.binding, GlobalRef) else None
+        return _Step(reads, store, tuple(self.called(fid, op)))
+
+    def build(self, fid: int) -> None:
+        """Asks again each operation of fid whose callees, handlers or global reads changed since it was last
+        asked, and records fid as changed if any of their steps did."""
+        previous = self.operations.get(fid)
+        operations: list[_Operation] = []
+        changed = previous is None
+        for op in (op for block in self.functions[fid].blocks for op in block.operations):
+            asked, through = self.asked(fid, op), self.through_table(fid, op)
+            before = previous[len(operations)] if previous is not None else None
+            if before is not None and before.asked == asked and before.through == through:
+                operations.append(before)
+                continue
+            step = self.step(fid, op, through)
+            changed = changed or before is None or step != before.step
+            operations.append(_Operation(asked, through, step))
+        self.operations[fid] = operations
+        if not changed:
+            return
+        self.changed.add(fid)
+        steps = iter(operation.step for operation in operations)
+        program = []
+        for block in self.functions[fid].blocks:
+            block_steps = (next(steps) for _ in block.operations)
+            program.append(tuple(step for step in block_steps if step.reads or step.store is not None or step.called))
+        self.programs[fid] = tuple(program)
+        calls = frozenset(called for operation in operations for called in operation.step.called)
+        if fid in self.own:
+            for callee in self.own[fid][1] - calls:
+                self.callers[callee].discard(fid)
+        for callee in calls:
+            self.callers[callee].add(fid)
+        self.own[fid] = (frozenset(read for operation in operations for read in operation.step.reads), calls)
+
+    def program(self, fid: int) -> tuple[tuple[_Step, ...], ...]:
+        if fid not in self.operations:
+            self.build(fid)
+        return self.programs[fid]
+
+    def refresh(self) -> None:
+        """Asks again the functions followed so far, and forgets what the functions reaching those that changed
+        read: the rest read what they did."""
+        self.changed = set()
+        for fid in list(self.operations):
+            self.build(fid)
+        pending = list(self.changed)
+        reaching = set(pending)
+        while pending:
+            for caller in self.callers[pending.pop()]:
+                if caller not in reaching:
+                    reaching.add(caller)
+                    pending.append(caller)
+        for fid in reaching:
+            self.local_reads.pop(fid, None)
+
     def own_reads(self, fid: int) -> tuple[frozenset[str], frozenset[int]]:
         """The globals fid's own operations can read, and the functions they call."""
-        found = self.own.get(fid)
-        if found is None:
-            reads: set[str] = set()
-            calls: set[int] = set()
-            for block in self.functions[fid].blocks:
-                for op in block.operations:
-                    if self.unknown(fid, op):
-                        reads |= self.tracked
-                    reads |= self.through_table(fid, op)
-                    if isinstance(op, ir.Load) and isinstance(op.binding, GlobalRef):
-                        reads.add(op.binding.name)
-                    calls.update(self.called(fid, op))
-            found = self.own[fid] = (frozenset(reads), frozenset(calls))
-        return found
+        if fid not in self.operations:
+            self.build(fid)
+        return self.own[fid]
 
-    def reads_of(self, fid: int) -> set[str]:
-        if fid not in self.local_reads:
+    def reads_of(self, fid: int) -> frozenset[str]:
+        found = self.local_reads.get(fid)
+        if found is None:
             pending = [fid]
             seen: set[int] = set()
             reads: set[str] = set()
@@ -185,45 +281,70 @@ class _StartOrder:
                 own, calls = self.own_reads(current)
                 reads |= own
                 pending.extend(calls)
-            self.local_reads[fid] = reads
-        return self.local_reads[fid]
+            found = self.local_reads[fid] = frozenset(reads)
+        return found
 
-    def call(self, fid: int, initial: set[str]) -> set[str]:
-        if fid in self.active:
-            self.read |= self.reads_of(fid) - initial
-            return initial
-        summary = self.cache.get(fid)
-        if summary is None:
-            summary = self.cache[fid] = self.summarize(fid)
-        writes, reads = summary
-        self.read |= reads - initial
-        return initial | writes
+    def summary(self, fid: int) -> _Summary:
+        found = self.cache.get(fid)
+        if found is None:
+            found = self.cache[fid] = self.reused(fid) or self.summarize(fid)
+        return found
 
-    def call_all(self, called: list[int], initial: set[str]) -> set[str]:
-        """What surely holds after one of called, each as call() takes it: what each of them reads goes from
+    def reused(self, fid: int) -> Optional[_Summary]:
+        """fid's summary from the last round, if it holds again: following its callees in the order it first asked
+        them, as summarizing it again would, each gives what it gave."""
+        previous = self.previous.get(fid)
+        if previous is None or fid in self.changed:
+            return None
+        self.active.add(fid)
+        holds = True
+        for callee, given in previous.given:
+            if callee in self.active:
+                holds = _gives(self.reads_of(callee), given)
+            else:
+                # asked here rather than through summary(), as the calls of a cart's deepest chain each take a frame
+                # less
+                found = self.cache.get(callee)
+                if found is None:
+                    found = self.cache[callee] = self.reused(callee) or self.summarize(callee)
+                holds = _gives(found, given)
+            if not holds:
+                break
+        self.active.remove(fid)
+        return previous if holds else None
+
+    def call_all(self, called: tuple[int, ...], initial: set[str]) -> set[str]:
+        """What surely holds after one of called, each as a call of it takes it: what each of them reads goes from
         initial once, and what all of them write joins it once, as a call can reach hundreds of functions."""
         reads: set[str] = set()
         written: list[frozenset[str]] = []
         for fid in called:
             if fid in self.active:
-                reads |= self.reads_of(fid)
+                found = self.reads_of(fid)
+                if fid not in self.given:
+                    self.given[fid] = _Active(found)
+                reads |= found
                 written.append(frozenset())
                 continue
             summary = self.cache.get(fid)
             if summary is None:
-                summary = self.cache[fid] = self.summarize(fid)
-            reads |= summary[1]
-            written.append(summary[0])
+                summary = self.cache[fid] = self.reused(fid) or self.summarize(fid)
+            if fid not in self.given:
+                self.given[fid] = summary
+            reads |= summary.reads
+            written.append(summary.writes)
         self.read |= reads - initial
         return initial | frozenset.intersection(*written)
 
-    def summarize(self, fid: int) -> tuple[frozenset[str], frozenset[str]]:
+    def summarize(self, fid: int) -> _Summary:
         """The globals a call of fid surely assigns, and those it reads before it assigns them, from a start
         where none are. What a call starts with only adds to the first and takes from the second, so one summary
         serves every call: told apart by what each starts with, a cart whose calls start with many different
         sets would follow each function again for every one."""
         outer, self.read = self.read, set()
+        outer_given, self.given = self.given, {}
         self.active.add(fid)
+        assigns: set[str] = set()
         initial: set[str] = set()
         edges: dict[tuple[int, int], set[str]] = {}
         exits: dict[int, set[str]] = {}
@@ -236,28 +357,24 @@ class _StartOrder:
                 case ir.Branch(_, yes, no):
                     entering[yes].append((block.index, yes))
                     entering[no].append((block.index, no))
+        program = self.program(fid)
         changed = True
         while changed:
             previous = dict(edges), dict(exits)
-            for block in self.functions[fid].blocks:
+            for block, steps in zip(self.functions[fid].blocks, program):
                 paths = [edges[edge] for edge in entering[block.index] if edge in edges]
                 if block.index == 0:
                     paths.append(initial)
                 if not paths:
                     continue
                 done = set.intersection(*(set(p) for p in paths))
-                for op in block.operations:
-                    if self.unknown(fid, op):
-                        self.read |= self.tracked - done
-                    self.read |= self.through_table(fid, op) - done
-                    if isinstance(op, ir.Load) and isinstance(op.binding, GlobalRef) and op.binding.name not in done:
-                        self.read.add(op.binding.name)
-                    if isinstance(op, ir.Store) and isinstance(op.binding, GlobalRef):
-                        done.add(op.binding.name)
-                        self.written.add(op.binding.name)
-                    called = self.called(fid, op)
-                    if called:
-                        done = self.call_all(called, done)
+                for step in steps:
+                    self.read |= step.reads - done
+                    if step.store is not None:
+                        done.add(step.store)
+                        assigns.add(step.store)
+                    if step.called:
+                        done = self.call_all(step.called, done)
                 match block.end:
                     case ir.Jump(target):
                         edges[block.index, target] = done
@@ -268,19 +385,37 @@ class _StartOrder:
                         exits[block.index] = done
             changed = previous != (edges, exits)
         self.active.remove(fid)
-        if not exits:
-            self.nonreturning.add(fid)
         writes = frozenset(set.intersection(*(set(p) for p in exits.values()))) if exits else frozenset()
-        reads, self.read = frozenset(self.read), outer
-        return writes, reads
+        summary = _Summary(writes, frozenset(self.read), bool(exits), frozenset(assigns), tuple(self.given.items()))
+        self.read, self.given = outer, outer_given
+        return summary
 
-    def initialized(self, main: int, init: Optional[int]) -> set[str]:
-        done = self.call(main, set())
-        if main in self.nonreturning:
-            return self.written - self.read
-        if init is not None:
-            done = self.call(init, done)
-        return done - self.read
+    def initialized(self, main: int, init: Optional[int],
+                    global_reads: Callable[[int, ir.Operation], GlobalReads]) -> set[str]:
+        self.global_reads = global_reads
+        self.refresh()
+        self.cache, self.active, self.read, self.given = {}, set(), set(), {}
+        started = self.summary(main)
+        self.read |= started.reads
+        done: set[str] = set(started.writes)
+        if not started.returns:
+            written: set[str] = set().union(*(summary.assigns for summary in self.cache.values()))
+            found = written - self.read
+        else:
+            if init is not None:
+                ran = self.summary(init)
+                self.read |= ran.reads - done
+                done |= ran.writes
+            found = done - self.read
+        self.previous = self.cache
+        return found
+
+
+def _gives(found: '_Summary | frozenset[str]', given: _Summary | _Active) -> bool:
+    if isinstance(found, _Summary):
+        return isinstance(given, _Summary) and (found is given or found.writes == given.writes
+                                                and found.reads == given.reads)
+    return isinstance(given, _Active) and (found is given.reads or found == given.reads)
 
 
 def escaping_functions(res: Resolution, chunk: ast.Block, known_globals: dict[str, FunctionInfo],

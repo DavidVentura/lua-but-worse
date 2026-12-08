@@ -1,13 +1,14 @@
+from collections import defaultdict
 from dataclasses import replace
 from enum import Enum, auto
 
 from lbw.cartfold import Folding
-from lbw import ir
+from lbw import ir, valueflow
 from lbw.types import FunctionAnalyses
 from lbw.parser import parse
 from lbw.resolve import resolve
 from lbw.results import ResultCount
-from lbw.valueflow import EntryMode, ExplicitRoot, solve_roots
+from lbw.valueflow import EntryMode, ExplicitRoot, Fn, solve_roots
 from conftest import EVALUATOR, NO_FOLDING
 
 
@@ -488,3 +489,29 @@ def test_a_write_through_a_table_of_known_shape_reaches_only_that_shape():
     function _update() f() end""")
     assert t["from_a"] == NUM | STR
     assert t["from_b"] == NUM
+
+
+def test_a_start_order_kept_across_rounds_sums_up_a_cycle_again_once_calls_enter_it_elsewhere():
+    from test_lbw_valueflow import solving
+    tree = parse('''
+    function a() y = 1 if x then b() end end
+    function b() a() print(y) end
+    local h = hook
+    h()
+    a()
+    ''')
+    res = resolve(tree)
+    arguments = solving(tree, res)
+    functions, facts = arguments[1], arguments[4]
+    hook = next(op for block in functions[res.main.index].blocks for op in block.operations
+                if isinstance(op, ir.Call) and isinstance(op.target, ir.Indirect))
+    b = next(info.index for info in res.functions.values() if info.node is not None and info.node.name == "b")
+    callees, handled = defaultdict(set), defaultdict(set)
+    kept = valueflow._start_order(res, functions, facts, callees, handled)
+    assert "y" in kept.initialized(res.main.index, None, lambda fid, op: frozenset())
+    # entered at a, b found a still being followed and so assigns nothing; entered at b, it assigns y through a
+    callees[res.main.index, hook.result].add(Fn(b))
+    again = kept.initialized(res.main.index, None, lambda fid, op: frozenset())
+    fresh = valueflow._start_order(res, functions, facts, callees, handled)
+    assert again == fresh.initialized(res.main.index, None, lambda fid, op: frozenset())
+    assert "y" in again
