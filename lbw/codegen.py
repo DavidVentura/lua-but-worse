@@ -13,10 +13,9 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from fractions import Fraction
 from pathlib import Path
-from functools import partial
 from typing import Callable, Iterable, Optional, Sequence
 
-from . import ast, effect_facts, ir, p8scii
+from . import ast, ir, p8scii
 from .allocation import plan_allocations
 from .fix32 import decimal_bits
 from .builtin_facts import BUILTINS, NUMERIC, Builtin, Calls, Retains
@@ -34,7 +33,7 @@ from .types import FunctionAnalyses, constructor_keys, escaping_functions, grow_
 from .fields import forward_fields
 from .controlflow import executable, forwarding
 from .known import settle
-from .table_writes import Keys, TableWrites
+from .table_writes import TableWrites, operation_effects
 from .effects import borrowed_loops, infer_effects
 from .presize import presized_loops
 from .flow_facts import FunctionFacts
@@ -398,7 +397,6 @@ class CartGen:
         self.constructor_refs: dict[tuple[int, ...], int] = {}
         self.frame_tables: dict[tuple[int, Optional[frozenset[bytes]], frozenset[bytes]], FrameTable] = {}
         # worked out once a constructor in a frame's storage asks
-        self.written_after_building: Optional[tuple[Optional[dict[int, Keys]]]] = None
         self.functions_out: list[list[str]] = []
         defined = self.defined_once()
         self.init = defined.get("_init")
@@ -432,7 +430,8 @@ class CartGen:
                 functions.close()
         flow = valueflow.solve(res, self.lowered_functions, self.is_builtin, self.direct, self.facts, entry_points,
                                defined.get("_init"), host_calls, order)
-        self.lowered_functions = {fid: executable(function, flow, self.facts) for fid, function in self.lowered_functions.items()}
+        solved = self.lowered_functions
+        self.lowered_functions = {fid: executable(function, flow, self.facts) for fid, function in solved.items()}
         self.type_summaries = valueflow.type_summaries(flow, res, self.lowered_functions, self.direct, self.facts)
         self.analyses = FunctionAnalyses(res, self.lowered_functions, self.type_summaries)
         self.flow = flow
@@ -456,7 +455,8 @@ class CartGen:
         self.slot_contents = valueflow.slot_contents(flow, self.type_summaries.shape_keys)
         # functions no call reaches keep only their closures, which can still be stored, compared and printed
         self.unreached = frozenset(fid for fid in self.lowered_functions if fid != res.main.index and fid not in flow.invoked)
-        records, self.effects = infer_effects(self.lowered_functions, self.analyses)
+        records, self.effects = infer_effects(self.lowered_functions, self.analyses, solved)
+        del solved
         # an operator's metamethod runs through the runtime's call, which can't suspend
         self.resumable = resumable_functions({fid: {op.result: scan.callees[op.result] for op in scan.calls
                                                     if isinstance(op, ir.Call)}
@@ -465,12 +465,17 @@ class CartGen:
         self.in_coroutines = flow.coroutine_functions()
         self.type_summaries = replace(self.type_summaries, functions=records)
         self.table_writes = TableWrites(self.lowered_functions, self.effects, flow)
+        self.operation_effects = operation_effects(self.lowered_functions, self.effects, self.table_writes)
         if not self.uses_env:
-            forwarded = forward_fields(self.lowered_functions, forwarding(self.lowered_functions, self.table_writes, flow))
+            forwarded = forward_fields(self.lowered_functions, forwarding(
+                self.lowered_functions, self.table_writes, self.operation_effects, flow))
             # a table whose reads all went to the values stored into it is seen by nothing
             self.lowered_functions = {fid: settle(function, flow, Body.GENERIC, self.facts).function
                                       for fid, function in forwarded.items()}
             self.analyses.rewrite(self.lowered_functions)
+            # the operations the code is now made of, the forwarded reads aliases of what they read
+            self.operation_effects = operation_effects(self.lowered_functions, self.effects, self.table_writes)
+        self.written_after_building = written_after_building(self.lowered_functions, self.operation_effects)
         self.native_functions: dict[int, NativeEntry] = {}
         # functions that can also be called through a value, but whose direct calls pass more than anything: they
         # get a second body for those calls, typed by what they pass
@@ -512,10 +517,10 @@ class CartGen:
                                        {fid: scan.callees for fid, scan in self.effects.scans.items()}, self.facts,
                                        self.direct_calls, self.flow)
         self.borrowed_loops = frozenset().union(*(
-            borrowed_loops(self.table_writes, function)
+            borrowed_loops(self.table_writes, self.operation_effects[fid], function)
             for fid, function in self.lowered_functions.items()))
         self.presized = {fid: presized_loops(function, self.analyses.body(fid), self.table_writes,
-                                             partial(self.operation_effect, fid))
+                                             self.operation_effects[fid])
                          for fid, function in self.lowered_functions.items()}
         # a function whose one result is always a table it builds takes storage for it from each direct call,
         # which passes its own frame's or none, so one body serves both
@@ -554,11 +559,6 @@ class CartGen:
         # one with upvalues is called through its closure, which the global holds
         return frozenset(name for name, info in self.known_globals.items()
                          if name not in escaping and name not in loaded and not info.upvalues)
-
-    def operation_effect(self, fid: int, op: ir.Operation) -> effect_facts.Effects:
-        if isinstance(op, (ir.Call, ir.Compute)) and op.result in self.effects.scans[fid].callees:
-            return self.effects.call(fid, op, self.type_summaries.functions)
-        return self.effects.scans[fid].effect(op)
 
     def call_dispatch(self, function: int, facts: FunctionFacts, op: ir.Call | ir.Compute) -> Optional[Dispatch]:
         """How a call through a value, a method call or an operator that may run a metamethod reaches what the flow
@@ -843,9 +843,7 @@ class CartGen:
 
     def lendable(self, site: int, key: bytes) -> bool:
         """Whether a constructor of site can lend key a value something else keeps alive for the table's life."""
-        if self.written_after_building is None:
-            self.written_after_building = (written_after_building(self.table_writes),)
-        return lendable(self.written_after_building[0], site, key)
+        return lendable(self.written_after_building, site, key)
 
     def builtin_wrapper(self, name: str) -> str:
         self.used_wrappers.add(name)

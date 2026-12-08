@@ -10,7 +10,8 @@ from typing import TYPE_CHECKING, Callable, Mapping, Optional
 
 from . import ir
 from .resolve import LocalRef, UpvalueRef
-from .table_writes import Keys, TableWrites, Writes, overlaps
+from .flow_facts import operation_key
+from .table_writes import Keys, OperationEffects, Writes, overlaps
 from .valueflow import AbstractValue, Primitive, Str, ValueFlow
 
 if TYPE_CHECKING:
@@ -81,15 +82,15 @@ def calling_into_arena(emitted: dict[int, list[ir.Function]], scans: Mapping[int
     return frozenset(fid for fid, called in callees.items() if fid in unnamed or called & touching)
 
 
-def written_after_building(writes: TableWrites) -> Optional[dict[int, Keys]]:
+def written_after_building(functions: Mapping[int, ir.Function], operations: OperationEffects) -> Optional[dict[int, Keys]]:
     """By allocation site, the keys anything but the constructor that builds a table may write to it, or None when
     some code the flow can't follow may write any table."""
     found: list[Writes] = []
-    for fid, function in writes.functions.items():
+    for fid, function in functions.items():
         for op in (op for block in function.blocks for op in block.operations):
             if isinstance(op, ir.StoreIndex) and op.slot is not None:
                 continue
-            written = writes.of(fid, op)
+            written = operations[fid][operation_key(op)].writes
             if written.anything:
                 return None
             found.append(written)

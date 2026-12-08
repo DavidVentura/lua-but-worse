@@ -1,9 +1,10 @@
 from dataclasses import dataclass
-from typing import Iterable
+from enum import Enum
+from typing import Callable, Iterable, TypeGuard
 from . import ir
-from .builtin_facts import Calls
+from .builtin_facts import Builtin, Calls
 from .lattice import TypeSummaries
-from .resolve import GlobalRef, Var
+from .resolve import GlobalRef, LocalRef, UpvalueRef, Var
 
 
 @dataclass(frozen=True)
@@ -144,6 +145,146 @@ class GatheredEffects:
 NO_EFFECTS = Effects()
 
 
+class KeyClass(Enum):
+    # add, del and deli fill or shift a table's elements; the IR holds every number as an int (fix32), so any
+    # number key is one of these
+    NUMBERS = "number keys"
+    STRINGS = "string keys"
+    ANY = "any key"
+    # which table a table's metatable is, which decides what reads that miss go on to
+    METATABLE = "the metatable"
+
+
+Key = bytes | int | KeyClass
+
+
+@dataclass(frozen=True)
+class WriteItem:
+    """A write by a context to the tables of an allocation site under a key, which the solve passes on to the
+    contexts calling it (table_writes.py)."""
+    site: int
+    key: Key
+
+
+class EffectKind(Enum):
+    GLOBAL_READ = "global read"
+    GLOBAL_WRITE = "global write"
+    CAPTURED_READ = "captured read"
+    CAPTURED_WRITE = "captured write"
+    TABLE_READ = "table read"
+    TABLE_WRITE = "table write"
+    ARRAY_WRITE = "array write"
+
+
+@dataclass(frozen=True)
+class EffectItem:
+    """A part of what a context of a function does, which effect_flow passes on to the contexts calling it: a table it
+    reads or writes by where the table comes from, as Effects has them, or a global or captured variable."""
+    kind: EffectKind
+    target: GlobalRef | Var | TableOrigin
+
+    def through_parameter(self) -> bool:
+        """Whether each call names the table another way: one passed as an argument, or reached through one."""
+        return isinstance(self.target, (Parameter, Reached))
+
+
+def from_items(items: Iterable[object]) -> Effects:
+    """The Effects of items, the EffectItems among them, with no flags."""
+    found: dict[EffectKind, set[object]] = {kind: set() for kind in EffectKind}
+    for item in items:
+        if isinstance(item, EffectItem):
+            found[item.kind].add(item.target)
+    return Effects(
+        global_reads=frozenset(t for t in found[EffectKind.GLOBAL_READ] if isinstance(t, GlobalRef)),
+        global_writes=frozenset(t for t in found[EffectKind.GLOBAL_WRITE] if isinstance(t, GlobalRef)),
+        captured_reads=frozenset(t for t in found[EffectKind.CAPTURED_READ] if isinstance(t, Var)),
+        captured_writes=frozenset(t for t in found[EffectKind.CAPTURED_WRITE] if isinstance(t, Var)),
+        table_reads=frozenset(t for t in found[EffectKind.TABLE_READ] if is_origin(t)),
+        table_writes=frozenset(t for t in found[EffectKind.TABLE_WRITE] if is_origin(t)),
+        array_writes=frozenset(t for t in found[EffectKind.ARRAY_WRITE] if is_origin(t)))
+
+
+def is_origin(target: object) -> TypeGuard[TableOrigin]:
+    return isinstance(target, (Parameter, Reached, GlobalTable, CapturedTable, FreshTable, UnknownTable))
+
+
+def reached_origin(origin: TableOrigin) -> TableOrigin:
+    """Where a table found in a field of one from origin comes from."""
+    match origin:
+        case FreshTable():
+            return UNKNOWN_TABLE
+        case Parameter(index):
+            return Reached(index)
+    return origin
+
+
+def passed_origins(origins: Origins, arguments: ir.Arguments, of: Callable[[ir.Value], Origins]) -> Origins:
+    """origins of a callee's tables as its caller has them, which passes arguments, whose own tables come from where
+    of says."""
+    result: set[TableOrigin] = set()
+    for origin in origins:
+        if not isinstance(origin, (Parameter, Reached)):
+            result.add(origin)
+        elif origin.index >= len(arguments.prefix):
+            if arguments.tail is not None:
+                result.add(UNKNOWN_TABLE)
+        elif isinstance(origin, Parameter):
+            result.update(of(arguments.prefix[origin.index]))
+        else:
+            # what the caller built holds tables older than it, so through its fields it is no longer fresh
+            result.update(reached_origin(argument) for argument in of(arguments.prefix[origin.index]))
+    return frozenset(result)
+
+
+def table_origins(function: ir.Function) -> dict[ir.Value, Origins]:
+    """Where each value's tables can come from, as the function's own code says: a parameter, a field of one, a
+    global or captured variable, a constructor of its own, or anywhere (UNKNOWN_TABLE)."""
+    origins: dict[ir.Value, Origins] = {}
+    aliases: dict[LocalRef | ir.Cell, Origins] = {binding: frozenset({Parameter(i)})
+                                                  for i, binding in enumerate(function.params)}
+
+    def get(value: ir.Value) -> Origins:
+        return origins.get(value, frozenset())
+
+    def put(value: ir.Value, found: Origins) -> None:
+        origins[value] = get(value) | found
+
+    def follow(op: ir.Operation) -> None:
+        match op:
+            case ir.Load(result, GlobalRef() as binding):
+                put(result, frozenset({GlobalTable(binding)}))
+            case ir.Load(result, UpvalueRef(var)):
+                put(result, frozenset({CapturedTable(var)}))
+            case ir.Load(result, LocalRef(var) as binding):
+                # a closure sharing the variable can have stored any table in it
+                put(result, aliases.get(binding, frozenset()) | (frozenset({UNKNOWN_TABLE}) if var.boxed else frozenset()))
+            case ir.Load(result, ir.Cell() as cell):
+                put(result, aliases.get(cell, frozenset()))
+            case ir.Store(LocalRef() | ir.Cell() as binding, value):
+                aliases[binding] = aliases.get(binding, frozenset()) | get(value)
+            case ir.Allocate(result, source, _):
+                put(result, frozenset({FreshTable(source.expression)}))
+            case ir.LoadIndex(result, owner, _, _):
+                # a field of a table is put down to the table itself; a field of a fresh one could be anything
+                put(result, frozenset(reached_origin(origin) for origin in get(owner)))
+            case ir.Phi(result, _):
+                put(result, frozenset(o for _, value in op.incoming for o in get(value)))
+            case ir.Alias(result, value) | ir.SetMetatable(result, value, _) | ir.IteratorState(result, _, value) | ir.Pick(result, value, 0):
+                put(result, get(value))
+            case ir.Pick(result, _, _) | ir.Call(result, _, _, _) | ir.Variadic(result) | ir.Random(result, _) \
+                    | ir.IteratorNext(result, _, _, _, _, _) | ir.IteratorControl(result, _, _) | ir.Compute(result, _, _) \
+                    | ir.IterationStep(result):
+                put(result, frozenset({UNKNOWN_TABLE}))
+
+    operations = [op for block in function.blocks for op in block.operations]
+    while True:
+        before = dict(origins), dict(aliases)
+        for op in operations:
+            follow(op)
+        if before == (origins, aliases):
+            return origins
+
+
 def custom_iteration(kind: ir.IteratorKind, summaries: TypeSummaries) -> bool:
     """Whether a pairs or ipairs loop may iterate with what the table's __pairs or __ipairs gave instead."""
     return kind.metamethod is not None and summaries.may_define(kind.metamethod.decode())
@@ -161,12 +302,18 @@ def _calls_back(name: str, calls: Calls, summaries: TypeSummaries) -> bool:
             return True
 
 
-def builtin_effects(name: str, summaries: TypeSummaries) -> Effects:
-    builtin = summaries.facts[name]
+def builtin_tables(builtin: Builtin) -> Effects:
+    """What a builtin does to the tables it is passed, by the parameter each is passed at."""
     first = frozenset({Parameter(0)})
-    callbacks = _calls_back(name, builtin.calls, summaries)
     return Effects(table_reads=first if builtin.reads else frozenset(),
                    table_writes=first if builtin.writes else frozenset(),
-                   array_writes=first if builtin.array_writes else frozenset(),
+                   array_writes=first if builtin.array_writes else frozenset())
+
+
+def builtin_effects(name: str, summaries: TypeSummaries) -> Effects:
+    builtin = summaries.facts[name]
+    callbacks = _calls_back(name, builtin.calls, summaries)
+    tables = builtin_tables(builtin)
+    return Effects(table_reads=tables.table_reads, table_writes=tables.table_writes, array_writes=tables.array_writes,
                    allocates=builtin.allocates, external=builtin.external, suspends=builtin.suspends,
                    callbacks=callbacks, may_error=True)

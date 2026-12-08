@@ -2,7 +2,8 @@
 (valueflow.Table) and by which of their keys. Two values can only be the same table if their sites meet, so a
 write leaves alone what is known of tables built anywhere else, and of keys it can't be writing.
 
-A call writes what its callee may, solved once over the whole call graph. A callee's writes to the tables it builds
+A call writes what its callee may, as effect_flow found what each context of the callee writes after the solve and
+passed that on to the contexts calling it. A callee's writes to the tables it builds
 during the call are left out of what the call writes: a caller can't have known anything of a table that didn't
 exist yet. That holds for a recursive call too, though the callee writes the same sites as the caller: each
 activation builds its own tables, so the ones the inner call builds are new objects, distinct from any its caller
@@ -11,29 +12,19 @@ back to its own value; through a field, a global or an upvalue, which counts as 
 what another call gave, which effects.py never counts as built by the callee.
 """
 from dataclasses import dataclass, field
-from enum import Enum
 from typing import Iterable, Mapping, Optional
 
 from . import ir, p8scii
-from .flow_facts import operation_key
-from .calls import Callees, Invocation, call_components, known_passed
-from .effect_facts import FreshTable, Parameter
+from .flow_facts import OperationKey, operation_key
+from .calls import Callees, Invocation, known_passed
+from .effect_facts import Key as Key, KeyClass as KeyClass, Parameter, WriteItem
+from .effect_facts import Effects
 from .effects import EffectSummaries
 from .resolve import GlobalRef
+from .effect_flow import Running
 from .valueflow import GLOBALS, Primitive, Str, Table, ValueFlow
 
 
-class KeyClass(Enum):
-    # add, del and deli fill or shift a table's elements; the IR holds every number as an int (fix32), so any
-    # number key is one of these
-    NUMBERS = "number keys"
-    STRINGS = "string keys"
-    ANY = "any key"
-    # which table a table's metatable is, which decides what reads that miss go on to
-    METATABLE = "the metatable"
-
-
-Key = bytes | int | KeyClass
 Keys = frozenset[Key]
 # by allocation site, the keys a write may change there
 SiteKeys = Mapping[int, Keys]
@@ -119,35 +110,37 @@ class Summary:
 
 class TableWrites:
     def __init__(self, functions: dict[int, ir.Function], effects: EffectSummaries, flow: ValueFlow):
-        self.functions, self.scans, self.flow = functions, effects.scans, flow
+        self.functions, self.scans, self.flow, self.solved_flow = functions, effects.scans, flow, effects.solved_flow
         self.held: dict[tuple[int, ir.Value], frozenset[int]] = {}
-        # one object for each write of the same keys to the same sites, and for each part of a summary a call passes
-        # the same tables to, kept with the summary's, which _merged then takes in once however many calls write it
+        # one object for each write of the same keys to the same sites, and for each set of writes effect_flow found,
+        # which _merged then takes in once however many calls write it
         self.uniform: dict[tuple[frozenset[int], Keys], SiteKeys] = {}
-        self.passed: dict[tuple[int, frozenset[int]], tuple[SiteKeys, SiteKeys]] = {}
-        self.summaries = {fid: Summary() for fid in functions}
-        own: dict[int, Writes] = {}
-        calls: dict[int, list[Invocation]] = {}
-        for fid, function in functions.items():
-            operations = [op for block in function.blocks for op in block.operations]
-            scan = self.scans[fid]
-            calls[fid] = [op for op in scan.calls if scan.callees[op.result].functions]
-            calling = {op.result for op in calls[fid]}
-            own[fid] = Writes.joined(self.of(fid, op) for op in operations
-                                     if not (isinstance(op, (ir.Call, ir.Compute)) and op.result in calling))
-        # summaries only grow, from nothing written, until each function's agrees with its calls': the functions
-        # calling each other together, after those they call, which are settled by then
-        callees = {fid: [callee for call in fid_calls for callee in self.scans[fid].callees[call.result].functions]
-                   for fid, fid_calls in calls.items()}
-        for component in call_components(functions, callees):
-            while True:
-                changed = False
-                for fid in component.members:
-                    found = self.summarize(fid, own[fid], (self.of(fid, call) for call in calls[fid]))
-                    changed |= found != self.summaries[fid]
-                    self.summaries[fid] = found
-                if not changed or not component.recursive:
-                    break
+        self.decoded: dict[int, SiteKeys] = {}
+        # by the bits of the functions a call's callees run, what their operations write that the solve doesn't follow
+        self.reached: dict[int, tuple[bool, SiteKeys]] = {}
+        self.unfollowed = {fid: self.not_followed(fid, function) for fid, function in functions.items()}
+        self.summaries = {fid: self.summarize(fid) for fid in functions}
+
+    def not_followed(self, fid: int, function: ir.Function) -> tuple[bool, SiteKeys]:
+        """What a function's own operations may write that the solve doesn't follow: anything, when one runs code it
+        doesn't, and the tables along __newindex chains a write goes on to."""
+        scan = self.scans[fid]
+        anything = False
+        redirected: list[SiteKeys] = []
+        for op in (op for block in function.blocks for op in block.operations):
+            match op:
+                case ir.StoreIndex(_, key, _, _):
+                    access = scan.flow.operation_facts[operation_key(op)].sites_access
+                    assert access is not None
+                    anything |= access.invokes or access.redirected.unknown
+                    redirected.append(self.to_sites(access.redirected.sites, self.keys(fid, key)))
+                case ir.Call() | ir.Compute() if op.result in scan.callees:
+                    callees = scan.callees[op.result]
+                    anything |= isinstance(op, ir.Call) and scan.flow.operation_facts[operation_key(op)].lookup
+                    anything |= callees.unknown or self.builtins(fid, callees, op).anything
+                case _:
+                    anything |= scan.runs_code(op)
+        return anything, _merged(redirected)
 
     def sites(self, fid: int, value: ir.Value) -> frozenset[int]:
         """The allocation sites of the tables the value can be."""
@@ -183,7 +176,30 @@ class TableWrites:
             found = self.uniform[sites, keys] = {site: keys for site in sites}
         return found
 
-    def of(self, fid: int, op: ir.Operation) -> Writes:
+    def solved(self, bits: int) -> SiteKeys:
+        """The writes effect_flow's write items of bits are."""
+        found = self.decoded.get(bits)
+        if found is not None:
+            return found
+        by_site: dict[int, set[Key]] = {}
+        for item in self.solved_flow.members(bits):
+            assert isinstance(item, WriteItem)
+            by_site.setdefault(item.site, set()).add(item.key)
+        found = self.decoded[bits] = {site: ANY_KEY if KeyClass.ANY in keys else frozenset(keys)
+                                      for site, keys in by_site.items()}
+        return found
+
+    def reaching(self, bits: int) -> tuple[bool, SiteKeys]:
+        """What the operations of the functions of bits write that the solve doesn't follow."""
+        found = self.reached.get(bits)
+        if found is None:
+            functions = [self.unfollowed[value.function] for value in self.solved_flow.members(bits)
+                         if isinstance(value, Running) and value.function in self.unfollowed]
+            found = self.reached[bits] = (any(anything for anything, _ in functions),
+                                          _merged(sites for _, sites in functions))
+        return found
+
+    def operation(self, fid: int, op: ir.Operation) -> Writes:
         """What an operation of the function may write, with the tables it passes to calls as its own values."""
         scan = self.scans[fid]
         match op:
@@ -210,12 +226,19 @@ class TableWrites:
         return Writes(anything=scan.runs_code(op))
 
     def through(self, fid: int, callees: Callees, op: Invocation) -> Writes:
-        found = Writes(anything=callees.unknown)
-        for function in callees.functions:
-            found = found.join(self.instantiate(fid, self.summaries[function], known_passed(op)))
-        for name in callees.builtins:
-            found = found.join(self.builtin(fid, name, known_passed(op)))
-        return found
+        """What a call writes through what it calls: its builtins, and what effect_flow found its functions write."""
+        found = self.builtins(fid, callees, op)
+        if not callees.functions:
+            return found.join(Writes(anything=callees.unknown))
+        anything, unfollowed = self.reaching(self.solved_flow.get("call reaches", fid, op.result))
+        writes = [Write(None, self.solved(self.solved_flow.get("call older writes", fid, op.result))),
+                  Write(None, unfollowed)]
+        for index, argument in enumerate(known_passed(op).prefix):
+            writes.append(Write(argument, self.solved(self.solved_flow.get("written", fid, ("call", op.result, index)))))
+        return found.join(Writes(callees.unknown or anything, tuple(writes)))
+
+    def builtins(self, fid: int, callees: Callees, op: Invocation) -> Writes:
+        return Writes.joined(self.builtin(fid, name, known_passed(op)) for name in callees.builtins)
 
     def builtin(self, fid: int, name: str, arguments: ir.Arguments) -> Writes:
         effects = self.scans[fid].builtins[name]
@@ -233,38 +256,48 @@ class TableWrites:
             found = found.join(Writes(writes=(self.written(fid, arguments.prefix[origin.index], keys),)))
         return found
 
-    def instantiate(self, fid: int, summary: Summary, arguments: ir.Arguments) -> Writes:
-        """What a call with these arguments may write, given what its callee may."""
-        writes = [Write(None, summary.older)]
-        for index, sites in summary.passed.items():
-            if index < len(arguments.prefix):
-                argument = arguments.prefix[index]
-                # the table written is the one passed, which can only have been built where the argument's are
-                held = self.sites(fid, argument)
-                found = self.passed.get((id(sites), held))
-                if found is None:
-                    found = self.passed[id(sites), held] = (
-                        sites, {site: keys for site, keys in sites.items() if site in held})
-                writes.append(Write(argument, found[1]))
-            elif arguments.tail is not None:
-                writes.append(Write(None, sites))
-            # a parameter nothing is passed to is nil, which no write goes through
-        return Writes(anything=summary.anything, writes=tuple(writes))
+    def summarize(self, fid: int) -> Summary:
+        """What a call of the function may write to the tables that existed before it, as effect_flow found each of
+        its contexts writes them, joined."""
+        anything, unfollowed = self.reaching(self.solved_flow.get("reaches", fid))
+        older = _merged((self.solved(self.solved_flow.get("older writes", fid)), unfollowed))
+        passed = {index: sites for index in range(len(self.functions[fid].params))
+                  if (sites := _beyond(self.solved(self.solved_flow.get("passed writes", fid, index)), older))}
+        return Summary(anything, older, passed)
 
-    def summarize(self, fid: int, own: Writes, calls: Iterable[Writes]) -> Summary:
-        scan = self.scans[fid]
-        everything = Writes.joined((own, *calls))
-        older: list[SiteKeys] = []
-        passed: dict[int, list[SiteKeys]] = {}
-        for write in everything.writes:
-            origins = scan.get(write.table) if write.table is not None else frozenset()
-            if not origins or not all(isinstance(origin, (Parameter, FreshTable)) for origin in origins):
-                older.append(write.sites)
-                continue
-            # the tables a call builds didn't exist before it, so nothing known can be one of them; a parameter's
-            # table is exactly the one passed, as effects.py gives what is read from its fields an origin of its own
-            for origin in origins:
-                if isinstance(origin, Parameter):
-                    passed.setdefault(origin.index, []).append(write.sites)
-        return Summary(everything.anything, _merged(older),
-                       {index: _merged(sites) for index, sites in passed.items()})
+
+def _beyond(sites: SiteKeys, older: SiteKeys) -> dict[int, Keys]:
+    """The writes of sites that older's don't make already: a write through a parameter whose table can also be one
+    its callers hold is one to those, whatever is passed (TableWrites.written_through)."""
+    found: dict[int, Keys] = {}
+    for site, keys in sites.items():
+        held = older.get(site, frozenset())
+        if KeyClass.ANY in held:
+            continue
+        left = keys - held
+        if left:
+            found[site] = left
+    return found
+
+
+@dataclass(frozen=True)
+class OperationEffect:
+    """What one operation does, its callees included, as effect_flow found each context running it does it, joined."""
+    effects: Effects
+    writes: Writes
+
+
+OperationEffects = Mapping[int, Mapping[OperationKey, OperationEffect]]
+
+
+def operation_effects(functions: Mapping[int, ir.Function], effects: EffectSummaries,
+                      writes: TableWrites) -> OperationEffects:
+    """What each operation of functions does, by function and operation_key, which codegen reads of it."""
+    # most operations do nothing to anything else, which one object says for all of them
+    nothing = OperationEffect(Effects(), Writes())
+
+    def projected(fid: int, op: ir.Operation) -> OperationEffect:
+        found = OperationEffect(effects.operation(fid, op), writes.operation(fid, op))
+        return nothing if found == nothing else found
+    return {fid: {operation_key(op): projected(fid, op) for block in function.blocks for op in block.operations}
+            for fid, function in functions.items()}

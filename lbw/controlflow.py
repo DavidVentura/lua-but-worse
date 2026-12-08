@@ -10,7 +10,8 @@ from .known import settle
 from .lattice import Body, Shapes
 from .resolve import Binding, LocalRef
 from .table_facts import Access, TableFacts
-from .table_writes import KeyClass, TableWrites, Writes
+from .flow_facts import OperationKey, operation_key
+from .table_writes import KeyClass, OperationEffect, OperationEffects, TableWrites, Writes
 from .valueflow import Primitive, Table, ValueFlow
 
 
@@ -186,8 +187,9 @@ Known = tuple[Fields, Locals, dict[ir.Value, ir.Value]]
 
 
 class _Forwarding:
-    def __init__(self, fid: int, function: ir.Function, writes: TableWrites, flow: ValueFlow):
-        self.fid, self.function, self.flow, self.writes = fid, function, flow, writes
+    def __init__(self, fid: int, function: ir.Function, writes: TableWrites, operations: Mapping[OperationKey, OperationEffect],
+                 flow: ValueFlow):
+        self.fid, self.function, self.flow, self.writes, self.operations = fid, function, flow, writes, operations
         self.constants = {op.result: op.value for block in function.blocks for op in block.operations
                           if isinstance(op, ir.Constant) and isinstance(op.value, (bytes, int))
                           and not isinstance(op.value, bool)}
@@ -196,8 +198,6 @@ class _Forwarding:
         # every field any state has known, by the allocation sites of its owner and its key, so a write finds the
         # fields it may change without going through every field known, of its table or any other
         self.at_site: dict[int, dict[bytes | int, set[Field]]] = {}
-        # what each operation writes, by its id: the fixpoint steps through each operation many times
-        self.op_writes: dict[int, Writes] = {}
 
     @staticmethod
     def tracked(binding: Binding | ir.Cell) -> TypeGuard[LocalRef | ir.Cell]:
@@ -246,10 +246,7 @@ class _Forwarding:
         return same.get(owner, owner), constant, ir.IndexMode.RAW
 
     def written(self, op: ir.Operation) -> Writes:
-        found = self.op_writes.get(id(op))
-        if found is None:
-            found = self.op_writes[id(op)] = self.writes.of(self.fid, op)
-        return found
+        return self.operations[operation_key(op)].writes
 
     def kept(self, fields: Fields, writes: Writes) -> None:
         """Forgets the known fields the writes may change."""
@@ -418,6 +415,7 @@ def _common(maps: list[dict[K, ir.Value]]) -> dict[K, ir.Value]:
     return {item: value for item, value in first.items() if all(other.get(item) == value for other in rest)}
 
 
-def forwarding(functions: dict[int, ir.Function], writes: TableWrites, flow: ValueFlow) -> Mapping[int, Mapping[tuple[int, int], ir.Value]]:
-    return MappingProxyType({fid: MappingProxyType(_Forwarding(fid, function, writes, flow).run())
+def forwarding(functions: dict[int, ir.Function], writes: TableWrites, operations: OperationEffects,
+               flow: ValueFlow) -> Mapping[int, Mapping[tuple[int, int], ir.Value]]:
+    return MappingProxyType({fid: MappingProxyType(_Forwarding(fid, function, writes, operations[fid], flow).run())
                              for fid, function in functions.items()})

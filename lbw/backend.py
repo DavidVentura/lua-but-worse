@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING, Callable, Iterable, Iterator, Mapping, Optiona
 from . import ast, ir
 from .c import Declaration as CDeclaration, KindChecks, Locals as CLocals, Type as CType, argument_or_nil, arguments_from, \
     closure_signature, kinds, render_scratch
-from .effect_facts import Effects
 from .lattice import ANY, BOOL, FALSE, FALSY, FUN, NIL, NONE, NUM, SCALAR, STR, TAB, TRUE, Body, only, \
     operator_metamethods
 from .liveness import color_locals, solve
@@ -21,7 +20,7 @@ from .ownership import Lifetime, Ownership, classify, lifetime_of
 from .fix32 import reads_as_number
 from .flow_facts import operation_key
 from .presize import Growth
-from .table_writes import METATABLE_KEYS, Keys
+from .table_writes import METATABLE_KEYS, Keys, OperationEffect
 from .calls import Invocation, known_passed, passed
 from .controlflow import executable
 from .construction import first_metatables
@@ -904,8 +903,8 @@ class FunctionEmitter:
 
     # ---- what operations can do to borrowed values ----
 
-    def call_effect(self, op: Invocation) -> Effects:
-        return self.cart.effects.call(self.function.index, op, self.cart.type_summaries.functions)
+    def effect(self, op: ir.Operation) -> OperationEffect:
+        return self.cart.operation_effects[self.function.index][operation_key(op)]
 
     def invokes(self, op: Node) -> TypeGuard[Invocation]:
         """Whether op is a call, or an operator that may run a metamethod, which effects.py follows as one."""
@@ -915,7 +914,7 @@ class FunctionEmitter:
     def runs_code(self, op: ir.Operation) -> bool:
         # running cart code can reassign globals and boxes or free any table
         if self.invokes(op):
-            return not self.call_effect(op).preserves_values
+            return not self.effect(op).effects.preserves_values
         return self.flow.operation_facts[operation_key(op)].invokes
 
     def frees(self, op: ir.Operation) -> bool:
@@ -967,7 +966,7 @@ class FunctionEmitter:
         analyses can't place is freed by any operation that frees anything."""
         match source:
             case FieldSource(owner, keys, sites) if sites is not None:
-                writes = self.cart.table_writes.of(self.function.index, op)
+                writes = self.effect(op).writes
                 if writes.anything:
                     return self.unfollowed(op)
                 if writes.affects(sites, keys):
@@ -978,7 +977,7 @@ class FunctionEmitter:
                     return Disturbance.GLOBAL if op.binding == binding else None
                 if not self.invokes(op):
                     return self.unfollowed(op) if self.runs_code(op) else None
-                effect = self.call_effect(op)
+                effect = self.effect(op).effects
                 if effect.invalidates_all_bindings:
                     return self.unfollowed(op)
                 return Disturbance.GLOBAL if binding in effect.global_writes else None

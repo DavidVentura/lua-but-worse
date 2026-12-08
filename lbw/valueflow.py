@@ -23,6 +23,7 @@ from . import ir, p8scii
 from .fix32 import reads_as_number
 from .builtin_facts import NUMERIC, Builtin
 from .results import ResultCount, VARYING
+from .effect_flow import OwnCall
 from .lattice import ARITHMETIC, BITWISE, BOOL, COMPARISON, FALSE, FUN, METAMETHODS, NIL, NONE, \
     NUM, STR, TAB, THREAD, TRUE, Body, Contents, FunctionRecord, Parameters, Shapes, TypeSummaries, operator_metamethods
 from .bounds import Bound, Condition, Range, access_bounds
@@ -568,6 +569,12 @@ class ValueFlow:
     # by the site of a builtin's tables, the call or builtin it is the site of (_Solver.builtin_site), with each
     # context as its function: as the solve numbers them in the order it meets them, this is what names them
     builtin_sites: dict[int, tuple[object, ...]] = field(default_factory=dict)
+    # by each call and operator of a context that passes its own callees arguments, what it passes and calls, and
+    # the contexts it entered: what the effects found after the solve (effect_flow) follow calls over
+    own_calls: dict[tuple[Context, ir.Value], OwnCall] = field(default_factory=dict)
+    entered: dict[tuple[Context, ir.Value], frozenset[Context]] = field(default_factory=dict)
+    # by the site of a context's table, its constructor's
+    constructors: dict[int, int] = field(default_factory=dict)
 
     def __post_init__(self):
         self.decoded: dict[tuple, frozenset] = {}
@@ -879,6 +886,20 @@ def _syntactic(key: tuple[object, ...]) -> tuple[object, ...]:
     """A call's key as the source has it, each context of the caller as its function."""
     return tuple(part.function if isinstance(part, Context) else _syntactic(part) if isinstance(part, tuple) else part
                  for part in key)
+
+
+@dataclass(frozen=True)
+class _OwnCall:
+    """What a call or an operator of a context passes what it calls, and what its code calls there, of which only
+    those are its own callees whose effects are its own: a builtin it calls can call others with the same key."""
+    arguments: ir.Arguments
+    # the key of the node of the values it calls, which the solve makes as it follows the call: recording one
+    # makes no node, so the solve numbers its nodes as it would without. None for a call of a function or builtin.
+    callees: Optional[tuple[object, ...]]
+    # the builtin a call of one calls
+    builtin: Optional[str]
+    # an operator's call of its metamethods, by the step of a concatenation's chain (compute_operands)
+    step: int
 
 
 # a value as a context's key names it (_Solver.key_value)
@@ -1259,6 +1280,10 @@ class _Solver:
         # makes a method call
         self.field_loads: dict[tuple[Context, ir.Value], FieldLoad] = {}
         self.points: set[tuple[Context, int, int]] = set()
+        # what the effects found after the solve (effect_flow) follow calls over: the calls and operators passing
+        # their own callees arguments, and each context such a call entered, by the call
+        self.own_calls: dict[tuple[Context, ir.Value], _OwnCall] = {}
+        self.links: list[tuple[Context, ir.Value, object]] = []
         self.counts: dict[tuple, ResultCount] = {}
         self.count_watchers: dict[tuple, list] = {}
         self.count_pending: deque[_CountReaction] = deque()
@@ -1982,6 +2007,19 @@ class _Solver:
         point = self.write_point(key)
         if point is not None:
             self.edge(self.node(("global writes", callee)), self.node(("operation writes", *point)))
+        own = self.own_call(key)
+        if own is not None:
+            self.links.append((own[0], own[1], callee))
+
+    def own_call(self, key: tuple[object, ...]) -> Optional[tuple[Context, ir.Value]]:
+        """The context and call of a key a call or operator calls its own callees with."""
+        if len(key) == 3 and key[0] == "call" or len(key) == 4 and key[0] == "operator":
+            context, result = key[1], key[2]
+            if isinstance(context, Context) and isinstance(result, ir.Value):
+                call = self.own_calls.get((context, result))
+                if call is not None and (len(key) == 3 or key[3] == call.step):
+                    return context, result
+        return None
 
     def write_point(self, key):
         if isinstance(key, tuple):
@@ -3304,6 +3342,19 @@ class _Solver:
         result = ("b", function, op.result)
         args = self.spread(function, op.arguments, ("args", function, op.result))
         self.edge(self.pos(result, 0), self.v(function, op.result))
+        assert isinstance(function, Context)
+        match op.target:
+            case ir.Direct():
+                own = _OwnCall(op.arguments, None, None, 0)
+            case ir.Indirect(called):
+                own = _OwnCall(op.arguments, ("v", function, called), None, 0)
+            case ir.Method():
+                own = _OwnCall(op.arguments, ("method", function, op.result), None, 0)
+            case ir.Builtin(builtin):
+                own = _OwnCall(op.arguments, None, builtin, 0)
+            case _:
+                raise AssertionError(op.target)
+        self.own_calls[function, op.result] = own
         match op.target:
             case ir.Direct(callee):
                 self.invoke(key, Fn(callee), args, result, through_value=False)
@@ -3361,6 +3412,10 @@ class _Solver:
                 self.watch(node, numeric)
             return
         if operator == "..":
+            if len(op.inputs) == 2:
+                assert isinstance(function, Context)
+                self.own_calls[function, op.result] = _OwnCall(
+                    ir.Arguments(op.inputs), ("operator handlers", "operator", function, op.result, 1), None, 1)
             left = inputs[0]
             for step, right in enumerate(inputs[1:], 1):
                 target = result if step == len(inputs) - 1 else self.node(("concat", function, op.result, step))
@@ -3369,6 +3424,9 @@ class _Solver:
             return
         arguments = op.handler_arguments()
         assert arguments is not None, "only a chain of concatenations passes what isn't an operand"
+        assert isinstance(function, Context)
+        self.own_calls[function, op.result] = _OwnCall(
+            arguments, ("operator handlers", "operator", function, op.result, 0), None, 0)
         self.compute_operands(function, op, [self.v(function, value) for value in arguments.prefix], result, 0)
 
     def compute_operands(self, function: int, op: ir.Compute, inputs: list[int], result: int, step: int):
@@ -4688,11 +4746,54 @@ def _finish(solver: _Solver) -> ValueFlow:
                      frozenset(constructors.get(site, site) for site in solver.dense_sites),
                      frozenset(constructors.get(site, site) for site in solver.keyed_sites),
                      {site: tuple(part.function if isinstance(part, Context) else part for part in key)
-                      for key, site in solver.builtin_sites.items()})
+                      for key, site in solver.builtin_sites.items()}, *_own_calls(solver), dict(constructors))
     # the reactions close over the solver, so it would wait for a collection, which compile_cart pauses, to free all
     # it built: without them it goes as soon as it's done
     solver.watchers = solver.count_watchers = None
     return flow
+
+
+def _own_calls(solver: _Solver) -> tuple[dict[tuple[Context, ir.Value], OwnCall],
+                                         dict[tuple[Context, ir.Value], frozenset[Context]]]:
+    """Each own call's arguments and callees, and the contexts it entered, as the solve's solution has them."""
+    # one object for each set of functions calls call, and of contexts they enter: a megamorphic call's set is
+    # large and many calls share it
+    shared_functions: dict[frozenset[int], frozenset[int]] = {}
+    shared_contexts: dict[frozenset[Context], frozenset[Context]] = {}
+    merged: dict[frozenset[int], frozenset[Context]] = {}
+    calls: dict[tuple[Context, ir.Value], OwnCall] = {}
+    for key, call in solver.own_calls.items():
+        if call.builtin is not None:
+            calls[key] = OwnCall(call.arguments, frozenset(), (call.builtin,))
+            continue
+        if call.callees is None:
+            calls[key] = OwnCall(call.arguments, None, ())
+            continue
+        # following the call made the node
+        called = solver.held(solver.ids[call.callees])
+        reached = frozenset(found.function for found in called if isinstance(found, Fn))
+        calls[key] = OwnCall(call.arguments, shared_functions.setdefault(reached, reached),
+                             tuple(sorted(found.name for found in called if isinstance(found, Native))))
+    entered: dict[tuple[Context, ir.Value], set[Context]] = {}
+    for caller, result, callee in solver.links:
+        functions = calls[caller, result].functions
+        if callee == MERGED:
+            # a merged call reaches each function in the one context of its own (megamorphic), whose effects are
+            # those of every call merged there: only those its code calls are this call's own
+            assert functions is not None, "a direct call is never merged"
+            contexts = merged.get(functions)
+            if contexts is None:
+                contexts = merged[functions] = frozenset(Context(function, MERGED, EntryMode.GENERIC)
+                                                         for function in functions)
+            if contexts:
+                entered.setdefault((caller, result), set()).update(contexts)
+            continue
+        assert isinstance(callee, Context)
+        # a builtin a call calls can call others with the call's key
+        if functions is None or callee.function in functions:
+            entered.setdefault((caller, result), set()).add(callee)
+    links = {key: shared_contexts.setdefault(frozenset(callees), frozenset(callees)) for key, callees in entered.items()}
+    return calls, links
 
 
 def _contents(values: frozenset) -> Contents:

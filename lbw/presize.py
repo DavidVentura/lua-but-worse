@@ -14,16 +14,15 @@ fewer steps leaves the table with room it doesn't use, and nothing else.
 """
 from dataclasses import dataclass
 from enum import Enum, auto
-from functools import reduce
-from typing import Callable, Mapping, Optional, TypeGuard
+from typing import Mapping, Optional, TypeGuard
 
 from . import ir
 from .effect_facts import Effects
-from .flow_facts import FunctionFacts, operation_key
+from .flow_facts import FunctionFacts, OperationKey, operation_key
 from .lattice import NIL, STR, TAB, only
 from .loops import Domain, domains
 from .resolve import Binding, GlobalRef, LocalRef, UpvalueRef
-from .table_writes import NUMBER_KEYS, TableWrites, Writes
+from .table_writes import NUMBER_KEYS, OperationEffect, TableWrites, Writes
 
 _ONE = 1 << 16
 _Definitions = Mapping[ir.Value, ir.Operation]
@@ -54,8 +53,8 @@ class _Write:
 
 
 def presized_loops(function: ir.Function, facts: FunctionFacts, writes: TableWrites,
-                   effect_of: Callable[[ir.Operation], Effects]) -> dict[ir.Value, tuple[Presize, ...]]:
-    """The tables each loop of the function grows, by the loop's state value; `effect_of` gives what an operation
+                   operations: Mapping[OperationKey, OperationEffect]) -> dict[ir.Value, tuple[Presize, ...]]:
+    """The tables each loop of the function grows, by the loop's state value; `operations` holds what each operation
     of the function may do, its callees' effects included."""
     definitions = {result: op for block in function.blocks for op in block.operations for result in ir.results(op)}
     stores: dict[Binding | ir.Cell, list[ir.Value]] = {}
@@ -67,14 +66,14 @@ def presized_loops(function: ir.Function, facts: FunctionFacts, writes: TableWri
     every = domains(function)
     for domain in every:
         enclosing = tuple(other for other in every if any(block is domain.header for block in other.body))
-        presized = _presized(domain, enclosing, function, facts, writes, effect_of, definitions, stores)
+        presized = _presized(domain, enclosing, function, facts, writes, operations, definitions, stores)
         if presized:
             found[domain.step.state] = presized
     return found
 
 
 def _presized(domain: Domain, enclosing: tuple[Domain, ...], function: ir.Function, facts: FunctionFacts,
-              writes: TableWrites, effect_of: Callable[[ir.Operation], Effects], definitions: _Definitions,
+              writes: TableWrites, operations: Mapping[OperationKey, OperationEffect], definitions: _Definitions,
               stores: _Stores) -> tuple[Presize, ...]:
     if domain.visit == ir.Visit.ENTRIES or not domain.body or domain.exit is None:
         return ()
@@ -89,9 +88,9 @@ def _presized(domain: Domain, enclosing: tuple[Domain, ...], function: ir.Functi
                   if (write := _growing(op, domain, function, facts, definitions, stores)) is not None]
     if not candidates:
         return ()
-    effects = reduce(Effects.join, (effect_of(op) for block in domain.body for op in block.operations), Effects())
+    effects = Effects.joined(operations[operation_key(op)].effects for block in domain.body for op in block.operations)
     counted = {id(write.op) for write in candidates}
-    others = Writes.joined(writes.of(function.index, op) for block in domain.body for op in block.operations
+    others = Writes.joined(operations[operation_key(op)].writes for block in domain.body for op in block.operations
                            if id(op) not in counted)
     if domain.source is not None:
         # all() and ipairs run as many steps as the walked table has elements if the body removes none; the writes
