@@ -867,6 +867,7 @@ def test_a_cocreate_running_in_many_contexts_starts_few_bodies():
     calls = "\n".join(f"      run(function(x) return x+{i} end)" for i in range(count))
     flow, infos = solved(f'''
     function run(f)
+      f(0)
       local c=cocreate(function(a) yield(f(a)) end)
       coresume(c,1)
     end
@@ -916,8 +917,8 @@ def test_a_read_along_a_chain_of_more_index_tables_than_megamorphic_finds_the_la
 def test_collapsing_cycles_leaves_every_set_as_it_was(monkeypatch):
     tree = parse('''
     a={} b={}
-    function f(x, n) if n>0 then return g(x, n-1) end return x end
-    function g(x, n) local y=x while rnd(1)>0.5 do y=f(y, n) end y.v=x return y end
+    function f(x, n) if n>0 then return g(x, n-1) end return x or {} end
+    function g(x, n) local y=x or {} while rnd(1)>0.5 do y=f(y, n) end y.v=x return y end
     function main()
       local p=f(a, 3)
       local q=g(b, 2)
@@ -1061,7 +1062,7 @@ def test_a_call_made_in_every_context_of_its_caller_hands_its_callee_the_argumen
     solver = solvers[-1]
     inner = function(infos, "inner").index
     contexts = [key[1] for key in solver.ids if key[0] == "param" and isinstance(key[1], valueflow.Context)
-                and key[1].function == inner]
+                and key[1].function == inner and key[1].site[0] == "call"]
     assert len(contexts) == 1
     param = solver.find(solver.ids["param", contexts[0], 0])
     sources = [node for node, targets in enumerate(solver.edges) if targets is not None

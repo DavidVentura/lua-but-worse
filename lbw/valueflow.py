@@ -27,6 +27,7 @@ from .lattice import ARITHMETIC, BITWISE, BOOL, COMPARISON, FALSE, FUN, METAMETH
     NUM, STR, TAB, THREAD, TRUE, Body, Contents, FunctionRecord, Parameters, Shapes, TypeSummaries, operator_metamethods
 from .bounds import Bound, Condition, Range, access_bounds
 from .construction import construction, metatable_givers
+from .demand import relevance
 from .resolve import EnvRef, FunctionInfo, GlobalRef, LocalRef, Resolution, UpvalueRef, Var
 from .lexer import GLYPH_GLOBALS, GLYPH_KEYS
 
@@ -173,6 +174,13 @@ CYCLE_SEARCH_WORK = 32
 # function or a few, and many more is the cart's functions written into metatables by keys no constant names, which
 # each of the cart's accesses calling each of would multiply
 METAMETHODS_MEGAMORPHIC = 8
+# the tables, functions and strings a call's key can name before the call runs in a context of its call site: as
+# its arguments gain values one at a time, each key it passes through on the way is a context of its own, and the
+# calls passing many are the ones a context per key would follow over and over
+KEY_VALUES = 8
+# how many contexts keyed by facts deep a key names the tables they make by their own site: one keyed by such a table
+# is one deeper than the context that made it
+KEY_DEPTH = 2
 # coroutines one cocreate makes, one per context it runs in, before the rest share one (_Solver.builtin)
 COROUTINE_CONTEXTS = 16
 # the nodes of a table site's sets the solved flow keeps by site, which a context's site gives its constructor's
@@ -833,6 +841,98 @@ class _Within:
     other: int
 
 
+@dataclass(frozen=True)
+class BuiltinMade:
+    """A table, iterator or coroutine a builtin call makes, by the call as the source has it: what a context's key
+    names of them, which the contexts the call runs in each make their own of."""
+    made: type
+    call: tuple[object, ...]
+
+
+def _node_context(key: tuple[object, ...]) -> Optional["Context"]:
+    """The fact-keyed context a node's key belongs to, by where keys name their context."""
+    for part in (key[1] if len(key) > 1 else None, key[0][1] if type(key[0]) is tuple and len(key[0]) > 1 else None):
+        if type(part) is Context and part.site[0] == "facts":
+            return part
+    return None
+
+
+def _fact_context(key: tuple[object, ...]) -> Optional["Context"]:
+    """The context keyed by facts an operation's key runs in, if it runs in one."""
+    for part in key:
+        if isinstance(part, Context):
+            return part if part.site[0] == "facts" else None
+        if isinstance(part, tuple):
+            found = _fact_context(part)
+            if found is not None:
+                return found
+    return None
+
+
+def _syntactic(key: tuple[object, ...]) -> tuple[object, ...]:
+    """A call's key as the source has it, each context of the caller as its function."""
+    return tuple(part.function if isinstance(part, Context) else _syntactic(part) if isinstance(part, tuple) else part
+                 for part in key)
+
+
+# a value as a context's key names it (_Solver.key_value)
+KeyValue = AbstractValue | BuiltinMade
+# what a context is keyed by: how many arguments its calls pass, and the source values each argument the function
+# inspects holds
+Key = tuple[ResultCount, tuple[frozenset[KeyValue], ...]]
+
+
+@dataclass
+class _Admitted:
+    """The values whose source value (_Solver.key_value) is among values, as bits: those found so far to be, among
+    those looked at so far. A position not keyed takes every value."""
+    values: Optional[frozenset[KeyValue]]
+    passed: int = 0
+    known: int = 0
+    # a context no call is keyed by any more takes nothing more: what it found is all its calls' contexts find too
+    retired: bool = False
+
+
+@final
+@dataclass(frozen=True)
+class _Admit:
+    """A watcher passing on what its node gains that admitted takes: a call's argument into a context keyed by what
+    that argument held, which takes from it only what its key names."""
+    target: int
+    admitted: _Admitted
+
+
+@dataclass
+class _KeyPart:
+    """The source values one argument of a call holds, as its key takes them, kept up as the argument gains values."""
+    values: set[KeyValue] = field(default_factory=set)
+
+    def gain(self, values: Iterable[KeyValue]) -> bool:
+        """Whether the part grew."""
+        before = len(self.values)
+        self.values.update(values)
+        return len(self.values) != before
+
+
+@dataclass
+class _KeyedCall:
+    """A call of a cart function by the operation of key, which runs in the context keyed by the source values its
+    arguments hold at the positions the function inspects (demand.py), entered anew once those grow."""
+    key: tuple[object, ...]
+    callee: "Fn"
+    entry: EntryMode
+    args: list[int]
+    bundle: tuple[object, ...]
+    relevant: tuple[int, ...]
+    parts: tuple[_KeyPart, ...]
+    count: Optional[ResultCount] = None
+    entered: Optional[Key] = None
+    by_site: bool = False
+    # the calls of each context of the caller at this call site, by key, with where their results go
+    callers: list[tuple[tuple[object, ...], tuple[object, ...]]] = field(default_factory=list)
+    entered_contexts: list["Context"] = field(default_factory=list)
+
+
 @dataclass
 class _ChainFollowers:
     """What follows a site's chain of __index or __newindex tables: for each key read or written along it, what
@@ -868,7 +968,7 @@ class Shuffled:
 WorklistOrder = Worklist | Shuffled
 
 
-_Watcher = Callable[[frozenset[AbstractValue]], None] | _Without | _Within
+_Watcher = Callable[[frozenset[AbstractValue]], None] | _Without | _Within | _Admit
 _Reaction = tuple[_Watcher, int]
 _CountReaction = tuple[Callable[[ResultCount], None], ResultCount]
 _Queued = TypeVar("_Queued")
@@ -919,7 +1019,10 @@ class _Solver:
     def __init__(self, res: Resolution, functions: dict[int, ir.Function], infos: dict[int, FunctionInfo],
                  is_builtin: Callable[[str], bool], direct: dict, facts: dict[str, Builtin], initialized: set[str],
                  order: WorklistOrder = Worklist.QUEUED):
-        self.res, self.functions, self.infos, self.is_builtin = res, dict(functions), dict(infos), is_builtin
+        self.res, self.is_builtin = res, is_builtin
+        # by function, and by each context of one as well
+        self.functions: dict[int | Context, ir.Function] = {index: function for index, function in functions.items()}
+        self.infos: dict[int | Context, FunctionInfo] = {index: info for index, info in infos.items()}
         self.direct, self.facts, self.initialized = direct, facts, initialized
         self.ids: dict[tuple, int] = {}
         self.keys: list[tuple] = []
@@ -968,7 +1071,7 @@ class _Solver:
         self.bounds: dict[tuple[int, object], Bound] = {}
         # the generic for loops a bound of a key one of them gives needs to be the builtin's (bounds.Condition)
         self.bound_conditions: dict[tuple[int, object], frozenset[Condition]] = {}
-        for index, lowered in self.functions.items():
+        for index, lowered in functions.items():
             found = access_bounds(lowered)
             self.bounds.update({(index, result): bound for result, bound in found.reads.items()})
             self.bounds.update({(index, op): bound for op, bound in found.writes.items()})
@@ -985,7 +1088,7 @@ class _Solver:
         # constructors whose trailing call's results are their last elements, by function and table, whose length
         # waits on how many results that call gives
         self.appended: set[tuple[int, ir.Value]] = {
-            (index, op.owner) for index, lowered in self.functions.items() for block in lowered.blocks
+            (index, op.owner) for index, lowered in functions.items() for block in lowered.blocks
             for op in block.operations if isinstance(op, ir.AppendResults)}
         # the keys of a constructor's own stores, which build its tables rather than change them
         self.construction_stores: set[tuple] = set()
@@ -996,6 +1099,12 @@ class _Solver:
         # tables a builtin call makes are a site of their own, numbered below GLOBALS in the order the solve meets
         # them, as the cart's constructors are numbered above it in the source's
         self.builtin_sites: dict[tuple, int] = {}
+        # by such a site, its call with each context as its function
+        self.builtin_names: dict[int, tuple[object, ...]] = {}
+        # by site of the tables, iterators and coroutines contexts keyed by facts make, the depth of the context
+        # making them (key_value), and the depth of each such context
+        self.fact_sites: dict[int, int] = {}
+        self.context_depth: dict[Context, int] = {}
         # constructors folded inside others are numbered below GLOBALS too, so a builtin's sites start below them:
         # sharing a number, a builtin's tables and a folded constructor's would be one site to the solve
         self.first_builtin_site = min([GLOBALS, *(op.source.expression for lowered in self.functions.values()
@@ -1017,7 +1126,7 @@ class _Solver:
         # (context, result) of the generic for steps, and by function and result their starts
         self.steps: set[tuple[Context, ir.Value]] = set()
         self.starts: dict[tuple[int, ir.Value], ir.IterationStart] = {
-            (index, op.result): op for index, lowered in self.functions.items() for block in lowered.blocks
+            (index, op.result): op for index, lowered in functions.items() for block in lowered.blocks
             for op in block.operations if isinstance(op, ir.IterationStart)}
         # by function and result, the calls made where the IR has them, which a generic for's start looks up
         self.made: dict[int, dict[ir.Value, ir.Call]] = {}
@@ -1040,6 +1149,23 @@ class _Solver:
         schedule = _schedule(order, self.pending, self.reactions, self.count_pending, self.apart)
         self.next_pending, self.next_reaction, self.next_count, self.next_apart = \
             schedule.pending, schedule.reaction, schedule.count, schedule.apart
+        self.relevance = relevance(functions)
+        # by context keyed by facts, the calls that entered it
+        self.context_calls: dict[Context, list[_KeyedCall]] = defaultdict(list)
+        # by syntactic call site, callee and entry, the call every context of the caller makes there
+        self.site_calls: dict[tuple[object, ...], _KeyedCall] = {}
+        # contexts keyed by facts: by function, entry and key, and the key, the admission and the argument nodes
+        # feeding each position of each
+        self.keyed_contexts: dict[tuple[object, ...], Context] = {}
+        self.context_facts: dict[Context, Key] = {}
+        self.context_admitted: dict[Context, dict[int, _Admitted]] = {}
+        self.context_sources: dict[Context, list[tuple[int, int]]] = {}
+        # the nodes of each fact-keyed context, and those no call is keyed by any more: a context's nodes are
+        # found by their keys (_node_context)
+        self.context_nodes: dict[Context, list[int]] = defaultdict(list)
+        self.retired: set[Context] = set()
+        # the representatives of merged cycles, which can hold the nodes of live contexts too
+        self.merged_heads: set[int] = set()
         self.watchers_in_order = schedule.watchers
         self.operation_points: dict[tuple, tuple] = {}
         # a global's node after operations that can write it: the node before them, and what each wrote
@@ -1077,6 +1203,9 @@ class _Solver:
             self.delta.append(0)
             self.edges.append(None)
             self.watchers.append(None)
+            owner = _node_context(key)
+            if owner is not None:
+                self.context_nodes[owner].append(index)
         return index
 
     def bits(self, values: Iterable[AbstractValue]) -> int:
@@ -1168,7 +1297,7 @@ class _Solver:
         self.watch(source, _Within(target, other))
         self.watch(other, _Within(target, source))
 
-    def watch(self, node: int, react: Callable[[frozenset], None] | _Without | _Within):
+    def watch(self, node: int, react: Callable[[frozenset], None] | _Without | _Within | _Admit):
         """Calls react with what node holds now, and again with every value it gains."""
         if self.representative[node] != node:
             node = self.find(node)
@@ -1181,6 +1310,21 @@ class _Solver:
         # otherwise nest as deep as the cart's longest path of values
         if self.sets[node]:
             self.reactions.append((react, self.sets[node]))
+
+    def admit(self, admitted: _Admitted, bits: int) -> int:
+        if admitted.retired:
+            return 0
+        if admitted.values is None:
+            return bits
+        unknown = bits & ~admitted.known
+        if unknown:
+            admitted.known |= unknown
+            while unknown:
+                low = unknown & -unknown
+                if self.key_value(self.values[low.bit_length() - 1]) in admitted.values:
+                    admitted.passed |= low
+                unknown ^= low
+        return bits & admitted.passed
 
     def once(self, key) -> bool:
         if key in self.done:
@@ -1206,6 +1350,8 @@ class _Solver:
                     self.add_bits(react.target, values & ~react.excluded)
                 elif type(react) is _Within:
                     self.add_bits(react.target, values & self.bits_held(react.other))
+                elif type(react) is _Admit:
+                    self.add_bits(react.target, self.admit(react.admitted, values))
                 else:
                     react(self.decode(values))
                 continue
@@ -1244,6 +1390,9 @@ class _Solver:
                         continue
                     if type(react) is _Within:
                         self.add_bits(react.target, new & self.bits_held(react.other))
+                        continue
+                    if type(react) is _Admit:
+                        self.add_bits(react.target, self.admit(react.admitted, new))
                         continue
                     if values is None:
                         values = self.decode(new)
@@ -1342,6 +1491,7 @@ class _Solver:
             self.sets[node] = 0
             self.edges[node] = None
             self.watchers[node] = None
+        self.merged_heads.add(head)
         self.sets[head] = merged
         self.edges[head] = targets or None
         self.watchers[head] = watchers or None
@@ -1487,7 +1637,7 @@ class _Solver:
 
     # ---- calls ----
 
-    def frame(self, key):
+    def frame(self, key: object) -> Context | tuple[str] | None:
         """The context the operation of key runs in, or MERGED for one that is part of the merged call, which
         stands for every call merged in it."""
         if isinstance(key, Context):
@@ -1610,18 +1760,19 @@ class _Solver:
                     self.add(self.pos(result, j), NIL_VALUE)
 
     def invoke_function(self, key: tuple, callee: Fn, args: list[int], result: tuple, through_value: bool):
-        """A call of a cart function runs in the context of its syntactic call site, whichever context of the caller
-        makes it: what each makes the call with goes into the context's own arguments, and the context's results
-        come back to each. Only the context, not each caller's call, then hands its arguments to the parameters."""
+        """A call of a cart function runs in the context of what it is called with (invoke_keyed), or, for a function
+        handing back a table it built, of its syntactic call site, whichever context of the caller makes it: what
+        each makes the call with goes into the context's own arguments, and the context's results come back to each.
+        Only the context, not each caller's call, then hands its arguments to the parameters."""
         function = callee.function
+        entry = EntryMode.GENERIC if through_value else EntryMode.DIRECT
+        # a coroutine's body yields to the coroutines its context runs in, which its starts tell apart; the merged
+        # call runs each function in a context of its own (megamorphic), however its many callers' arguments differ
+        if function not in self.relevance.factories and key[0] != "start" and key != MERGED:
+            self.invoke_keyed(key, callee, entry, args, result)
+            return
 
-        def syntactic(value):
-            if isinstance(value, Context):
-                return value.function
-            if isinstance(value, tuple):
-                return tuple(syntactic(part) for part in value)
-            return value
-        context = Context(function, syntactic(key), EntryMode.GENERIC if through_value else EntryMode.DIRECT)
+        context = Context(function, _syntactic(key), entry)
         given = self.positions(("context args", context))
         source_bundle = self.keys[args[0]][0]
         if self.once(("context count", context, source_bundle)):
@@ -1642,6 +1793,177 @@ class _Solver:
         self.enter(context, given)
         if through_value:
             self.through_values.add(function)
+        for j in range(REST + 1):
+            self.edge(self.pos(("ret", context), j), self.pos(result, j))
+        self.edge(self.node(("normal return", context)), self.node(("normal", result)))
+        self.watch_count(("ret", context), lambda count: self.add_count(result, count))
+
+    def invoke_keyed(self, key: tuple[object, ...], callee: Fn, entry: EntryMode, args: list[int],
+                     result: tuple[object, ...]) -> None:
+        """A call of a function that builds no table it hands back, in the context of what it is called with at the
+        positions it inspects: the calls passing the same source values there share one."""
+        function = callee.function
+        site = _syntactic(key)
+        bundle = ("call args", site, callee, entry)
+        joined = self.positions(bundle)
+        source_bundle = self.keys[args[0]][0]
+        if self.once(("call count", key, callee, source_bundle)):
+            self.watch_count(source_bundle, lambda count: self.add_count(bundle, count))
+        for source, target in zip(args, joined):
+            self.edge(source, target)
+        if not self.once(("invoke", key, callee)):
+            return
+        self.reached(key, callee)
+        self.invoked.add(function)
+        if entry == EntryMode.GENERIC:
+            self.through_values.add(function)
+        call = self.site_calls.get(bundle)
+        if call is None:
+            relevant = tuple(sorted(self.relevance.positions[function]))
+            parts = tuple(_KeyPart() for _ in relevant)
+            call = self.site_calls[bundle] = _KeyedCall(site, callee, entry, joined, bundle, relevant, parts)
+            for position, part in zip(relevant, parts):
+                self.watch(joined[position], self.key_watcher(call, part))
+            self.watch_count(bundle, lambda count: self.count_call(call, count))
+        call.callers.append((key, result))
+        for context in call.entered_contexts:
+            self.return_to(context, key, result)
+
+    def key_watcher(self, call: _KeyedCall, part: _KeyPart) -> Callable[[frozenset[AbstractValue]], None]:
+        def react(new: frozenset[AbstractValue]) -> None:
+            if part.gain(map(self.key_value, new)):
+                self.enter_keyed(call)
+        return react
+
+    def count_call(self, call: _KeyedCall, count: ResultCount) -> None:
+        call.count = count
+        self.enter_keyed(call)
+
+    def call_facts(self, call: _KeyedCall) -> Optional[Key]:
+        # an argument holding nothing yet is one the call can't be made with yet
+        if call.count is None or not all(part.values for part in call.parts):
+            return None
+        return (call.count, tuple(frozenset(part.values) for part in call.parts))
+
+    def enter_keyed(self, call: _KeyedCall) -> None:
+        if call.by_site:
+            return
+        facts = self.call_facts(call)
+        if facts is None or facts == call.entered:
+            return
+        if sum(len(part.values) for part in call.parts) > KEY_VALUES:
+            self.enter_by_site(call)
+            return
+        call.entered = facts
+        function = call.callee.function
+        last = call.entered_contexts[-1] if call.entered_contexts else None
+        found = self.keyed_contexts.get((function, call.entry, facts))
+        depth = self.key_depth(facts)
+        if last is not None and self.context_calls[last] == [call]:
+            # a context only this call entered takes the call's grown arguments itself: left with what the call held
+            # before, it would be a context no call is keyed by any more
+            if found is None and self.context_depth[last] == depth:
+                self.grow_context(last, facts)
+                return
+            self.retire(last)
+        if found is not None:
+            self.join_context(call, found)
+            return
+        # likewise a context whose every call grew alike
+        if last is not None and self.context_depth[last] == depth and \
+                all(other.entered_contexts[-1] is last and self.call_facts(other) == facts
+                    for other in self.context_calls[last]):
+            for other in self.context_calls[last]:
+                other.entered = facts
+            self.grow_context(last, facts)
+            return
+        context = Context(function, ("facts", len(self.context_facts)), call.entry)
+        self.context_facts[context] = facts
+        self.context_depth[context] = depth
+        self.keyed_contexts[function, call.entry, facts] = context
+        self.context_sources[context] = []
+        self.context_admitted[context] = {position: _Admitted(values)
+                                          for position, values in zip(call.relevant, facts[1])}
+        self.join_context(call, context)
+
+    def key_depth(self, facts: Key) -> int:
+        """How deep a context with these facts is: one deeper than the deepest context that made a table its key
+        names by its site."""
+        return max((self.fact_sites[value.site] + 1 for values in facts[1] for value in values
+                    if isinstance(value, (Table, Iterator, Coroutine)) and value.site in self.fact_sites), default=0)
+
+    def enter_by_site(self, call: _KeyedCall) -> None:
+        """A call whose key would name more than KEY_VALUES runs in a context of its call site from then on, as calls
+        of factories do."""
+        call.by_site = True
+        for left in call.entered_contexts:
+            if left not in self.retired and self.context_calls[left] == [call]:
+                self.retire(left)
+        context = Context(call.callee.function, call.key, call.entry)
+        given = self.positions(("context args", context))
+        if self.once(("context count", context, call.bundle)):
+            self.watch_count(call.bundle, lambda count: self.add_count(("context args", context), count))
+        for source, target in zip(call.args, given):
+            self.edge(source, target)
+        self.functions[context] = self.functions[call.callee.function]
+        self.infos[context] = self.infos[call.callee.function]
+        call.entered_contexts.append(context)
+        self.enter(context, given)
+        for key, result in call.callers:
+            self.return_to(context, key, result)
+
+    def retire(self, context: Context) -> None:
+        """Takes a context out of the solve: what it found is what the context of its call's call site finds too,
+        as it was given part of what that one is, so it needn't pass on more, nor be kept."""
+        del self.keyed_contexts[context.function, context.entry, self.context_facts[context]]
+        for admitted in self.context_admitted.pop(context).values():
+            admitted.retired = True
+        self.retired.add(context)
+        del self.context_sources[context]
+        for node in self.context_nodes[context]:
+            if self.representative[node] != node or node in self.merged_heads:
+                continue
+            self.edges[node] = None
+            self.watchers[node] = None
+            self.sets[node] = 0
+            self.delta[node] = 0
+
+    def grow_context(self, context: Context, facts: Key) -> None:
+        del self.keyed_contexts[context.function, context.entry, self.context_facts[context]]
+        self.keyed_contexts[context.function, context.entry, facts] = context
+        self.context_facts[context] = facts
+        admitted = self.context_admitted[context]
+        call = self.context_calls[context][0]
+        for position, values in zip(call.relevant, facts[1]):
+            admitted[position].values = values
+            admitted[position].known = admitted[position].passed
+        given = self.positions(("context args", context))
+        for position, source in self.context_sources[context]:
+            self.add_bits(given[position], self.admit(admitted[position], self.bits_held(source)))
+
+    def join_context(self, call: _KeyedCall, context: Context) -> None:
+        self.context_calls[context].append(call)
+        given = self.positions(("context args", context))
+        if self.once(("context count", context, call.bundle)):
+            self.watch_count(call.bundle, lambda count: self.add_count(("context args", context), count))
+        admitted = self.context_admitted[context]
+        for position, (source, target) in enumerate(zip(call.args, given)):
+            if position not in admitted:
+                admitted[position] = _Admitted(None)
+            else:
+                self.context_sources[context].append((position, source))
+            self.watch(source, _Admit(target, admitted[position]))
+        self.functions[context] = self.functions[call.callee.function]
+        self.infos[context] = self.infos[call.callee.function]
+        call.entered_contexts.append(context)
+        self.enter(context, given)
+        for key, result in call.callers:
+            self.return_to(context, key, result)
+
+    def return_to(self, context: Context, key: tuple[object, ...], result: tuple[object, ...]) -> None:
+        caller = self.frame(key)
+        if caller is not None:
+            self.link_frames(caller, context, key)
         for j in range(REST + 1):
             self.edge(self.pos(("ret", context), j), self.pos(result, j))
         self.edge(self.node(("normal return", context)), self.node(("normal", result)))
@@ -3503,6 +3825,17 @@ class _Solver:
         for position, node in enumerate(args):
             self.watch(node, lambda new, position=position: react(position, new))
 
+    def key_value(self, value: AbstractValue) -> KeyValue:
+        """A value as a context's key names it: a table, iterator or coroutine a context keyed by facts made as what
+        made it, its constructor or the builtin call, once that context is KEY_DEPTH deep, so that a context can't
+        be keyed by what a context keyed by it made, and so on without end; anything else as itself."""
+        match value:
+            case Table(site) | Iterator(site) | Coroutine(site) if self.fact_sites.get(site, -1) >= KEY_DEPTH:
+                if site in self.builtin_names:
+                    return BuiltinMade(type(value), self.builtin_names[site])
+                return Table(self.constructors[site])
+        return value
+
     def syntactic_value(self, value: AbstractValue) -> AbstractValue:
         """A value as the source has it: a context's table as its constructor's. How many values a call or a chain
         reaches before it's merged counts these, as the tables of more contexts are no more for it to follow apart."""
@@ -3516,6 +3849,8 @@ class _Solver:
             return found
         found = self.context_sites[constructor, context] = self.first_context_site + len(self.context_sites)
         self.constructors[found] = constructor
+        if context.site[0] == "facts":
+            self.fact_sites[found] = self.context_depth[context]
         if constructor in self.constructed:
             self.constructed[found] = set(self.constructed[constructor])
         if constructor in self.metatabled:
@@ -3528,6 +3863,10 @@ class _Solver:
         found = self.builtin_sites.get(key)
         if found is None:
             found = self.builtin_sites[key] = self.first_builtin_site - len(self.builtin_sites)
+            self.builtin_names[found] = tuple(part.function if isinstance(part, Context) else part for part in key)
+            maker = _fact_context(key)
+            if maker is not None:
+                self.fact_sites[found] = self.context_depth[maker]
         return found
 
     def builtin(self, name: str, args: list[int], result: tuple, key: tuple, arity: ResultCount = VARYING):
@@ -3670,6 +4009,8 @@ class _Solver:
                 nil_after(3)
             case "foreach":
                 each = self.positions(("each",) + key)
+                # a call is entered once it is known how many arguments it passes (_Solver.call_facts)
+                self.add_count(("each",) + key, ResultCount(1))
                 self.each_table(args[0], lambda s: (self.edge(self.elements(s), each[0]), self.stepped(s, key)))
                 def characters(new):
                     if any(map(walks_characters, new)):
@@ -4000,8 +4341,13 @@ def _finish(solver: _Solver) -> ValueFlow:
                 matched ^= low
     lookups = {("lookup", site, Str(name), ir.IndexMode.LUA): gave for (site, name), gave in found.items()}
     constructors = solver.constructors
+    retired = solver.retired
+    # a retired context is in no fact: what it found, the context its call left it for found as well
+    retired_nodes = {node for context in retired for node in solver.context_nodes[context]}
     bits: dict[tuple, int] = {}
     for key, index in solver.ids.items():
+        if index in retired_nodes:
+            continue
         held = solver.bits_held(index)
         if not held:
             continue
@@ -4020,9 +4366,12 @@ def _finish(solver: _Solver) -> ValueFlow:
                      {site: frozenset(names) for site, names in solver.constructed.items() if site not in constructors},
                      frozenset(solver.initialized),
                      frozenset(solver.invoked), CartNames(frozenset(solver.cart_names), solver.cart_names_unknown),
-                     frozenset(key[1] for key in solver.done if key[0] == "function"),
-                     frozenset((key[1], key[2], key[3]) for key in solver.done if key[0] == "taken edge"),
-                     frozenset(solver.points), solver.counts, frozenset(solver.bundles), _metatabled(solver),
+                     frozenset(key[1] for key in solver.done if key[0] == "function" and key[1] not in retired),
+                     frozenset((key[1], key[2], key[3]) for key in solver.done
+                               if key[0] == "taken edge" and key[1] not in retired),
+                     frozenset(point for point in solver.points if point[0] not in retired),
+                     {key: count for key, count in solver.counts.items() if _node_context(key) not in retired},
+                     frozenset(solver.bundles), _metatabled(solver),
                      frozenset(constructors.get(site, site) for site in solver.dense_sites),
                      frozenset(constructors.get(site, site) for site in solver.keyed_sites),
                      {site: tuple(part.function if isinstance(part, Context) else part for part in key)
