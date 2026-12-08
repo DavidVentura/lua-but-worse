@@ -372,7 +372,8 @@ class Hosted:
 class CartGen:
     def __init__(self, chunk: ast.Block, res: Resolution, builtins: Builtins, extra_headers: list[str],
                  source_name: str, test_hooks: bool, kind_checks: KindChecks = KindChecks.TRUSTED,
-                 folding: Folding = Folding.BUILTINS_AND_FUNCTIONS, hosted: Optional[Hosted] = None):
+                 folding: Folding = Folding.BUILTINS_AND_FUNCTIONS, hosted: Optional[Hosted] = None,
+                 order: valueflow.WorklistOrder = valueflow.Worklist.QUEUED):
         self.hosted = hosted
         host_calls = hosted.functions if hosted is not None else ()
         self.chunk = chunk
@@ -430,7 +431,7 @@ class CartGen:
             if functions is not None:
                 functions.close()
         flow = valueflow.solve(res, self.lowered_functions, self.is_builtin, self.direct, self.facts, entry_points,
-                               defined.get("_init"), host_calls)
+                               defined.get("_init"), host_calls, order)
         self.lowered_functions = {fid: executable(function, flow, self.facts) for fid, function in self.lowered_functions.items()}
         self.type_summaries = valueflow.type_summaries(flow, res, self.lowered_functions, self.direct, self.facts)
         self.analyses = FunctionAnalyses(res, self.lowered_functions, self.type_summaries)

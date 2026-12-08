@@ -12,11 +12,12 @@ Shared captures, globals and allocation-site heap values are joined across reach
 """
 from __future__ import annotations
 
+import random
 from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import Enum, auto
 from functools import cache
-from typing import Callable, Iterable, Optional
+from typing import Callable, Iterable, Optional, TypeVar
 
 from . import ir, p8scii
 from .fix32 import reads_as_number
@@ -548,6 +549,9 @@ class ValueFlow:
     # constructors with keys other than positional ones and constant strings, which can give a table holes as it's
     # built
     keyed_sites: frozenset[int] = frozenset()
+    # by the site of a builtin's tables, the call or builtin it is the site of (_Solver.builtin_site), with each
+    # context as its function: as the solve numbers them in the order it meets them, this is what names them
+    builtin_sites: dict[int, tuple[object, ...]] = field(default_factory=dict)
 
     def __post_init__(self):
         self.decoded: dict[tuple, frozenset] = {}
@@ -834,6 +838,60 @@ class _TableCall:
     result: tuple[object, ...]
 
 
+class Worklist(Enum):
+    """The order the solve takes up the work it has queued. What it finds must not depend on that order, which tests
+    check by solving under each of these and of Shuffled orders and comparing the solutions (solution.py)."""
+    # as the work was queued: what every compile uses
+    QUEUED = auto()
+    # the other end of each queue first, and a node's watchers last added first
+    REVERSED = auto()
+
+
+@dataclass(frozen=True)
+class Shuffled:
+    """Each queue taken from either end at random, and a node's watchers in a random order, from the seed."""
+    seed: int
+
+
+WorklistOrder = Worklist | Shuffled
+
+
+_Watcher = Callable[[frozenset[AbstractValue]], None] | _Without
+_Reaction = tuple[_Watcher, int]
+_CountReaction = tuple[Callable[[ResultCount], None], ResultCount]
+_Queued = TypeVar("_Queued")
+
+
+@dataclass(frozen=True)
+class _Schedule:
+    """How the solve takes the next item of each of its queues, and the watchers of a node, in a WorklistOrder."""
+    pending: Callable[[], int]
+    reaction: Callable[[], _Reaction]
+    count: Callable[[], _CountReaction]
+    apart: Callable[[], "_CallsApart"]
+    watchers: Callable[[list[_Watcher]], Iterable[_Watcher]]
+
+
+def _either_end(queue: deque[_Queued], choice: random.Random) -> Callable[[], _Queued]:
+    return lambda: queue.popleft() if choice.random() < 0.5 else queue.pop()
+
+
+def _schedule(order: WorklistOrder, pending: deque[int], reactions: deque[_Reaction], counts: deque[_CountReaction],
+              apart: deque["_CallsApart"]) -> _Schedule:
+    # reactions were always taken last queued first, and the other queues first queued first
+    match order:
+        case Worklist.QUEUED:
+            return _Schedule(pending.popleft, reactions.pop, counts.popleft, apart.popleft, tuple)
+        case Worklist.REVERSED:
+            return _Schedule(pending.pop, reactions.popleft, counts.pop, apart.pop,
+                             lambda watchers: tuple(reversed(watchers)))
+        case Shuffled(seed):
+            choice = random.Random(seed)
+            return _Schedule(_either_end(pending, choice), _either_end(reactions, choice), _either_end(counts, choice),
+                             _either_end(apart, choice), lambda watchers: choice.sample(watchers, len(watchers)))
+    raise AssertionError(order)
+
+
 @dataclass(frozen=True)
 class _CallsApart:
     """The calls of callees a call reached, each on its own, made once the solve has nothing else to do if still_apart
@@ -847,7 +905,8 @@ class _CallsApart:
 
 class _Solver:
     def __init__(self, res: Resolution, functions: dict[int, ir.Function], infos: dict[int, FunctionInfo],
-                 is_builtin: Callable[[str], bool], direct: dict, facts: dict[str, Builtin], initialized: set[str]):
+                 is_builtin: Callable[[str], bool], direct: dict, facts: dict[str, Builtin], initialized: set[str],
+                 order: WorklistOrder = Worklist.QUEUED):
         self.res, self.functions, self.infos, self.is_builtin = res, dict(functions), dict(infos), is_builtin
         self.direct, self.facts, self.initialized = direct, facts, initialized
         self.ids: dict[tuple, int] = {}
@@ -874,7 +933,7 @@ class _Solver:
         # gained meanwhile, so a node passes on many values in one step rather than one step each
         self.pending: deque[int] = deque()
         self.delta: list[int] = []
-        self.reactions: list[tuple[Callable, int]] = []
+        self.reactions: deque[_Reaction] = deque()
         self.done: set = set()
         self.through_values: set[int] = set()
         self.invoked: set[int] = set()
@@ -960,12 +1019,16 @@ class _Solver:
         self.points: set[tuple[Context, int, int]] = set()
         self.counts: dict[tuple, ResultCount] = {}
         self.count_watchers: dict[tuple, list] = {}
-        self.count_pending: deque[tuple] = deque()
+        self.count_pending: deque[_CountReaction] = deque()
         # what a call that can still go megamorphic reaches waits for the solve to have nothing else to do: the
         # values a call reaches come in over many steps, and a call merged only after calling some of them on its own
         # would keep their contexts beside the merged one, each with its tables and accesses, though the merged call
         # gives its result all theirs give
         self.apart: deque[_CallsApart] = deque()
+        schedule = _schedule(order, self.pending, self.reactions, self.count_pending, self.apart)
+        self.next_pending, self.next_reaction, self.next_count, self.next_apart = \
+            schedule.pending, schedule.reaction, schedule.count, schedule.apart
+        self.watchers_in_order = schedule.watchers
         self.operation_points: dict[tuple, tuple] = {}
         # a global's node after operations that can write it: the node before them, and what each wrote
         self.global_previous: dict[int, tuple[int, list[int], GlobalRef]] = {}
@@ -1111,17 +1174,17 @@ class _Solver:
     def run(self):
         while self.pending or self.reactions or self.count_pending or self.apart:
             if not (self.pending or self.reactions or self.count_pending):
-                calls = self.apart.popleft()
+                calls = self.next_apart()
                 if calls.still_apart():
                     for callee in calls.callees:
                         self.invoke(calls.key, callee, calls.args, calls.result)
                 continue
             if self.count_pending:
-                react, count = self.count_pending.popleft()
-                react(count)
+                counted, count = self.next_count()
+                counted(count)
                 continue
             if self.reactions:
-                react, values = self.reactions.pop()
+                react, values = self.next_reaction()
                 if type(react) is _Without:
                     self.add_bits(react.target, values & ~react.excluded)
                 else:
@@ -1130,7 +1193,7 @@ class _Solver:
             if self.propagated >= self.next_cycle_search:
                 edges = self.collapse_cycles()
                 self.next_cycle_search = self.propagated + CYCLE_SEARCH_WORK * edges
-            node = self.pending.popleft()
+            node = self.next_pending()
             # a node merged since it was queued, or queued again after, has nothing left to pass on
             if self.representative[node] != node or not self.delta[node]:
                 continue
@@ -1156,7 +1219,7 @@ class _Solver:
                 self.propagated += gained
             if self.watchers[node] is not None:
                 values = None
-                for react in tuple(self.watchers[node]):
+                for react in self.watchers_in_order(self.watchers[node]):
                     if type(react) is _Without:
                         self.add_bits(react.target, new & ~react.excluded)
                         continue
@@ -3745,12 +3808,12 @@ def _initialized(res: Resolution, functions: dict[int, ir.Function], facts: dict
 
 def solve(res: Resolution, functions: dict[int, ir.Function], is_builtin: Callable[[str], bool],
           direct: dict, facts: dict[str, Builtin], entry_points: Iterable[str], init: Optional[FunctionInfo] = None,
-          host_calls: Iterable[str] = ()) -> ValueFlow:
+          host_calls: Iterable[str] = (), order: WorklistOrder = Worklist.QUEUED) -> ValueFlow:
     """Every set in the cart; entry_points are the globals the engine calls, with no arguments, after the main
     chunk has run, and host_calls those the compiler's evaluator calls then with any number of scalars and
     strings."""
     infos = _infos(res)
-    solver = _Solver(res, functions, infos, is_builtin, direct, facts, set(res.assigned_globals))
+    solver = _Solver(res, functions, infos, is_builtin, direct, facts, set(res.assigned_globals), order)
     built = Counter(op.source.expression for function in functions.values() for block in function.blocks
                     for op in block.operations if isinstance(op, ir.Allocate))
     solver.single_constructors = frozenset(op.source.expression for op in loop_free_allocations(functions[res.main.index])
@@ -3909,7 +3972,9 @@ def _finish(solver: _Solver) -> ValueFlow:
                      frozenset((key[1], key[2], key[3]) for key in solver.done if key[0] == "taken edge"),
                      frozenset(solver.points), solver.counts, frozenset(solver.bundles), _metatabled(solver),
                      frozenset(constructors.get(site, site) for site in solver.dense_sites),
-                     frozenset(constructors.get(site, site) for site in solver.keyed_sites))
+                     frozenset(constructors.get(site, site) for site in solver.keyed_sites),
+                     {site: tuple(part.function if isinstance(part, Context) else part for part in key)
+                      for key, site in solver.builtin_sites.items()})
     # the reactions close over the solver, so it would wait for a collection, which compile_cart pauses, to free all
     # it built: without them it goes as soon as it's done
     solver.watchers = solver.count_watchers = None

@@ -18,7 +18,7 @@ from .codegen import RT_DIR, BuiltinFunction, Builtins, CartGen, api_functions, 
 from .parser import parse
 from .resolve import resolve_cart
 from .evaluate import Evaluator, evaluator_cache, load_evaluator
-from .valueflow import CartNames
+from .valueflow import CartNames, Worklist, WorklistOrder
 
 
 def builtins_from(evaluator: Evaluator, apis: list[tuple[Path, str, str, str]]) -> Builtins:
@@ -67,16 +67,24 @@ class CompiledCart:
     cart_names: CartNames
 
 
+def generated_cart(evaluator: Evaluator, src: str, apis: Sequence[tuple[Path, str, str, str]] = (),
+                   entry: str = "cart_exports", source_name: str = "cart.lua", test_hooks: bool = False,
+                   kind_checks: KindChecks = KindChecks.TRUSTED, folding: Folding = Folding.BUILTINS_AND_FUNCTIONS,
+                   order: WorklistOrder = Worklist.QUEUED) -> tuple[CartGen, str]:
+    """The cart's C, and what generated it, which keeps what every analysis on the way found."""
+    tree, res = resolve_cart(parse(src))
+    headers = [h.name for h, _, _, _ in apis]
+    cart = CartGen(tree, res, builtins_from(evaluator, list(apis)), headers, source_name, test_hooks, kind_checks,
+                   folding, order=order)
+    return cart, cart.generate(entry)
+
+
 def compile_cart(evaluator: Evaluator, src: str, apis: Sequence[tuple[Path, str, str, str]] = (), entry: str = "cart_exports",
                  source_name: str = "cart.lua", test_hooks: bool = False,
                  kind_checks: KindChecks = KindChecks.TRUSTED,
                  folding: Folding = Folding.BUILTINS_AND_FUNCTIONS) -> CompiledCart:
     with collections_paused():
-        tree, res = resolve_cart(parse(src))
-        headers = [h.name for h, _, _, _ in apis]
-        cart = CartGen(tree, res, builtins_from(evaluator, list(apis)), headers, source_name, test_hooks, kind_checks,
-                       folding)
-        c = cart.generate(entry)
+        cart, c = generated_cart(evaluator, src, apis, entry, source_name, test_hooks, kind_checks, folding)
         flow = cart.type_summaries.flow
         assert flow is not None, "generating a cart solves its value flow"
         return CompiledCart(c, flow.cart_names)

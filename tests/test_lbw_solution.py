@@ -1,0 +1,117 @@
+"""The solution dump names every fact by the source, so two solves of a cart compare fact by fact: the comparison
+lists what got wider apart from what got narrower, and what the solve finds doesn't depend on the order it takes its
+work in."""
+import subprocess
+import sys
+
+import pytest
+
+from conftest import EVALUATOR
+from lbw.solution import FAMILIES, Category, Direction, Solution, compare, dump, from_json, main, to_json, widened
+from lbw.valueflow import Shuffled, Worklist
+from test_lbw_cases import ROOT
+from test_lbw_deterministic import cart_lua
+
+CONSOLE = (ROOT.parent / "src" / "console_api.h", "CONSOLE_API", "p8_", "CONSOLE_DIRECT_API")
+# the console's own carts: many contexts of few functions, chains of __index tables, all() and foreach walks
+CARTS = (ROOT.parent / "carts" / "celeste.p8", ROOT.parent / "carts" / "terranova.p8")
+
+POINTS = '''
+function point(x) return {x=x, y=0} end
+function _init()
+    -- rnd(1) is below 1, so k is 0, which the compiler can't fold
+    local k = flr(rnd(1))
+    local p, q = point(k), point("a"..k)
+    local items = {1, 2, 3}
+    local s = 0
+    for v in all(items) do s += v end
+    print(p.x..q.x..s)
+end
+'''
+
+
+@pytest.mark.parametrize("cart", CARTS, ids=lambda cart: cart.stem)
+def test_what_the_solve_finds_is_the_same_in_any_order_it_takes_its_work_in(cart):
+    lua = cart_lua(cart)
+    queued = dump(EVALUATOR, lua, cart.stem, [CONSOLE], Worklist.QUEUED)
+    for order in (Worklist.REVERSED, Shuffled(1), Shuffled(2)):
+        other = dump(EVALUATOR, lua, cart.stem, [CONSOLE], order)
+        assert compare(queued, other) == [], order
+        assert to_json(other) == to_json(queued), order
+
+
+def test_facts_are_named_by_the_source_and_joined_over_contexts():
+    found = dump(EVALUATOR, POINTS, "points", [], Worklist.QUEUED)
+    fields = {key: values for key, values in found.facts["field"].items() if key.endswith(" s:x")}
+    # both calls of point build their own site, which the dump joins into the constructor's
+    assert len(fields) == 1 and set(next(iter(fields.values()))) == {"number", "string"}
+    assert set(found.facts["walk"].values()) == {frozenset({"walk:ALL"})}
+    assert "frame" in found.facts["placement"].values() or "heap" in found.facts["placement"].values()
+    assert found.places["f0"] == "main chunk"
+    assert from_json(to_json(found)) == found
+
+
+def solution(facts: dict[str, dict[str, frozenset[str] | str]]) -> Solution:
+    return Solution("cart", {family: dict(facts.get(family, {})) for family in FAMILIES},
+                    {"f1": "point at line 2", "f1 v3": "line 2"})
+
+
+@pytest.mark.parametrize("old, new, expected", [
+    ({"value": {"f1 generic v3": frozenset({"t:c5"})}}, {"value": {"f1 generic v3": frozenset({"t:c5", "t:c6"})}},
+     (Direction.WIDER, Category.VALUES)),
+    ({"value": {"f1 generic v3": frozenset({"t:c5"})}}, {"value": {"f1 generic v3": frozenset({"t:c5", "number"})}},
+     (Direction.WIDER, Category.KINDS)),
+    ({"value": {"f1 generic v3": frozenset({"t:c5", "number"})}}, {"value": {"f1 generic v3": frozenset({"number"})}},
+     (Direction.NARROWER, Category.KINDS)),
+    ({}, {"value": {"f1 generic v3": frozenset({"nil"})}}, (Direction.WIDER, Category.KINDS)),
+    ({"reached": {"f1 generic": frozenset({"b0.0"})}}, {"reached": {"f1 generic": frozenset({"b0.0", "b1.0"})}},
+     (Direction.WIDER, Category.REACHED)),
+    ({"found elements": {"f1 generic": frozenset({"v3"})}}, {"found elements": {"f1 generic": frozenset()}},
+     (Direction.WIDER, Category.ELEMENTS)),
+    ({"walk": {"f1 loop7": frozenset({"walk:ALL"})}}, {"walk": {"f1 loop7": frozenset({"walk:ALL", "walk:calling"})}},
+     (Direction.WIDER, Category.ITERATORS)),
+    ({}, {"keeps_sizes": {"sites": frozenset({"c5"})}}, (Direction.WIDER, Category.KEEPS_SIZES)),
+    ({"initialized": {"globals": frozenset({"a", "b"})}}, {"initialized": {"globals": frozenset({"a"})}},
+     (Direction.WIDER, Category.INITIALIZED)),
+    ({"placement": {"f1 normal v3": "frame"}}, {"placement": {"f1 normal v3": "heap"}},
+     (Direction.WIDER, Category.PLACEMENT)),
+    ({"placement": {"f1 normal v3": "heap"}}, {"placement": {"f1 normal v3": "arena"}},
+     (Direction.NARROWER, Category.PLACEMENT)),
+    ({"slot": {"c5 s:x": "NUMBER/NEVER"}}, {"slot": {"c5 s:x": "MAYBE_NUMBER/NEVER"}},
+     (Direction.WIDER, Category.SLOT_KINDS)),
+    ({"slot": {"c5 s:x": "BOXED/MAYBE"}}, {"slot": {"c5 s:x": "TABLE/MAYBE"}}, (Direction.NARROWER, Category.SLOT_KINDS)),
+    ({"slot": {"c5 s:x": "TABLE/NEVER"}}, {"slot": {"c5 s:x": "TABLE/MAYBE"}}, (Direction.WIDER, Category.SLOT_KINDS)),
+    ({"element kind": {"c5": "EMPTY"}}, {"element kind": {"c5": "NUMBER/NEVER"}}, (Direction.WIDER, Category.SLOT_KINDS)),
+    ({"element kind": {"c5": "STRING/NEVER"}}, {"element kind": {"c5": "NUMBER/NEVER"}},
+     (Direction.WIDER, Category.SLOT_KINDS)),
+    ({"count": {"f1 generic v3": "1"}}, {"count": {"f1 generic v3": "varying"}}, (Direction.WIDER, Category.COUNTS)),
+    ({"count": {"f1 generic v3": "varying"}}, {"count": {"f1 generic v3": "2"}}, (Direction.NARROWER, Category.COUNTS)),
+    ({"native": {"f1": "NUMBER"}}, {}, (Direction.WIDER, Category.NATIVE_ENTRIES)),
+    ({"native": {"f1": "VALUE"}}, {"native": {"f1": "NUMBER"}}, (Direction.NARROWER, Category.NATIVE_ENTRIES)),
+    ({"found elements": {"f1 generic": frozenset({"v3"})}}, {}, (Direction.UNMATCHED, Category.UNMATCHED)),
+])
+def test_a_fact_is_wider_as_its_family_orders_it(old, new, expected):
+    before, after = solution(old), solution(new)
+    found = {(change.direction, change.category) for change in compare(before, after)}
+    assert found == {expected}
+    assert widened(compare(before, after)) == (expected[0] == Direction.WIDER)
+
+
+def test_compare_fails_only_when_a_fact_got_wider(tmp_path):
+    narrow = solution({"value": {"f1 generic v3": frozenset({"number"})}})
+    wide = solution({"value": {"f1 generic v3": frozenset({"number", "nil"})}})
+    (tmp_path / "narrow.json").write_text(to_json(narrow))
+    (tmp_path / "wide.json").write_text(to_json(wide))
+    assert main(["compare", str(tmp_path / "narrow.json"), str(tmp_path / "wide.json")]) == 1
+    assert main(["compare", str(tmp_path / "wide.json"), str(tmp_path / "narrow.json")]) == 0
+
+
+def test_the_corpus_script_compares_directories_cart_by_cart(tmp_path):
+    for side, values in (("old", {"number"}), ("new", {"number", "nil"})):
+        (tmp_path / side).mkdir()
+        (tmp_path / side / "a.json").write_text(to_json(solution({"value": {"f1 generic v3": frozenset(values)}})))
+    (tmp_path / "old" / "b.json").write_text(to_json(solution({})))
+    done = subprocess.run([sys.executable, str(ROOT / "scripts" / "solution_corpus.py"), "compare",
+                           str(tmp_path / "old"), str(tmp_path / "new")], capture_output=True, text=True)
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert "wider in: a" in done.stdout and "no new dump of: b" in done.stdout
