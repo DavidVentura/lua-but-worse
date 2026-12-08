@@ -3441,28 +3441,32 @@ class _Solver:
     def global_input(self, function: Context, name: str, result: int):
         self.edge(self.field(GLOBALS, p8scii.encode(name)), result)
         self.edge(self.strings(GLOBALS), result)
-        if name in self.res.assigned_globals and name in self.facts and function.function == self.res.main.index \
-                or self.is_builtin(name):
+        if self.is_builtin(name):
             self.add(result, {Native(name)})
-        else:
-            self.start_value(name, result)
+            return
+        self.start_value(name, result)
 
     def start_value(self, name: str, result: int):
         if name in self.initialized:
             self.start_reads[name].append(result)
             return
-        self.add(result, self.unassigned(name))
+        self.add(result, self.unassigned(name, self.facts))
 
     @staticmethod
-    def unassigned(name: str) -> frozenset:
-        # pico-8 starts the glyph globals at their buttons and patterns, every other global at nil
-        return frozenset({constant(GLYPH_GLOBALS[name])}) if name in GLYPH_GLOBALS else NIL_VALUE
+    def unassigned(name: str, facts: dict[str, Builtin]) -> frozenset:
+        # pico-8 starts the glyph globals at their buttons and patterns, a builtin's global at the builtin even
+        # when the cart assigns it later, every other global at nil
+        if name in GLYPH_GLOBALS:
+            return frozenset({constant(GLYPH_GLOBALS[name])})
+        if name in facts:
+            return frozenset({Native(name)})
+        return NIL_VALUE
 
     def uninitialize(self, names: set[str]):
         self.initialized -= names
         for name in names:
             for result in self.start_reads.pop(name, ()):
-                self.add(result, self.unassigned(name))
+                self.add(result, self.unassigned(name, self.facts))
 
     def load(self, function: int, op: ir.Load[ir.Solved]):
         result = self.v(function, op.result)
@@ -5038,7 +5042,7 @@ def type_summaries(flow: ValueFlow, res: Resolution, functions: dict[int, ir.Fun
     globals_ = {}
     for name in res.assigned_globals:
         values = flow.global_(name) | held("strings", GLOBALS)
-        globals_[name] = kinds(values) | (NONE if name in flow.initialized else kinds(_Solver.unassigned(name)))
+        globals_[name] = kinds(values) | (NONE if name in flow.initialized else kinds(_Solver.unassigned(name, facts)))
     records = {}
     for fid in infos:
         counts = tuple((source, count) for source, call in sorted(functions[fid].calls.items())

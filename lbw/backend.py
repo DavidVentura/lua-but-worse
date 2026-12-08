@@ -2950,9 +2950,14 @@ class FunctionEmitter:
         elif dispatch.nil_otherwise:
             # calling nil errors before the arguments are looked at, with the message the dynamic call gives
             if isinstance(op.target, ir.Method):
-                self.emit(f"else rt_call_method(NULL, 0, {value}, {self.cart.const_str(op.target.name)}, NULL, 0);")
+                call = f"rt_call_method(NULL, 0, {value}, {self.cart.const_str(op.target.name)}, NULL, 0);"
             else:
-                self.emit(f"else rt_call(NULL, 0, {value}, NULL, 0);")
+                call = f"rt_call(NULL, 0, {value}, NULL, 0);"
+            if self.cart.kind_checks == KindChecks.CHECKED:
+                # anything but nil here is a callee the flow missed, which the call would run and drop its results
+                self.emit(f"else {{ rt_check_kind({value}, RT_KIND_NIL, {self.where()}); {call} }}")
+            else:
+                self.emit(f"else {call}")
         elif dispatch.guarded:
             self.emit("else {")
             self.call_into(op, f"&{out.c}" if out is not None else "NULL", "1" if out is not None else "0")
