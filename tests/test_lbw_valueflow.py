@@ -1277,3 +1277,33 @@ def test_what_getmetatable_gives_is_found_once_for_each_metatable(monkeypatch):
     solver = solvers[-1]
     filters = [key for key in solver.done if isinstance(key, tuple) and key[0] == "without"]
     assert len(filters) <= 2 * metas + objects, len(filters)
+
+
+def test_an_access_reading_many_tables_calls_their_index_functions_without_a_call_for_each_table(monkeypatch):
+    # the __index functions of every table an access reads are one call of the access, whose handlers the access
+    # joins for each batch of tables rather than each table on its own
+    solvers = []
+    init = valueflow._Solver.__init__
+
+    def capture(self, *arguments):
+        solvers.append(self)
+        init(self, *arguments)
+    monkeypatch.setattr(valueflow._Solver, "__init__", capture)
+    objects = 40
+    made = "\n".join(f"add(objects, setmetatable({{n = {i}}}, mt))" for i in range(objects))
+    flow, _ = solved(f"""
+    mt = {{__index = function(t, k) return "asked" end}}
+    objects = {{}}
+    function main()
+        {made}
+        for o in all(objects) do x = o.missing end
+    end
+    """)
+    assert Str(b"asked") in flow.global_("x")
+    solver = solvers[-1]
+    calls = [key for key in solver.done if isinstance(key, tuple) and key[0] in ("index call", "index summary")]
+    assert len(calls) <= 4, calls
+    handlers = {solver.find(index) for key, index in solver.ids.items() if key[0] == "index handlers"}
+    joined = [node for node, targets in enumerate(solver.edges) if targets is not None
+              and handlers & set(valueflow._targets(targets, solver.find))]
+    assert len(joined) <= 4, len(joined)

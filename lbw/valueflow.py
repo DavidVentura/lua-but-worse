@@ -178,6 +178,8 @@ COROUTINE_CONTEXTS = 16
 # the nodes of a table site's sets the solved flow keeps by site, which a context's site gives its constructor's
 SITE_NODES = frozenset({"field", "fields", "elem", "strings", "others", "keys", "entries", "meta", "resized", "lengths",
                         "lookup", "scattered"})
+# the node of what an access's __index or __newindex calls can call
+ACCESS_HANDLERS = {b"__index": "index handlers", b"__newindex": "newindex handlers"}
 # the key of the call every megamorphic call is merged into
 MERGED = ("megamorphic",)
 # how the keys of the calls builtins make start: what they compare by __eq, the coroutines they start, and the calls
@@ -1058,10 +1060,10 @@ class _Solver:
         self.handled: dict[tuple[int, ir.Value | int], set[AbstractValue]] = defaultdict(set)
         # the reads of globals taken to be initialized, which gain nil if the start order finds they aren't
         self.start_reads: dict[str, list[int]] = defaultdict(list)
-        # by site, the keys and results of the __index calls of accesses reading its tables, which the lookups of
-        # its fields take in once solved: as nothing in the solve reads a lookup, an edge for each key an access
-        # can read from each of its tables would only cost their product while solving
-        self.index_summaries: dict[int, list[tuple[int, int]]] = defaultdict(list)
+        # the tables, keys and results of the __index calls of accesses, which the lookups of the tables' fields take
+        # in once solved: as nothing in the solve reads a lookup, an edge for each key an access can read from each of
+        # its tables would only cost their product while solving
+        self.index_summaries: list[tuple[int, int, int]] = []
 
     # ---- the graph ----
 
@@ -2062,17 +2064,23 @@ class _Solver:
         # it is on
         functions = self.node(("access chain functions", name, key))
         if self.once(("access chain functions", name, key)):
-            self.each_table(functions, lambda c: self.chain_call(name, key, c, field_key, target))
-        self.edge(self.batch_union(("chains functions", name), frozenset(sites),
-                                   lambda site: self.chain_functions(site, name)), functions)
+            # only once a function is there: most tables have none, and would build the call for nothing
+            self.watch(functions, lambda _new: self.chain_call(name, key, functions, field_key, target))
+        batch = frozenset(sites)
+        self.edge(self.batch_union(("chains functions", name), batch, lambda site: self.chain_functions(site, name)),
+                  functions)
+        self.edge(self.batch_union(("chains handlers", name), batch, lambda site: self.chain_handlers(site, name)),
+                  self.node((ACCESS_HANDLERS[name], key)))
 
-    def chain_call(self, name: bytes, key: tuple, site: int, field_key: int, target: int):
+    def chain_call(self, name: bytes, key: tuple, functions: int, field_key: int, target: int):
+        if not self.once(("chain call", name, key)):
+            return
         if name == b"__index":
-            self.edge(self.index_call(key, site, field_key), target)
+            self.edge(self.index_call(key, functions, field_key), target)
             return
         written = self.node(("written keys", key))
         self.edge_without(field_key, written, NIL_VALUE)
-        self.newindex_call(key, site, written, target)
+        self.newindex_call(key, functions, written, target)
 
     def chain_functions(self, site: int, name: bytes) -> int:
         """The tables along site's chain of name tables (__index or __newindex), its own included, whose name can
@@ -2092,6 +2100,18 @@ class _Solver:
             self.batch_union(("chains", name), handlers, lambda handler: self.chain(handler, name)), chain))
         return chain
 
+    def chain_handlers(self, site: int, name: bytes) -> int:
+        """Every value the tables along site's chain of name tables hold under name in their metatables, which an
+        access calls those of that are functions with."""
+        node = self.node(("chain handlers", site, name))
+        if not self.once(("chain handlers", site, name)):
+            return node
+        handlers = self.handlers(site, name)
+        self.edge(handlers, node)
+        self.each_batch(handlers, lambda tables: self.edge(
+            self.batch_union(("chains handlers", name), tables, lambda handler: self.chain_handlers(handler, name)), node))
+        return node
+
     def handled_tables(self, tables: int, name: bytes, target: int) -> None:
         """target gets the tables among tables, which hold tables along chains of name tables, whose name can be a
         function. Which tables those are is found once for every chain: most chains share most of their tables with
@@ -2104,46 +2124,38 @@ class _Solver:
                 handled, {Table(site)}) if any(_functions(f) for f in new) else None))
         self.edge_within(tables, handled, target)
 
-    def index_call(self, key: tuple, site: int, keys: int) -> int:
-        """What the __index functions of the tables an access reads give it, called with any of keys. They are one
-        call of the access, as a call site is of its callees: site's tables join it with their __index. Told apart
-        by table as well, an access that can read many tables would call each function once for every one."""
+    def index_call(self, key: tuple, tables: int, keys: int) -> int:
+        """What the __index functions of the tables an access reads give it, called with tables, those along the
+        chains of the tables it reads whose __index can be a function, and any of keys. They are one call of the
+        access, as a call site is of its callees, whose functions those of every table join (chain_handlers): told
+        apart by table as well, an access that can read many tables would call each function once for every one."""
         bundle = ("index", key)
         results = self.node(("index results", key))
-        # an access asks along the chains of each table it reads, which mostly share their tables
-        if not self.once(("index call", key, site, keys)):
+        if not self.once(("index call", key, tables, keys)):
             return results
-        tables = self.node(("index tables", key))
-        self.add(tables, {Table(site)})
-        handlers = self.node(("index handlers", key))
-        self.edge(self.handlers(site, b"__index"), handlers)
-        if self.once(("index args", key, keys)):
-            self.values_bundle(bundle, [tables, keys])
+        called = self.node(("index tables", key))
+        self.edge(tables, called)
+        self.values_bundle(bundle, [called, keys])
         if self.once(("index call", key)):
-            self.invoke_each(bundle, handlers, self.positions(("vals",) + bundle), bundle, _functions,
-                             METAMETHODS_MEGAMORPHIC)
+            self.invoke_each(bundle, self.node((ACCESS_HANDLERS[b"__index"], key)),
+                             self.positions(("vals",) + bundle), bundle, _functions, METAMETHODS_MEGAMORPHIC)
             self.edge(self.pos(bundle, 0), results)
-        if self.once(("index summary", key, site)):
-            # what reading each key gives from site's tables, gathered for the type summaries, includes it
-            # (_finish)
-            self.index_summaries[site].append((keys, results))
+        # what reading each key gives from the tables, gathered for the type summaries, includes it (_finish)
+        self.index_summaries.append((tables, keys, results))
         return results
 
-    def newindex_call(self, key: tuple, site: int, keys: int, values: int):
-        """Passes what an access writes with keys to the __newindex functions of the tables it writes, as one call
-        of the access (index_call): site's tables join it with their __newindex."""
-        if not self.once(("newindex call", key, site, keys, values)):
+    def newindex_call(self, key: tuple, tables: int, keys: int, values: int):
+        """Passes what an access writes with keys to the __newindex functions of tables, those it writes whose
+        __newindex can be a function, as one call of the access (index_call)."""
+        if not self.once(("newindex call", key, tables, keys, values)):
             return
         bundle = ("newindex", key)
-        tables = self.node(("newindex tables", key))
-        self.add(tables, {Table(site)})
-        handlers = self.node(("newindex handlers", key))
-        self.edge(self.handlers(site, b"__newindex"), handlers)
-        if self.once(("newindex args", key, keys, values)):
-            self.values_bundle(bundle, [tables, keys, values])
+        called = self.node(("newindex tables", key))
+        self.edge(tables, called)
+        self.values_bundle(bundle, [called, keys, values])
         if self.once(("newindex call", key)):
-            self.invoke_each(bundle, handlers, self.positions(("vals",) + bundle), bundle, _functions,
-                             METAMETHODS_MEGAMORPHIC)
+            self.invoke_each(bundle, self.node((ACCESS_HANDLERS[b"__newindex"], key)),
+                             self.positions(("vals",) + bundle), bundle, _functions, METAMETHODS_MEGAMORPHIC)
 
     def site_lookup(self, site: int, k: AbstractValue, mode: ir.IndexMode) -> int:
         """What reading k from site's tables gives at any access but a bounded one, following __index tables."""
@@ -2308,10 +2320,11 @@ class _Solver:
             # the access calls the __index functions along the chains, though only a miss of every table up to one
             # gives what it gives; only once a function is there: most tables have none, and would build the call
             # for nothing
-            self.each_table(functions, lambda c: self.index_call(key, c, read_keys))
+            self.watch(functions, lambda _new: self.index_call(key, functions, read_keys))
             results = self.node(("index results", key))
             self.watch(asked, lambda _new: self.edge(results, result))
         self.edge(self.chain_functions(site, b"__index"), functions)
+        self.edge(self.chain_handlers(site, b"__index"), self.node((ACCESS_HANDLERS[b"__index"], key)))
         self.edge(self.asking_functions(bound, site), asked)
 
     def asking_functions(self, bound: Range, site: int) -> int:
@@ -2539,9 +2552,17 @@ class _Solver:
                 self.add(self.scattered(handler.site), {Primitive.TRUE}),
                 self.stored(key, handler.site, mode, value)) if isinstance(handler, Table) else None)
             self.add(self.node(("written keys", key)), NUMBER)
-            self.watch(self.handlers(site, b"__newindex"), lambda new: self.newindex_call(
-                key, site, self.node(("written keys", key)), value) if any(_functions(f) for f in new) else None)
+            handlers = self.handlers(site, b"__newindex")
+            self.watch(handlers, lambda new: self.newindex_store(key, site, handlers, value)
+                       if any(_functions(f) for f in new) else None)
         return node
+
+    def newindex_store(self, key: tuple, site: int, handlers: int, value: int):
+        """A number-key write calls the __newindex functions of site's tables, one of those it stores to."""
+        tables = self.node(("newindex tables", key))
+        self.add(tables, {Table(site)})
+        self.edge(handlers, self.node((ACCESS_HANDLERS[b"__newindex"], key)))
+        self.newindex_call(key, tables, self.node(("written keys", key)), value)
 
     def each_table(self, node: int, react: Callable[[int], None]):
         self.watch(node, lambda new: [react(t.site) for t in new if isinstance(t, Table)])
@@ -3954,28 +3975,30 @@ def _metatabled(solver: _Solver) -> frozenset[int]:
 def _finish(solver: _Solver) -> ValueFlow:
     solver.run()
     fields: dict[int, list[bytes]] = defaultdict(list)
-    lookups: dict[tuple, int] = {}
     for key in solver.ids:
-        if key[0] == "field" and key[1] in solver.index_summaries:
+        if key[0] == "field":
             fields[key[1]].append(key[2])
-    for site, names in fields.items():
-        # by the bit of each name's string, the name: each access's keys are matched with all of them at once
-        named = {bit: name for name in names if (bit := solver.index.get(Str(name))) is not None}
-        mask = sum(1 << bit for bit in named)
-        found: dict[bytes, int] = {}
-        for keys, results in solver.index_summaries[site]:
-            matched = solver.bits_held(keys) & mask
-            if not matched:
+    # by site, its names by the bit of each name's string: each access's keys are matched with all of them at once
+    names: dict[int, tuple[int, dict[int, bytes]]] = {}
+    for site, held_names in fields.items():
+        named = {bit: name for name in held_names if (bit := solver.index.get(Str(name))) is not None}
+        names[site] = (sum(1 << bit for bit in named), named)
+    found: dict[tuple[int, bytes], int] = {}
+    for tables, keys, results in solver.index_summaries:
+        asked, gave = solver.bits_held(keys), solver.bits_held(results)
+        if not asked or not gave:
+            continue
+        for table in solver.held(tables):
+            if not isinstance(table, Table) or table.site not in names:
                 continue
-            gave = solver.bits_held(results)
+            mask, named = names[table.site]
+            matched = asked & mask
             while matched:
                 low = matched & -matched
                 name = named[low.bit_length() - 1]
-                found[name] = found.get(name, 0) | gave
+                found[table.site, name] = found.get((table.site, name), 0) | gave
                 matched ^= low
-        for name, gave in found.items():
-            if gave:
-                lookups[("lookup", site, Str(name), ir.IndexMode.LUA)] = gave
+    lookups = {("lookup", site, Str(name), ir.IndexMode.LUA): gave for (site, name), gave in found.items()}
     constructors = solver.constructors
     bits: dict[tuple, int] = {}
     for key, index in solver.ids.items():
