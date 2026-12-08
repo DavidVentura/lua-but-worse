@@ -108,6 +108,20 @@ def solution(facts: dict[str, dict[str, frozenset[str] | str]]) -> Solution:
     ({"native": {"f1": "NUMBER"}}, {}, (Direction.WIDER, Category.NATIVE_ENTRIES)),
     ({"native": {"f1": "VALUE"}}, {"native": {"f1": "NUMBER"}}, (Direction.NARROWER, Category.NATIVE_ENTRIES)),
     ({"found elements": {"f1 generic": frozenset({"v3"})}}, {}, (Direction.UNMATCHED, Category.UNMATCHED)),
+    # a constant string is among any string, and a read of a name sees what writes put under any string
+    ({"value": {"f1 generic v3": frozenset({"string"})}}, {"value": {"f1 generic v3": frozenset({"s:a", "s:b"})}},
+     (Direction.NARROWER, Category.VALUES)),
+    ({"value": {"f1 generic v3": frozenset({"s:a", "string"})}}, {"value": {"f1 generic v3": frozenset({"string"})}},
+     (Direction.MOVED, Category.VALUES)),
+    ({"field": {"c5 x": frozenset({"number"})}, "strings": {"c5": frozenset({"t:c6"})}},
+     {"field": {"c5 x": frozenset({"number", "t:c6"})}, "strings": {"c5": frozenset({"t:c6"})}},
+     (Direction.MOVED, Category.KINDS)),
+    ({"lookup": {"c5 string LUA": frozenset({"number", "nil"})}},
+     {"lookup": {"c5 string LUA": frozenset({"number", "nil"}), "c5 s:x LUA": frozenset({"number"})}},
+     (Direction.NARROWER, Category.KINDS)),
+    ({"lookup": {"c5 string LUA": frozenset({"number"})}},
+     {"lookup": {"c5 string LUA": frozenset({"number"}), "c5 s:x LUA": frozenset({"number", "nil"})}},
+     (Direction.WIDER, Category.KINDS)),
 ])
 def test_a_fact_is_wider_as_its_family_orders_it(old, new, expected):
     before, after = solution(old), solution(new)

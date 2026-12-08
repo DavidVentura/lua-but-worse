@@ -531,6 +531,8 @@ class Direction(Enum):
     WIDER = "wider"
     NARROWER = "narrower"
     UNMATCHED = "unmatched"
+    # a fact whose constant strings moved to or from any string, or whose name's read sees the same (_seen_by_name)
+    MOVED = "moved"
 
 
 @dataclass(frozen=True)
@@ -606,7 +608,11 @@ def _compare_one(order: Order, old: Optional[Fact], new: Optional[Fact]) -> Opti
             return Direction.UNMATCHED, Category.UNMATCHED, "only in the old" if new is None else "only in the new"
         before = old if isinstance(old, frozenset) else frozenset()
         after = new if isinstance(new, frozenset) else frozenset()
-        gained, lost = after - before, before - after
+        # a constant string is among a set holding any string
+        gained = frozenset(k for k in after - before if not (k.startswith("s:") and "string" in before))
+        lost = frozenset(k for k in before - after if not (k.startswith("s:") and "string" in after))
+        if not gained and not lost:
+            return Direction.MOVED, None, _set_detail(after - before, before - after)
         detail = _set_detail(gained, lost)
         widens = bool(lost) if order == Order.MUST else bool(gained)
         direction = Direction.WIDER if widens else Direction.NARROWER
@@ -645,7 +651,25 @@ def _compare_one(order: Order, old: Optional[Fact], new: Optional[Fact]) -> Opti
     raise AssertionError(order)
 
 
+def _seen_by_name(solution: Solution, family: str, key: str) -> Optional[frozenset[str]]:
+    """What a read by a constant string sees of a field or lookup fact of key: what writes put under any string
+    besides the name's own field, and what a read of any string finds where there is no lookup of the name. A solve
+    can keep a name to itself or take it as any string, so it's this two solves are compared by."""
+    facts = solution.facts
+    if family == "field":
+        site = key.partition(" ")[0]
+        return facts["field"].get(key, frozenset()) | facts["strings"].get(site, frozenset())
+    site, _, rest = key.partition(" ")
+    looked_up, _, mode = rest.rpartition(" ")
+    if not looked_up.startswith("s:"):
+        return facts["lookup"].get(key)
+    found = facts["lookup"].get(key)
+    return found if found is not None else facts["lookup"].get(f"{site} string {mode}")
+
+
 def compare(old: Solution, new: Solution) -> list[Change]:
+    """The facts that changed, a name's field or lookup judged by what reading the name sees (_seen_by_name), with
+    those that only moved between a name and any string as MOVED."""
     changes = []
     for family, kind in FAMILIES.items():
         before, after = old.facts[family], new.facts[family]
@@ -654,6 +678,12 @@ def compare(old: Solution, new: Solution) -> list[Change]:
             if changed is None:
                 continue
             direction, category, detail = changed
+            if family in ("field", "lookup"):
+                seen = _compare_one(kind.order, _seen_by_name(old, family, key), _seen_by_name(new, family, key))
+                if seen is None:
+                    direction = Direction.MOVED
+                else:
+                    direction, category, _ = seen
             changes.append(Change(direction, category or kind.category, family, key, detail))
     return changes
 
