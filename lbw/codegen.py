@@ -510,7 +510,7 @@ class CartGen:
                              for fid, dispatches in self.dispatches.items()}
         self.storage = StorageAnalysis(self.lowered_functions, self.resumable, invocations,
                                        {fid: scan.callees for fid, scan in self.effects.scans.items()}, self.facts,
-                                       self.direct_calls)
+                                       self.direct_calls, self.flow)
         self.borrowed_loops = frozenset().union(*(
             borrowed_loops(self.table_writes, function)
             for fid, function in self.lowered_functions.items()))
@@ -533,7 +533,7 @@ class CartGen:
             fid for fid, entry in self.native_functions.items() if entry.storage), self.direct_calls)
         # a table that holds one built in a frame doesn't outlive it, so only the tables some function keeps to itself
         # can, and only their slots and elements need to keep those as values
-        self.frame_holders = frozenset().union(*(summary.frame_holders for summary in summaries.values()))
+        self.frame_holders = self.storage.frame_holders
         self.function_infos = {info.index: info for info, _ in self.function_bodies()}
         self.captured_functions = frozenset(fid for fid, info in self.function_infos.items() if info.upvalues)
         self.function_globals = {info.index: name for name, info in self.known_globals.items()}

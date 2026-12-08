@@ -566,7 +566,8 @@ def test_operators_on_one_class_call_its_metamethods_directly(tmp_path, run_cart
 
 
 def test_the_tables_metamethods_build_take_storage_from_the_operators_frame(tmp_path, run_cart):
-    source = VECTORS + """
+    # vec's self tail call makes its body a loop, whose tables its caller can't hold, so this vec has none
+    source = VECTORS.replace("if getmetatable(x) == tvec then return vec(x[1], x[2]) end", "") + """
     function main()
         local a, b = vec(1, 2), vec(3, 4)
         local c = shift(a, b)

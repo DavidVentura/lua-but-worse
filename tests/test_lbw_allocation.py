@@ -18,7 +18,7 @@ def planned_function(fields, budget=FrameBudget(), returned=frozenset(), disable
     function = ir.Function(1, (), False, (ir.Block(0, operations, ir.Return(ir.Arguments(()))),), {}, False)
     summary = FunctionStorage(local={op.source.expression: op.fields for op in operations
                                      if op.source.expression not in returned},
-                              returned=returned, result_fields=max(fields) if returned else 0, disabled=disabled)
+                              arena={}, returned=returned, result_fields=max(fields) if returned else 0, disabled=disabled)
     entries = frozenset({1}) if returned else frozenset()
     return function, plan_allocations({1: function}, {1: summary}, entries, {1: {}}, budget)[1]
 

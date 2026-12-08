@@ -1,280 +1,797 @@
-from dataclasses import dataclass, field
-from functools import cache
-from typing import AbstractSet, Callable, Iterable, Iterator, Optional
+"""Where the tables each function builds are kept: in its frame, in the arena its loops share, in the storage its
+caller passes for its result, or on the heap.
+
+A table doesn't choose its place: what is done with it after it is built asks for one, and that demand flows back
+along the values it moves through to the operation building it. A store into a binding that outlasts the call
+(heap.binding_lasts), a capture, a call that can keep what it is handed, or a metamethod asks for the heap; a return
+asks for what the caller asks of the call's result; a store into a table asks for what that table is asked. Through a
+call, a demand reaches what the callee builds at that call site alone: what the callee hands back takes the storage
+the call passes, and each caller asks of its own call's result. Each function sums up what it asks of its arguments
+for its callers, bottom up."""
+from dataclasses import dataclass
+from enum import Enum
+from typing import AbstractSet, Callable, Iterator, Mapping, Optional
 
 from . import ir
 from .builtin_facts import Builtin, Retains
-from .calls import Callees, Invocation, call_components, known_passed, passed
+from .calls import Callees, Invocation, passed
 from .flow_facts import FunctionFacts, operation_key
+from .heap import binding_lasts
+from .lattice import Body
 from .layout import MAX_KEYS
 from .resolve import LocalRef
+from .valueflow import REST, Table, ValueFlow
+
+Region = tuple[int, ...]
+# by builtin whose results can be what it was handed, the first argument position they can be and the one past the
+# last, None where they can be any after it
+HANDING = {"setmetatable": (0, 1), "rawset": (0, 1), "assert": (0, None), "select": (1, None)}
+
+
+def _handed(name: str, arguments: ir.Arguments) -> tuple[ir.Value, ...]:
+    first, last = HANDING[name]
+    if last is not None:
+        return arguments.prefix[first:last]
+    return arguments.prefix[first:] + ((arguments.tail,) if arguments.tail is not None else ())
 
 
 @dataclass(frozen=True)
-class Parameter:
-    index: int
+class FunctionStorage:
+    local: Mapping[int, int]
+    # objects that outlive the iteration of the loop building them while staying in the frame, which take new
+    # storage each time they're built
+    arena: Mapping[int, int]
+    returned: frozenset[int]
+    result_fields: int
+    disabled: bool
+
+
+# how deep in what a value holds a demand is asked: the tables it can be, the tables they hold, and every table
+# deeper, which are asked together
+DEPTHS = range(3)
+DEEPEST = DEPTHS[-1]
+
+
+def _deeper(depth: int, by: int = 1) -> int:
+    return min(depth + by, DEEPEST)
 
 
 @dataclass(frozen=True)
-class Allocation:
-    site: int
-    path: tuple[int, ...] = ()
-    # origins are hashed at every set operation, and a dataclass would hash the call path each time
-    hashed: int = field(init=False, repr=False, compare=False)
+class Demand:
+    """What the uses of a value ask of the place of the tables at some depth in it: the heap, to last as long as
+    the tables at some depths of the function's result, or as long as those at some depth of what its caller passes
+    at some argument positions."""
+    heap: bool = False
+    results: frozenset[int] = frozenset()
+    holders: frozenset[tuple[int, int]] = frozenset()
 
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "hashed", hash((self.site, self.path)))
+    def join(self, other: "Demand") -> "Demand":
+        if other.heap and not self.heap or not other.results <= self.results or not other.holders <= self.holders:
+            return Demand(self.heap or other.heap, self.results | other.results, self.holders | other.holders)
+        return self
 
-    def __hash__(self) -> int:
-        return self.hashed
+    def deeper(self) -> "Demand":
+        """What is asked of the tables held by those this is asked of: they last at least as long."""
+        return Demand(self.heap, frozenset(_deeper(depth) for depth in self.results),
+                      frozenset((position, _deeper(depth)) for position, depth in self.holders))
+
+    def framed(self) -> bool:
+        return not self.heap and not self.results and not self.holders
+
+
+NOTHING = Demand()
+HEAP = Demand(heap=True)
+RESULT = Demand(results=frozenset({0}))
+
+
+def _at_depth(held: Mapping[int, AbstractSet[int]], tables: AbstractSet[int], depth: int) -> set[int]:
+    """The tables at depth in what tables are, by what each holds: at DEEPEST, every table that deep or deeper."""
+    found = set(tables)
+    for _ in range(depth):
+        found = set().union(*(held.get(table, set()) for table in found))
+    if depth < DEEPEST:
+        return found
+    pending = list(found)
+    while pending:
+        for table in held.get(pending.pop(), ()):
+            if table not in found:
+                found.add(table)
+                pending.append(table)
+    return found
+
+
 
 
 @dataclass(frozen=True)
-class External:
-    pass
+class Origin:
+    """Where a value can come from: a table this run builds, by an Allocate or by a call building it in storage the
+    run passes; an argument position; a binding that outlasts every call; or anything else, which this function
+    doesn't place."""
+    op: Optional[ir.Allocate | ir.Call | ir.Compute] = None
+    position: Optional[int] = None
+    lasting: bool = False
+
+
+ELSEWHERE = Origin()
+# what a global or a captured variable holds, which no frame can keep, as storing it there asked the heap of it
+LASTING = Origin(lasting=True)
 
 
 @dataclass(frozen=True)
-class Variadic:
-    pass
+class Summary:
+    """What a function asks of each argument position, and what it hands back: tables built while it ran, its
+    arguments at some positions, or anything else."""
+    # by position, what is asked at each depth of what is passed there
+    demands: tuple[tuple[Demand, ...], ...] = ((NOTHING,) * len(DEPTHS),) * (REST + 1)
+    # by depth, what the function asks itself of the tables it hands back besides handing them back: a caller storing
+    # into one it built stores into a table kept that long
+    kept: tuple[Demand, ...] = (NOTHING,) * len(DEPTHS)
+    fresh: bool = False
+    handed: frozenset[int] = frozenset()
+    elsewhere: bool = False
 
 
-@dataclass(frozen=True)
-class Projection:
-    owner: "Origin"
-    key: Optional[bytes | int]
-    # a dataclass would hash the whole chain of owners each time
-    hashed: int = field(init=False, repr=False, compare=False)
-
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "hashed", hash((self.owner, self.key)))
-
-    def __hash__(self) -> int:
-        return self.hashed
+def _positions(arguments: ir.Arguments) -> Iterator[tuple[ir.Value, range]]:
+    for index, value in enumerate(arguments.prefix):
+        yield value, range(min(index, REST), min(index, REST) + 1)
+    if arguments.tail is not None:
+        yield arguments.tail, range(min(len(arguments.prefix), REST), REST + 1)
 
 
-Origin = Parameter | Allocation | External | Projection | Variadic
-Origins = frozenset[Origin]
-EXTERNAL = External()
-VARIADIC = Variadic()
-EMPTY: Origins = frozenset()
-FOREIGN: Origins = frozenset({EXTERNAL})
+# what a demand is asked of: a value, a local binding, or an argument position
+Node = ir.Value | LocalRef | ir.Cell | int
 
 
-@dataclass(frozen=True)
-class Object:
-    # None: an allocation a callee stores elsewhere, which no storage at the call can hold
-    expression: Optional[int]
-    region: tuple[int, ...]
-    fields: int
+class _Start(Enum):
+    """What a local holds as its function starts: its parameter, or nothing."""
+    ENTRY = "entry"
 
 
-Key = Optional[bytes | int]
-Fields = dict[Key, Origins]
+ENTRY = _Start.ENTRY
 
 
-class Contents:
-    """What objects hold. A write goes to every object a value can be, which in a cart whose every value can be most
-    of its tables is hundreds of them, written again with every value a call writes: so a write is kept once for its
-    set of owners, and what an owner holds is what every set of owners including it was written."""
-
-    def __init__(self, interned: Callable[[Origins], Origins] = lambda found: found,
-                 owned: Optional[dict[Origin, Fields]] = None):
-        # one object for each set held, shared by every owner and key holding it: the owners of a cart whose every
-        # value can be every table hold the same sets
-        self.interned = interned
-        self.groups: dict[Origins, Fields] = {}
-        # by owner, the sets of owners including it
-        self.including: dict[Origin, list[Origins]] = {}
-        # by owner, what each of its keys holds, once joined from those sets: only the owners something reads
-        self.views: dict[Origin, Fields] = {}
-        for owner, fields in (owned or {}).items():
-            for key, values in fields.items():
-                self.add(frozenset({owner}), key, values)
-
-    def add(self, owners: Origins, key: Key, values: Origins) -> Origins:
-        """Writes values to the key of each of owners, and gives what that write to them hadn't held already."""
-        fields = self.groups.get(owners)
-        if fields is None:
-            fields = self.groups[owners] = {}
-            for owner in owners:
-                self.including.setdefault(owner, []).append(owners)
-        held = fields.get(key, EMPTY)
-        if values <= held:
-            return EMPTY
-        fields[key] = self.interned(held | values)
-        new = values - held
-        # what an owner already joined takes in the new values at once, each set the owners' key held joined with
-        # them once: joining it again from every set of owners including it, at every read after each write, costs
-        # their number each time
-        grown: dict[int, Origins] = {}
-        for owner in owners:
-            view = self.views.get(owner)
-            if view is None:
+def _reaching(function: ir.Function) -> dict[ir.Value, frozenset[ir.Value | _Start]]:
+    """By load of a local binding, the values stored to it that the load can read, and ENTRY where it can read what
+    the binding held as the function started."""
+    State = dict[object, frozenset[ir.Value | _Start]]
+    blocks = {block.index: block for block in function.blocks}
+    entry = function.blocks[0].index
+    incoming: dict[int, State] = {entry: {}}
+    found: dict[ir.Value, frozenset[ir.Value | _Start]] = {}
+    pending = [entry]
+    while pending:
+        index = pending.pop()
+        state = dict(incoming[index])
+        block = blocks[index]
+        for op in block.operations:
+            match op:
+                case ir.Load(result, binding) if not binding_lasts(binding):
+                    found[result] = state.get(binding, frozenset({ENTRY}))
+                case ir.Store(binding, value) if not binding_lasts(binding):
+                    state[binding] = frozenset({value})
+        for successor in ir.successors(block.end):
+            if successor not in blocks:
                 continue
-            before = view.get(key, EMPTY)
-            after = grown.get(id(before))
-            if after is None:
-                after = grown[id(before)] = before if new <= before else self.interned(before | new)
-            view[key] = after
-        return new
+            before = incoming.get(successor)
+            if before is None:
+                incoming[successor] = state
+                pending.append(successor)
+                continue
+            # a binding missing from one side holds what it held on entry there
+            joined = {binding: before.get(binding, frozenset({ENTRY})) | state.get(binding, frozenset({ENTRY}))
+                      for binding in before.keys() | state.keys()}
+            if joined != before:
+                incoming[successor] = joined
+                pending.append(successor)
+    # a block the function's start doesn't lead to never runs, so its loads read nothing
+    for block in function.blocks:
+        if block.index not in incoming:
+            for op in block.operations:
+                if isinstance(op, ir.Load) and not binding_lasts(op.binding):
+                    found[op.result] = frozenset()
+    return found
 
-    def owned(self, owner: Origin) -> Fields:
-        """What each of owner's keys holds."""
-        found = self.views.get(owner)
-        if found is not None:
-            return found
-        # each key's sets taken in once, in one union: an owner can be in many sets of owners whose writes hold the
-        # same sets, and joining them one at a time copies what they joined so far each time
-        held: dict[Key, dict[int, Origins]] = {}
-        for owners in self.including.get(owner, ()):
-            for key, values in self.groups[owners].items():
-                held.setdefault(key, {})[id(values)] = values
-        found = self.views[owner] = {key: self.interned(EMPTY.union(*sets.values())) for key, sets in held.items()}
+
+class _Demands:
+    """What one function's operations ask of its values, and how what each is asked passes on to others."""
+
+    def __init__(self, origins: Mapping[ir.Value, frozenset["Origin"]], tables: Callable[[ir.Value], bool]):
+        self.origins = origins
+        # whether a value can be a table at all
+        self.tables = tables
+        # by node and depth, the nodes and depths that take on what it is asked, and what each is asked by its own
+        # uses
+        self.takers: dict[tuple[int, Node], list[tuple[int, Node]]] = {}
+        self.asked: dict[tuple[int, Node], Demand] = {}
+
+    def ask(self, node: Node, demand: Demand, depth: int = 0) -> None:
+        self.asked[depth, node] = self.asked.get((depth, node), NOTHING).join(demand)
+
+    def take(self, node: Node, depth: int, other: Node, other_depth: int) -> None:
+        """What is asked of other at other_depth, and at each depth below, is asked of node at depth and below."""
+        for below in range(DEEPEST - max(depth, other_depth) + 1):
+            self.takers.setdefault((other_depth + below, other), []).append((depth + below, node))
+        if other_depth != depth:
+            self.takers.setdefault((DEEPEST, other), []).append((DEEPEST, node))
+
+    def copy(self, node: Node, other: Node) -> None:
+        """node can be what other is."""
+        self.take(node, 0, other, 0)
+
+    def read(self, owner: Node, result: Node) -> None:
+        """result can be what owner holds."""
+        self.take(owner, 1, result, 0)
+
+    def tie(self, value: Node, depth: int, owner: ir.Value, owner_depth: int) -> None:
+        """The tables at depth in value are among those at owner_depth in owner: one this run builds is asked what
+        its building is, one the caller passes what the caller's is, and any other the heap."""
+        for origin in self.origins.get(owner, frozenset({ELSEWHERE})):
+            if origin.op is not None:
+                self.take(value, depth, origin.op.result, owner_depth)
+            elif origin.position is not None:
+                self.ask(value, Demand(holders=frozenset({(origin.position, owner_depth)})), depth)
+            elif self.tables(owner):
+                self.ask(value, HEAP, depth)
+
+    def store(self, value: Node, owner: ir.Value) -> None:
+        self.tie(value, 0, owner, 1)
+
+    def solve(self) -> dict[tuple[int, Node], Demand]:
+        found = dict(self.asked)
+        pending = list(self.asked)
+
+        def reach(taker: tuple[int, Node], demand: Demand) -> None:
+            before = found.get(taker)
+            joined = demand if before is None else before.join(demand)
+            if joined is not before:
+                found[taker] = joined
+                pending.append(taker)
+
+        while pending:
+            node = pending.pop()
+            demand = found[node]
+            for taker in self.takers.get(node, ()):
+                reach(taker, demand)
+            depth, held = node
+            if depth < DEEPEST:
+                reach((depth + 1, held), demand.deeper())
         return found
 
-    def held(self, owner: Origin) -> Iterable[Origins]:
-        return self.owned(owner).values()
 
-    def holds_same(self, other: "Contents") -> bool:
-        """Whether each owner holds the same in both, however the writes that put it there went to sets of owners."""
-        if self.groups == other.groups:
-            return True
-        if self.including.keys() != other.including.keys():
-            return False
-        return all(self.owned(owner) == other.owned(owner) for owner in self.including)
+class _Body:
+    """One function's values: where they come from, and what their uses ask of them, given its callees' summaries."""
 
-    def copy(self) -> "Contents":
-        copied = Contents(self.interned)
-        copied.groups = {owners: dict(fields) for owners, fields in self.groups.items()}
-        copied.including = {owner: list(groups) for owner, groups in self.including.items()}
-        return copied
+    def __init__(self, analysis: "StorageAnalysis", function: ir.Function):
+        self.analysis = analysis
+        self.function = function
+        self.facts = analysis.invocations[function.index]
+        self.callees = analysis.callees[function.index]
+        self.operations = [op for block in function.blocks for op in block.operations]
+        self.returns = [block.end for block in function.blocks if isinstance(block.end, ir.Return)]
+        self.params = {binding: min(index, REST) for index, binding in enumerate(function.params)}
+        self.variadic = range(min(len(function.params), REST), REST + 1)
+        self.reaching = _reaching(function)
+        self.origins: dict[ir.Value, frozenset[Origin]] = {}
+        self.demands: dict[tuple[int, Node], Demand] = {}
 
-    def __eq__(self, other: object) -> bool:
-        return isinstance(other, Contents) and self.groups == other.groups
+    def lookup(self, op: Invocation) -> bool:
+        return isinstance(op, ir.Call) and bool(self.facts.operation_facts[operation_key(op)].lookup)
 
+    def known(self, op: Invocation) -> Optional[frozenset[int]]:
+        """The cart functions a call reaches, where it reaches nothing else."""
+        callees = self.callees[op.result]
+        if callees.unknown or callees.builtins or self.lookup(op) or passed(op) is None:
+            return None
+        return callees.functions
 
-@dataclass
-class FunctionStorage:
-    objects: dict[Allocation, Object] = field(default_factory=dict)
-    contents: Contents = field(default_factory=Contents)
-    results: Origins = EMPTY
-    retained: Origins = FOREIGN
-    local: dict[int, int] = field(default_factory=dict)
-    # objects that outlive the iteration of the loop building them while staying in the frame, and the sites of
-    # those that nothing else keeps, which take new storage each time they're built
-    lingering: Origins = EMPTY
-    arena: dict[int, int] = field(default_factory=dict)
-    returned: frozenset[int] = frozenset()
-    # the sites of the objects that can hold one the frame keeps: only those nothing retains and no caller can
-    # reach, wherever they are placed themselves, as anything else holding it would outlive it
-    frame_holders: frozenset[int] = frozenset()
-    result_fields: int = 0
-    disabled: bool = False
-    # IR value -> what it can be, once the analysis has settled
-    values: dict[ir.Value, Origins] = field(default_factory=dict)
-    # what a caller can reach, once found: every call of the function asks, at each round of its caller
-    visible: Optional[Origins] = field(default=None, compare=False, repr=False)
-    # the writes to what a caller can reach, once found: each set written under some keys, with every owner a
-    # caller can reach that it was written to under them
-    visible_writes: Optional[tuple[tuple[Origins, Origins, tuple[Key, ...]], ...]] = \
-        field(default=None, compare=False, repr=False)
+    def retaining(self, op: Invocation) -> bool:
+        """Whether a call can keep what it is handed where the solve doesn't follow."""
+        callees = self.callees[op.result]
+        return callees.unknown or self.lookup(op) or any(
+            self.analysis.facts[name].retains == Retains.EVERYTHING for name in callees.builtins)
 
-    def reach_from_outside(self, params: int) -> Origins:
-        """What the function's results and its `params` parameters reach, once its analysis is done."""
-        if self.visible is None:
-            self.visible = self.reach(self.results | frozenset(Parameter(i) for i in range(params)))
-        return self.visible
+    def find_origins(self, summaries: Mapping[int, Summary]) -> None:
+        sources: dict[ir.Value, list[ir.Value]] = {}
+        fixed: dict[ir.Value, set[Origin]] = {}
+        # by value read raw from a table, the table: what a lasting table holds lasts as well, as storing it there
+        # asked the heap of it
+        reads: dict[ir.Value, ir.Value] = {}
+        for op in self.operations:
+            match op:
+                case ir.LoadIndex(result, owner) | ir.Random(result, owner) \
+                        if not self.facts.operation_facts[operation_key(op)].invokes:
+                    reads[result] = owner
+                case ir.IteratorState(result, _, table) \
+                        if not self.facts.operation_facts[operation_key(op)].custom_iteration:
+                    sources[result] = [table]
+                case ir.IteratorNext(result, _, state) | ir.IteratorControl(result, _, state) \
+                        if not self.facts.operation_facts[operation_key(op)].custom_iteration \
+                        and not self.facts.operation_facts[operation_key(op)].invokes:
+                    reads[result] = state
+                case ir.Allocate(result):
+                    fixed[result] = {Origin(op)}
+                case ir.Load(result, binding) if not binding_lasts(binding):
+                    stores = self.reaching[result]
+                    position = self.params.get(binding) if isinstance(binding, LocalRef) else None
+                    fixed[result] = {Origin(position=position)} if position is not None and ENTRY in stores else set()
+                    sources[result] = [value for value in stores if isinstance(value, ir.Value)]
+                case ir.Load(result, _):
+                    fixed[result] = {LASTING}
+                case ir.Variadic(result):
+                    fixed[result] = {Origin(position=position) for position in self.variadic}
+                case ir.Phi(result, incoming):
+                    sources[result] = [value for _, value in incoming]
+                case ir.Alias(result, value) | ir.Pick(result, value):
+                    sources[result] = [value]
+                case ir.SetMetatable(result, owner, _):
+                    sources[result] = [owner]
+                case ir.Call(result, ir.Builtin(name), arguments) if name in HANDING:
+                    sources[result] = list(_handed(name, arguments))
+                case ir.Call() | ir.Compute() if op.result in self.callees:
+                    fixed[op.result] = self.given(op, summaries, sources)
+                case _:
+                    for result in ir.results(op):
+                        fixed[result] = {ELSEWHERE}
+        origins = {value: frozenset(found) for value, found in fixed.items()}
+        changed = True
+        while changed:
+            changed = False
+            for value, found in sources.items():
+                gathered = set(origins.get(value, ()))
+                for source in found:
+                    gathered |= origins.get(source, frozenset())
+                if frozenset(gathered) != origins.get(value):
+                    origins[value] = frozenset(gathered)
+                    changed = True
+            for value, owner in reads.items():
+                held = frozenset(LASTING if origin.lasting else ELSEWHERE for origin in origins.get(owner, ()))
+                if not held <= origins.get(value, frozenset()):
+                    origins[value] = origins.get(value, frozenset()) | held
+                    changed = True
+        self.origins = origins
 
-    def writes_from_outside(self, params: int) -> tuple[tuple[Origins, Origins, tuple[Key, ...]], ...]:
-        """What the function writes that a caller can reach, once the analysis is done: each set an owner holds
-        under some keys, with every owner holding it under just those. The sets are what each owner holds in all,
-        which owners share more than the parts of it each write to a set of them put there, so a call substitutes
-        fewer of them."""
-        if self.visible_writes is None:
-            writes: dict[tuple[int, tuple[Key, ...]], tuple[Origins, list[Origin]]] = {}
-            for owner in self.reach_from_outside(params):
-                keys: dict[int, tuple[Origins, list[Key]]] = {}
-                for key, values in self.contents.owned(owner).items():
-                    keys.setdefault(id(values), (values, []))[1].append(key)
-                for values, held in keys.values():
-                    writes.setdefault((id(values), tuple(held)), (values, []))[1].append(owner)
-            self.visible_writes = tuple((frozenset(owners), values, keys) for (_, keys), (values, owners) in writes.items())
-        return self.visible_writes
-
-    def cyclic(self, candidates: Iterable[Origin]) -> set[Origin]:
-        """The candidates that what they hold leads back to, found by the strongly connected components of what
-        holds what (Tarjan's), as following what each one reaches on its own goes through the others again."""
-        def successors(origin: Origin) -> set[Origin]:
-            # fields often hold the very same set, taken in once
-            return set().union(*{id(values): values for values in self.contents.held(origin)}.values())
-
-        order: dict[Origin, int] = {}
-        low: dict[Origin, int] = {}
-        stack: list[Origin] = []
-        on_stack: set[Origin] = set()
+    def given(self, op: Invocation, summaries: Mapping[int, Summary], sources: dict[ir.Value, list[ir.Value]]) \
+            -> set[Origin]:
+        """Where a call's result comes from: the tables its callees build, as this call's, and what they hand back
+        of what the call passes."""
+        functions = self.known(op)
+        arguments = passed(op)
+        if functions is None or arguments is None:
+            return {ELSEWHERE}
         found: set[Origin] = set()
+        handed: list[ir.Value] = []
+        for function in functions:
+            summary = summaries[function]
+            if summary.fresh:
+                found.add(Origin(op))
+            if summary.elsewhere:
+                found.add(ELSEWHERE)
+            handed.extend(value for value, positions in _positions(arguments) if summary.handed & set(positions))
+        sources[op.result] = handed
+        return found
 
-        def visit(origin: Origin, work: list[tuple[Origin, Iterator[Origin]]]) -> None:
-            order[origin] = low[origin] = len(order)
-            stack.append(origin)
-            on_stack.add(origin)
-            work.append((origin, iter(successors(origin))))
+    def find_demands(self, summaries: Mapping[int, Summary]) -> None:
+        demands = _Demands(self.origins, lambda value: bool(self.analysis.constructors(self.function.index, value)))
+        for binding, position in self.params.items():
+            if binding.var.captured:
+                demands.ask(position, HEAP)
+        for op in self.operations:
+            self.operation(op, summaries, demands)
+        for end in self.returns:
+            for value in end.values.values():
+                demands.ask(value, RESULT)
+        self.demands = demands.solve()
 
-        for root in candidates:
-            if root in order:
+    def demand(self, node: Node, depth: int = 0) -> Demand:
+        return self.demands.get((depth, node), NOTHING)
+
+    def operation(self, op: ir.Operation, summaries: Mapping[int, Summary], demands: _Demands) -> None:
+        ask, copy, read, store = demands.ask, demands.copy, demands.read, demands.store
+        match op:
+            case ir.Load(result, binding) if not binding_lasts(binding):
+                for value in self.reaching[result]:
+                    if isinstance(value, ir.Value):
+                        copy(value, result)
+                    elif isinstance(binding, LocalRef) and binding in self.params:
+                        copy(self.params[binding], result)
+            case ir.Store(binding, value) if binding_lasts(binding):
+                ask(value, HEAP)
+            case ir.Variadic(result):
+                for position in self.variadic:
+                    copy(position, result)
+            case ir.Phi(result, incoming):
+                for _, value in incoming:
+                    copy(value, result)
+            case ir.Alias(result, value):
+                copy(value, result)
+            case ir.Pick(result, bundle):
+                # only a table picked asks anything of the bundle, which can be what a table holds
+                if self.analysis.constructors(self.function.index, result):
+                    copy(bundle, result)
+            case ir.SetMetatable(result, owner, metatable):
+                copy(owner, result)
+                # the table reaches the cart's code only through the operations that may run a metamethod, which
+                # each keep what they hand it
+                ask(metatable, HEAP)
+            case ir.LoadIndex(result, owner, key):
+                # only a table read asks anything of what it was read from
+                if self.analysis.constructors(self.function.index, result):
+                    read(owner, result)
+                # an __index function is handed the table and the key, and can keep them
+                if self.facts.operation_facts[operation_key(op)].invokes:
+                    ask(owner, HEAP)
+                    ask(key, HEAP)
+            case ir.StoreIndex(owner, key, value):
+                access = self.facts.operation_facts[operation_key(op)].local_access
+                assert access is not None
+                if access.invokes or access.redirected.sites or access.redirected.unknown:
+                    for each in (owner, key, value):
+                        ask(each, HEAP)
+                else:
+                    store(key, owner)
+                    store(value, owner)
+            case ir.Append(owner, value):
+                store(value, owner)
+            case ir.AppendResults(owner, _, bundle):
+                store(bundle, owner)
+            case ir.Random(result, owner):
+                if self.analysis.constructors(self.function.index, result):
+                    read(owner, result)
+            case ir.Closure(_, captures):
+                # a captured variable outlasts the call
+                for capture in captures:
+                    if isinstance(capture, ir.CaptureValue):
+                        ask(capture.value, HEAP)
+            case ir.Retain(values):
+                for value in values:
+                    ask(value, HEAP)
+            case ir.IteratorState(result, _, table):
+                copy(table, result)
+                # the loop kinds that may iterate with what __pairs or __ipairs gave: the cart's own code, handed
+                # the table
+                if self.facts.operation_facts[operation_key(op)].custom_iteration:
+                    ask(table, HEAP)
+            case ir.IteratorControl(result, _, state):
+                read(state, result)
+            case ir.IteratorNext(result, _, state, control):
+                read(state, result)
+                facts = self.facts.operation_facts[operation_key(op)]
+                if facts.custom_iteration:
+                    ask(control, HEAP)
+                elif facts.invokes:
+                    # the elements go to the cart's __eq, the table itself to nothing
+                    ask(state, HEAP, 1)
+            case ir.Call(result, ir.Builtin(name), arguments) if name in HANDING:
+                if self.retaining(op):
+                    for value in arguments.values():
+                        ask(value, HEAP)
+                for value in _handed(name, arguments):
+                    copy(value, result)
+            case ir.Call() | ir.Compute() if op.result in self.callees:
+                self.call(op, summaries, demands)
+
+    def call(self, op: Invocation, summaries: Mapping[int, Summary], demands: _Demands) -> None:
+        ask = demands.ask
+        arguments = passed(op)
+        functions = self.known(op)
+        if functions is None or arguments is None:
+            if not self.retaining(op):
+                # a builtin handing back what the table it was handed holds
+                callees = self.callees[op.result]
+                if arguments is not None and arguments.prefix and any(
+                        self.analysis.facts[name].retains == Retains.CONTENTS for name in callees.builtins):
+                    demands.read(arguments.prefix[0], op.result)
+                return
+            if isinstance(op, ir.Call) and isinstance(op.target, ir.Indirect):
+                ask(op.target.value, HEAP)
+            if arguments is not None:
+                handed = arguments.values()
+            else:
+                assert isinstance(op, ir.Compute), "a call passes its arguments"
+                # what a chain of concatenations passes is its operands and what its steps gave
+                handed = op.inputs
+            for value in handed:
+                ask(value, HEAP)
+            return
+        spread = list(_positions(arguments))
+        at = {position: value for value, positions in spread for position in positions}
+        for function in functions:
+            summary = summaries[function]
+            if summary.fresh:
+                for depth, demand in zip(DEPTHS, summary.kept):
+                    if demand.heap:
+                        ask(op.result, HEAP, depth)
+                    for holder, held in demand.holders:
+                        if holder in at:
+                            demands.tie(op.result, depth, at[holder], held)
+            asks = summary.demands
+            for value, positions in spread:
+                for position in positions:
+                    for depth, demand in zip(DEPTHS, asks[position]):
+                        if demand.heap:
+                            ask(value, HEAP, depth)
+                        # the callee hands back the tables at depth in what it was handed here at some depth in its
+                        # result, and keeps them as long as those at some depth in what it was handed there
+                        for result in demand.results:
+                            demands.take(value, depth, op.result, result)
+                        for holder, held in demand.holders:
+                            if holder in at:
+                                demands.tie(value, depth, at[holder], held)
+
+    def stores(self) -> Iterator[tuple[ir.Value, ir.Value, int]]:
+        """The holders the function's operations, and the functions it calls, store values into, with the values,
+        and the depth in each value of the tables stored."""
+        for op in self.operations:
+            match op:
+                case ir.StoreIndex(owner, _, value) | ir.Append(owner, value) | ir.AppendResults(owner, _, value):
+                    yield owner, value, 0
+                case ir.Call() | ir.Compute() if op.result in self.callees:
+                    # a callee storing what it is handed into what it hands back, or into what else it is handed
+                    arguments = passed(op)
+                    functions = self.known(op)
+                    if arguments is None or functions is None:
+                        continue
+                    spread = list(_positions(arguments))
+                    at = {position: value for value, positions in spread for position in positions}
+                    for function in functions:
+                        demands = self.analysis.call_summaries[function].demands
+                        for value, positions in spread:
+                            for position in positions:
+                                # a table handed back or found at the top of what was handed elsewhere is that
+                                # value itself, which nothing holds
+                                for depth, demand in zip(DEPTHS, demands[position]):
+                                    if any(demand.results):
+                                        yield op.result, value, depth
+                                    for holder, held in demand.holders:
+                                        if held and holder in at:
+                                            yield at[holder], value, depth
+
+    def summary(self) -> Summary:
+        demands = tuple(tuple(self.demand(position, depth) for depth in DEPTHS) for position in range(REST + 1))
+        fresh, elsewhere = False, False
+        handed: set[int] = set()
+        kept = [NOTHING] * len(DEPTHS)
+        for end in self.returns:
+            for value in end.values.values():
+                for origin in self.origins.get(value, frozenset({ELSEWHERE})):
+                    if origin.op is not None:
+                        fresh = True
+                        for depth in DEPTHS:
+                            asked = self.demand(origin.op.result, depth)
+                            kept[depth] = kept[depth].join(Demand(heap=asked.heap, holders=asked.holders))
+                    elif origin.position is not None:
+                        handed.add(origin.position)
+                    else:
+                        elsewhere = True
+        return Summary(demands, tuple(kept), fresh, frozenset(handed), elsewhere)
+
+
+def _cyclic(holds: Mapping[int, AbstractSet[int]]) -> frozenset[int]:
+    """The nodes of holds that what they hold leads back to, by its strongly connected components (Tarjan's,
+    iteratively): a component of more than one, or one holding itself."""
+    order: dict[int, int] = {}
+    low: dict[int, int] = {}
+    stack: list[int] = []
+    on_stack: set[int] = set()
+    found: set[int] = set()
+    for root in sorted(holds):
+        if root in order:
+            continue
+        work = [(root, iter(sorted(holds.get(root, ()))))]
+        order[root] = low[root] = len(order)
+        stack.append(root)
+        on_stack.add(root)
+        while work:
+            node, children = work[-1]
+            child = next(children, None)
+            if child is not None:
+                if child not in order:
+                    order[child] = low[child] = len(order)
+                    stack.append(child)
+                    on_stack.add(child)
+                    work.append((child, iter(sorted(holds.get(child, ())))))
+                elif child in on_stack:
+                    low[node] = min(low[node], order[child])
                 continue
-            work: list[tuple[Origin, Iterator[Origin]]] = []
-            visit(root, work)
-            while work:
-                origin, pending = work[-1]
-                descended = False
-                for value in pending:
-                    if value not in order:
-                        visit(value, work)
-                        descended = True
-                        break
-                    if value in on_stack:
-                        low[origin] = min(low[origin], order[value])
-                if descended:
-                    continue
-                work.pop()
-                if work:
-                    parent = work[-1][0]
-                    low[parent] = min(low[parent], low[origin])
-                if low[origin] != order[origin]:
-                    continue
-                component = []
-                while True:
-                    member = stack.pop()
-                    on_stack.discard(member)
-                    component.append(member)
-                    if member == origin:
-                        break
-                if len(component) > 1 or origin in successors(origin):
-                    found.update(component)
-        return found & set(candidates)
+            work.pop()
+            if work:
+                low[work[-1][0]] = min(low[work[-1][0]], low[node])
+            if low[node] != order[node]:
+                continue
+            component = []
+            while True:
+                member = stack.pop()
+                on_stack.discard(member)
+                component.append(member)
+                if member == node:
+                    break
+            if len(component) > 1 or node in holds.get(node, ()):
+                found.update(component)
+    return frozenset(found)
 
-    def reach(self, roots: Origins) -> Origins:
-        seen = set(roots)
-        pending = list(roots)
-        # fields often hold the very same set, whose values are all seen once it has been gone through
-        gone_through: dict[int, Origins] = {}
+
+class _Frame:
+    """Where one function keeps the tables it builds and those its calls build for it."""
+
+    def __init__(self, body: _Body, storages: Mapping[int, FunctionStorage]):
+        analysis = body.analysis
+        self.body = body
+        function = body.function
+        self.disabled = function.index in analysis.resumable or function.has_goto
+        # by expression, the operations building tables this frame can keep, with the fields they take
+        self.builds: dict[int, tuple[ir.Allocate | ir.Call | ir.Compute, int]] = {}
+        for op in body.operations:
+            if isinstance(op, ir.Allocate):
+                self.builds[op.source.expression] = (op, op.fields if op.fields <= MAX_KEYS else 0)
+            elif isinstance(op, (ir.Call, ir.Compute)) and self.is_direct(op):
+                self.builds[op.source.expression] = (op, self.taken(op, storages))
+        # a table in a cycle of tables holding each other is one of many at once, which one frame's storage for it
+        # can't hold
+        self.cyclic = self.find_cyclic()
+        self.returned, self.result_fields = self.results()
+        # the tables nothing keeps past the frame, whether or not their size lets the frame hold them
+        unkept = [expression for expression, (op, _) in self.builds.items() if body.demand(op.result).framed()]
+        framed = [expression for expression in unkept
+                  if self.builds[expression][1] and not self.disabled and expression not in self.cyclic]
+        lingering = self.linger(unkept)
+        self.local = {expression: self.builds[expression][1] for expression in framed if expression not in lingering}
+        self.arena = {expression: self.builds[expression][1] for expression in framed if expression in lingering}
+
+    def find_cyclic(self) -> frozenset[int]:
+        """The expressions building tables of the frame's that can hold, through what they hold, a table of their
+        own constructor."""
+        body = self.body
+        made = {expression: {expression} if isinstance(op, ir.Allocate)
+                else body.analysis.constructors(body.function.index, op.result)
+                for expression, (op, _) in self.builds.items()}
+
+        def built(value: ir.Value) -> set[int]:
+            found: set[int] = set()
+            for origin in body.origins.get(value, frozenset()):
+                if origin.op is not None and origin.op.source.expression in made:
+                    found |= made[origin.op.source.expression]
+            return found
+
+        holds: dict[int, set[int]] = {}
+        contents: list[tuple[set[int], set[int], int]] = []
+        for owner, value, depth in body.stores():
+            holders = built(owner)
+            if depth:
+                contents.append((holders, built(value), depth))
+                continue
+            held = built(value)
+            for holder in holders if held else ():
+                holds.setdefault(holder, set()).update(held)
+        # a holder of the tables at some depth in a table holds them, as of every store
+        changed = bool(contents)
+        while changed:
+            changed = False
+            for holders, tables, depth in contents:
+                held = _at_depth(holds, tables, depth)
+                for holder in holders if held else ():
+                    if not held <= holds.get(holder, set()):
+                        holds.setdefault(holder, set()).update(held)
+                        changed = True
+        cyclic = _cyclic(holds)
+        return frozenset(expression for expression, constructors in made.items() if constructors & cyclic)
+
+    def is_direct(self, op: Invocation) -> bool:
+        return isinstance(op, ir.Call) and isinstance(op.target, ir.Direct) \
+            or op.result in self.body.analysis.direct_calls[self.body.function.index]
+
+    def taken(self, op: Invocation, storages: Mapping[int, FunctionStorage]) -> int:
+        """The fields the storage a call passes for its result takes, 0 where its callee takes none."""
+        functions = self.body.known(op)
+        if functions is None or len(functions) != 1:
+            return 0
+        (function,) = functions
+        storage = storages.get(function)
+        return storage.result_fields if storage is not None else 0
+
+    def results(self) -> tuple[frozenset[int], int]:
+        """The expressions building the tables the function returns, where its caller can pass storage for them,
+        and the fields that storage takes."""
+        if self.disabled:
+            return frozenset(), 0
+        body = self.body
+        sites: set[int] = set()
+        for end in body.returns:
+            for value in end.values.values():
+                sites.update(origin.op.source.expression for origin in body.origins.get(value, frozenset())
+                             if origin.op is not None)
+        # a table one of them holds lasts as long as the caller's storage, which it doesn't take itself: it is the
+        # heap's
+        if not sites or not sites <= self.builds.keys():
+            return frozenset(), 0
+        for expression in sites:
+            op, fields = self.builds[expression]
+            demand = body.demand(op.result)
+            if not fields or demand != RESULT or op.source.region != () \
+                    or expression in self.cyclic:
+                return frozenset(), 0
+        tail_sites = {end.source for end in body.returns}
+        if len(sites) != 1 and not sites <= tail_sites:
+            return frozenset(), 0
+        return frozenset(sites), max(self.builds[expression][1] for expression in sites)
+
+    def linger(self, unkept: list[int]) -> set[int]:
+        """The tables nothing keeps past the frame that outlive the iteration of the loop building them."""
+        body = self.body
+        regions = {expression: self.builds[expression][0].source.region for expression in unkept}
+        lingering = {expression for expression in unkept if self.builds[expression][0].source.repeated}
+
+        def built(value: ir.Value) -> Iterator[int]:
+            for origin in body.origins.get(value, frozenset()):
+                if origin.op is not None and origin.op.source.expression in regions:
+                    yield origin.op.source.expression
+
+        def outlives(expression: int, region: Region) -> bool:
+            own = regions[expression]
+            return bool(own) and region[:len(own)] != own
+
+        held: dict[int, set[int]] = {}
+
+        def hold(holders: Iterator[int], values: Iterator[int]) -> None:
+            found = list(values)
+            for holder in holders:
+                for expression in found:
+                    held.setdefault(holder, set()).add(expression)
+                    # a table held by one of another region outlives its own loop's iteration as long as the holder
+                    # lasts
+                    if outlives(expression, regions[holder]):
+                        lingering.add(expression)
+
+        for op in body.operations:
+            match op:
+                case ir.Store(binding, value) if isinstance(binding, (LocalRef, ir.Cell)):
+                    region = body.function.regions.get(binding, ())
+                    lingering.update(expression for expression in built(value) if outlives(expression, region))
+        def outside(owner: ir.Value) -> bool:
+            """Whether owner can be a table the frame doesn't keep: a store into what can be no table stores
+            nothing."""
+            for origin in body.origins.get(owner, frozenset({ELSEWHERE})):
+                if origin.op is not None:
+                    if origin.op.source.expression not in regions:
+                        return True
+                elif origin.position is not None or body.analysis.constructors(body.function.index, owner):
+                    return True
+            return False
+
+        # by holder, the tables some depth into which it holds as well
+        contents: list[tuple[ir.Value, ir.Value, int]] = []
+        for owner, value, depth in body.stores():
+            if depth:
+                contents.append((owner, value, depth))
+                continue
+            # a table held by one the frame doesn't keep outlives its loop's iteration
+            if outside(owner):
+                lingering.update(expression for expression in built(value) if regions[expression])
+            hold(built(owner), built(value))
+        changed = bool(contents)
+        while changed:
+            changed = False
+            for owner, value, depth in contents:
+                each = _at_depth(held, set(built(value)), depth)
+                if outside(owner) and not each <= lingering:
+                    lingering.update(expression for expression in each if regions[expression])
+                holders = list(built(owner))
+                if any(not each <= held.get(holder, set()) for holder in holders):
+                    hold(iter(holders), iter(each))
+                    changed = True
+        # what a lingering table holds lingers with it
+        pending = list(lingering)
         while pending:
-            for values in self.contents.held(pending.pop()):
-                if id(values) in gone_through:
-                    continue
-                gone_through[id(values)] = values
-                for value in values - seen:
-                    seen.add(value)
-                    pending.append(value)
-        return frozenset(seen)
+            for expression in held.get(pending.pop(), ()):
+                if expression not in lingering:
+                    lingering.add(expression)
+                    pending.append(expression)
+        return lingering
 
 
 class StorageAnalysis:
     def __init__(self, functions: dict[int, ir.Function], resumable: AbstractSet[int], invocations: dict[int, FunctionFacts],
                  callees: dict[int, dict[ir.Value, Callees]], facts: dict[str, Builtin],
-                 direct_calls: dict[int, dict[ir.Value, int]]):
+                 direct_calls: dict[int, dict[ir.Value, int]], flow: ValueFlow):
         self.functions = functions
         # calls through a value, and operators, that surely reach one cart function straight through its native
         # entry, by their result
@@ -283,473 +800,134 @@ class StorageAnalysis:
         self.resumable = resumable
         self.invocations = invocations
         self.callees = callees
-        self.summaries: dict[int, FunctionStorage] = {}
-        # The functions that call each other, directly or through others, are analysed together: a call between
-        # them takes what the callee was last found to do, starting from nothing, and all of them are analysed
-        # again until none of that changes. Each one's summary is what it does whichever of them is called first,
-        # which analysing each call of one by what the others were found to do with it on the stack can't give
-        # without going through every order of their calls.
-        self.components = {member: component for component in call_components(functions, {
-            function: [callee for found in callees.get(function, {}).values() for callee in found.functions]
-            for function in functions})
-            for member in component.members}
-        self.provisional: dict[int, FunctionStorage] = {}
-        # one object for each origin: the same objects named again at each call and each round are found in sets
-        # by identity, without comparing their fields
-        self.allocations: dict[Allocation, Allocation] = {}
-        self.projections: dict[Projection, Projection] = {}
-        self.sets: dict[Origins, Origins] = {}
-
-    def allocation(self, allocation: Allocation) -> Allocation:
-        return self.allocations.setdefault(allocation, allocation)
-
-    def projection(self, projection: Projection) -> Projection:
-        return self.projections.setdefault(projection, projection)
-
-    def interned(self, origins: Origins) -> Origins:
-        """One object for each set of origins a field holds: the summaries of functions that reach the same
-        objects hold the same sets in many fields, and a copy in each would take memory with their product."""
-        return self.sets.setdefault(origins, origins)
-
-    def function_id(self, ident: int) -> FunctionStorage:
-        if ident in self.summaries:
-            return self.summaries[ident]
-        if ident in self.provisional:
-            return self.provisional[ident]
-        component = self.components[ident]
-        for member in component.members:
-            self.provisional[member] = FunctionStorage(retained=EMPTY)
-        for rounds in range(100):
-            changed = False
-            for member in component.members:
-                result = _Function(self, self.functions[member]).analyze()
-                previous = self.provisional[member]
-                self.provisional[member] = result
-                changed |= (previous.results, previous.retained) != (result.results, result.retained) \
-                    or not previous.contents.holds_same(result.contents)
-            # a function calling none of its component's, itself included, reads no provisional summary: what one
-            # round found is what another would
-            if not changed or not component.recursive:
+        self.flow = flow
+        bodies = {index: _Body(self, function) for index, function in functions.items()}
+        self.bodies = bodies
+        self.call_summaries = self.summarise(bodies)
+        storages: dict[int, FunctionStorage] = {}
+        # a callee taking storage for its result lets its callers pass theirs in turn, until none changes
+        while True:
+            frames = {index: _Frame(body, storages) for index, body in bodies.items()}
+            found = {index: FunctionStorage(frame.local, frame.arena, frame.returned, frame.result_fields,
+                                            frame.disabled) for index, frame in frames.items()}
+            if found == storages:
                 break
-        else:
-            raise AssertionError(f"storage of recursive functions {sorted(self.functions[m].index for m in component.members)} "
-                                 f"never settled")
-        for member in component.members:
-            self.summaries[member] = self.provisional.pop(member)
-        return self.summaries[ident]
+            storages = found
+        self.summaries = storages
+        self.frame_holders = self.holders(frames)
 
-
-@dataclass(frozen=True)
-class _Applied:
-    summary: FunctionStorage
-    # what each argument was
-    passed: tuple[Origins, ...]
-    # when it was applied, and the owners substituting the summary's projections read
-    clock: int
-    read: tuple[Origins, ...]
-
-
-class _Function:
-    def __init__(self, analysis: StorageAnalysis, function: ir.Function):
-        self.analysis = analysis
-        self.function = function
-        self.result = FunctionStorage(contents=Contents(analysis.interned),
-                                      disabled=function.index in analysis.resumable or function.has_goto)
-        self.env: dict[LocalRef | ir.Cell, Origins] = {
-            binding: frozenset({Parameter(i)}) for i, binding in enumerate(function.params)}
-        self.values: dict[ir.Value, Origins] = {}
-        # the writes made so far: contents only grow, so one made again adds nothing. Each round of the analysis
-        # makes every call's writes again, each of many values into many owners. By owners and keys, every value
-        # written to them, which a write of only some of those adds nothing to either.
-        self.written: dict[tuple[Origins, tuple[Optional[bytes | int], ...]], Origins] = {}
-        # likewise each read made so far, with when it was made, and when each owner's contents last grew: a read
-        # of owners none of whose contents grew since gives what it gave then, and does nothing more
-        self.reads: dict[tuple[Origins, Optional[bytes | int]], tuple[Origins, int]] = {}
-        self.grown: dict[Origin, int] = {}
-        self.clock = 0
-        # the owner that grew at each tick of the clock, from the first
-        self.growths: list[Origin] = []
-        # by set of owners, the regions of those that are objects of the function, which what they are written
-        # lingers out of
-        self.owner_regions: dict[Origins, frozenset[tuple[int, ...]]] = {}
-        # by call and callee, the last time the call applied the callee's summary
-        self.applied: dict[tuple[ir.Value, int], _Applied] = {}
-        self.constants = function.constants
-        self.regions = function.regions
-
-    def get(self, value: ir.Value) -> Origins:
-        return self.values.get(value, EMPTY)
-
-    def put(self, value: ir.Value, origins: Origins) -> None:
-        self.values[value] = self.get(value) | origins
-
-    def analyze(self) -> FunctionStorage:
-        previous = None
-        while previous != (self.env, self.values, self.result.contents, self.result.results, self.result.retained):
-            previous = (dict(self.env), dict(self.values), self.result.contents.copy(),
-                        self.result.results, self.result.retained)
-            for block in self.function.blocks:
-                for operation in block.operations:
-                    self.operation(operation)
-                if isinstance(block.end, ir.Return):
-                    for value in block.end.values.values():
-                        self.result.results |= self.get(value)
-            self.retain(self.result.reach(self.result.retained))
-        cyclic = self.result.cyclic(self.result.objects)
-        self.retain(self.result.reach(frozenset(cyclic)))
-        retained = self.result.reach(self.result.retained)
-        self.result.retained = retained
-        outward = self.result.reach(self.result.results | frozenset(Parameter(i) for i in range(len(self.function.params))) | frozenset({VARIADIC}))
-        placements: dict[int, list[Allocation]] = {}
-        for origin, obj in self.result.objects.items():
-            if obj.expression is not None:
-                placements.setdefault(obj.expression, []).append(origin)
-        # what a lingering object holds lingers with it
-        lingering = self.result.reach(self.result.lingering)
-        for expression, origins in placements.items():
-            if not self.result.disabled and all(o not in retained and o not in outward and self.result.objects[o].fields for o in origins):
-                fields = max(self.result.objects[o].fields for o in origins)
-                if any(o in lingering for o in origins):
-                    self.result.arena[expression] = fields
-                else:
-                    self.result.local[expression] = fields
-        fresh = [o for o in self.result.results if isinstance(o, Allocation)]
-        sites = {self.result.objects[o].expression for o in fresh}
-        tail_sites = {block.end.source for block in self.function.blocks if isinstance(block.end, ir.Return)}
-        one_result_storage = None not in sites and (len(sites) == 1 or sites <= tail_sites)
-        if fresh and one_result_storage and not self.result.disabled and all(
-                o not in retained and not self.result.objects[o].region and self.result.objects[o].fields
-                for o in fresh):
-            self.result.result_fields = max(self.result.objects[o].fields for o in fresh)
-            self.result.returned = frozenset(site for site in sites if site is not None)
-        # a result built where the caller says is in the caller's frame when the caller's storage is, and what the
-        # caller passes can be in its own
-        framed = {o for o, obj in self.result.objects.items() if obj.expression in self.result.local
-                  or obj.expression in self.result.arena or obj.expression in self.result.returned}
-        self.result.frame_holders = frozenset(
-            o.site for o in self.result.objects if o not in retained and o not in outward
-            and any(value in framed or isinstance(value, (Parameter, Projection, Variadic))
-                    for values in self.result.contents.held(o) for value in values))
-        self.result.values = dict(self.values)
-        return self.result
-
-    def grown_since(self, owners: Origins, clock: int) -> bool:
-        """Whether the contents of any of owners grew after clock. Owners can be most of a cart's objects, asked
-        about again at every read and call of each round, while few grow between: by the growths since, when
-        there are fewer of them."""
-        if len(self.growths) - clock < len(owners):
-            return any(owner in owners for owner in self.growths[clock:])
-        grown = self.grown
-        return any(grown.get(owner, 0) > clock for owner in owners)
-
-    def grow(self, owners: Origins) -> None:
-        # each owner rather than the set: a write that adds nothing, which most are, gets here not at all, while
-        # every read and call asks whether its owners grew
-        for owner in owners:
-            self.clock += 1
-            self.grown[owner] = self.clock
-            self.growths.append(owner)
-
-    def read(self, owners: Origins, key: Key) -> Origins:
-        made = self.reads.get((owners, key))
-        if made is not None and not self.grown_since(owners, made[1]):
-            return made[0]
-        # gathered in one set: a union for each owner would copy what the others hold again each time. Fields hold
-        # interned sets, and the many owners of a cart whose every value reaches every table hold the same ones,
-        # which are taken in once
-        values: set[Origin] = set()
-        gathered: dict[int, Origins] = {}
-        contents = self.result.contents
-        for owner in owners:
-            fields = contents.owned(owner)
-            for held in fields.values() if key is None else (fields.get(key, EMPTY), fields.get(None, EMPTY)):
-                if id(held) not in gathered:
-                    gathered[id(held)] = held
-                    values.update(held)
-            if not isinstance(owner, Allocation):
-                depth = 0
-                parent: Origin = owner
-                while isinstance(parent, Projection):
-                    depth += 1
-                    parent = parent.owner
-                if depth >= 3:
-                    # Widening a recursive field path must not hide aliases into the source object.
-                    self.retain(frozenset({parent}))
-                # below a parameter's own fields, one object stands for every field: naming each path would
-                # multiply objects by the number of keys at every level, and their contents by that again
-                projected = FOREIGN if owner == EXTERNAL or depth >= 3 else \
-                    frozenset({self.analysis.projection(Projection(owner, key if depth == 0 else None))})
-                values.update(projected)
-                if owner != EXTERNAL:
-                    alone = self.analysis.interned(frozenset({owner}))
-                    if contents.add(alone, key, projected):
-                        self.grow(alone)
-        # one object for each set read: substituting a summary's set unions what many reads gave, often the same
-        found = self.analysis.interned(frozenset(values))
-        self.reads[owners, key] = found, self.clock
-        return found
-
-    # both are asked to take in what they mostly hold already, and a union copies all they hold each time
-    def linger(self, origins: Origins) -> None:
-        if not origins <= self.result.lingering:
-            self.result.lingering = self.result.lingering | origins
-
-    def retain(self, origins: Origins) -> None:
-        # Substitution can retain aliases while reading projections; evaluate it before merging retention.
-        if not origins <= self.result.retained:
-            self.result.retained = self.result.retained | origins
-
-    def index_key(self, owners: Origins, keys: Origins) -> None:
-        # Escaped allocations can acquire metatables through aliases.
-        if any(not isinstance(owner, Allocation) or owner in self.result.retained for owner in owners):
-            self.retain(keys)
-
-    def write(self, owners: Origins, keys: tuple[Optional[bytes | int], ...], values: Origins) -> None:
-        before = self.written.get((owners, keys), EMPTY)
-        if values <= before:
-            return
-        self.written[owners, keys] = before | values
-        owners = self.analysis.interned(owners)
-        changed = False
-        for key in keys:
-            new = self.result.contents.add(owners, key, values)
-            if not new:
+    def summarise(self, bodies: Mapping[int, _Body]) -> dict[int, Summary]:
+        """Each function's summary, from its callees' up, until none changes."""
+        summaries = {index: Summary() for index in bodies}
+        callers: dict[int, set[int]] = {}
+        for index, body in bodies.items():
+            for callees in body.callees.values():
+                for callee in callees.functions:
+                    callers.setdefault(callee, set()).add(index)
+        pending = sorted(bodies, reverse=True)
+        queued = set(pending)
+        while pending:
+            index = pending.pop()
+            queued.discard(index)
+            body = bodies[index]
+            body.find_origins(summaries)
+            body.find_demands(summaries)
+            summary = body.summary()
+            if summary == summaries[index]:
                 continue
-            changed = True
-            if EXTERNAL in owners:
-                self.retain(new)
-            placed = [(value, region) for value in new if isinstance(value, Allocation)
-                      and (region := self.result.objects[value].region)]
-            if not placed:
-                continue
-            regions = self.owner_regions.get(owners)
-            if regions is None:
-                regions = self.owner_regions[owners] = frozenset(
-                    self.result.objects[owner].region if isinstance(owner, Allocation) else () for owner in owners)
-            for parent_region in regions:
-                self.linger(frozenset(value for value, region in placed if parent_region[:len(region)] != region))
-        if changed:
-            self.grow(owners)
+            summaries[index] = summary
+            for caller in sorted(callers.get(index, ())):
+                if caller not in queued:
+                    queued.add(caller)
+                    pending.append(caller)
+        for body in bodies.values():
+            body.find_origins(summaries)
+            body.find_demands(summaries)
+        return summaries
 
-    def bind(self, binding: LocalRef | ir.Cell, values: Origins) -> None:
-        self.env[binding] = self.env.get(binding, EMPTY) | values
-        for value in values:
-            if isinstance(value, Allocation):
-                region = self.result.objects[value].region
-                if region and self.regions.get(binding, ())[:len(region)] != region:
-                    self.linger(frozenset({value}))
-        if isinstance(binding, LocalRef) and binding.var.captured:
-            self.retain(values)
+    def holders(self, frames: Mapping[int, _Frame]) -> frozenset[int]:
+        """The constructors of the tables that can hold one kept in a frame, or in the storage a caller passes:
+        their slots keep what they hold as values, as the frame's end doesn't free it."""
+        builds: dict[int, set[int]] = {}
+        for index, frame in frames.items():
+            builds[index] = {*frame.local, *frame.arena, *frame.returned}
 
-    def operation(self, op: ir.Operation) -> None:
-        match op:
-            case ir.Line():
-                pass
-            case ir.Constant(result, _):
-                self.put(result, EMPTY)
-            case ir.Load(result, binding):
-                origins = self.env.get(binding, EMPTY) if isinstance(binding, (LocalRef, ir.Cell)) else FOREIGN
-                # a closure sharing the variable can have stored anything in it
-                if isinstance(binding, LocalRef) and binding.var.boxed:
-                    origins |= FOREIGN
-                self.put(result, origins)
-            case ir.Store(binding, value):
-                if isinstance(binding, (LocalRef, ir.Cell)):
-                    self.bind(binding, self.get(value))
-                else:
-                    self.retain(self.get(value))
-            case ir.Variadic(result):
-                self.put(result, frozenset({VARIADIC}))
-            case ir.Allocate(result, source, fields):
-                origin = self.analysis.allocation(Allocation(source.expression))
-                # frame and caller storage hold at most MAX_KEYS fields: a bigger table is the heap's
-                self.result.objects[origin] = Object(source.expression, source.region, fields if fields <= MAX_KEYS else 0)
-                self.put(result, frozenset({origin}))
-                if source.repeated:
-                    self.linger(frozenset({origin}))
-            case ir.LoadIndex(result, owner, key, mode):
-                owners = self.get(owner)
-                if mode == ir.IndexMode.LUA:
-                    self.index_key(owners, self.get(key))
-                facts = self.analysis.invocations[self.function.index].operation_facts[operation_key(op)]
-                assert facts.local_access is not None
-                # what an __index table gives comes from a metatable's contents, which setmetatable retained
-                if facts.local_access.redirected.sites or facts.local_access.redirected.unknown:
-                    self.put(result, FOREIGN)
-                # an __index function is handed the table and the key, and can keep them
-                if facts.invokes:
-                    self.retain(owners | self.get(key))
-                    self.put(result, FOREIGN)
-                self.put(result, self.read(owners, self.constants.get(key)))
-            case ir.StoreIndex(owner, key, value, mode):
-                owners = self.get(owner)
-                access = self.analysis.invocations[self.function.index].operation_facts[operation_key(op)].local_access
-                assert access is not None
-                if access.invokes or access.redirected.sites or access.redirected.unknown:
-                    self.retain(owners | self.get(key) | self.get(value))
-                self.write(owners, (self.constants.get(key),), self.get(value))
-                self.write(owners, (None,), self.get(key))
-            case ir.Append(owner, value, _, _):
-                self.write(self.get(owner), (None,), self.get(value))
-            case ir.AppendResults(owner, _, bundle):
-                self.write(self.get(owner), (None,), self.get(bundle))
-            case ir.Random(result, owner):
-                self.put(result, self.read(self.get(owner), None))
-            case ir.SetMetatable(result, owner, metatable):
-                # the table itself only reaches the cart's code through the operations that may run a metamethod,
-                # which each retain what they hand it
-                self.retain(self.get(metatable))
-                self.put(result, self.get(owner))
-            case ir.Compute(result) if result in self.analysis.callees[self.function.index]:
-                self.call(op)
-            case ir.Compute(result):
-                self.put(result, EMPTY)
-            case ir.ReadMemory(result, _, _):
-                self.put(result, EMPTY)
-            case ir.Alias(result, value) | ir.Pick(result, value, _):
-                self.put(result, self.get(value))
-            case ir.Phi(result, incoming):
-                self.put(result, frozenset(o for _, value in incoming for o in self.get(value)))
-            case ir.Closure(result, captures):
-                for capture in captures:
-                    if isinstance(capture, ir.CaptureValue):
-                        self.retain(self.get(capture.value))
-                    else:
-                        self.retain(self.env.get(capture.binding, EMPTY) if isinstance(capture.binding, LocalRef) else FOREIGN)
-                self.put(result, FOREIGN)
-            case ir.Retain(values):
-                for value in values:
-                    self.retain(self.get(value))
-            case ir.IteratorState(result, _, table):
-                # the loop kinds that may iterate with what __pairs or __ipairs gave: the cart's own code, handed the table
-                if self.analysis.invocations[self.function.index].operation_facts[operation_key(op)].custom_iteration:
-                    self.retain(self.get(table))
-                self.put(result, self.get(table))
-            case ir.IteratorControl(result, _, state):
-                self.put(result, FOREIGN if self.analysis.invocations[self.function.index].operation_facts[operation_key(op)].custom_iteration else EMPTY)
-            case ir.IteratorNext(result, _, state, control, _, _) if self.analysis.invocations[self.function.index].operation_facts[operation_key(op)].custom_iteration:
-                self.retain(self.get(control))
-                self.put(result, FOREIGN)
-            case ir.IteratorNext(result, _, state, _, invokes_equality, _):
-                found = self.read(self.get(state), None)
-                if self.analysis.invocations[self.function.index].operation_facts[operation_key(op)].invokes:
-                    self.retain(found)
-                self.put(result, found)
-            case ir.NumericState(result, _, _, _) | ir.CallsSelf(result, _):
-                self.put(result, EMPTY)
-            case ir.NumericNext(_, value, valid):
-                self.put(value, EMPTY)
-                self.put(valid, EMPTY)
-            case ir.Call():
-                self.call(op)
-            case _:
-                raise AssertionError(f"unhandled storage operation {op!r}")
-
-    def call(self, op: Invocation) -> None:
-        callees = self.analysis.callees[self.function.index][op.result]
-        lookup = isinstance(op, ir.Call) and self.analysis.invocations[self.function.index].operation_facts[operation_key(op)].lookup
-        arguments = passed(op)
-        retaining = callees.unknown or lookup \
-            or any(self.analysis.facts[name].retains == Retains.EVERYTHING for name in callees.builtins)
-        if retaining:
-            match op:
-                case ir.Call(_, ir.Indirect(value)):
-                    self.retain(self.get(value))
-                case ir.Call(_, ir.Method(name), arguments):
-                    # a callable table in the method field receives itself when called
-                    self.retain(self.read(self.get(arguments.prefix[0]), name))
-            if arguments is not None:
-                handed = arguments.values()
-            else:
-                assert isinstance(op, ir.Compute), "a call passes its arguments"
-                # what a chain of concatenations passes is its operands and what its steps gave
-                handed = op.inputs
-            for value in handed:
-                self.retain(self.get(value))
-            self.put(op.result, FOREIGN)
-        if any(self.analysis.facts[name].retains == Retains.CONTENTS for name in callees.builtins):
-            contents = known_passed(op)
-            table = contents.prefix[0] if contents.prefix else contents.tail
-            if table is not None:
-                self.put(op.result, self.read(self.get(table), None))
-        for function in callees.functions:
-            direct = isinstance(op, ir.Call) and isinstance(op.target, ir.Direct) \
-                or op.result in self.analysis.direct_calls[self.function.index]
-            self.call_function(op.result, known_passed(op), op.source, direct, function)
-
-    def call_function(self, result_value: ir.Value, arguments: ir.Arguments, source: ir.Source, direct: bool,
-                      function: int) -> None:
-        callee = self.analysis.functions[function]
-        summary = self.analysis.function_id(function)
-        # a call made again with the same summary and arguments, none of whose substituted owners grew since it was
-        # made, would write, retain and give what it did then: every round of the analysis makes every call again,
-        # and a summary of a cart whose every value reaches every table writes each of them into each
-        passed = tuple(self.get(value) for value in arguments.values())
-        made = self.applied.get((result_value, function))
-        if made is not None and made.summary is summary and made.passed == passed \
-                and not any(self.grown_since(owners, made.clock) for owners in made.read):
-            return
-        clock = self.clock
-        read: list[Origins] = []
-        visible = summary.reach_from_outside(len(callee.params))
-        imported: dict[Allocation, Allocation] = {}
-        # a call back into a function still being analysed builds its objects at a depth of calls no storage here
-        # can follow, and naming them by the call would grow their paths at every round, so they are foreign
-        recursive = function in self.analysis.provisional
-        for origin in () if recursive else visible:
-            # what the callee retains is foreign to every caller as well: a copy of it at each call would multiply
-            # with the depth of the calls that reach it, and could only be retained in turn
-            if isinstance(origin, Allocation) and origin not in summary.retained:
-                new = self.analysis.allocation(Allocation(origin.site, (source.expression,) + origin.path))
-                imported[origin] = new
-                obj = summary.objects[origin]
-                expression = source.expression if direct and origin in summary.results else None
-                self.result.objects[new] = Object(expression, source.region, obj.fields)
-
-        @cache
-        def substitute_root(origin: Origin) -> Origins:
-            if isinstance(origin, Parameter):
-                if origin.index < len(arguments.prefix):
-                    return self.get(arguments.prefix[origin.index])
-                return self.get(arguments.tail) | FOREIGN if arguments.tail is not None else EMPTY
-            if isinstance(origin, Variadic):
-                tail = frozenset(v for value in arguments.prefix[len(callee.params):] for v in self.get(value))
-                if arguments.tail is not None:
-                    tail |= self.get(arguments.tail)
-                return tail
-            if isinstance(origin, Allocation):
-                return frozenset({imported[origin]}) if origin in imported else FOREIGN
-            return FOREIGN
-
-        # a projection is read down its chain of keys rather than by substitute calling itself: a cached function
-        # that does is a cycle, holding every set it gave until a full collection
-        @cache
-        def substitute(origin: Origin) -> Origins:
-            keys: list[Key] = []
-            while isinstance(origin, Projection):
-                keys.append(origin.key)
-                origin = origin.owner
-            found = substitute_root(origin)
-            for key in reversed(keys):
-                read.append(found)
-                found = self.read(found, key)
+        def constructors(index: int, expression: int, seen: frozenset[tuple[int, int]]) -> set[int]:
+            # an Allocate's expression is its constructor; a call's, what its callee builds in the storage passed
+            op = frames[index].builds[expression][0]
+            if isinstance(op, ir.Allocate):
+                return {expression}
+            found: set[int] = set()
+            for callee in frames[index].body.known(op) or ():
+                for each in frames[callee].returned:
+                    if (callee, each) not in seen:
+                        found |= constructors(callee, each, seen | {(callee, each)})
             return found
 
-        # a summary's fields often hold the very same sets, which are substituted once
-        @cache
-        def substitute_all(origins: Origins) -> Origins:
-            return EMPTY.union(*{id(found): found for found in map(substitute, origins)}.values())
+        framed: set[int] = set()
+        for index, expressions in builds.items():
+            for expression in expressions:
+                framed |= constructors(index, expression, frozenset())
+        # by function, the argument positions a caller can pass a table kept in a frame at
+        passes: dict[int, set[int]] = {index: set() for index in frames}
 
-        # to each owner's own substitute, which reads often give as the same set, once each: their union would cost
-        # every owner's at each call
-        for owners, values, keys in summary.writes_from_outside(len(callee.params)):
-            substituted = substitute_all(values)
-            for found in {id(found): found for found in map(substitute, owners)}.values():
-                self.write(found, keys, substituted)
-        for origin in summary.retained:
-            self.retain(substitute(origin))
-        result = substitute_all(summary.results)
-        if source.repeated:
-            self.linger(result)
-        self.put(result_value, result)
-        self.applied[result_value, function] = _Applied(summary, passed, clock, tuple(read))
+        def may_be_framed(index: int, value: ir.Value) -> bool:
+            for origin in frames[index].body.origins.get(value, frozenset({ELSEWHERE})):
+                if origin.op is not None:
+                    if origin.op.source.expression in builds[index]:
+                        return True
+                elif origin.position is not None:
+                    if origin.position in passes[index]:
+                        return True
+                elif not origin.lasting and self.constructors(index, value) & framed:
+                    return True
+            return False
+
+        changed = True
+        while changed:
+            changed = False
+            for index, frame in frames.items():
+                body = frame.body
+                for op in body.operations:
+                    if not isinstance(op, (ir.Call, ir.Compute)) or op.result not in body.callees:
+                        continue
+                    arguments = passed(op)
+                    functions = body.known(op)
+                    if arguments is None or functions is None:
+                        continue
+                    for value, positions in _positions(arguments):
+                        if not may_be_framed(index, value):
+                            continue
+                        for function in functions:
+                            if not passes[function].issuperset(positions):
+                                passes[function].update(positions)
+                                changed = True
+        stores = {index: list(frame.body.stores()) for index, frame in frames.items()}
+        found: set[int] = set()
+        changed = True
+        while changed:
+            changed = False
+            for index, frame in frames.items():
+                for owner, value, depth in stores[index]:
+                    # what a table holds can be kept in a frame where the table is one of the holders found
+                    if not (may_be_framed(index, value) if not depth
+                            else self.constructors(index, value) & found):
+                        continue
+                    # a holder outliving the frame would have made what it holds outlive it too
+                    for origin in frame.body.origins.get(owner, frozenset()):
+                        if origin.op is None or not frame.body.demand(origin.op.result).framed():
+                            continue
+                        holders = {origin.op.source.expression} if isinstance(origin.op, ir.Allocate) \
+                            else self.constructors(index, origin.op.result)
+                        if not holders <= found:
+                            found |= holders
+                            changed = True
+        return frozenset(found)
+
+    def constructors(self, function: int, value: ir.Value) -> set[int]:
+        """The constructors of the tables the solve finds value can be."""
+        return {each.site for body in Body for each in self.flow.body_value(function, body, value)
+                if isinstance(each, Table)}
+
+    def function_id(self, ident: int) -> FunctionStorage:
+        return self.summaries[ident]

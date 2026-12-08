@@ -6,7 +6,6 @@ from lbw.codegen import CartGen
 from lbw.compile import builtins_from, compile_source
 from lbw.parser import parse
 from lbw.resolve import resolve
-from lbw.storage import EXTERNAL, Allocation, Contents, FunctionStorage, Object, Parameter, Projection, StorageAnalysis
 from conftest import EVALUATOR
 
 
@@ -339,10 +338,31 @@ def test_deep_returned_field_alias_remains_alive(tmp_path, run_cart):
     end
     function main() f() printh(saved.x) return 0 end
     '''
-    assert not local_tables(source)
+    # box and the table it holds stay in the frame, while those deeper go with p through the global, as what is
+    # asked that deep is asked of every table there
+    assert len(local_tables(source)) == 2
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['7']
+
+
+def test_a_table_stored_into_one_a_callee_built_and_keeps_is_kept_as_long(tmp_path, run_cart):
+    source = '''
+    things={}
+    function make() local e={} add(things,e) return e end
+    function decorate(t) local e=make() e.colours=t return e end
+    function f() decorate({5,14}) end
+    function main()
+        f()
+        local junk={1,2,3,4,5,6}
+        printh(things[1].colours[2])
+        return 0
+    end
+    '''
+    assert not local_tables(source, "f")
+    run = run_cart(source, tmp_path)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.splitlines() == ['14']
 
 
 def test_tables_a_callee_retains_are_one_foreign_value_at_every_depth_of_calls(tmp_path, run_cart):
@@ -363,7 +383,6 @@ def test_tables_a_callee_retains_are_one_foreign_value_at_every_depth_of_calls(t
     '''
     tree = parse(source)
     cart = CartGen(tree, resolve(tree), builtins_from(EVALUATOR, []), [], 'storage.lua', True)
-    assert max(len(summary.objects) for summary in cart.storage.summaries.values()) <= 2
     assert len(local_tables(source, "main")) == 2
     run = run_cart(source.replace(f"f{levels - 1}(holder)", "f3(holder)"), tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
@@ -774,22 +793,6 @@ def test_a_coroutine_keeps_the_arguments_its_first_resume_lent_it(tmp_path, run_
     assert run.stdout.splitlines() == ['1']
 
 
-def test_cyclic_objects_are_those_what_they_hold_leads_back_to():
-    a, b, c, d, e = (Allocation(site) for site in range(5))
-    p = Parameter(0)
-    storage = FunctionStorage(contents=Contents(owned={
-        a: {b"next": frozenset({b})},
-        b: {None: frozenset({p})},
-        p: {b"back": frozenset({a, c})},
-        # c holds itself, d only reaches the cycle, and e holds nothing
-        c: {b"self": frozenset({c})},
-        d: {1: frozenset({a, Projection(p, b"x")})},
-    }))
-    assert storage.cyclic((a, b, c, d, e)) == {a, b, c}
-    # the parameter is on the cycle too, but only the candidates asked about are given
-    assert storage.cyclic((d, e)) == set()
-
-
 def test_functions_that_all_call_each_other_are_analysed_together(tmp_path, run_cart):
     # each of them calls every other one: analysing one with the calls that reach it on the stack would go through
     # every order of those calls
@@ -814,33 +817,6 @@ def test_functions_that_all_call_each_other_are_analysed_together(tmp_path, run_
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['20', '1', '20']
-
-
-def test_whether_owners_grew_since_looks_at_the_fewer_of_them_and_what_grew_since():
-    # a cart whose every value reaches every table asks this of most of its objects at every read and call of each
-    # round, while few of them grow between
-    from lbw.storage import _Function
-
-    class Counted(dict):
-        asked = 0
-
-        def get(self, *arguments):
-            Counted.asked += 1
-            return super().get(*arguments)
-    function = _Function.__new__(_Function)
-    function.grown, function.growths, function.clock = Counted(), [], 0
-    owners = [Parameter(i) for i in range(1000)]
-    for owner in owners[:10]:
-        function.grow(frozenset({owner}))
-    every = frozenset(owners)
-    assert function.grown_since(every, 0)
-    assert not function.grown_since(every, 10)
-    function.grow(frozenset({owners[500]}))
-    assert function.grown_since(every, 10)
-    assert not function.grown_since(frozenset(owners[600:]), 10)
-    assert function.grown_since(frozenset(owners[:2]), 1)
-    assert not function.grown_since(frozenset(owners[:2]), 2)
-    assert Counted.asked <= 4
 
 
 def test_a_frame_table_counts_references_only_where_it_can_hold_something_to_release(tmp_path, run_cart):
@@ -1009,37 +985,3 @@ def test_a_frame_table_reads_back_its_fields_on_a_32_bit_target(tmp_path):
     run = subprocess.run([str(tmp_path / "cart")], capture_output=True, text=True, timeout=60)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['3']
-
-
-def test_a_write_to_many_owners_is_kept_once_for_the_set_and_read_from_each_of_them():
-    # in a cart whose every value can be most of its tables, a write goes to hundreds of owners, with every value
-    # each call writes, at every round: written to each owner, it costs their number each time
-    from lbw.storage import _Function
-    function = _Function.__new__(_Function)
-    function.analysis = StorageAnalysis.__new__(StorageAnalysis)
-    function.analysis.origins, function.analysis.sets = {}, {}
-    function.result = FunctionStorage(contents=Contents(function.analysis.interned))
-    function.written, function.reads, function.grown, function.growths, function.clock = {}, {}, {}, [], 0
-    function.owner_regions = {}
-    owners = frozenset(Allocation(site) for site in range(300))
-    for site in range(300):
-        function.result.objects[Allocation(site)] = Object(site, (), 2)
-    function.result.objects[Allocation(1000)] = Object(1000, (), 2)
-    first, second = frozenset({Parameter(0)}), frozenset({Allocation(1000)})
-    function.write(owners, (b"x",), first)
-    function.write(owners, (b"x", b"y"), second)
-    function.write(frozenset({Allocation(7)}), (b"x",), frozenset({EXTERNAL}))
-    assert list(function.result.contents.groups) == [owners, frozenset({Allocation(7)})]
-    assert function.read(frozenset({Allocation(7)}), b"x") == first | second | {EXTERNAL}
-    assert function.read(frozenset({Allocation(8)}), b"y") == second
-    assert function.read(frozenset({Allocation(1000)}), b"x") == frozenset()
-    contents = function.result.contents
-    assert contents.owned(Allocation(7)) == {b"x": first | second | {EXTERNAL}, b"y": second}
-    assert contents.owned(Allocation(8)) == {b"x": first | second, b"y": second}
-    # the same held, written to each owner on its own
-    apart = Contents(owned={owner: contents.owned(owner) for owner in owners})
-    assert apart.holds_same(contents) and contents.holds_same(apart)
-    apart.add(frozenset({Allocation(8)}), b"z", first)
-    assert not apart.holds_same(contents)
-    assert function.result.cyclic(owners) == set()
-    assert function.result.reach(frozenset({Allocation(9)})) == {Allocation(9), Parameter(0), Allocation(1000)}

@@ -399,7 +399,7 @@ class FunctionEmitter:
             lifetime = lifetime_of(candidates, self.cart.captured_functions, self.cart.framed, self.cart.pinned)
             self.ownership[value] = classify(types, lifetime)
         # the statement each operation belongs to, counted from its block's start; its end shares the last one
-        self.segments = {}
+        self.segments: dict[int, list[int]] = {}
         for block in self.function.blocks:
             segment, marks = 0, []
             for op in block.operations:
@@ -422,7 +422,7 @@ class FunctionEmitter:
         self.find_appends()
         self.find_joined_numbers()
         self.uses = self.find_uses()
-        self.storage_uses = self.find_storage_uses()
+        self.storage_uses: dict[ir.Value, set[tuple[int, int]]] = self.find_storage_uses()
         self.bundles = self.find_bundles()
         self.borrows = self.find_borrows()
         # generic for loops call their iterator at their own statement: those calls are loop steps too
