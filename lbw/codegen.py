@@ -487,9 +487,7 @@ class CartGen:
         self.unreached = frozenset(fid for fid in self.lowered_functions if fid != res.main.index and fid not in flow.invoked)
         records, self.effects = infer_effects(self.lowered_functions, self.analyses)
         # an operator's metamethod runs through the runtime's call, which can't suspend
-        self.resumable = resumable_functions({fid: {op.result: scan.callees[op.result] for op in scan.calls
-                                                    if isinstance(op, ir.Call)}
-                                              for fid, scan in self.effects.scans.items()}, flow)
+        self.resumable = resumable_functions(self.lowered_functions, self.reach, flow)
         self.coroutine_bodies = flow.coroutine_bodies()
         self.in_coroutines = flow.coroutine_functions()
         self.type_summaries = replace(self.type_summaries, functions=records)

@@ -1,37 +1,53 @@
 """Finds the functions that may yield, which are compiled to resume where they suspended.
 
-A function may yield when its own body calls `yield`, or calls a function that may yield, by name or through a
-value: the value flow resolves both. A function cocreate can be given is resumable too, since it is a
-coroutine body.
+A context of the solve may yield when a call it runs calls `yield`, or enters a context that may yield; a function
+may yield when any of its contexts does. A function cocreate can be given is resumable too, since it is a coroutine
+body.
 """
 from collections import defaultdict
 from typing import AbstractSet, Mapping
 
 from . import ir
-from .calls import Callees
-from .flow_facts import FunctionFacts, OperationKey, operation_key
+from .flow_facts import FunctionFacts, OperationKey, Reach, operation_key
 from .uses import UNUSED_SKIPPED, Uses
-from .valueflow import ValueFlow
+from .valueflow import Context, ValueFlow
 
 
-def resumable_functions(callees: Mapping[int, Mapping[ir.Value, Callees]], flow: ValueFlow) -> frozenset[int]:
-    """ids of the FunctionInfos that may yield, given each reached function's calls with what they can call."""
-    callers: dict[int, set[int]] = defaultdict(set)
-    pending = set(flow.coroutine_bodies())
-    for fid, calls in callees.items():
-        for found in calls.values():
-            if "yield" in found.builtins:
-                pending.add(fid)
-            for callee in found.functions:
-                callers[callee].add(fid)
-    resumable: set[int] = set()
+def resumable_functions(functions: Mapping[int, ir.Function[ir.Lowered]], reach: Mapping[int, Reach],
+                        flow: ValueFlow) -> frozenset[int]:
+    """ids of the FunctionInfos that may yield, by the calls each context of the solve ran and the contexts they
+    entered, and those calling one of them by name: a direct call goes into the callee's body as it is compiled,
+    which only a resumable function can resume."""
+    callers: dict[Context, set[Context]] = defaultdict(set)
+    direct: dict[int, set[int]] = defaultdict(set)
+    pending: set[Context] = set()
+    for fid, function in functions.items():
+        calls = [op for block in function.blocks for op in block.operations if isinstance(op, ir.Call)]
+        for context in reach[fid]:
+            for op in calls:
+                call = flow.own_calls.get((context, op.result))
+                if call is None:
+                    continue
+                if "yield" in call.builtins:
+                    pending.add(context)
+                if isinstance(op.target, ir.Direct):
+                    direct[op.target.function].add(fid)
+                for callee in flow.entered.get((context, op.result), ()):
+                    callers[callee].add(context)
+    resumable: set[Context] = set()
     while pending:
-        fid = pending.pop()
-        if fid in resumable:
+        context = pending.pop()
+        if context in resumable:
             continue
-        resumable.add(fid)
-        pending |= callers[fid] - resumable
-    return frozenset(resumable)
+        resumable.add(context)
+        pending |= callers[context] - resumable
+    found = set(flow.coroutine_bodies()) | {context.function for context in resumable}
+    named = list(found)
+    while named:
+        for caller in direct[named.pop()] - found:
+            found.add(caller)
+            named.append(caller)
+    return frozenset(found)
 
 
 def _suspends(op: ir.Call[ir.Lowered], resumable: AbstractSet[int]) -> bool:
