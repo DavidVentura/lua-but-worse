@@ -44,7 +44,7 @@ def test_mixed_arguments_keep_ordinary_entries_and_expansion():
     kept = mixed
     function main() kept(1) kept("a") end
     ''', [CONSOLE], test_hooks=True)
-    for symbol in ('p8_sfx_args','p8_spr_args','p8_pal','p8_btn_value','p8_btnp_args'):
+    for symbol in ('p8_sfx_args','p8_spr_values','p8_pal','p8_btn_value','p8_btnp_args'):
         assert symbol + '(' in generated
     assert 'p8_spr_raw(' not in generated
 
