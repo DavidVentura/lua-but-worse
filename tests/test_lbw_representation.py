@@ -46,3 +46,4 @@ def test_a_call_routes_through_numeric_code_or_a_native_entry_by_how_its_argumen
     assert isinstance(routes["sub"], EntryRoute)
     flr, = [op for op in results_of(emitter, ir.Call) if isinstance(op.target, ir.Builtin) and op.target.name == "flr"]
     assert [item.repr for item in emitter.reprs.items[flr.result]] == [Repr.NUMBER]
+

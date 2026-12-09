@@ -31,6 +31,7 @@ from .borrows import CartEffects, borrows
 from .callplan import Dispatched, Expanded, Fixed, JoinedNumber, NativeFirst, NativeRoute, NumericRoute, OptionalValue, \
     ResumableTail, Routing, TailCall, call_plans
 from .representation import CartReads, Repr, representations
+from .releases import reference_holders
 from .uses import UNUSED_SKIPPED, Node, Uses, result_bundles, value_uses
 from .slots import Counting, Handle, Holds, Kept, Layout, Placement, Repr as SlotRepr, SlotKind, read_elements, written_as
 from . import access
@@ -336,6 +337,8 @@ class FunctionEmitter:
                                                self.cart.dispatches[self.info.index],
                                                Routing(self.flow, self.definitions, self.cart.direct.keys(),
                                                        self.cart.native_functions)))
+        self.holders = reference_holders(self.function, self.info, self.definitions, self.bundles, self.locals,
+                                         self.borrows, self.reprs)
         self.live = liveness(self.function, self.info, self.uses, self.locals, self.idioms)
 
     def is_local_binding(self, binding: Binding | ir.Cell) -> TypeGuard[LocalRef | ir.Cell]:
@@ -500,26 +503,13 @@ class FunctionEmitter:
     def reference_ending(self, value: ir.Value, ending: AbstractSet[Live], held: AbstractSet[Live]) -> Optional["Taken"]:
         """Where the reference a value is holds it, when that is a slot nothing reads after: of the items `held`
         hold references, those in `ending` aren't read again."""
-        e = self.values[value]
-        holder = value
-        while e.owned is None:
-            borrowed = self.locals.borrows.get(holder)
-            if borrowed is None:
-                return None
-            source = borrowed[0]
-            if isinstance(source, ir.Value) and isinstance(self.definitions.operation(holder), (ir.Alias, ir.Pick)) \
-                    and source not in self.bundles and self.values[source].c == e.c:
-                holder, e = source, self.values[source]
-                continue
-            bound = self.bindings.get(source)
-            if bound is None:
-                return None
-            kind, name = bound
-            if kind != BindingKind.SLOT or name != e.c or source not in held or source not in ending:
-                return None
-            return Taken(name, source)
-        if e.repr != Repr.VALUE or holder not in ending or holder in self.bundle_items or holder in self.iterators:
+        holder = self.holders.get(value)
+        if holder is None or holder not in ending:
             return None
+        if not isinstance(holder, ir.Value):
+            return Taken(self.bindings[holder][1], holder) if holder in held else None
+        e = self.values[holder]
+        assert e.owned is not None, "a value whose reference is held in its slot until it dies"
         return Taken(e.c, holder)
 
     def give_up(self, taken: "Taken") -> None:
