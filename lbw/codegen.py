@@ -544,7 +544,7 @@ class CartGen:
                              for fid, dispatches in self.dispatches.items()}
         self.storage = StorageAnalysis(self.lowered_functions, self.resumable, invocations,
                                        {fid: scan.callees for fid, scan in self.effects.scans.items()}, self.facts,
-                                       self.direct_calls, self.flow)
+                                       self.direct_calls, self.flow, self.reach)
         self.borrowed_loops = frozenset().union(*(
             borrowed_loops(self.table_writes, self.operation_effects[fid], function)
             for fid, function in self.lowered_functions.items()))

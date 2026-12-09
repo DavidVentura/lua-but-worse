@@ -11,7 +11,7 @@ for its callers, bottom up."""
 from collections import deque
 from dataclasses import dataclass
 from enum import Enum
-from typing import AbstractSet, Callable, Iterator, Mapping, Optional
+from typing import AbstractSet, Callable, Iterator, Mapping, Optional, Sequence
 
 from . import ir
 from .builtin_facts import Builtin, Retains
@@ -21,7 +21,8 @@ from .heap import binding_lasts
 from .lattice import Body
 from .layout import MAX_KEYS
 from .resolve import Binding, LocalRef
-from .valueflow import REST, Table, ValueFlow
+from .flow_facts import Reach
+from .valueflow import REST, Context, Table, ValueFlow
 
 Region = tuple[int, ...]
 # by builtin whose results can be what it was handed, the first argument position they can be and the one past the
@@ -288,13 +289,18 @@ class _Demands:
 
 
 class _Body:
-    """One function's values: where they come from, and what their uses ask of them, given its callees' summaries."""
+    """One function's values in some of its contexts, those whose calls enter the same contexts: where they come
+    from, and what their uses ask of them, given the summaries of the contexts its calls enter."""
 
-    def __init__(self, analysis: "StorageAnalysis", function: ir.Function[ir.Lowered]):
+    def __init__(self, analysis: "StorageAnalysis", function: ir.Function[ir.Lowered], contexts: frozenset[Context],
+                 entered: Mapping[ir.Value, frozenset[int]]):
         self.analysis = analysis
         self.function = function
+        self.contexts = contexts
         self.facts = analysis.invocations[function.index]
         self.callees = analysis.callees[function.index]
+        # by call, the bodies of the contexts it enters in these contexts: none where it doesn't run in them
+        self.entered = entered
         self.operations = [op for block in function.blocks for op in block.operations]
         self.returns = [block.end for block in function.blocks if isinstance(block.end, ir.Return)]
         self.params = {binding: min(index, REST) for index, binding in enumerate(function.params)}
@@ -304,7 +310,7 @@ class _Body:
         # read from: the solve's facts, the same at every round of the summaries
         self.read_tables = frozenset(op.result for op in self.operations
                                      if isinstance(op, (ir.Pick, ir.LoadIndex, ir.Random))
-                                     and analysis.constructors(function.index, op.result))
+                                     and analysis.context_constructors(contexts, op.result))
         self.origins: dict[ir.Value, frozenset[Origin]] = {}
         self.demands: dict[tuple[int, Node], Demand] = {}
 
@@ -312,11 +318,11 @@ class _Body:
         return isinstance(op, ir.Call) and bool(self.facts.operation_facts[operation_key(op)].lookup)
 
     def known(self, op: Invocation[ir.Lowered]) -> Optional[frozenset[int]]:
-        """The cart functions a call reaches, where it reaches nothing else."""
+        """The bodies of the contexts a call enters, where it reaches nothing but cart functions."""
         callees = self.callees[op.result]
         if callees.unknown or callees.builtins or self.lookup(op) or passed(op) is None:
             return None
-        return callees.functions
+        return self.entered[op.result]
 
     def retaining(self, op: Invocation[ir.Lowered]) -> bool:
         """Whether a call can keep what it is handed where the solve doesn't follow."""
@@ -324,7 +330,7 @@ class _Body:
         return callees.unknown or self.lookup(op) or any(
             self.analysis.facts[name].retains == Retains.EVERYTHING for name in callees.builtins)
 
-    def find_origins(self, summaries: Mapping[int, Summary]) -> None:
+    def find_origins(self, summaries: Sequence[Summary]) -> None:
         sources: dict[ir.Value, list[ir.Value]] = {}
         fixed: dict[ir.Value, set[Origin]] = {}
         # by value read raw from a table, the table: what a lasting table holds lasts as well, as storing it there
@@ -384,18 +390,18 @@ class _Body:
                     changed = True
         self.origins = origins
 
-    def given(self, op: Invocation[ir.Lowered], summaries: Mapping[int, Summary], sources: dict[ir.Value, list[ir.Value]]) \
+    def given(self, op: Invocation[ir.Lowered], summaries: Sequence[Summary], sources: dict[ir.Value, list[ir.Value]]) \
             -> set[Origin]:
         """Where a call's result comes from: the tables its callees build, as this call's, and what they hand back
         of what the call passes."""
-        functions = self.known(op)
+        bodies = self.known(op)
         arguments = passed(op)
-        if functions is None or arguments is None:
+        if bodies is None or arguments is None:
             return {ELSEWHERE}
         found: set[Origin] = set()
         handed: list[ir.Value] = []
-        for function in functions:
-            summary = summaries[function]
+        for body in bodies:
+            summary = summaries[body]
             if summary.fresh:
                 found.add(Origin(op))
             if summary.elsewhere:
@@ -404,8 +410,8 @@ class _Body:
         sources[op.result] = handed
         return found
 
-    def find_demands(self, summaries: Mapping[int, Summary]) -> None:
-        demands = _Demands(self.origins, lambda value: bool(self.analysis.constructors(self.function.index, value)))
+    def find_demands(self, summaries: Sequence[Summary]) -> None:
+        demands = _Demands(self.origins, lambda value: bool(self.analysis.context_constructors(self.contexts, value)))
         for binding, position in self.params.items():
             if binding.var.captured:
                 demands.ask(position, HEAP)
@@ -419,7 +425,7 @@ class _Body:
     def demand(self, node: Node, depth: int = 0) -> Demand:
         return self.demands.get((depth, node), NOTHING)
 
-    def operation(self, op: ir.Operation[ir.Lowered], summaries: Mapping[int, Summary], demands: _Demands) -> None:
+    def operation(self, op: ir.Operation[ir.Lowered], summaries: Sequence[Summary], demands: _Demands) -> None:
         ask, copy, read, store = demands.ask, demands.copy, demands.read, demands.store
         match op:
             case ir.Load(result, binding) if not binding_lasts(binding):
@@ -508,11 +514,11 @@ class _Body:
             case ir.Call() | ir.Compute() if op.result in self.callees:
                 self.call(op, summaries, demands)
 
-    def call(self, op: Invocation[ir.Lowered], summaries: Mapping[int, Summary], demands: _Demands) -> None:
+    def call(self, op: Invocation[ir.Lowered], summaries: Sequence[Summary], demands: _Demands) -> None:
         ask = demands.ask
         arguments = passed(op)
-        functions = self.known(op)
-        if functions is None or arguments is None:
+        bodies = self.known(op)
+        if bodies is None or arguments is None:
             if not self.retaining(op):
                 # a builtin handing back what the table it was handed holds
                 callees = self.callees[op.result]
@@ -533,8 +539,8 @@ class _Body:
             return
         spread = list(_positions(arguments))
         at = {position: value for value, positions in spread for position in positions}
-        for function in functions:
-            summary = summaries[function]
+        for body in bodies:
+            summary = summaries[body]
             if summary.fresh:
                 for depth, demand in zip(DEPTHS, summary.kept):
                     if demand.heap:
@@ -569,13 +575,13 @@ class _Body:
                 case ir.Call() | ir.Compute() if op.result in self.callees:
                     # a callee storing what it is handed into what it hands back, or into what else it is handed
                     arguments = passed(op)
-                    functions = self.known(op)
-                    if arguments is None or functions is None:
+                    bodies = self.known(op)
+                    if arguments is None or bodies is None:
                         continue
                     spread = list(_positions(arguments))
                     at = {position: value for value, positions in spread for position in positions}
-                    for function in functions:
-                        demands = self.analysis.call_summaries[function].demands
+                    for body in bodies:
+                        demands = self.analysis.call_summaries[body].demands
                         for value, positions in spread:
                             for position in positions:
                                 # a table handed back or found at the top of what was handed elsewhere is that
@@ -605,6 +611,49 @@ class _Body:
                     else:
                         elsewhere = True
         return Summary(demands, tuple(kept), fresh, frozenset(handed), elsewhere)
+
+
+class _Function:
+    """One function's values over all its contexts, as its frame keeps the tables it builds in each: where they
+    can come from in any, and what any asks of them."""
+
+    def __init__(self, analysis: "StorageAnalysis", bodies: list[_Body]):
+        self.analysis = analysis
+        self.bodies = bodies
+        first = bodies[0]
+        self.function = first.function
+        self.operations = first.operations
+        self.returns = first.returns
+        self.callees = first.callees
+        self.origins: Mapping[ir.Value, frozenset[Origin]] = first.origins
+        if len(bodies) > 1:
+            origins: dict[ir.Value, frozenset[Origin]] = {}
+            for body in bodies:
+                for value, found in body.origins.items():
+                    origins[value] = origins.get(value, frozenset()) | found
+            self.origins = origins
+
+    def demand(self, node: Node, depth: int = 0) -> Demand:
+        found = NOTHING
+        for body in self.bodies:
+            found = found.join(body.demand(node, depth))
+        return found
+
+    def known(self, op: Invocation[ir.Lowered]) -> Optional[frozenset[int]]:
+        """The cart functions a call reaches in any context, where it reaches nothing else."""
+        found: set[int] = set()
+        for body in self.bodies:
+            entered = body.known(op)
+            if entered is None:
+                return None
+            found.update(self.analysis.body_functions[each] for each in entered)
+        return frozenset(found)
+
+    def stores(self) -> Iterator[tuple[ir.Value, ir.Value, int]]:
+        """The holders the function's operations, and the functions it calls, store values into in any context."""
+        if len(self.bodies) == 1:
+            return self.bodies[0].stores()
+        return iter(dict.fromkeys(store for body in self.bodies for store in body.stores()))
 
 
 def _cyclic(holds: Mapping[int, AbstractSet[int]]) -> frozenset[int]:
@@ -654,7 +703,7 @@ def _cyclic(holds: Mapping[int, AbstractSet[int]]) -> frozenset[int]:
 class _Frame:
     """Where one function keeps the tables it builds and those its calls build for it."""
 
-    def __init__(self, body: _Body, storages: Mapping[int, FunctionStorage]):
+    def __init__(self, body: _Function, storages: Mapping[int, FunctionStorage]):
         analysis = body.analysis
         self.body = body
         function = body.function
@@ -833,7 +882,7 @@ class StorageAnalysis:
     def __init__(self, functions: dict[int, ir.Function[ir.Lowered]], resumable: AbstractSet[int],
                  invocations: dict[int, FunctionFacts],
                  callees: dict[int, dict[ir.Value, Callees]], facts: dict[str, Builtin],
-                 direct_calls: dict[int, dict[ir.Value, int]], flow: ValueFlow):
+                 direct_calls: dict[int, dict[ir.Value, int]], flow: ValueFlow, reach: Mapping[int, Reach]):
         self.functions = functions
         # calls through a value, and operators, that surely reach one cart function straight through its native
         # entry, by their result
@@ -843,13 +892,17 @@ class StorageAnalysis:
         self.invocations = invocations
         self.callees = callees
         self.flow = flow
-        bodies = {index: _Body(self, function) for index, function in functions.items()}
-        self.bodies = bodies
+        bodies = self.contexts_bodies(reach)
+        self.body_functions = [body.function.index for body in bodies]
         self.call_summaries = self.summarise(bodies)
+        by_function: dict[int, list[_Body]] = {}
+        for body in bodies:
+            by_function.setdefault(body.function.index, []).append(body)
+        self.bodies = {index: _Function(self, found) for index, found in by_function.items()}
         storages: dict[int, FunctionStorage] = {}
         # a callee taking storage for its result lets its callers pass theirs in turn, until none changes
         while True:
-            frames = {index: _Frame(body, storages) for index, body in bodies.items()}
+            frames = {index: _Frame(body, storages) for index, body in self.bodies.items()}
             found = {index: FunctionStorage(frame.local, frame.arena, frame.returned, frame.result_fields,
                                             frame.disabled) for index, frame in frames.items()}
             if found == storages:
@@ -858,19 +911,45 @@ class StorageAnalysis:
         self.summaries = storages
         self.frame_holders = self.holders(frames)
 
-    def summarise(self, bodies: Mapping[int, _Body]) -> dict[int, Summary]:
-        """Each function's summary, from its callees' up, until none changes."""
-        summaries = {index: Summary() for index in bodies}
-        calling = {index: [callee for callees in body.callees.values() for callee in callees.functions]
-                   for index, body in bodies.items()}
+    def contexts_bodies(self, reach: Mapping[int, Reach]) -> list[_Body]:
+        """A body for each set of a function's contexts whose calls enter the same contexts, which sum up alike:
+        what a call passes and hands back follows the contexts the solve found it enters there, rather than every
+        function its callee can be in any. A function no context ran has one body, whose calls enter nothing."""
+        ran = {context for contexts in reach.values() for context in contexts}
+        grouped: dict[int, dict[tuple[frozenset[Context], ...], list[Context]]] = {}
+        calls = {index: list(self.callees[index]) for index in self.functions}
+        for index in self.functions:
+            groups = grouped[index] = {}
+            for context in reach[index]:
+                # a retired context's calls are another's now, and one that ran nothing has no calls
+                signature = tuple(frozenset(each for each in self.flow.entered.get((context, result), ())
+                                            if each in ran) for result in calls[index])
+                groups.setdefault(signature, []).append(context)
+            if not groups:
+                groups[tuple(frozenset() for _ in calls[index])] = []
+        number = {context: body for body, contexts in enumerate(
+            contexts for groups in grouped.values() for contexts in groups.values()) for context in contexts}
+        bodies: list[_Body] = []
+        for index, groups in grouped.items():
+            for signature, contexts in groups.items():
+                entered = {result: frozenset(number[each] for each in found)
+                           for result, found in zip(calls[index], signature)}
+                bodies.append(_Body(self, self.functions[index], frozenset(contexts), entered))
+        return bodies
+
+    def summarise(self, bodies: list[_Body]) -> list[Summary]:
+        """Each body's summary, from its callees' up, until none changes."""
+        summaries = [Summary()] * len(bodies)
+        calling = {index: [callee for callees in body.entered.values() for callee in callees]
+                   for index, body in enumerate(bodies)}
         callers: dict[int, set[int]] = {}
         for index, callees in calling.items():
             for callee in callees:
                 callers.setdefault(callee, set()).add(index)
-        # callees before their callers, each call cycle in rounds: a function is summed up again only after a change
+        # callees before their callers, each call cycle in rounds: a body is summed up again only after a change
         # of a callee on its cycle, and once for all the changes of a round, rather than at once for each, which on a
         # cycle of most of the cart's functions sums each up again for every other
-        for component in call_components(self.functions, calling):
+        for component in call_components({index: body.function for index, body in enumerate(bodies)}, calling):
             members = frozenset(component.members)
             pending = deque(component.members)
             queued = set(members)
@@ -967,6 +1046,11 @@ class StorageAnalysis:
                             found |= holders
                             changed = True
         return frozenset(found)
+
+    def context_constructors(self, contexts: frozenset[Context], value: ir.Value) -> frozenset[int]:
+        """The constructors of the tables the solve finds value can be in these contexts."""
+        return frozenset(each.site for context in contexts for each in self.flow.context_value(context, value)
+                         if isinstance(each, Table))
 
     def constructors(self, function: int, value: ir.Value) -> set[int]:
         """The constructors of the tables the solve finds value can be."""
