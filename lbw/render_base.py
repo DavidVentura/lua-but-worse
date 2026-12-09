@@ -209,10 +209,6 @@ class Renderer:
         # calls that give one value or none, passed on as the one value or nil to an entry that reads nil as missing
         self.iterators: dict[ir.Value, IteratorSlots] = {}
         self.numeric_loops: dict[ir.Value, tuple[str, str, str]] = {}
-        self.pending_constructors: dict[ir.Value, list[Optional[ir.Value]]] = {}
-        # how many of a pending constructor's values are still to come: a cart's data can be a constructor of
-        # thousands, which looking through on every store would make quadratic
-        self.unfilled: dict[ir.Value, int] = {}
         self.element_values: dict[object, ir.Value] = {}
         self.const_strs: dict[ir.Value, int] = {}
         # the operation at hand, and the values whose references it asked the release plan to take over

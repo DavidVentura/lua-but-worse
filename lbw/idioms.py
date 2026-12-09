@@ -3,7 +3,7 @@ strings built a piece at a time, tonum of a join, a constructor's stores, and de
 Each operation another one does the work of is folded into it and writes no code of its own."""
 from dataclasses import dataclass, replace
 from types import MappingProxyType
-from typing import AbstractSet, Mapping, TypeGuard
+from typing import AbstractSet, Mapping, Optional, TypeGuard
 
 from . import ir
 from .definitions import Definitions, Position
@@ -46,6 +46,8 @@ class Idioms:
     # a constructor's stores, and where each constructor's last store is, which builds its table
     constructors: Mapping[OperationKey, ConstructorStore]
     constructor_ends: Mapping[ir.Value, Position]
+    # by constructor, the value each of its slots is stored, in slot order
+    constructor_values: Mapping[ir.Value, tuple[ir.Value, ...]]
 
 
 def _built_from_data(op: ir.Operation[ir.Lowered]) -> TypeGuard[ir.FoldedAllocate[ir.Lowered]]:
@@ -141,22 +143,32 @@ def _use_counts(function: ir.Function[ir.Lowered], idioms: Idioms, walks: Abstra
 
 
 def _constructors(function: ir.Function[ir.Lowered]) \
-        -> tuple[Mapping[OperationKey, ConstructorStore], Mapping[ir.Value, Position]]:
+        -> tuple[Mapping[OperationKey, ConstructorStore], Mapping[ir.Value, Position],
+                 Mapping[ir.Value, tuple[ir.Value, ...]]]:
     found: dict[OperationKey, ConstructorStore] = {}
     ends: dict[ir.Value, Position] = {}
+    values: dict[ir.Value, tuple[ir.Value, ...]] = {}
     # a field value with and/or adds blocks, so a constructor's stores can span them
-    pending: dict[ir.Value, int] = {}
+    pending: dict[ir.Value, list[Optional[ir.Value]]] = {}
     for block in function.blocks:
         for i, op in enumerate(block.operations):
             if isinstance(op, ir.Allocate) and not isinstance(op, ir.FoldedAllocate) and (op.keys or op.positional):
-                pending[op.result] = len(op.keys) or op.fields
+                pending[op.result] = [None] * (len(op.keys) or op.fields)
             elif isinstance(op, ir.StoreIndex) and op.slot is not None:
                 found[operation_key(op)] = ConstructorStore(op.owner, op.slot)
-                if op.slot == pending[op.owner] - 1:
+                stored = pending[op.owner]
+                assert stored[op.slot] is None, "each slot of a constructor is stored once"
+                stored[op.slot] = op.value
+                # finished at its last slot's store rather than once none is missing: a cart's data can be a
+                # constructor of thousands, which looking through on every store would make quadratic
+                if op.slot == len(stored) - 1:
                     del pending[op.owner]
                     ends[op.owner] = Position(block.index, i)
+                    built = tuple(value for value in stored if value is not None)
+                    assert len(built) == len(stored), "a constructor's slots are all stored by its last store"
+                    values[op.owner] = built
     assert not pending, "a constructor's stores never finish"
-    return MappingProxyType(found), MappingProxyType(ends)
+    return MappingProxyType(found), MappingProxyType(ends), MappingProxyType(values)
 
 
 def _unread_definitions(function: ir.Function[ir.Lowered], defined: Definitions,
@@ -306,10 +318,11 @@ def idioms(function: ir.Function[ir.Lowered], facts: FunctionFacts, info: Functi
            walks: AbstractSet[ir.Value], unread_globals: AbstractSet[str]) -> Idioms:
     """What of the function is written as one, each found with the uses those found before it leave: appends see
     the data runs, and joined numbers see the appends."""
-    constructors, constructor_ends = _constructors(function)
+    constructors, constructor_ends, constructor_values = _constructors(function)
     data_runs, run_folded = _data_runs(function, defined)
     found = Idioms(_unread_definitions(function, defined, unread_globals) | run_folded, data_runs, MappingProxyType({}),
-                   MappingProxyType({}), MappingProxyType({}), constructors, constructor_ends)
+                   MappingProxyType({}), MappingProxyType({}), constructors, constructor_ends,
+                   constructor_values)
     appends = _Appends(function, facts, info, defined, _use_counts(function, found, walks))
     appends.find()
     found = replace(found, folded=found.folded | appends.folded, appends=MappingProxyType(appends.appends),

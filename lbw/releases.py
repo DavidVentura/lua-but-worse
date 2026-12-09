@@ -161,8 +161,6 @@ class _Planner:
         self.writes = writes
         self.params = frozenset(function.params)
         self.blocks = {block.index: block for block in function.blocks}
-        # by constructor, the value each of its slots is given, as its stores give them
-        self.constructed: dict[ir.Value, list[Optional[ir.Value]]] = {}
         self.takes: dict[Position, Mapping[ir.Value, Optional[Live]]] = {}
         self.released: dict[Position, tuple[Live, ...]] = {}
         self.edges: dict[tuple[int, int], Edge] = {}
@@ -263,13 +261,10 @@ class _Planner:
                                   self.cart.globals)
                 self.stores[position] = form
                 return {value: ending(value)} if form.stores_slot else {}
-            case ir.StoreIndex(owner, _, value) if key in self.idioms.constructors:
-                pending = self.constructed[owner]
-                pending[self.idioms.constructors[key].slot] = value
+            case ir.StoreIndex(owner) if key in self.idioms.constructors:
                 if self.idioms.constructor_ends[owner] != position:
                     return {}
-                del self.constructed[owner]
-                return self.built(self.defined.allocation(owner), pending, ending)
+                return self.built(self.defined.allocation(owner), self.idioms.constructor_values[owner], ending)
             case ir.StoreIndex(_, _, _, ir.IndexMode.RAW):
                 return {}
             case ir.StoreIndex(owner, key_value, value):
@@ -280,8 +275,6 @@ class _Planner:
                 values = [op.held[piece.index] if isinstance(piece, ir.Held) else None
                           for _, piece in op.contents.entries()]
                 return self.built(op, values, ending)
-            case ir.Allocate(result, keys=keys, fields=fields) if keys or op.positional:
-                self.constructed[result] = [None] * (len(keys) or fields)
             case ir.Append(owner, value):
                 if append_form(op, self.facts, self.reprs.expanded) != AppendForm.VALUE:
                     return {}

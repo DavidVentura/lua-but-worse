@@ -356,9 +356,6 @@ class Tables(Arguments):
             else:
                 assert table.source.expression not in self.cart.pinned, "a pinned table nothing reads after its run"
 
-    def construct(self, result: ir.Value) -> None:
-        self.build(self.definitions.allocation(result), present_members(self.pending_constructors.pop(result)))
-
     def build(self, allocate: ir.Allocate[ir.Lowered], values: Sequence[Member]) -> None:
         """Builds a constructor's table of a layout or of only positional values, given each slot's or element's
         value in order."""

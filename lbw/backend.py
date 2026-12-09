@@ -162,25 +162,20 @@ class FunctionEmitter(Calls, Tables, Loops, Frame):
                 self.folded_table(op)
             case ir.Allocate(result, _, fields, _, keys, array, hash, grown):
                 if keys or op.positional:
-                    self.pending_constructors[result] = [None] * (len(keys) or fields)
-                    self.unfilled[result] = len(keys) or fields
+                    # built where its last store is
+                    pass
                 elif grown:
                     # only slots that start nil: nothing to wait for
-                    self.pending_constructors[result] = []
-                    self.construct(result)
+                    self.build(op, ())
                 else:
                     self.new_table(op)
             case ir.LoadIndex(result, owner, key, mode):
                 self.load_index(result, owner, key, mode)
             case ir.StoreIndex(owner, key, value, mode):
                 if op_key in self.idioms.constructors:
-                    target, k = self.idioms.constructors[op_key].owner, self.idioms.constructors[op_key].slot
-                    pending = self.pending_constructors[target]
-                    if pending[k] is None:
-                        self.unfilled[target] -= 1
-                    pending[k] = value
-                    if not self.unfilled[target]:
-                        self.construct(target)
+                    target = self.idioms.constructors[op_key].owner
+                    if self.idioms.constructor_ends[target] == self.position:
+                        self.build(self.definitions.allocation(target), self.idioms.constructor_values[target])
                 elif mode == ir.IndexMode.RAW and isinstance(self.definitions.operation(owner), ir.Allocate):
                     self.emit(f"rt_rawset({self.value_c(owner)}, {self.value_c(key)}, {self.value_c(value)});")
                 elif mode == ir.IndexMode.RAW:
