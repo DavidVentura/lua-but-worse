@@ -9,7 +9,7 @@ from enum import Enum, Flag, auto
 from functools import reduce
 from typing import Callable, Optional, Sequence, Union
 
-from .lattice import BOOL, FUN, NIL, NUM, STR, TAB
+from .lattice import BOOL, FUN, NIL, NUM, STR, TAB, Shapes
 
 
 class Repr(Enum):
@@ -183,6 +183,22 @@ def join(a: Elements, b: Elements) -> Elements:
 def joined(kept: Sequence[Elements]) -> Elements:
     empty: Elements = Bound.EMPTY
     return reduce(join, kept, empty)
+
+
+def read_elements(shapes: Shapes, types: int, elements_of: Callable[[int], Elements]) -> Optional[Kept]:
+    """What a read of an element of the tables a value of these shapes and types can be reads the array parts of
+    every one as (join); None, for the generic access, when no one kind reads them all. Its typed versions hand
+    anything that isn't a table to the generic access just as it would go, so the value can be anything else too."""
+    if shapes.unknown or not shapes.sites or not types & TAB:
+        return None
+    found = joined([elements_of(site) for site in shapes.sites])
+    match found:
+        case Bound.MIXED:
+            return None
+        # no table of these sites ever has an element, so every read misses whatever it reads them as
+        case Bound.EMPTY:
+            return Kept.of(SlotKind.BOXED)
+    return found
 
 
 def written_as(kept: list[Kept]) -> Optional[Kept]:

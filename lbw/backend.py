@@ -23,14 +23,14 @@ from .table_writes import METATABLE_KEYS, Keys, OperationEffect
 from .calls import Invocation, known_passed, passed
 from .controlflow import specialised
 from .construction import first_metatables
-from .walks import WalkStep, walk_steps
+from .walks import AllWalk, CalledWalk, TableWalk, Walked, WalkStep, iterator_plans, walk_steps
 from .definitions import definitions
 from .idioms import DataRun, idioms
 from .bindings import BindingKind, Live, bindings, is_local
 from .value_liveness import liveness
 from .resumable import resumable_tail_calls
 from .uses import UNUSED_SKIPPED, Node, Uses, result_bundles, value_uses
-from .slots import Bound, Counting, Handle, Holds, Kept, Layout, Placement, Repr as SlotRepr, SlotKind, joined, written_as
+from .slots import Counting, Handle, Holds, Kept, Layout, Placement, Repr as SlotRepr, SlotKind, read_elements, written_as
 from . import access
 from .fieldcode import CRead, ElementKey, Form, Guard, Reach
 from .tabledata import Dictionary, Item, Positional, Run, Shaped, StringConstant, TableData, TableRef, encode
@@ -70,24 +70,12 @@ class Proof(Enum):
     UNPROVEN = auto()   # converted, and checked, by the runtime
 
 
-class Walked(Enum):
-    """What an all() loop can walk, which picks its step."""
-    # tables or nil: a step finds its place again where the body removed the element it gave last, unless lent
-    TABLES = auto()
-    # strings or nil: a step gives the next character, which nothing the body does can move
-    STRINGS = auto()
-    # either: the generic step tells them apart
-    EITHER = auto()
-
-
 @dataclass(frozen=True)
 class AllLoop:
     """An all() loop: the slot of its own reference to the table, and its place in it."""
     table: int
     cursor: str
-    walked: Walked
-    borrowed: bool
-    elements: Optional[Kept]
+    plan: AllWalk
     # the slot of the reference the step keeps of the element it gave, to find its place again
     last: Optional[int]
 
@@ -374,6 +362,8 @@ class FunctionEmitter:
                                self.info.index in self.cart.coroutine_bodies, self.resumable)
         self.owners = ownerships(self.function, self.flow, self.cart.flow, self.definitions, self.locals.kinds.keys(),
                                  Lifetimes(self.cart.captured_functions, self.cart.framed, self.cart.pinned))
+        self.iterator_plans = iterator_plans(self.function, self.flow, self.walks, self.cart.borrowed_loops, self.locals,
+                                             self.definitions, self.cart.elements_of)
         self.live = liveness(self.function, self.info, self.uses, self.locals, self.idioms)
 
     def is_local_binding(self, binding: Binding | ir.Cell) -> TypeGuard[LocalRef | ir.Cell]:
@@ -1276,27 +1266,8 @@ class FunctionEmitter:
             else None
         return ElementKey(self.number_c(key), integer)
 
-    def walked_elements(self, owner: ir.Value) -> Optional[Kept]:
-        """read_elements() for a walk of all(owner), whose typed steps take only a table or nil."""
-        if not only(self.flow.get(owner), TAB | NIL):
-            return None
-        return self.read_elements(owner)
-
     def read_elements(self, owner: ir.Value) -> Optional[Kept]:
-        """What a read of an element of the tables owner can be reads the array parts of every one as (slots.join);
-        None, for the generic access, when no one kind reads them all. Its typed versions hand anything that isn't a
-        table to the generic access just as it would go, so owner can be anything else too."""
-        shapes = self.flow.shape(owner)
-        if shapes.unknown or not shapes.sites or not self.flow.get(owner) & TAB:
-            return None
-        found = joined([self.cart.elements_of(site) for site in shapes.sites])
-        match found:
-            case Bound.MIXED:
-                return None
-            # no table of these sites ever has an element, so every read misses whatever it reads them as
-            case Bound.EMPTY:
-                return Kept.of(SlotKind.BOXED)
-        return found
+        return read_elements(self.flow.shape(owner), self.flow.get(owner), self.cart.elements_of)
 
     def written_elements(self, owner: ir.Value, values: Optional[int] = None) -> Optional[Kept]:
         """What a write of an element to the tables owner can be writes as, when every one's array part keeps one kind
@@ -2908,20 +2879,6 @@ class FunctionEmitter:
                 assert elements is not None and handle.facts.repr == SlotRepr.HANDLE, handle
                 return f"{step}_handle({', '.join(args + (handle.c, elements.counting.c))})"
 
-    def borrowed_loop(self, state: ir.Value) -> bool:
-        step = next((op for block in self.function.blocks for op in block.operations
-                     if isinstance(op, ir.IteratorNext) and op.state == state), None)
-        if step is None or step.loop not in self.cart.borrowed_loops:
-            return False
-        # the loop variable has to be the one lending the element
-        for block in self.function.blocks:
-            for op in block.operations:
-                if isinstance(op, ir.Store) and self.locals.kind(op.binding) == BindingKind.ELEMENT:
-                    source = self.definitions.operation(op.value)
-                    if isinstance(source, ir.Pick) and source.bundle == step.result:
-                        return True
-        return False
-
     def called_loop(self, state: ir.Value) -> CalledLoop:
         found = self.iterators[state]
         assert isinstance(found, CalledLoop), "a loop that neither all() nor a walk steps calls what it was given"
@@ -2933,57 +2890,49 @@ class FunctionEmitter:
             # calling nil errors before the arguments are looked at, with the message the dynamic call gives
             called = self.value_c(op.called)
             self.emit(f"if ({called}.tag == RT_NIL) rt_call(NULL, 0, {called}, NULL, 0);")
-        if op.kind == ir.IteratorKind.ALL:
-            table = self.slot()
-            self.permanent.add(table)
-            self.fill_copy(self.slot_ref(table), self.value_c(op.table), self.owners.values[op.table])
-            self.emit(f"rt_all_check({self.slot_ref(table)});")
-            walked = self.walked(op.table)
-            if walked == Walked.TABLES:
+        plan = self.iterator_plans[op.result]
+        match plan:
+            case AllWalk():
+                table = self.slot()
+                self.permanent.add(table)
+                self.fill_copy(self.slot_ref(table), self.value_c(op.table), self.owners.values[op.table])
+                self.emit(f"rt_all_check({self.slot_ref(table)});")
+                if plan.walked == Walked.TABLES:
+                    self.reserve(op.result, self.walk_length(self.slot_ref(table)))
+                else:
+                    self.reserve(op.result, f"rt_all_length({self.slot_ref(table)})")
+                cursor = self.new_label("cursor", persistent=True)
+                self.declare(CType.NUMBER, cursor, "1")
+                last = None
+                if plan.keeps_last:
+                    last = self.slot()
+                    self.permanent.add(last)
+                    self.expect_empty(self.slot_ref(last))
+                state = AllLoop(table, cursor, plan, last)
+            case TableWalk():
+                table = self.slot()
+                self.permanent.add(table)
+                self.fill_copy(self.slot_ref(table), self.value_c(op.table), self.owners.values[op.table])
+                self.emit(f"{WALK_CHECKS[op.kind]}({self.slot_ref(table)});")
                 self.reserve(op.result, self.walk_length(self.slot_ref(table)))
-            else:
-                self.reserve(op.result, f"rt_all_length({self.slot_ref(table)})")
-            cursor = self.new_label("cursor", persistent=True)
-            self.declare(CType.NUMBER, cursor, "1")
-            borrowed = walked == Walked.TABLES and self.borrowed_loop(op.result)
-            elements = self.walked_elements(op.table)
-            last = None
-            if not borrowed and walked != Walked.STRINGS:
-                last = self.slot()
-                self.permanent.add(last)
-                self.expect_empty(self.slot_ref(last))
-            state = AllLoop(table, cursor, walked, borrowed, elements, last)
-        elif op.result in self.walks:
-            table = self.slot()
-            self.permanent.add(table)
-            self.fill_copy(self.slot_ref(table), self.value_c(op.table), self.owners.values[op.table])
-            self.emit(f"{WALK_CHECKS[op.kind]}({self.slot_ref(table)});")
-            self.reserve(op.result, self.walk_length(self.slot_ref(table)))
-            cursor = self.new_label("cursor", persistent=True)
-            self.declare(CType.NUMBER, cursor, "0")
-            last = None
-            # an ipairs step finds its place from its cursor alone
-            if self.walks[op.result] == WalkStep.COUNTED and op.kind.visit == ir.Visit.ENTRIES:
-                last = self.slot()
-                self.permanent.add(last)
-                self.expect_empty(self.slot_ref(last))
-            state = WalkLoop(table, cursor, last)
-        else:
-            base = self.nslots
-            self.nslots += 3
-            self.permanent.update({base, base + 1, base + 2})
-            builtin = "pairs" if op.kind == ir.IteratorKind.PAIRS else "ipairs"
-            array = self.new_label("a")
-            self.array(array, "1", (self.value_c(op.table),))
-            self.emit(f"{self.cart.builtin_symbol(builtin)}(&{self.slot_ref(base)}, 3, {array}, 1);")
-            state = CalledLoop(base)
+                cursor = self.new_label("cursor", persistent=True)
+                self.declare(CType.NUMBER, cursor, "0")
+                last = None
+                if plan.keeps_last:
+                    last = self.slot()
+                    self.permanent.add(last)
+                    self.expect_empty(self.slot_ref(last))
+                state = WalkLoop(table, cursor, last)
+            case CalledWalk():
+                base = self.nslots
+                self.nslots += 3
+                self.permanent.update({base, base + 1, base + 2})
+                builtin = "pairs" if op.kind == ir.IteratorKind.PAIRS else "ipairs"
+                array = self.new_label("a")
+                self.array(array, "1", (self.value_c(op.table),))
+                self.emit(f"{self.cart.builtin_symbol(builtin)}(&{self.slot_ref(base)}, 3, {array}, 1);")
+                state = CalledLoop(base)
         self.iterators[op.result] = state
-
-    def walked(self, iterated: ir.Value) -> Walked:
-        t = self.flow.get(iterated)
-        if not t & STR:
-            return Walked.TABLES
-        return Walked.STRINGS if only(t, STR | NIL) else Walked.EITHER
 
     @staticmethod
     def walk_length(table: str) -> str:
@@ -2995,19 +2944,19 @@ class FunctionEmitter:
         wanted = max(self.bundles[op.result].picks, 1)
         if isinstance(state, AllLoop):
             table = self.slot_ref(state.table)
-            if state.walked == Walked.STRINGS:
+            if state.plan.walked == Walked.STRINGS:
                 slot = self.slot()
                 self.fill(self.slot_ref(slot), f"rt_all_next_string({table}, &{state.cursor})")
                 self.bundle_items[op.result] = [Emitted(Repr.VALUE, self.slot_ref(slot), owned=slot)]
                 return
             element = self.new_label("e", op.result)
-            if state.borrowed:
-                step = self.all_step("rt_all_next_borrowed", state.elements, (table, f"&{state.cursor}"))
+            if state.plan.borrowed:
+                step = self.all_step("rt_all_next_borrowed", state.plan.elements, (table, f"&{state.cursor}"))
             else:
                 assert state.last is not None, "an all() step that lends no element keeps one"
                 # lent from the reference the step keeps of it to find its place again, which keeps it alive
                 # through a body removing it from the table until the next step
-                step = self.all_step("rt_all_next", state.elements,
+                step = self.all_step("rt_all_next", state.plan.elements,
                                      (table, f"&{state.cursor}", f"&{self.slot_ref(state.last)}"))
             self.declare(CType.VALUE, element, step)
             self.bundle_items[op.result] = [Emitted(Repr.VALUE, element)]
