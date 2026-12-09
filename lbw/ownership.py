@@ -30,22 +30,27 @@ class Ownership(Enum):
     MAYBE_COUNTED = auto()
 
 def lifetime_of(values: frozenset[AbstractValue], captured_functions: frozenset[int],
-                framed: Container[int], pinned: Container[int]) -> Lifetime:
+                framed: Container[int], pinned: Container[int], made_texts: Container[bytes]) -> Lifetime:
     if not values:
         return Lifetime.MAY_BE_COUNTED
     if any(isinstance(value, Table) and value.site in framed for value in values):
         return Lifetime.MAY_BE_UNCOUNTED
-    if all(immortal(value, captured_functions, pinned) for value in values):
+    if all(immortal(value, captured_functions, pinned, made_texts) for value in values):
         return Lifetime.IMMORTAL
     if any(isinstance(value, Table) and value.site in pinned for value in values):
         return Lifetime.MAY_BE_UNCOUNTED
     return Lifetime.MAY_BE_COUNTED
 
 
-def immortal(value: AbstractValue, captured_functions: frozenset[int], pinned: Container[int]) -> bool:
+def immortal(value: AbstractValue, captured_functions: frozenset[int], pinned: Container[int],
+             made_texts: Container[bytes]) -> bool:
     """Whether a value is never counted: a scalar, a constant string, a builtin, a function without upvalues or a
     pinned table."""
-    if isinstance(value, (Primitive, Num, Str, Native)):
+    # the solve can know the text of a string the cart's code makes as it runs (ValueFlow.made_texts), which is
+    # counted unless the cart registered the same text as a constant
+    if isinstance(value, Str):
+        return value.value not in made_texts
+    if isinstance(value, (Primitive, Num, Native)):
         return value != Primitive.STRING
     if isinstance(value, Fn):
         return value.function not in captured_functions
@@ -70,7 +75,7 @@ def classify(types: int, lifetime: Lifetime) -> Ownership:
 
 
 def counts(values: frozenset[AbstractValue], captured_functions: frozenset[int], framed: Container[int],
-           pinned: Container[int]) -> Counts:
+           pinned: Container[int], made_texts: Container[bytes]) -> Counts:
     """Whether the values other than nil a slot can hold may count references, may not, or both, each as the value
     alone would be owned: a slot's kind takes this from here, so it never disagrees with the ownership of a value
     stored into it."""
@@ -78,7 +83,8 @@ def counts(values: frozenset[AbstractValue], captured_functions: frozenset[int],
     for value in values:
         if value == Primitive.NIL:
             continue
-        match classify(kind(value), lifetime_of(frozenset((value,)), captured_functions, framed, pinned)):
+        lifetime = lifetime_of(frozenset((value,)), captured_functions, framed, pinned, made_texts)
+        match classify(kind(value), lifetime):
             case Ownership.SCALAR | Ownership.IMMORTAL_REFERENCE:
                 result |= Counts.UNCOUNTED
             case Ownership.COUNTED_REFERENCE:
@@ -94,6 +100,7 @@ class Lifetimes:
     captured_functions: frozenset[int]
     framed: Container[int]
     pinned: Container[int]
+    made_texts: Container[bytes]
 
 
 @dataclass(frozen=True)
@@ -115,7 +122,8 @@ def ownerships(function: ir.Function[ir.Lowered], facts: FunctionFacts, flow: Va
     candidate of the solve it can hold that has one of those types."""
     def owned(types: int, candidates: Iterable[AbstractValue]) -> Ownership:
         found = frozenset(v for v in candidates if kind(v) & types)
-        return classify(types, lifetime_of(found, lifetimes.captured_functions, lifetimes.framed, lifetimes.pinned))
+        return classify(types, lifetime_of(found, lifetimes.captured_functions, lifetimes.framed, lifetimes.pinned,
+                                             lifetimes.made_texts))
 
     values = {value: owned(facts.get(value), flow.body_value(function.index, body, value))
               for value in defined.at}

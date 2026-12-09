@@ -10,7 +10,7 @@ def owned(source, name):
     function = emitter.function
     cart = emitter.cart
     found = ownerships(function, emitter.flow, cart.flow, Body.GENERIC, definitions(function), emitter.locals.kinds.keys(),
-                       Lifetimes(cart.captured_functions, cart.framed, cart.pinned))
+                       Lifetimes(cart.captured_functions, cart.framed, cart.pinned, cart.flow.made_texts))
     return function, found
 
 

@@ -862,7 +862,7 @@ class CartGen:
     def releases_nothing(self, value: valueflow.AbstractValue) -> bool:
         """Whether releasing a value does nothing: one never counted, or a table only ever built in its own frame's
         storage that holds nothing to release, whose tag has no counted bit."""
-        if immortal(value, self.captured_functions, self.pinned):
+        if immortal(value, self.captured_functions, self.pinned, self.flow.made_texts):
             return True
         if not isinstance(value, valueflow.Table) or value.site not in self.own_frame_sites:
             return False
@@ -886,7 +886,8 @@ class CartGen:
         """What a slot or an array part holding these values holds, its counting as the values' ownership says."""
         # a table's site can build some in a frame's storage, but those never reach a table's slot or element but
         # in a frame holder, whose slots keep them boxed (codegen.frame_built)
-        return Held(valueflow.kinds(values), counts(values, self.captured_functions, frozenset(), self.pinned))
+        return Held(valueflow.kinds(values), counts(values, self.captured_functions, frozenset(), self.pinned,
+                                                           self.flow.made_texts))
 
     def slot_tables(self, sites: frozenset[int], key: bytes) -> HeldTables:
         values = frozenset().union(*(self.flow.field(site, key) | self.flow.string_writes(site) for site in sites))

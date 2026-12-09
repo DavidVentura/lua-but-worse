@@ -671,6 +671,9 @@ class ValueFlow:
     # the builtin calls folded the same in every context that reached them, by function and result, as what each
     # becomes (controlflow.executable)
     folded_calls: dict[tuple[int, ir.Value], "FoldedCall"] = field(default_factory=dict)
+    # the texts the solve gave as constants which the cart's code still makes as it runs: a concatenation or builtin
+    # call that folds in each context but runs in one body for all, or gives its pieces in a table the builtin builds
+    made_texts: frozenset[bytes] = frozenset()
 
     def __post_init__(self):
         # sets joined over contexts or sites can hold several numbers, which together are any number
@@ -1317,6 +1320,8 @@ class _Solver:
         # what the evaluator gave each builtin call it folded, and those that took the builtin's own model too
         self.builtin_folds: dict[tuple[object, ...], Evaluation] = {}
         self.generic_builtins: set[tuple[object, ...]] = set()
+        # the texts concatenations gave as constants
+        self.concatenated_texts: set[bytes] = set()
         # what split gives each text by each separator, as kinds of its pieces and their count (split_shape)
         self.split_shapes: dict[tuple[AbstractValue, AbstractValue, bool], tuple[frozenset[AbstractValue], Length]] = {}
         # by function, and by each context of one as well
@@ -4199,7 +4204,13 @@ class _Solver:
             if constants is None:
                 return None
             text = self.concatenated(*constants)
-            return lambda: self.add(result, STRING if text is None else {Str(text)})
+            if text is None:
+                return lambda: self.add(result, STRING)
+
+            def concatenated() -> None:
+                self.concatenated_texts.add(text)
+                self.add(result, {Str(text)})
+            return concatenated
         self.at_rest.append(decided)
 
     def allocate(self, function: int, op: ir.Allocate[ir.Solved]) -> None:
@@ -5960,11 +5971,31 @@ def _finish(solver: _Solver) -> ValueFlow:
                      frozenset(constructors.get(site, site) for site in solver.keyed_sites),
                      {site: tuple(part.function if isinstance(part, Context) else part for part in key)
                       for key, site in solver.builtin_sites.items() if site not in folded_sites},
-                     *_own_calls(solver), dict(constructors), folded_calls)
+                     *_own_calls(solver), dict(constructors), folded_calls, _made_texts(solver, folded_calls))
     # the reactions close over the solver, so it would wait for a collection, which compile_cart pauses, to free all
     # it built: without them it goes as soon as it's done
     solver.watchers = solver.count_watchers = None
     return flow
+
+
+def _made_texts(solver: _Solver, folded_calls: dict[tuple[int, ir.Value], "FoldedCall"]) -> frozenset[bytes]:
+    """ValueFlow.made_texts."""
+    texts = set(solver.concatenated_texts)
+    pending: list[Folded] = []
+    for key, evaluation in solver.builtin_folds.items():
+        context = key[1]
+        assert isinstance(context, Context)
+        if context in solver.retired or (context.function, key[2]) in folded_calls:
+            continue
+        pending.extend(evaluation.results)
+    while pending:
+        item = pending.pop()
+        if isinstance(item, FoldedTable):
+            pending.extend(item.array)
+            pending.extend(part for pair in item.hash for part in pair)
+        elif isinstance(item, bytes):
+            texts.add(item)
+    return frozenset(texts)
 
 
 def _own_calls(solver: _Solver) -> tuple[dict[tuple[Context, ir.Value], OwnCall],

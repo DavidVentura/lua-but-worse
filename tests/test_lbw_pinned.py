@@ -103,6 +103,24 @@ def test_runtime_names_are_the_cart_constants(tmp_path, run_cart):
     assert run_lua(source, tmp_path, run_cart) == ["1", "2", "3", "4", "true"]
 
 
+def test_a_string_each_context_has_as_a_constant_counts_where_their_shared_code_makes_it(tmp_path, run_cart):
+    # each call gives a constant of its own, so neither folds into the one body both run, which makes the strings
+    source = '''
+    n=0
+    function mk(s) n+=1 return {x=s.."z"} end
+    p=mk("ab") q=mk("ef")
+    function main()
+        local x = p.x
+        p.x=nil
+        q.x=nil
+        printh(x)
+        printh(n)
+        return 0
+    end
+    '''
+    assert run_lua(source, tmp_path, run_cart) == ["abz", "2"]
+
+
 def test_runtime_names_and_made_strings_have_their_tags(tmp_path, runtime):
     run = run_c("""
     rt_value named = rt_type_name(RT_INT(1));
