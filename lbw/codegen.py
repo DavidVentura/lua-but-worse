@@ -955,7 +955,7 @@ class CartGen:
                                            for value in self.flow.elements(site)))
         contents = {site: tuple(map(self.held, values)) for site, values in self.slot_contents.items()}
         self.arranged = arrangements(shape_keys, contents, boxed, elements, boxed_elements)
-        self.fields = FieldCode(self.layout, shape_keys, self.const_str, framed, self.kind_checks, self.global_of,
+        self.fields = FieldCode(self.layout, self.arranged.__getitem__, shape_keys, self.const_str, framed, self.kind_checks, self.global_of,
                                 self.slot_tables)
         # only the tables compiled constructors build keep elements unboxed: the runtime builds its own boxed
         built = {op.source.expression for _, function, _ in emitted for block in function.blocks

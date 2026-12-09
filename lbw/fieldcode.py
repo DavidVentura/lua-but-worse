@@ -165,11 +165,22 @@ def place_c(layout: Layout, slot: int) -> str:
     return f"RT_PLACE({place.kind.c}, {place.bit % 32}, {offset})"
 
 
+def element_form(kept: Kept, guard: Guard, reach: Reach) -> Form:
+    """What a read by a number key of tables whose array parts all read as kept gives: the number itself only where it
+    is proven to find one of a number array in a table."""
+    if guard != Guard.LOOKUP and reach == Reach.WITHIN and kept.kind == SlotKind.NUMBER:
+        return Form.NUMBER
+    return Form.VALUE
+
+
 class FieldCode:
-    def __init__(self, layout: Callable[[tuple[bytes, ...]], tuple[int, Layout]], keys: Mapping[int, tuple[bytes, ...]],
+    def __init__(self, layout: Callable[[tuple[bytes, ...]], tuple[int, Layout]],
+                 arranged: Callable[[tuple[bytes, ...]], Layout], keys: Mapping[int, tuple[bytes, ...]],
                  const_str: Callable[[bytes], int], framed: frozenset[int], checks: KindChecks,
                  global_index: Callable[[bytes], int], tables: Callable[[frozenset[int], bytes], HeldTables]):
         self.layout, self.keys, self.const_str, self.framed, self.checks = layout, keys, const_str, framed, checks
+        # where a layout keeps each key, without numbering it as layout does for the C that names it
+        self.arranged = arranged
         # what the slot of a key can hold in the tables of some sites
         self.tables = tables
         # the index in G of the cart's global of a name, for reads that go on to the global table
@@ -221,12 +232,40 @@ class FieldCode:
         layout = f"rt_table_layout(&TV, {o})" if guard == Guard.ERROR else f"rt_layout_of(&TV, {o})"
         return f"{constant(Param.ROW, row)}[{layout}]"
 
+    def found_form(self, read: Read) -> Form:
+        """What a read gives of a table that has its key: the number itself only where every layout it reaches keeps
+        the key as a number."""
+        match read.placement:
+            case Exact(site):
+                keys = self.keys[site]
+                layout = self.arranged(keys)
+                return Form.NUMBER if layout.kinds[layout.slots[keys.index(read.key)]].kind == SlotKind.NUMBER \
+                    else Form.VALUE
+            case Rows(members):
+                for member in members:
+                    held = self.keys.get(member, ())
+                    if read.key not in held:
+                        return Form.VALUE
+                    arranged = self.arranged(held)
+                    if arranged.kinds[arranged.slots[held.index(read.key)]].kind != SlotKind.NUMBER:
+                        return Form.VALUE
+                return Form.NUMBER if members else Form.VALUE
+        return Form.VALUE
+
+    def read_form(self, read: Read, guard: Guard) -> Form:
+        """What a read gives: what it finds in its table, unless the owner may be something else, which the runtime's
+        lookup reads as a value."""
+        if guard == Guard.LOOKUP or isinstance(read.placement, Missing):
+            return Form.VALUE
+        return self.found_form(read)
+
     def read(self, o: str, read: Read, guard: Guard, constant: Constant = written) -> CRead:
         """The C of a read, with constant giving the C of each constant it takes."""
         # a key no layout has needs no table's values, so a nil owner goes to the lookup that errors for it
         if isinstance(read.placement, Missing) and guard == Guard.ERROR:
             guard = Guard.LOOKUP
         inner = Guard.NONE if guard == Guard.LOOKUP else guard
+        form = self.found_form(read)
         found: Optional[CRead]
         match read.placement:
             case Exact(site):
@@ -236,10 +275,11 @@ class FieldCode:
                     if self.checks == KindChecks.CHECKED else self.values_c(o, read.sites, inner)
                 tables = self.tables(read.sites, read.key).reader(self.checks)
                 found = exact_read(values, layout, slot, tables, self.checks, constant)
+                assert found.form == form, "a slot read as its kind says"
             case Rows(members):
-                row, kinds, complete = self.row(read.key, members)
+                row, kinds, _ = self.row(read.key, members)
                 place = self.place_of(o, row, inner, constant)
-                if {kept.kind for kept in kinds} == {SlotKind.NUMBER} and complete:
+                if form == Form.NUMBER:
                     found = CRead(Form.NUMBER, f"rt_place_number(&TV, {o}, {place})")
                 elif (kind := read_as(kinds)) is not None:
                     found = CRead(Form.VALUE, f"rt_place_get_as(&TV, {o}, {place}, {kind.c})")

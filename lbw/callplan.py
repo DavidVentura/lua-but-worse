@@ -1,20 +1,26 @@
 """How each call of a function is made, planned before the emitter runs: as a frame-leaving tail call of a resumable
 function, a tonum of joined parts, straight into the caller's results, through a native entry whose nil stands for
 no result, expanded for what takes every result, dispatched to the targets the flow found, through a native entry
-where one fits, or into fixed result slots."""
+where one fits, or into fixed result slots; and the native entry or numeric code a call or a target a dispatch
+reaches goes through (route), which reads how its arguments are emitted, so representation.py asks it in program
+order."""
 from dataclasses import dataclass
+from enum import Enum, auto
 from types import MappingProxyType
 from typing import TYPE_CHECKING, AbstractSet, Mapping, Optional
 
 from . import ir
+from .builtin_facts import NUMERIC
+from .calls import Invocation, known_passed
+from .definitions import Definitions
 from .flow_facts import FunctionFacts, OperationKey, operation_key
 from .idioms import Idioms
-from .lattice import NUM
+from .lattice import NUM, only
 from .results import ResultCount
 from .uses import Bundle, Node
 
 if TYPE_CHECKING:
-    from .codegen import Dispatch, DirectCall
+    from .codegen import Dispatch, DirectCall, NativeEntry
 
 
 @dataclass(frozen=True)
@@ -62,10 +68,135 @@ class Dispatched:
 
 @dataclass(frozen=True)
 class NativeFirst:
-    """A call through a native entry or straight to numeric code where one fits the call as the emitted values are,
-    else as otherwise."""
+    """A call through a native entry or straight to numeric code where route finds one as the emitted values are
+    (representation.py), else as otherwise."""
     wanted: int
     otherwise: TailCall | Expanded | Fixed
+
+
+@dataclass(frozen=True)
+class NumericRoute:
+    """A builtin computed as numeric C: a fix32 function (fixed), or min, max or mid over the bits."""
+    symbol: str
+    fixed: bool
+
+
+@dataclass(frozen=True)
+class EntryRoute:
+    """A call through a native entry: a cart function's, by index, or a builtin's, by its symbol."""
+    callee: int | str
+    entry: "NativeEntry"
+    # the trailing values as the entry is passed them: none, the one value an optional call hands on, or the flow's
+    count: ResultCount
+    # the trailing values are an expansion already made
+    expanded: bool
+    # the entry is handed the function's own varargs as they are
+    forward_varargs: bool
+    # the arguments are read from an array rather than passed one by one
+    packed: bool
+
+
+NativeRoute = NumericRoute | EntryRoute
+
+
+class Handing(Enum):
+    """How the results of what gives a call its trailing values reach it."""
+    # each where it is, as many as the flow counts
+    COUNTED = auto()
+    # the one value, nil for none, of a call whose nil stands for no result
+    ONE_VALUE = auto()
+    # in an expansion made before
+    EXPANDED = auto()
+
+
+@dataclass(frozen=True)
+class Routing:
+    """What routing a call reads of the function and the cart."""
+    facts: FunctionFacts
+    defined: Definitions
+    direct: AbstractSet[str]
+    native_functions: Mapping[int, "NativeEntry"]
+
+
+def numeric_route(op: ir.Call[ir.Lowered], facts: FunctionFacts, numbers: AbstractSet[ir.Value]) \
+        -> Optional[NumericRoute]:
+    """The numeric code of a call of a numeric builtin given only numbers, the emitted ones or those the flow types
+    as nothing else."""
+    if not isinstance(op.target, ir.Builtin) or op.arguments.tail is not None:
+        return None
+    name = op.target.name
+    if name in NUMERIC and NUMERIC[name].fix32 is not None:
+        symbol, arity, fixed = NUMERIC[name].fix32, NUMERIC[name].arity, True
+    elif name in ("min", "max", "mid"):
+        symbol, arity, fixed = name, NUMERIC[name].arity, False
+    else:
+        return None
+    values = op.arguments.prefix
+    if len(values) != arity or any(value not in numbers and not only(facts.get(value), NUM) for value in values):
+        return None
+    assert symbol is not None
+    return NumericRoute(symbol, fixed)
+
+
+def route(op: Invocation[ir.Lowered], target: ir.Direct | ir.Indirect | ir.Method | ir.Builtin, routing: Routing,
+          handing: Handing, numbers: AbstractSet[ir.Value]) -> Optional[NativeRoute]:
+    """How a call reaching target is made through a native entry or as numeric code, if it can be: `handing` is how
+    its trailing values reach it, `numbers` the values before it emitted as numbers."""
+    from .codegen import NATIVE_BUILTINS, ArgumentLayout
+    facts = routing.facts
+    arguments = known_passed(op)
+    if isinstance(op, ir.Call):
+        numeric = numeric_route(op, facts, numbers)
+        if numeric is not None:
+            return numeric
+    stored = False
+    callee: int | str
+    match target:
+        case ir.Direct(function):
+            stored = op.result_storage != ir.HEAP_STORAGE
+            found_entry = routing.native_functions.get(function)
+            if found_entry is None:
+                assert not stored, "planned storage call has no native entry"
+                return None
+            callee, entry = function, found_entry
+        case ir.Builtin(name) if name in routing.direct:
+            direct = facts.direct_entry(name, arguments)
+            if direct is None:
+                return None
+            callee, entry = direct.symbol, direct.entry
+        case ir.Builtin(name) if name in NATIVE_BUILTINS:
+            native = facts.fitting_entry(NATIVE_BUILTINS[name], arguments)
+            if native is None:
+                return None
+            callee, entry = native.symbol, native.entry
+            if name == "getmetatable" and op.result in facts.unprotected:
+                callee = "rt_raw_getmetatable"
+        case _:
+            return None
+    tail = arguments.tail
+    forward_varargs = entry.vararg and tail is not None and isinstance(routing.defined.operation(tail), ir.Variadic) \
+        and len(arguments.prefix) == len(entry.params)
+    count = ResultCount(0) if tail is None else ResultCount(1) if handing == Handing.ONE_VALUE else facts.count(tail)
+    input_types = facts.arguments(arguments, max(len(entry.params), len(arguments.prefix)))
+    known = len(arguments.prefix) + (count.value if count.value is not None else 0)
+    if entry.layout == ArgumentLayout.POSITIONAL:
+        for i, t in enumerate(entry.params):
+            if t != NUM:
+                continue
+            if i >= known and count.value is not None or i >= len(arguments.prefix) and count.value is None:
+                if i < len(entry.params) - len(entry.defaults):
+                    assert not stored, "planned storage call has a missing numeric argument"
+                    return None
+            elif input_types[i] != NUM:
+                assert not stored, "planned storage call has an unproven numeric argument"
+                return None
+    expanded = tail is not None and handing == Handing.EXPANDED
+    if expanded and entry.words is not None:
+        # words read one by one would be C for each result; the generic entry takes the expansion as it is
+        assert not stored, "planned storage call has an entry taking words"
+        return None
+    packed = entry.layout == ArgumentLayout.PACKED or expanded or (count.value is None and not forward_varargs)
+    return EntryRoute(callee, entry, count, expanded, forward_varargs, packed)
 
 
 CallPlan = ResumableTail | JoinedNumber | TailCall | OptionalValue | Expanded | Fixed | Dispatched | NativeFirst

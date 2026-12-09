@@ -12,7 +12,6 @@ from .c import Declaration as CDeclaration, KindChecks, Locals as CLocals, Type 
 from .lattice import ANY, BOOL, FALSE, FALSY, FUN, NIL, NONE, NUM, SCALAR, STR, TAB, TRUE, Body, constant_type, only, \
     operator_metamethods
 from .resolve import Binding, BindingKey, FunctionInfo, GlobalRef, LocalRef, UpvalueRef, binding_order
-from .builtin_facts import NUMERIC, rnd_picks
 from .results import ResultCount
 from .frame_tables import whole_call
 from .ownership import Lifetimes, Ownership, ownerships
@@ -29,8 +28,9 @@ from .bindings import BindingKind, Live, bindings, is_local
 from .value_liveness import liveness
 from .resumable import resumable_tail_calls
 from .borrows import CartEffects, borrows
-from .callplan import Dispatched, Expanded, Fixed, JoinedNumber, NativeFirst, OptionalValue, ResumableTail, TailCall, \
-    call_plans
+from .callplan import Dispatched, Expanded, Fixed, JoinedNumber, NativeFirst, NativeRoute, NumericRoute, OptionalValue, \
+    ResumableTail, Routing, TailCall, call_plans
+from .representation import CartReads, Repr, representations
 from .uses import UNUSED_SKIPPED, Node, Uses, result_bundles, value_uses
 from .slots import Counting, Handle, Holds, Kept, Layout, Placement, Repr as SlotRepr, SlotKind, read_elements, written_as
 from . import access
@@ -39,14 +39,6 @@ from .tabledata import Dictionary, Item, Positional, Run, Shaped, StringConstant
 
 if TYPE_CHECKING:
     from .codegen import CartGen, Dispatch, NativeEntry, ReturnKind
-
-
-class Repr(Enum):
-    NUMBER = auto()     # int32_t fixed-point bits
-    BOOLEAN = auto()    # a C bool truth value
-    SCALAR = auto()     # an rt_value that never holds a reference
-    VALUE = auto()      # an rt_value that may hold one
-
 
 
 # how many of a table's references its release bits cover (rt.c)
@@ -336,6 +328,14 @@ class FunctionEmitter:
                                            self.cart.type_summaries.globals.keys(), self.cart.is_builtin))
         self.iterator_plans = iterator_plans(self.function, self.flow, self.walks, self.cart.borrowed_loops, self.locals,
                                              self.definitions, self.cart.elements_of)
+        self.reprs = representations(self.function, self.info, self.flow, self.definitions, self.uses, self.bundles,
+                                     self.locals, self.owners, self.borrows, self.idioms, self.walks,
+                                     self.iterator_plans, self.call_plans,
+                                     CartReads(self.cart.fields, self.cart.tables, self.cart.elements_of,
+                                               self.cart.type_summaries.globals.keys(), self.cart.is_builtin,
+                                               self.cart.dispatches[self.info.index],
+                                               Routing(self.flow, self.definitions, self.cart.direct.keys(),
+                                                       self.cart.native_functions)))
         self.live = liveness(self.function, self.info, self.uses, self.locals, self.idioms)
 
     def is_local_binding(self, binding: Binding | ir.Cell) -> TypeGuard[LocalRef | ir.Cell]:
@@ -397,20 +397,19 @@ class FunctionEmitter:
         return f"rt_truthy({v})"
 
     def is_num(self, value: Member) -> bool:
-        return self.emitted(value).repr == Repr.NUMBER or only(self.type_of(value), NUM)
+        return isinstance(value, ir.Value) and self.reprs.is_number(value) or only(self.type_of(value), NUM)
 
     # ---- defining values ----
 
-    def define(self, value: ir.Value, repr: Repr, operand: CReference | CExpression) -> None:
+    def define(self, value: ir.Value, operand: CReference | CExpression) -> None:
         c = operand.code
-        if repr == Repr.VALUE and self.owners.values[value] == Ownership.SCALAR:
-            repr = Repr.SCALAR
-        snapshot = value in self.borrows.snapshots
-        if snapshot and repr == Repr.VALUE:
+        repr = self.reprs.values[value].repr
+        if self.reprs.values[value].owned:
             slot = self.slot()
             self.fill_copy(self.slot_ref(slot), c, self.owners.values[value])
             self.values[value] = Emitted(repr, self.slot_ref(slot), owned=slot)
             return
+        snapshot = value in self.borrows.snapshots
         if snapshot or isinstance(operand, CExpression):
             type = {Repr.NUMBER: CType.NUMBER, Repr.BOOLEAN: CType.BOOLEAN,
                     Repr.SCALAR: CType.VALUE, Repr.VALUE: CType.VALUE}[repr]
@@ -438,7 +437,7 @@ class FunctionEmitter:
         self.emit(f"{helper}(&{target}, {borrowed});")
 
     def define_owned(self, value: ir.Value, call: str) -> None:
-        if self.owners.values[value] == Ownership.SCALAR:
+        if self.reprs.values[value].repr == Repr.SCALAR:
             name = self.new_label("v", value)
             self.declare(CType.VALUE, name, call)
             self.values[value] = Emitted(Repr.SCALAR, name)
@@ -448,7 +447,7 @@ class FunctionEmitter:
         self.values[value] = Emitted(Repr.VALUE, self.slot_ref(slot), owned=slot)
 
     def result_slot(self, value: ir.Value) -> str:
-        if self.owners.values[value] == Ownership.SCALAR:
+        if self.reprs.values[value].repr == Repr.SCALAR:
             name = self.new_label("v", value)
             self.declare(CType.VALUE, name, "RT_NIL_V")
             self.values[value] = Emitted(Repr.SCALAR, name)
@@ -621,7 +620,6 @@ class FunctionEmitter:
         self.permanent: set[int] = set()
         self.expanded: dict[ir.Value, tuple[str, str, int]] = {}
         # calls that give one value or none, passed on as the one value or nil to an entry that reads nil as missing
-        self.value_tails: set[ir.Value] = set()
         self.iterators: dict[ir.Value, IteratorSlots] = {}
         self.numeric_loops: dict[ir.Value, tuple[str, str, str]] = {}
         self.pending_constructors: dict[ir.Value, list[Optional[ir.Value]]] = {}
@@ -675,7 +673,18 @@ class FunctionEmitter:
             self.c_locals.end_statement()
             if scoped:
                 self.emit("}")
+        self.check_representations()
         return self.assemble(node)
+
+    def check_representations(self) -> None:
+        """That every value and item was emitted as representation.py decided, which the decisions read before."""
+        for value, e in self.values.items():
+            planned = self.reprs.values[value]
+            assert e.repr == planned.repr and (e.owned is None or planned.owned), (value, e, planned)
+        for bundle, items in self.bundle_items.items():
+            planned_items = self.reprs.items.get(bundle, ())
+            assert [e.repr for e in items] == [item.repr for item in planned_items], (bundle, items, planned_items)
+        assert self.values.keys() == self.reprs.values.keys()
 
     def check_kinds(self, values: Iterable[ir.Value]) -> None:
         # numbers and booleans held unboxed were converted from values already checked here
@@ -737,12 +746,12 @@ class FunctionEmitter:
             for op in block.operations:
                 if not isinstance(op, ir.Phi):
                     continue
-                t = self.flow.get(op.result)
-                if t == NUM:
+                repr = self.reprs.values[op.result].repr
+                if repr == Repr.NUMBER:
                     name = self.new_label("phi", persistent=True)
                     self.declare(CType.NUMBER, name, "0")
                     self.values[op.result] = Emitted(Repr.NUMBER, name)
-                elif only(t, SCALAR):
+                elif repr == Repr.SCALAR:
                     name = self.new_label("phi", persistent=True)
                     self.declare(CType.VALUE, name, "RT_NIL_V")
                     self.values[op.result] = Emitted(Repr.SCALAR, name)
@@ -905,8 +914,7 @@ class FunctionEmitter:
             case ir.Phi():
                 pass
             case ir.Alias(result, value):
-                e = self.values[value]
-                self.define(result, e.repr, CReference(e.c))
+                self.define(result, CReference(self.values[value].c))
             case ir.Append():
                 self.append(op)
             case ir.AppendResults(owner, start, bundle):
@@ -954,40 +962,34 @@ class FunctionEmitter:
         from .lexer import GLYPH_GLOBALS
         if self.is_local_binding(binding):
             kind, name = self.binding_c(binding)
-            if kind == BindingKind.NUM:
-                self.define(result, Repr.NUMBER, CReference(name))
-            elif kind == BindingKind.SCALAR:
-                self.define(result, Repr.SCALAR, CReference(name))
-            elif kind == BindingKind.PARAM:
-                self.define(result, Repr.VALUE, CReference(name))
-            elif kind == BindingKind.ELEMENT:
+            if kind == BindingKind.ELEMENT:
                 e = self.values[self.element_values[binding]]
                 self.values[result] = Emitted(e.repr, e.c)
             elif kind == BindingKind.BOX:
-                self.define(result, Repr.VALUE, CReference(f"{name}->v"))
+                self.define(result, CReference(f"{name}->v"))
             elif kind == BindingKind.BUILDER:
                 self.emit(f"rt_builder_string(&{name});")
-                self.define(result, Repr.VALUE, CReference(f"{name}.str"))
+                self.define(result, CReference(f"{name}.str"))
             else:
-                self.define(result, Repr.VALUE, CReference(name))
+                self.define(result, CReference(name))
             return
         match binding:
             case UpvalueRef(var, index):
                 if var.boxed:
-                    self.define(result, Repr.VALUE, CReference(f"self->up[{index}].box->v"))
+                    self.define(result, CReference(f"self->up[{index}].box->v"))
                 else:
-                    self.define(result, Repr.VALUE, CReference(f"self->up[{index}].v"))
+                    self.define(result, CReference(f"self->up[{index}].v"))
             case GlobalRef("_ENV"):
-                self.define(result, Repr.VALUE, CReference("ENV"))
+                self.define(result, CReference("ENV"))
             case GlobalRef(name) if name in self.cart.type_summaries.globals:
-                self.define(result, Repr.VALUE, CReference(f"G[{self.cart.global_index(name)}]"))
+                self.define(result, CReference(f"G[{self.cart.global_index(name)}]"))
             case GlobalRef(name) if self.cart.is_builtin(name):
                 slot = self.slot()
                 wrapper = self.cart.builtin_wrapper(name)
                 self.emit(f"rt_closure_static(&{self.slot_ref(slot)}, {wrapper}, {self.cart.closure_handle(wrapper)});")
                 self.values[result] = Emitted(Repr.VALUE, self.slot_ref(slot), owned=slot)
             case GlobalRef(name):
-                self.define(result, Repr.VALUE, CReference(f"G[{self.cart.global_index(name)}]"))
+                self.define(result, CReference(f"G[{self.cart.global_index(name)}]"))
             case _:
                 raise AssertionError(f"unhandled binding {binding!r}")
 
@@ -1090,21 +1092,21 @@ class FunctionEmitter:
             return
         named = self.named_read(owner, self.flow.constants.get(key))
         if named is not None:
-            repr = Repr.NUMBER if named.form == Form.NUMBER else Repr.VALUE
-            self.define(result, repr, CExpression(named.code))
+            assert (named.form == Form.NUMBER) == self.reprs.is_number(result), "a read of the form it was planned"
+            self.define(result, CExpression(named.code))
             return
         if not self.is_num(key):
-            self.define(result, Repr.VALUE, CExpression(f"rt_get({o}, {k})"))
+            self.define(result, CExpression(f"rt_get({o}, {k})"))
             return
         kind = self.read_elements(owner)
         if kind is None:
-            self.define(result, Repr.VALUE, CExpression(f"rt_get_num({o}, {self.number_c(key)})"))
+            self.define(result, CExpression(f"rt_get_num({o}, {self.number_c(key)})"))
             return
         reach = Reach.WITHIN if result in self.flow.found_elements else Reach.TESTED
         read = self.cart.fields.element_read(o, self.flow.shape(owner).sites, kind, self.guard(owner), reach,
                                              self.element_key(key))
-        repr = Repr.NUMBER if read.form == Form.NUMBER else Repr.VALUE
-        self.define(result, repr, CExpression(read.code))
+        assert (read.form == Form.NUMBER) == self.reprs.is_number(result), "a read of the form it was planned"
+        self.define(result, CExpression(read.code))
 
     def element_key(self, key: ir.Value) -> ElementKey:
         constant = self.flow.constants.get(key)
@@ -1643,7 +1645,6 @@ class FunctionEmitter:
 
     def compute(self, op: ir.Compute[ir.Lowered]) -> None:
         operator, inputs, result = op.operator.value, op.inputs, op.result
-        t = self.flow.get(result)
         dispatch = self.cart.dispatches[self.info.index].get(result)
         # storage was planned only for an operator surely calling its metamethod straight, which the same decision
         # makes here
@@ -1662,29 +1663,27 @@ class FunctionEmitter:
             compared = self.compared_c(op)
             self.define_boolean(result, f"!{compared}" if op.operator == ir.Operator.NOT_EQUAL else compared)
             return
-        if operator in BITWISE_FIX32 and len(inputs) == 2:
+        if not self.reprs.is_number(result):
+            self.operator_into(op, self.result_slot(result))
+            return
+        if operator in BITWISE_FIX32:
             x, y = self.number_c(inputs[0]), self.number_c(inputs[1])
             self.define_number(result, f"fix32_{BITWISE_FIX32[operator]}(fix32_from_bits({x}), fix32_from_bits({y})).bits")
             return
         if operator == "~":
             self.define_number(result, f"rt_std_bnot({self.value_c(inputs[0])})")
             return
-        # a metamethod can give a number too, so only operands that can't run one take the numeric path
-        numeric = t == NUM and not self.flow.operation_facts[operation_key(op)].invokes
-        if operator == "-" and len(inputs) == 1 and numeric:
+        if operator == "-" and len(inputs) == 1:
             self.define_number(result, f"rt_nneg({self.number_c(inputs[0])})")
             return
-        if operator in DIVISION_FIX32 and numeric and type(divisor := self.flow.constants.get(inputs[1])) is int:
+        if operator in DIVISION_FIX32 and type(divisor := self.flow.constants.get(inputs[1])) is int:
             # written out, a division by a constant reduces to shifts and masks; by anything else it is rt_ndiv's
             # (and the others') one copy, as dividing 48 bits and pico-8's clamping are too much to repeat
             x, y = self.number_c(inputs[0]), f"((int32_t)0x{divisor & 0xFFFFFFFF:08x})"
             self.define_number(result, f"fix32_{DIVISION_FIX32[operator]}(fix32_from_bits({x}), fix32_from_bits({y})).bits")
             return
-        if operator in ARITH_C and len(inputs) == 2 and numeric:
-            x, y = self.number_c(inputs[0]), self.number_c(inputs[1])
-            self.define_number(result, f"rt_n{ARITH_C[operator]}({x}, {y})")
-            return
-        self.operator_into(op, self.result_slot(result))
+        x, y = self.number_c(inputs[0]), self.number_c(inputs[1])
+        self.define_number(result, f"rt_n{ARITH_C[operator]}({x}, {y})")
 
     def compared_c(self, op: ir.Compute[ir.Lowered]) -> str:
         """The runtime's comparison of a comparing operator's operands, which asks their metamethod where it needs
@@ -1840,7 +1839,7 @@ class FunctionEmitter:
             self.emit(f"rt_rawset({self.value_c(owner)}, RT_INT({start + i}), {self.value_of(item)});")
 
     def random(self, result: ir.Value, owner: ir.Value) -> None:
-        if rnd_picks(self.flow.get(owner)):
+        if not self.reprs.is_number(result):
             self.define_owned(result, f"rt_std_rnd({self.value_c(owner)})")
         elif self.is_num(owner):
             self.define_number(result, f"rt_rnd_limit({self.number_c(owner)})")
@@ -1981,14 +1980,14 @@ class FunctionEmitter:
         if bundle not in self.bundles:
             e = self.values[bundle]
             if index == 0:
-                self.define(result, e.repr, CReference(e.c))
+                self.define(result, CReference(e.c))
             else:
                 self.values[result] = Emitted(Repr.SCALAR, "RT_NIL_V")
             return
         if bundle in self.expanded:
             array, count, fixed = self.expanded[bundle]
             # the expansion is freed once its consumer has run
-            self.define(result, Repr.VALUE, CExpression(f"rt_arg({array}, {count}, {fixed + index})"))
+            self.define(result, CExpression(f"rt_arg({array}, {count}, {fixed + index})"))
             return
         if isinstance(source, ir.Variadic):
             self.values[result] = self.vararg(index)
@@ -1998,18 +1997,14 @@ class FunctionEmitter:
             self.values[result] = Emitted(Repr.SCALAR, "RT_NIL_V")
             return
         item = items[index]
-        # the only pick of a result, next to the call, takes its reference; any other reads it from the call
-        claims = self.bundles[bundle].pick_counts.get(index) == 1 and self.bundles[bundle].consumer is None \
-            and self.definitions[bundle].position.block == self.definitions[result].position.block
-        picked = Emitted(item.repr, item.c, owned=item.owned if claims else None)
-        if claims:
-            item.owned = None
-        if picked.repr == Repr.VALUE and self.owners.values[result] == Ownership.SCALAR:
-            picked.repr = Repr.SCALAR
-        if picked.owned is None:
-            self.define(result, picked.repr, CReference(picked.c))
-        else:
-            self.values[result] = picked
+        # the only pick of a result, next to the call, takes its reference (representation.py); any other reads it
+        # from the call
+        if not self.reprs.values[result].owned:
+            self.define(result, CReference(item.c))
+            return
+        assert item.owned is not None, "a pick takes the reference its item holds"
+        self.values[result] = Emitted(self.reprs.values[result].repr, item.c, owned=item.owned)
+        item.owned = None
 
     def release_bundle(self, bundle: ir.Value) -> None:
         local = self.block_local(bundle)
@@ -2118,18 +2113,17 @@ class FunctionEmitter:
             case TailCall():
                 self.tail_call(op)
             case OptionalValue(as_value):
-                item = self.native_call(op)
-                assert item is not None, "a fitting native entry made no call"
-                self.pass_optional(op.result, item, as_value)
+                self.pass_optional(op.result, self.native_call(op, self.reprs.routes[op.result]), as_value)
             case Expanded():
                 self.expand(op.result, lambda out, nout: self.call_into(op, out, nout))
             case Dispatched(dispatch, wanted):
                 self.bundle_items[op.result] = self.dispatched_call(op, dispatch, wanted)
             case NativeFirst(wanted, otherwise):
-                native = self.native_call(op)
-                if native is None:
+                route = self.reprs.routes.get(op.result)
+                if route is None:
                     self.unplanned_call(op, otherwise)
                     return
+                native = self.native_call(op, route)
                 self.bundle_items[op.result] = [native] if wanted >= 1 or native.owned is not None else []
             case TailCall() | Expanded() | Fixed():
                 self.unplanned_call(op, plan)
@@ -2175,9 +2169,10 @@ class FunctionEmitter:
             self.declare(CType.VALUE, held, callee)
             self.emit(f"rt_incref({held});")
             callee = held
+        routes = self.reprs.targets[op.result]
         if not dispatch.tested:
             closure = f"rt_closure_get({callee})" if callee is not None else None
-            item = self.dispatch_target(op, dispatch.targets[0], closure, wanted)
+            item = self.dispatch_target(op, dispatch.targets[0], routes[0], closure, wanted)
             if held is not None:
                 self.emit(f"rt_decref({held});")
             return [item] if wanted >= 1 or item.owned is not None else []
@@ -2190,7 +2185,7 @@ class FunctionEmitter:
         if captures:
             closure = self.new_label("cl")
             self.declare(CType.CLOSURE, closure, f"{value}.tag == RT_FUN_COUNTED ? rt_closure_get({value}) : NULL")
-        for i, target in enumerate(dispatch.targets):
+        for i, (target, route) in enumerate(zip(dispatch.targets, routes, strict=True)):
             last = i == len(dispatch.targets) - 1 and not dispatch.guarded
             lead = "" if i == 0 else "else "
             if isinstance(op, ir.Compute):
@@ -2199,7 +2194,7 @@ class FunctionEmitter:
                 assert value is not None, "a call telling its targets apart has the closure it tests"
                 test = self.identity_test(target, value, closure)
             self.emit(f"{lead}{{" if last else f"{lead}if ({test}) {{")
-            item = self.dispatch_target(op, target, closure, wanted)
+            item = self.dispatch_target(op, target, route, closure, wanted)
             if out is not None:
                 self.take_item(out, item)
             elif item.owned is not None:
@@ -2286,16 +2281,12 @@ class FunctionEmitter:
         return f"{value}.tag == RT_FUN_PINNED && {value}.idx == {self.cart.closure_handle(name)}"
 
     def dispatch_target(self, op: ir.Call[ir.Lowered] | ir.Compute[ir.Lowered], target: int | str,
-                        closure: Optional[str], wanted: int) -> Emitted:
+                        route: Optional[NativeRoute], closure: Optional[str], wanted: int) -> Emitted:
         """One target of a dispatched call called with its arguments: a cart function through its native entry,
         a builtin through the entry a call naming it would take."""
-        if isinstance(target, int):
-            item = self.native_call(op, ir.Direct(target), closure)
-            assert item is not None, "a dispatched function's native entry fits the call"
-            return item
-        item = self.native_call(op, ir.Builtin(target))
-        if item is not None:
-            return item
+        if route is not None:
+            return self.native_call(op, route, closure)
+        assert isinstance(target, str), "a dispatched function's native entry fits the call"
         arguments = known_passed(op)
         self.prepare_tail(arguments)
         args, n = self.arguments_array(arguments), self.arguments_count(arguments)
@@ -2338,7 +2329,6 @@ class FunctionEmitter:
         if as_value:
             assert item.owned is None, "a value handed on as the one argument is owned by what gave it"
             self.bundle_items[bundle] = [item]
-            self.value_tails.add(bundle)
             return
         self.expand_optional(bundle, item)
 
@@ -2448,71 +2438,33 @@ class FunctionEmitter:
         self.lines.append(f"resume_{k}:;")
         self.emit(f"if ({call}) {{ F->base.resume_at = {k}; return; }}")
 
-    def native_call(self, op: ir.Call[ir.Lowered] | ir.Compute[ir.Lowered],
-                    target: Optional[ir.Direct | ir.Indirect | ir.Method | ir.Builtin] = None,
-                    closure: Optional[str] = None) -> Optional[Emitted]:
-        """The call made through a native entry or straight to numeric code, if it has one: its single result
-        (an empty item for calls that give none). A call through a value, or an operator calling its metamethod,
-        names the target it reaches, and the C of the closure whose captures that takes."""
-        from .codegen import NATIVE_BUILTINS, ArgumentLayout
+    def native_call(self, op: ir.Call[ir.Lowered] | ir.Compute[ir.Lowered], route: NativeRoute,
+                    closure: Optional[str] = None) -> Emitted:
+        """The call made through a native entry or as numeric code, as its route says: its single result (an empty
+        item for calls that give none). A call through a value, or an operator calling its metamethod, passes the C
+        of the closure whose captures its target takes."""
+        from .codegen import ArgumentLayout
+        if isinstance(route, NumericRoute):
+            assert isinstance(op, ir.Call), "an operator is no numeric builtin"
+            return self.numeric_call(op, route)
         arguments = known_passed(op)
-        if target is None:
-            assert isinstance(op, ir.Call), "an operator names the target its dispatch reaches"
-            target = op.target
-        numeric = self.numeric_call(op) if isinstance(op, ir.Call) else None
-        if numeric is not None:
-            return numeric
+        entry, count, expanded, forward_varargs = route.entry, route.count, route.expanded, route.forward_varargs
         storage = None
-        match target:
-            case ir.Direct(function):
-                storage = self.storage_target(op.result_storage)
-                entry = self.cart.native_functions.get(function)
-                if entry is None:
-                    assert storage is None, "planned storage call has no native entry"
-                    return None
-                symbol = self.cart.function_name(self.res_function(function)) + "_" + entry.result.value[1]
-            case ir.Builtin(name) if name in self.cart.direct:
-                direct = self.flow.direct_entry(name, arguments)
-                if direct is None:
-                    return None
-                symbol, entry = direct.symbol, direct.entry
-            case ir.Builtin(name) if name in NATIVE_BUILTINS:
-                native = self.flow.fitting_entry(NATIVE_BUILTINS[name], arguments)
-                if native is None:
-                    return None
-                symbol, entry = native.symbol, native.entry
-                if name == "getmetatable" and op.result in self.flow.unprotected:
-                    symbol = "rt_raw_getmetatable"
-            case _:
-                return None
+        if isinstance(route.callee, int):
+            storage = self.storage_target(op.result_storage)
+            symbol = self.cart.function_name(self.res_function(route.callee)) + "_" + entry.result.value[1]
+        else:
+            symbol = route.callee
         tail = arguments.tail
         tail_source = self.definitions.operation(tail) if tail is not None else None
-        forward_varargs = entry.vararg and isinstance(tail_source, ir.Variadic) and len(arguments.prefix) == len(entry.params)
-        count = ResultCount(0) if tail is None else ResultCount(1) if tail in self.value_tails else self.flow.count(tail)
-        input_types = self.flow.arguments(arguments, max(len(entry.params), len(arguments.prefix)))
         known = len(arguments.prefix) + (count.value if count.value is not None else 0)
-        if entry.layout == ArgumentLayout.POSITIONAL:
-            for i, t in enumerate(entry.params):
-                if t != NUM:
-                    continue
-                if i >= known and count.value is not None or i >= len(arguments.prefix) and count.value is None:
-                    if i < len(entry.params) - len(entry.defaults):
-                        assert storage is None, "planned storage call has a missing numeric argument"
-                        return None
-                elif input_types[i] != NUM:
-                    assert storage is None, "planned storage call has an unproven numeric argument"
-                    return None
-        expanded = tail is not None and tail in self.expanded
-        if expanded and entry.words is not None:
-            # words read one by one would be C for each result; the generic entry takes the expansion as it is
-            assert storage is None, "planned storage call has an entry taking words"
-            return None
+        assert expanded == (tail is not None and tail in self.expanded), "a route made for the expansion there is"
         args = [storage or "NULL"] if entry.storage else []
         if entry.captures:
-            assert isinstance(target, ir.Direct), "only a cart function's entry takes captures"
+            assert isinstance(route.callee, int), "only a cart function's entry takes captures"
             args.append(closure if closure is not None else
-                        f"rt_closure_get(G[{self.cart.global_index(self.cart.function_globals[target.function])}])")
-        if entry.layout == ArgumentLayout.PACKED or expanded or (count.value is None and not forward_varargs):
+                        f"rt_closure_get(G[{self.cart.global_index(self.cart.function_globals[route.callee])}])")
+        if route.packed:
             if tail is not None and count.value is None and not expanded:
                 if isinstance(tail_source, ir.Variadic):
                     self.prepare_tail(arguments)
@@ -2609,19 +2561,9 @@ class FunctionEmitter:
         self.fill(self.slot_ref(slot), call)
         return Emitted(Repr.VALUE, self.slot_ref(slot), owned=slot)
 
-    def numeric_call(self, op: ir.Call[ir.Lowered]) -> Optional[Emitted]:
-        if not isinstance(op.target, ir.Builtin) or op.arguments.tail is not None:
-            return None
-        name = op.target.name
-        if name in NUMERIC and NUMERIC[name].fix32 is not None:
-            symbol, arity, fixed = NUMERIC[name].fix32, NUMERIC[name].arity, True
-        elif name in ("min", "max", "mid"):
-            symbol, arity, fixed = name, NUMERIC[name].arity, False
-        else:
-            return None
+    def numeric_call(self, op: ir.Call[ir.Lowered], route: NumericRoute) -> Emitted:
+        symbol, fixed = route.symbol, route.fixed
         values = op.arguments.prefix
-        if len(values) != arity or any(not self.is_num(v) for v in values):
-            return None
         args = []
         for value in values:
             n = self.new_label("n")
