@@ -5,6 +5,7 @@ from lbw.codegen import CartGen
 from lbw.compile import builtins_from
 from lbw.parser import parse
 from lbw.resolve import resolve
+from lbw.lattice import NUM, Body
 from conftest import EVALUATOR
 
 
@@ -245,3 +246,18 @@ def test_a_key_stored_with_what_may_be_nil_is_read_through_index(tmp_path, run_c
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['1', '7']
+
+
+def test_a_read_forwarded_to_what_was_written_has_the_written_value_s_facts():
+    tree = parse('''
+    function f(p) p.x = flr(rnd(3)) printh(p.x) end
+    function main() local p = {} f(p) p.x = nil f(p) return 0 end
+    ''')
+    res = resolve(tree)
+    cart = CartGen(tree, res, builtins_from(EVALUATOR, []), [], "fields.lua", True, folding=Folding.BUILTINS)
+    info = next(info for info in res.functions.values() if info.node is not None and info.node.name == "f")
+    function = cart.lowered_functions[info.index]
+    facts = cart.analyses.body(info.index, Body.GENERIC)
+    alias, = [op for block in function.blocks for op in block.operations if isinstance(op, ir.Alias)]
+    assert facts.get(alias.value) == NUM
+    assert facts.get(alias.result) == NUM
