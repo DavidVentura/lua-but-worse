@@ -3148,8 +3148,12 @@ class _Solver:
             if following.merged:
                 merged()
                 return
-            for batch in tuple(following.seen):
-                follow(batch)
+            # through the worklist rather than now, as watch does: following a batch reads along each of its tables'
+            # chains in turn, which catch up the same way, and would otherwise nest as deep as the longest chain
+            for batch in reversed(following.seen):
+                def catch_up(_new: frozenset[AbstractValue], batch: frozenset[int] = batch) -> None:
+                    follow(batch)
+                self.reactions.append((catch_up, self.bits({Primitive.TRUE})))
             return
         following = self.chain_followers[site, name] = _ChainFollowers([(follow, merged)])
         chain = self.chain(site, name)

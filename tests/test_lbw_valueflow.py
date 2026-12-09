@@ -1,4 +1,6 @@
 """The whole-cart value flow (lbw/valueflow.py): what each variable, parameter and field can hold."""
+import sys
+
 from lbw import ir, valueflow
 from lbw.cartfold import Folding
 from lbw.codegen import CartGen
@@ -1211,6 +1213,26 @@ def test_every_key_read_along_a_chain_finds_what_its_tables_hold_whether_or_not_
         assert numeric(flow.variable(variable(infos, "main", "a"))), depth
         assert Primitive.NIL in flow.variable(variable(infos, "main", "b")), depth
         assert {Primitive.STRING, Str(b"s")} & flow.variable(variable(infos, "main", "c")), depth
+
+
+def test_a_key_read_along_a_chain_longer_than_the_stack_is_deep_catches_up_with_it(monkeypatch):
+    # a chain only this long when it never merges, as it would past MEGAMORPHIC tables
+    monkeypatch.setattr(valueflow, "MEGAMORPHIC", 1 << 30)
+    depth = sys.getrecursionlimit()
+    links = "\n".join(f"t{i}.__index=t{i} t{i + 1}=setmetatable({{}},t{i})" for i in range(depth))
+    flow, infos = solved(f'''
+    t0={{x=1,y="s"}}
+    {links}
+    function main()
+      local t=t{depth}
+      local a,b=t.x
+      -- read only once the read of x has gone down the whole chain, so the read of y catches up with every link
+      if a then b=t.y end
+      return a,b
+    end
+    ''')
+    assert numeric(flow.variable(variable(infos, "main", "a")))
+    assert {Primitive.STRING, Str(b"s")} & flow.variable(variable(infos, "main", "b"))
 
 
 def test_a_read_along_a_chain_finds_nil_only_where_the_chain_can_end_at_a_table_missing_its_key():

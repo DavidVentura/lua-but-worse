@@ -11,7 +11,7 @@ known, and the operations reading its value read the constant through what picks
 The flow's values are per context, and a body serves the contexts its entry is reached through (ValueFlow.body_value),
 so a value is a constant here only where it is the same constant in each of them.
 """
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, replace
 from typing import Optional, TypeGuard, Union
 
@@ -66,23 +66,40 @@ class _Quiet:
                 named = constant if isinstance(constant, (bytes, int)) and not isinstance(constant, bool) else None
                 sites = frozenset(table.site for table in tables)
                 return not self.tables.index_invokes(Shapes(sites), mode, named) \
-                    and (mode == ir.IndexMode.RAW or all(self.chain_ends(site, set()) for site in sites))
+                    and (mode == ir.IndexMode.RAW or all(self.chain_ends(site) for site in sites))
             case ir.Call(_, ir.Builtin(name)):
                 facts = self.facts[name]
                 return not (facts.fails or facts.writes or facts.array_writes or facts.external or facts.suspends
                             or facts.calls != Calls.NEVER)
         return False
 
-    def chain_ends(self, site: int, below: set[int]) -> bool:
+    def chain_ends(self, site: int) -> bool:
         """Whether every chain of __index tables from the site's tables ends: one that comes back round fails the read
         once it has gone round often enough."""
-        if site in below:
-            return False
-        below.add(site)
-        ends = all(self.chain_ends(handler.site, below) for handler in self.flow.handlers(frozenset({site}), ("__index",))
-                   if isinstance(handler, Table))
-        below.discard(site)
-        return ends
+        # depth first with a stack of its own, as a chain can be longer than Python's stack is deep: a chain comes back
+        # round where it reaches a table still on the path to it
+        on_path = {site}
+        ended: set[int] = set()
+        path = [(site, self.next_handlers(site))]
+        while path:
+            below, handlers = path[-1]
+            handler = next(handlers, None)
+            if handler is None:
+                path.pop()
+                on_path.discard(below)
+                ended.add(below)
+                continue
+            if handler in on_path:
+                return False
+            if handler in ended:
+                continue
+            on_path.add(handler)
+            path.append((handler, self.next_handlers(handler)))
+        return True
+
+    def next_handlers(self, site: int) -> Iterator[int]:
+        return iter([handler.site for handler in self.flow.handlers(frozenset({site}), ("__index",))
+                     if isinstance(handler, Table)])
 
     def operator(self, op: ir.Compute[ir.Lowered]) -> bool:
         operands = [self.values(value) for value in op.inputs]
