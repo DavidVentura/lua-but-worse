@@ -139,3 +139,29 @@ def unlowered_analyses(res, functions, summaries):
                    if (points := flow.context_points.get(context)) is not None}
              for fid, function in functions.items()}
     return FunctionAnalyses(res, functions, summaries, reach)
+
+
+def emitted_functions(source, kind_checks=KindChecks.TRUSTED):
+    """Each FunctionEmitter compiling source makes, once it has generated its function: what a pass of the emitter
+    is given is then its function, flow facts and cart, as compiling made them."""
+    from lbw.backend import FunctionEmitter
+    found = []
+    original = FunctionEmitter.generate
+
+    def recording(self):
+        lines = original(self)
+        found.append(self)
+        return lines
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(FunctionEmitter, "generate", recording)
+        compile_source(EVALUATOR, source, test_hooks=True, kind_checks=kind_checks)
+    return found
+
+
+def emitted_function(source, name, kind_checks=KindChecks.TRUSTED):
+    """The one body of the function of this name compiling source emits."""
+    found = [emitter for emitter in emitted_functions(source, kind_checks)
+             if emitter.info.node is not None and emitter.info.node.name == name]
+    assert len(found) == 1, f"{len(found)} bodies of {name}"
+    return found[0]

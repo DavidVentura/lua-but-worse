@@ -25,6 +25,7 @@ from .calls import Invocation, known_passed, passed
 from .controlflow import specialised
 from .construction import first_metatables
 from .valueflow import kind as value_kind
+from .walks import WalkStep, walk_steps
 from .slots import Bound, Counting, Handle, Holds, Kept, Layout, Placement, Repr as SlotRepr, SlotKind, joined, written_as
 from . import access
 from .fieldcode import CRead, ElementKey, Form, Guard, Reach
@@ -63,14 +64,6 @@ class Proof(Enum):
     PRESENT = auto()    # of the slot's kind and not nil, so its stored form is written directly
     ABSENT = auto()     # nil, which every kind keeps as zero
     UNPROVEN = auto()   # converted, and checked, by the runtime
-
-
-class WalkStep(Enum):
-    """How a pairs or ipairs loop that walks its table itself, rather than what __pairs or __ipairs gave, steps."""
-    # each key and value counted, a pairs loop's key also kept to find its place again if the body moved it
-    COUNTED = auto()
-    # lent from the table, which the body can't write
-    LENT = auto()
 
 
 class Walked(Enum):
@@ -385,7 +378,7 @@ class FunctionEmitter:
     def analyze(self) -> None:
         self.flow = self.cart.analyses.body(self.info.index, self.body)
         self.blocks = {block.index: block for block in self.function.blocks}
-        self.walks = self.find_walks()
+        self.walks = walk_steps(self.function, self.flow, self.cart.borrowed_loops)
         self.order = [block.index for block in self.function.blocks]
         self.definitions: dict[ir.Value, tuple[int, int, ir.Operation[ir.Lowered]]] = {}
         for block in self.function.blocks:
@@ -549,16 +542,6 @@ class FunctionEmitter:
                     case ir.IteratorNext(result, _, state, _, _, _) if state in self.walks:
                         borrows[result] = (state,)
         return borrows
-
-    def find_walks(self) -> dict[ir.Value, WalkStep]:
-        """The pairs and ipairs loops that walk their table themselves, by state: every one no __pairs or __ipairs
-        can take over."""
-        states = {op.result for block in self.function.blocks for op in block.operations
-                  if isinstance(op, ir.IteratorState) and op.kind.visit in (ir.Visit.ENTRIES, ir.Visit.SEQUENCE)
-                  and not self.flow.operation_facts[operation_key(op)].custom_iteration}
-        return {op.state: WalkStep.LENT if op.loop in self.cart.borrowed_loops else WalkStep.COUNTED
-                for block in self.function.blocks for op in block.operations
-                if isinstance(op, ir.IteratorNext) and op.state in states}
 
     def binding_kinds(self) -> None:
         self.kinds: dict[Live, str] = {}
