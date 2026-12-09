@@ -9,6 +9,7 @@ from enum import Enum
 from typing import TYPE_CHECKING, Callable, Mapping, Optional
 
 from . import ir
+from .bindings import BindingKind
 from .resolve import LocalRef, UpvalueRef
 from .flow_facts import operation_key
 from .table_writes import Keys, OperationEffects, Writes, overlaps
@@ -100,7 +101,7 @@ def written_after_building(functions: Mapping[int, ir.Function[ir.Lowered]],
 
 
 def whole_call(definitions: Callable[[ir.Value], Optional[ir.Operation[ir.Lowered]]],
-               kind_of: Callable[[LocalRef], Optional[str]],
+               kind_of: Callable[[LocalRef], Optional[BindingKind]],
                value: ir.Value) -> bool:
     """Whether the value is one the frame doesn't own and that something else keeps alive for the whole call: a
     parameter the backend borrows from the caller, or an upvalue never assigned, which the closure holds."""
@@ -111,7 +112,7 @@ def whole_call(definitions: Callable[[ir.Value], Optional[ir.Operation[ir.Lowere
         return False
     match op.binding:
         case LocalRef():
-            return kind_of(op.binding) == "param"
+            return kind_of(op.binding) == BindingKind.PARAM
         case UpvalueRef(var):
             return not var.reassigned
     return False

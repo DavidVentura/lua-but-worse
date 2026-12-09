@@ -11,8 +11,8 @@ from .c import Declaration as CDeclaration, KindChecks, Locals as CLocals, Type 
     closure_signature, kinds, render_scratch
 from .lattice import ANY, BOOL, FALSE, FALSY, FUN, NIL, NONE, NUM, SCALAR, STR, TAB, TRUE, Body, constant_type, only, \
     operator_metamethods
-from .liveness import color_locals, solve
-from .resolve import Binding, BindingKey, FunctionInfo, GlobalRef, LocalRef, UpvalueRef, Var, binding_order
+from .liveness import solve
+from .resolve import Binding, BindingKey, FunctionInfo, GlobalRef, LocalRef, UpvalueRef, binding_order
 from .builtin_facts import NUMERIC, rnd_picks
 from .results import ResultCount
 from .frame_tables import whole_call
@@ -28,6 +28,7 @@ from .valueflow import kind as value_kind
 from .walks import WalkStep, walk_steps
 from .definitions import definitions
 from .idioms import DataRun, idioms
+from .bindings import BindingKind, Live, bindings, is_local
 from .uses import UNUSED_SKIPPED, Node, Uses, result_bundles, value_uses
 from .slots import Bound, Counting, Handle, Holds, Kept, Layout, Placement, Repr as SlotRepr, SlotKind, joined, written_as
 from . import access
@@ -151,8 +152,6 @@ class Disturbance(Enum):
 # what a borrowed value was read from, whose change can free it: a binding or a bundle, or where a read of a field
 # or a global found it
 ValueSource = Binding | ir.Cell | FieldSource | GlobalSource | ir.Value
-# what liveness follows: values, and the bindings a frame holds references in
-Live = ir.Value | Binding | ir.Cell
 
 
 @dataclass(frozen=True)
@@ -267,7 +266,7 @@ class FunctionEmitter:
         self.takes_arena = False
         self.resume_points = 0
         self.values: dict[ir.Value, Emitted] = {}
-        self.bindings: dict[Live, tuple[str, str]] = {}     # binding -> (kind, C name)
+        self.bindings: dict[Live, tuple[BindingKind, str]] = {}     # binding -> (kind, C name)
         self.binding_slot: dict[Live, int] = {}
 
     # ---- output ----
@@ -379,88 +378,9 @@ class FunctionEmitter:
                              self.cart.unread_globals)
         self.uses: Uses = value_uses(self.function, self.idioms, self.walks.keys())
         self.bundles = result_bundles(self.function, self.uses)
-        self.borrows = self.find_borrows()
-        # generic for loops call their iterator at their own statement: those calls are loop steps too
-        self.loop_steps = {op.source.expression for block in self.function.blocks for op in block.operations
-                           if isinstance(op, ir.Call) and isinstance(op.target, (ir.Indirect, ir.Builtin))
-                           and self.is_loop_step(op)}
-        self.binding_kinds()
-        self.colors: dict[Var, str] = {}
-        if self.resumable:
-            # in a coroutine frame, locals whose lives never overlap share a field
-            for kind, prefix in (("num", "n"), ("scalar", "s")):
-                variables = frozenset(b.var for b, k in self.kinds.items() if k == kind and isinstance(b, LocalRef))
-                for var, color in color_locals(self.function, variables).items():
-                    self.colors[var] = f"{prefix}{color}"
+        self.locals = bindings(self.function, self.flow, self.info, self.definitions, self.idioms, self.walks.keys(),
+                               self.info.index in self.cart.coroutine_bodies, self.resumable)
         self.liveness()
-
-    def find_borrows(self) -> dict[Live, tuple[Live, ...]]:
-        borrows: dict[Live, tuple[Live, ...]] = {}
-        for block in self.function.blocks:
-            for op in block.operations:
-                match op:
-                    case ir.Load(result, binding) if self.is_local_binding(binding):
-                        borrows[result] = (binding,)
-                    case ir.LoadIndex(result, owner, _, ir.IndexMode.LUA):
-                        borrows[result] = (owner,)
-                    case ir.Alias(result, value):
-                        borrows[result] = (value,)
-                    case ir.Pick(result, bundle, _):
-                        borrows[result] = (bundle,)
-                    case ir.IteratorNext(result, ir.IteratorKind.ALL, state, _, _, _):
-                        borrows[result] = (state,)
-                    case ir.IteratorNext(result, _, state, _, _, _) if state in self.walks:
-                        borrows[result] = (state,)
-        return borrows
-
-    def binding_kinds(self) -> None:
-        self.kinds: dict[Live, str] = {}
-        stored: dict[LocalRef | ir.Cell, list[ir.Store[ir.Lowered]]] = {}
-        for block in self.function.blocks + self.function.unreachable:
-            for op in block.operations:
-                if isinstance(op, ir.Store) and self.is_local_binding(op.binding):
-                    stored.setdefault(op.binding, []).append(op)
-        params = {binding.var: i for i, binding in enumerate(self.function.params)}
-        for binding in set(stored) | set(self.function.params):
-            if isinstance(binding, ir.Cell):
-                self.kinds[binding] = "slot"
-                continue
-            var = binding.var
-            t = self.flow.var_types.get(id(var), ANY)
-            if var.boxed:
-                self.kinds[binding] = "box"
-            elif any(operation_key(op) in self.idioms.appends for op in stored.get(binding, ())):
-                self.kinds[binding] = "builder"
-            elif t == NUM:
-                self.kinds[binding] = "num"
-            elif only(t, SCALAR):
-                self.kinds[binding] = "scalar"
-            elif var in params and not var.reassigned and self.info.index not in self.cart.coroutine_bodies:
-                # a coroutine's arguments are held only by the coresume that starts it, and its frame outlives that
-                self.kinds[binding] = "param"
-            elif self.borrowed_element(binding, stored.get(binding, ())):
-                self.kinds[binding] = "element"
-            else:
-                self.kinds[binding] = "slot"
-
-    def borrowed_element(self, binding: LocalRef, stores: Sequence[ir.Store[ir.Lowered]]) -> bool:
-        # a loop variable lends what the iterator gave until its next step overwrites it
-        if binding.var.reassigned or len(stores) != 1:
-            return False
-        source = self.definitions.operation(stores[0].value)
-        if not isinstance(source, ir.Pick):
-            return False
-        step = self.definitions.operation(source.bundle)
-        if isinstance(step, ir.IteratorNext) or isinstance(step, ir.Call) and step.source.expression in self.loop_steps:
-            self.borrows[binding] = (stores[0].value,)
-            return True
-        return False
-
-    def is_loop_step(self, op: ir.Call[ir.Lowered]) -> bool:
-        # the call a generic for makes reads its control variable from the loop's cell
-        control = op.arguments.prefix[1] if len(op.arguments.prefix) == 2 else None
-        source = self.definitions.operation(control) if control is not None else None
-        return isinstance(source, ir.Load) and isinstance(source.binding, ir.Cell)
 
     def liveness(self) -> None:
         use_sets, def_sets = {}, {}
@@ -483,7 +403,7 @@ class FunctionEmitter:
         match op:
             case ir.Load(result, binding) if self.is_local_binding(binding) and result in self.uses:
                 return {binding}
-            case ir.Store(binding, _, False) if self.kinds.get(binding) == "box":
+            case ir.Store(binding, _, False) if self.locals.kind(binding) == BindingKind.BOX:
                 return {binding}
             case ir.Store(binding, _, _) if operation_key(op) in self.idioms.appends:
                 return {binding}
@@ -493,7 +413,7 @@ class FunctionEmitter:
 
     def binding_definitions(self, op: ir.Operation[ir.Lowered]) -> set[Live]:
         if isinstance(op, ir.Store) and self.is_local_binding(op.binding) \
-                and (op.fresh or self.kinds.get(op.binding) != "box"):
+                and (op.fresh or self.locals.kind(op.binding) != BindingKind.BOX):
             return {op.binding}
         return set()
 
@@ -501,7 +421,7 @@ class FunctionEmitter:
         return {op.result for op in self.blocks[index].operations if isinstance(op, ir.Phi)}
 
     def is_local_binding(self, binding: Binding | ir.Cell) -> TypeGuard[LocalRef | ir.Cell]:
-        return isinstance(binding, ir.Cell) or isinstance(binding, LocalRef) and binding.var.func is self.info
+        return is_local(binding, self.info)
 
     # ---- what operations can do to borrowed values ----
 
@@ -527,7 +447,7 @@ class FunctionEmitter:
                 return operation_key(op) not in self.idioms.constructors
             case ir.Store(binding, _):
                 # storing over a local's reference can free the table it held, and everything read from it
-                return self.kinds.get(binding, "slot") not in ("num", "scalar")
+                return (self.locals.kind(binding) or BindingKind.SLOT) not in (BindingKind.NUM, BindingKind.SCALAR)
         return False
 
     def needs_snapshot(self, value: ir.Value, validity: Validity, source: Optional[ValueSource]) -> bool:
@@ -785,7 +705,7 @@ class FunctionEmitter:
         e = self.values[value]
         holder = value
         while e.owned is None:
-            borrowed = self.borrows.get(holder)
+            borrowed = self.locals.borrows.get(holder)
             if borrowed is None:
                 return None
             source = borrowed[0]
@@ -797,7 +717,7 @@ class FunctionEmitter:
             if bound is None:
                 return None
             kind, name = bound
-            if kind != "slot" or name != e.c or source not in held or source not in ending:
+            if kind != BindingKind.SLOT or name != e.c or source not in held or source not in ending:
                 return None
             return Taken(name, source)
         if e.repr != Repr.VALUE or holder not in ending or holder in self.bundle_items or holder in self.iterators:
@@ -830,11 +750,11 @@ class FunctionEmitter:
         if bound is None:
             return
         kind, name = bound
-        if kind == "slot":
+        if kind == BindingKind.SLOT:
             self.emit(self.release_c(name, self.binding_ownership(binding)))
-        elif kind == "box":
+        elif kind == BindingKind.BOX:
             self.emit(f"if ({name}) {{ rt_box_decref({name}); {name} = NULL; }}")
-        elif kind == "builder":
+        elif kind == BindingKind.BUILDER:
             self.emit(f"rt_builder_clear(&{name});")
 
     def binding_ownership(self, binding: Live) -> Ownership:
@@ -876,7 +796,7 @@ class FunctionEmitter:
         result, pending = set(items), list(items)
         while pending:
             item = pending.pop()
-            for source in self.borrows.get(item, ()):
+            for source in self.locals.borrows.get(item, ()):
                 if source not in result:
                     result.add(source)
                     pending.append(source)
@@ -889,7 +809,7 @@ class FunctionEmitter:
         results = set(ir.results(op))
         items = {item for item in self.with_sources(results | used | self.binding_uses(op) | defined)
                  if item in self.live_before or item in results
-                 or item in defined and self.kinds.get(item) != "slot"}
+                 or item in defined and self.locals.kind(item) != BindingKind.SLOT}
         self.release_set(items - live_after - self.taken_here)
 
     def edge(self, source: ir.Block[ir.Lowered], target: int, dying: set[Live]) -> list[str]:
@@ -970,7 +890,7 @@ class FunctionEmitter:
         # every local starts here, on entry only: declared where first touched, a later block could reset it
         for block in self.function.blocks:
             for op in block.operations:
-                if isinstance(op, (ir.Load, ir.Store)) and op.binding in self.kinds:
+                if isinstance(op, (ir.Load, ir.Store)) and op.binding in self.locals.kinds:
                     self.binding_c(op.binding)
         self.returning_calls = self.calls_returned() if self.resumable else frozenset()
         for block in self.function.blocks:
@@ -1020,24 +940,24 @@ class FunctionEmitter:
         positional = self.native_entry if self.positional_entry else None
         for i, binding in enumerate(self.function.params):
             var = binding.var
-            kind = self.kinds.get(binding, "param" if not var.reassigned else "slot")
+            kind = self.locals.kind(binding) or (BindingKind.PARAM if not var.reassigned else BindingKind.SLOT)
             arg = argument_or_nil(i)
             if positional is not None:
                 arg = f"RT_NUM_BITS(a{i})" if positional.params[i] == NUM else f"a{i}"
             t = self.flow.initial.get(binding, ANY)
             if self.cart.kind_checks == KindChecks.CHECKED and t not in (NONE, ANY):
                 self.emit(f"rt_check_kind({arg}, {kinds(t)}, {self.where()});")
-            if kind == "num":
-                name = self.c_locals.reference(self.colors.get(var, f"n_{var.name}_{i}" if var.name.isidentifier() else f"n{i}"))
+            if kind == BindingKind.NUM:
+                name = self.c_locals.reference(self.locals.colors.get(var, f"n_{var.name}_{i}" if var.name.isidentifier() else f"n{i}"))
                 self.declare(CType.NUMBER, name, f"a{i}" if positional is not None and positional.params[i] == NUM
                              else f"{arg}.num.bits" if positional is not None else f"args[{i}].num.bits")
-            elif kind == "param":
+            elif kind == BindingKind.PARAM:
                 name = self.c_locals.reference(f"p{i}")
                 self.declare(CType.VALUE, name, arg)
-            elif kind == "scalar":
-                name = self.c_locals.reference(self.colors.get(var, f"s{i}"))
+            elif kind == BindingKind.SCALAR:
+                name = self.c_locals.reference(self.locals.colors.get(var, f"s{i}"))
                 self.declare(CType.VALUE, name, arg)
-            elif kind == "box":
+            elif kind == BindingKind.BOX:
                 name = self.new_box()
                 self.emit(f"{name} = rt_box_new({arg});")
             else:
@@ -1086,28 +1006,28 @@ class FunctionEmitter:
         else:
             self.emit(f"rt_store(&{e.c}, {self.value_c(incoming)});")
 
-    def binding_c(self, binding: Binding | ir.Cell) -> tuple[str, str]:
+    def binding_c(self, binding: Binding | ir.Cell) -> tuple[BindingKind, str]:
         if binding in self.bindings:
             return self.bindings[binding]
-        kind = self.kinds.get(binding, "slot")
-        color = self.colors.get(binding.var) if isinstance(binding, LocalRef) else None
+        kind = self.locals.kind(binding) or BindingKind.SLOT
+        color = self.locals.colors.get(binding.var) if isinstance(binding, LocalRef) else None
         if color and self.c_locals.reference(color) in self.parameter_names:
             # sharing a parameter's field: the parameter's value is already there, and the local is stored before
             # it is ever read
             self.bindings[binding] = (kind, self.c_locals.reference(color))
             return self.bindings[binding]
-        if kind == "num":
+        if kind == BindingKind.NUM:
             name = self.c_locals.reference(color) if color else self.new_label("n", persistent=True)
             self.declare(CType.NUMBER, name, "0")
-        elif kind == "scalar":
+        elif kind == BindingKind.SCALAR:
             name = self.c_locals.reference(color) if color else self.new_label("s", persistent=True)
             self.declare(CType.VALUE, name, "RT_NIL_V")
-        elif kind == "box":
+        elif kind == BindingKind.BOX:
             name = self.new_box()
-        elif kind == "builder":
+        elif kind == BindingKind.BUILDER:
             name = self.owned_name(f"sb{len(self.builders)}")
             self.builders.append(name)
-        elif kind == "element":
+        elif kind == BindingKind.ELEMENT:
             name = ""
         else:
             slot = self.slot()
@@ -1149,7 +1069,7 @@ class FunctionEmitter:
         for item in items:
             if not isinstance(item, ir.Value):
                 bound = self.bindings.get(item)
-                if bound is not None and bound[0] == "slot":
+                if bound is not None and bound[0] == BindingKind.SLOT:
                     slots.add(bound[1])
                 continue
             slots |= {self.slot_ref(slot) for slot in self.iterator_slots(item)}
@@ -1289,18 +1209,18 @@ class FunctionEmitter:
         from .lexer import GLYPH_GLOBALS
         if self.is_local_binding(binding):
             kind, name = self.binding_c(binding)
-            if kind == "num":
+            if kind == BindingKind.NUM:
                 self.define(result, Repr.NUMBER, CReference(name), Validity.BINDING, binding)
-            elif kind == "scalar":
+            elif kind == BindingKind.SCALAR:
                 self.define(result, Repr.SCALAR, CReference(name), Validity.BINDING, binding)
-            elif kind == "param":
+            elif kind == BindingKind.PARAM:
                 self.define(result, Repr.VALUE, CReference(name))
-            elif kind == "element":
+            elif kind == BindingKind.ELEMENT:
                 e = self.values[self.element_values[binding]]
                 self.values[result] = Emitted(e.repr, e.c, validity=e.validity, source=e.source, pinned=e.pinned)
-            elif kind == "box":
+            elif kind == BindingKind.BOX:
                 self.define(result, Repr.VALUE, CReference(f"{name}->v"), Validity.MUTABLE)
-            elif kind == "builder":
+            elif kind == BindingKind.BUILDER:
                 self.emit(f"rt_builder_string(&{name});")
                 self.define(result, Repr.VALUE, CReference(f"{name}.str"), Validity.BINDING, binding)
             else:
@@ -1346,27 +1266,28 @@ class FunctionEmitter:
 
     def store(self, binding: Binding | ir.Cell, value: ir.Value, fresh: bool) -> None:
         from .codegen import CodegenError
-        if self.is_local_binding(binding) and self.kinds.get(binding) in ("slot", "num", "scalar", "builder") \
+        if self.is_local_binding(binding) \
+                and self.locals.kind(binding) in (BindingKind.SLOT, BindingKind.NUM, BindingKind.SCALAR, BindingKind.BUILDER) \
                 and binding not in self.live_here:
             # nothing reads the local again
             return
         if self.is_local_binding(binding):
             kind, name = self.binding_c(binding)
-            if kind == "num":
+            if kind == BindingKind.NUM:
                 self.emit(f"{name} = {self.number_c(value)};")
-            elif kind == "scalar":
+            elif kind == BindingKind.SCALAR:
                 self.emit(f"{name} = {self.value_c(value)};")
-            elif kind == "element":
+            elif kind == BindingKind.ELEMENT:
                 self.element_values[binding] = value
-            elif kind == "builder":
+            elif kind == BindingKind.BUILDER:
                 self.emit(f"rt_builder_set(&{name}, {self.value_c(value)});")
-            elif kind == "box":
+            elif kind == BindingKind.BOX:
                 if fresh:
                     self.emit(f"if ({name}) rt_box_decref({name});")
                     self.emit(f"{name} = rt_box_new({self.value_c(value)});")
                 else:
                     self.emit(f"rt_store(&{name}->v, {self.value_c(value)});")
-            elif kind == "param":
+            elif kind == BindingKind.PARAM:
                 raise AssertionError("a parameter that is never reassigned was stored to")
             else:
                 # a local nothing live is in was released where it died; a parameter's slot it shares may still
@@ -1855,7 +1776,7 @@ class FunctionEmitter:
         return frozenset(i for i, value in enumerate(values)
                          if isinstance(value, ir.Value)
                          and self.ownership[value] not in (Ownership.SCALAR, Ownership.IMMORTAL_REFERENCE)
-                         and whole_call(self.definitions.operation, self.kinds.get, value)
+                         and whole_call(self.definitions.operation, self.locals.kind, value)
                          and self.cart.lendable(site, allocate.keys[i]))
 
     def given_values(self, values: Sequence[Member], counted: list[int]) -> dict[int, Taken]:
@@ -2293,11 +2214,11 @@ class FunctionEmitter:
         if self.is_local_binding(binding):
             kind, name = self.binding_c(binding)
             match kind:
-                case "slot" | "param":
+                case BindingKind.SLOT | BindingKind.PARAM:
                     return name
-                case "box":
+                case BindingKind.BOX:
                     return f"{name}->v"
-                case "element":
+                case BindingKind.ELEMENT:
                     return self.value_of(self.values[self.element_values[binding]])
             raise AssertionError(f"a table held by a {kind} local")
         match binding:
@@ -3128,7 +3049,7 @@ class FunctionEmitter:
         # the loop variable has to be the one lending the element
         for block in self.function.blocks:
             for op in block.operations:
-                if isinstance(op, ir.Store) and self.kinds.get(op.binding) == "element":
+                if isinstance(op, ir.Store) and self.locals.kind(op.binding) == BindingKind.ELEMENT:
                     source = self.definitions.operation(op.value)
                     if isinstance(source, ir.Pick) and source.bundle == step.result:
                         return True
