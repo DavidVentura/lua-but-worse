@@ -208,6 +208,15 @@ def append_form(op: ir.Append[ir.Lowered], facts: FunctionFacts, expanded: Abstr
     return AppendForm.VALUE
 
 
+def puts_metatable(op: ir.SetMetatable[ir.Lowered], facts: FunctionFacts, first_metatables: AbstractSet[int],
+                   cart: CartWrites) -> bool:
+    """Whether a setmetatable gives a table just built, which has none, a metatable that is a table of the heap
+    or nil: nothing it checks can fail and there is nothing to release, so the metatable goes straight in."""
+    meta = facts.shape(op.metatable)
+    return id(op) in first_metatables and only(facts.get(op.metatable), TAB | NIL) \
+        and not meta.unknown and not any(site in cart.fields.framed for site in meta.sites)
+
+
 def lent_fields(allocate: ir.Allocate[ir.Lowered], values: Sequence[Optional[ir.Value]], owners: Ownerships,
                 defined: Definitions, held: Bindings, cart: CartWrites) -> frozenset[int]:
     """Of a constructor's values, by position, those a table in this frame's storage holds without a reference

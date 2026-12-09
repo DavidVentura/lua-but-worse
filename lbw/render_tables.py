@@ -11,7 +11,7 @@ from .flow_facts import operation_key
 from .idioms import DataRun
 from .representation import Repr
 from .writes import AppendForm, ElementStore, ElementsSet, GenericWrite, NamedWrite, StoreForm, append_form, \
-    counted_values, index_write, written_elements
+    counted_values, index_write, puts_metatable, written_elements
 from .slots import Handle, Holds, Kept, Layout, Placement, Repr as SlotRepr, SlotKind, read_elements
 from .fieldcode import ElementKey, Form, Guard, Reach, WriteForm
 from .tabledata import Dictionary, Item, Positional, Run, Shaped, StringConstant, TableData, TableRef, encode
@@ -587,7 +587,7 @@ class Tables(Arguments):
             self.store_metatable(op, self.value_c(owner))
             return
         taken = self.take(owner)
-        if taken is None and not self.puts_metatable(op):
+        if taken is None and not puts_metatable(op, self.flow, self.first_metatables, self.writes):
             self.define_owned(result, f"rt_std_setmetatable({self.value_c(owner)}, {self.value_c(metatable)})")
             return
         if taken is None:
@@ -602,16 +602,9 @@ class Tables(Arguments):
         self.give_up(taken)
         self.values[result] = Emitted(Repr.VALUE, self.slot_ref(slot), owned=slot)
 
-    def puts_metatable(self, op: ir.SetMetatable[ir.Lowered]) -> bool:
-        """Whether a setmetatable gives a table just built, which has none, a metatable that is a table of the heap
-        or nil: nothing it checks can fail and there is nothing to release, so the metatable goes straight in."""
-        meta = self.flow.shape(op.metatable)
-        return id(op) in self.first_metatables and only(self.flow.get(op.metatable), TAB | NIL) \
-            and not meta.unknown and not any(site in self.cart.fields.framed for site in meta.sites)
-
     def store_metatable(self, op: ir.SetMetatable[ir.Lowered], table: str) -> None:
         """Sets the metatable of a table, given as its C, as rt_setmetatable puts it there where puts_metatable."""
-        if not self.puts_metatable(op):
+        if not puts_metatable(op, self.flow, self.first_metatables, self.writes):
             self.emit(f"rt_setmetatable({table}, {self.value_c(op.metatable)});")
             return
         heap = not any(site in self.cart.fields.framed for site in self.flow.shape(op.owner).sites)
