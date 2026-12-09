@@ -28,6 +28,7 @@ from .definitions import definitions
 from .idioms import DataRun, idioms
 from .bindings import BindingKind, Live, bindings, is_local
 from .value_liveness import liveness
+from .resumable import resumable_tail_calls
 from .uses import UNUSED_SKIPPED, Node, Uses, result_bundles, value_uses
 from .slots import Bound, Counting, Handle, Holds, Kept, Layout, Placement, Repr as SlotRepr, SlotKind, joined, written_as
 from . import access
@@ -803,7 +804,8 @@ class FunctionEmitter:
             for op in block.operations:
                 if isinstance(op, (ir.Load, ir.Store)) and op.binding in self.locals.kinds:
                     self.binding_c(op.binding)
-        self.returning_calls = self.calls_returned() if self.resumable else frozenset()
+        self.resumable_tails = resumable_tail_calls(self.function, self.uses, self.flow, self.cart.resumable) \
+            if self.resumable else frozenset()
         for block in self.function.blocks:
             self.label(f"B{block.index}")
             # a block's own temporaries are used only within it, so scoping them to it lets the C compiler give
@@ -2300,7 +2302,7 @@ class FunctionEmitter:
     def call(self, op: ir.Call[ir.Lowered]) -> None:
         wanted = self.wanted(op).value
         bundle = self.bundles[op.result]
-        if id(op) in self.returning_calls and self.can_suspend(op):
+        if operation_key(op) in self.resumable_tails:
             self.resumable_tail_call(op)
             self.tail_calls.add(op.result)
             return
@@ -2658,44 +2660,6 @@ class FunctionEmitter:
                 else:
                     self.emit(f"rt_call({out}, {nout}, {self.value_c(function)}, {args}, {n});")
         self.finish_tail(op, op.arguments)
-
-    def calls_returned(self) -> frozenset[int]:
-        """The calls whose function returns straight after them what they gave, or never gets past them: a call
-        known to give nothing that the function returns nothing after (at its end, say) gives what it would have."""
-        def emits(op: ir.Operation[ir.Lowered]) -> bool:
-            # as operation() leaves out
-            unused = isinstance(op, (ir.Load, ir.Pick, ir.Alias, ir.Closure, ir.Constant)) and op.result not in self.uses
-            return not (unused or isinstance(op, ir.Line))
-
-        def ending(block: ir.Block[ir.Lowered]) -> ir.Jump | ir.Branch | ir.Return | ir.Unreachable:
-            while isinstance(block.end, ir.Jump):
-                following = self.blocks[block.end.target]
-                if any(map(emits, following.operations)):
-                    return block.end
-                block = following
-            return block.end
-
-        found = set()
-        for block in self.function.blocks:
-            last = next(filter(emits, reversed(block.operations)), None)
-            if not isinstance(last, ir.Call):
-                continue
-            match ending(block):
-                case ir.Unreachable():
-                    found.add(id(last))
-                case ir.Return(values) if values == ir.Arguments((), last.result):
-                    found.add(id(last))
-                case ir.Return(values) if values == ir.Arguments(()) and self.flow.count(last.result).value == 0:
-                    found.add(id(last))
-        return frozenset(found)
-
-    def can_suspend(self, op: ir.Call[ir.Lowered]) -> bool:
-        match op.target:
-            case ir.Method() | ir.Indirect():
-                return True
-            case ir.Direct(function):
-                return function in self.cart.resumable
-        return False
 
     def resumable_tail_call(self, op: ir.Call[ir.Lowered]) -> None:
         """`return f(...)` that can suspend, which leaves this function's frame before f starts as Lua's tail call

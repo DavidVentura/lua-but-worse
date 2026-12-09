@@ -5,10 +5,12 @@ value: the value flow resolves both. A function cocreate can be given is resumab
 coroutine body.
 """
 from collections import defaultdict
-from typing import Mapping
+from typing import AbstractSet, Mapping
 
 from . import ir
 from .calls import Callees
+from .flow_facts import FunctionFacts, OperationKey, operation_key
+from .uses import UNUSED_SKIPPED, Uses
 from .valueflow import ValueFlow
 
 
@@ -30,3 +32,47 @@ def resumable_functions(callees: Mapping[int, Mapping[ir.Value, Callees]], flow:
         resumable.add(fid)
         pending |= callers[fid] - resumable
     return frozenset(resumable)
+
+
+def _suspends(op: ir.Call[ir.Lowered], resumable: AbstractSet[int]) -> bool:
+    match op.target:
+        case ir.Method() | ir.Indirect():
+            return True
+        case ir.Direct(function):
+            return function in resumable
+    return False
+
+
+def resumable_tail_calls(function: ir.Function[ir.Lowered], used: Uses, facts: FunctionFacts,
+                         resumable: AbstractSet[int]) -> frozenset[OperationKey]:
+    """Of a resumable function, the calls that may suspend whose function returns straight after them what they
+    gave, or never gets past them: a call known to give nothing that the function returns nothing after (at its end,
+    say) gives what it would have."""
+    blocks = {block.index: block for block in function.blocks}
+
+    def emits(op: ir.Operation[ir.Lowered]) -> bool:
+        # as the emitter leaves out
+        unused = isinstance(op, UNUSED_SKIPPED) and op.result not in used
+        return not (unused or isinstance(op, ir.Line))
+
+    def ending(block: ir.Block[ir.Lowered]) -> ir.Jump | ir.Branch | ir.Return | ir.Unreachable:
+        while isinstance(block.end, ir.Jump):
+            following = blocks[block.end.target]
+            if any(map(emits, following.operations)):
+                return block.end
+            block = following
+        return block.end
+
+    found = set()
+    for block in function.blocks:
+        last = next(filter(emits, reversed(block.operations)), None)
+        if not isinstance(last, ir.Call) or not _suspends(last, resumable):
+            continue
+        match ending(block):
+            case ir.Unreachable():
+                found.add(operation_key(last))
+            case ir.Return(values) if values == ir.Arguments((), last.result):
+                found.add(operation_key(last))
+            case ir.Return(values) if values == ir.Arguments(()) and facts.count(last.result).value == 0:
+                found.add(operation_key(last))
+    return frozenset(found)
