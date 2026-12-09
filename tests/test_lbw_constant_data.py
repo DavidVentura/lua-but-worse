@@ -4,7 +4,7 @@ import re
 import pytest
 
 from lbw.cartfold import Folding
-from lbw.codegen import CodegenError, direct_calls
+from lbw.codegen import CodegenError, ParseError, direct_calls
 from lbw.compile import builtins_from, compile_source
 from lbw.results import ResultCount
 from lbw.valueflow import NUM, STR
@@ -133,3 +133,39 @@ def test_the_carts_strings_are_one_run_of_bytes_its_offsets_can_reach():
     strings = " ".join(f'printh("{i:05d}{"x" * 9000}")' for i in range(8))
     with pytest.raises(CodegenError, match="more than K_OFFSETS can reach"):
         compile_source(EVALUATOR, f"function main() {strings} return 0 end", test_hooks=True)
+
+
+COUNTED_API = """
+#define API(X) X(spr, 0, NONE, NONE)
+#define DIRECT(X) X(spr, p8_spr_values, NONE, 0, MANY, VALUE, VALUE, COUNT)
+"""
+
+
+def test_a_counted_entry_takes_how_many_arguments_the_call_passes(tmp_path):
+    header = tmp_path / "api.h"
+    header.write_text(COUNTED_API)
+    call, = direct_calls(header, "DIRECT")["spr"]
+    assert call.entry.counted and len(call.entry.params) == 2
+    generated = compile_source(EVALUATOR, '''
+    function main()
+      spr(1)
+      spr(1, nil)
+      local t = {}
+      for i = 1, rnd(3) do add(t, i) end
+      spr(unpack(t))
+      return 0
+    end
+    ''', [(header, "API", "p8_", "DIRECT")], test_hooks=True)
+    # a nil the call passes and one it doesn't come the same, told apart by the count, which is the expansion's when
+    # the call passes a varying number
+    assert re.search(r"p8_spr_values\(\w+, \w+, 1\);", generated)
+    assert re.search(r"p8_spr_values\(\w+, \w+, 2\);", generated)
+    assert re.search(r"p8_spr_values\(\w+, \w+, [A-Za-z]\w*\);", generated)
+
+
+def test_a_counted_entry_cant_take_the_argument_array(tmp_path):
+    header = tmp_path / "api.h"
+    for params in ("ARGS", "NUM(0), NUMS(0)"):
+        header.write_text(f"#define DIRECT(X) X(spr, p8_spr_args, NONE, 0, MANY, {params}, COUNT)\n")
+        with pytest.raises(ParseError, match="comes with its count"):
+            direct_calls(header, "DIRECT")

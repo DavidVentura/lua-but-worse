@@ -4586,7 +4586,7 @@ class _Solver:
             elif value != Primitive.NIL:
                 self.cart_names_unknown = True
 
-    def split_pieces(self, site: int, args: list[int]) -> None:
+    def split_pieces(self, site: int, args: list[int], arity: tuple) -> None:
         """The kinds and count of the pieces split gives of each choice of what its arguments hold, of a constant
         text as the evaluator splits it: none of the pieces is taken as a value, so a cart splitting many texts
         doesn't make as many values."""
@@ -4597,7 +4597,13 @@ class _Solver:
         # already
         def react(position: int, new: frozenset[AbstractValue]) -> None:
             held = [new if i == position else self.held(node) for i, node in enumerate(args)]
-            conversions = {convert != Primitive.FALSE for convert in held[2]}
+            passed = self.counts.get(arity)
+            if passed is None:
+                return
+            # split converts unless the call passes false or nil for it: a nil it doesn't pass converts
+            nil_converts = {True, False} if passed.value is None else {passed.value < 3}
+            conversions = {flag for convert in held[2]
+                           for flag in (nil_converts if convert == Primitive.NIL else {convert != Primitive.FALSE})}
             every_kind = self.bits(NUMBER | STRING if True in conversions else STRING)
             # an unknown length is any length, and the pieces are of no other kinds (ArrayFacts.within): what a
             # choice adds then changes no answer, so a cart splitting many texts by many separators stops early
@@ -4621,6 +4627,7 @@ class _Solver:
             self.add(lengths, frozenset(found))
         for position, node in enumerate(args):
             self.watch(node, partial(react, position))
+        self.watch_count(arity, lambda _count: react(0, self.held(args[0])))
 
     def split_shape(self, text: AbstractValue, separator: AbstractValue, converting: bool) \
             -> tuple[frozenset[AbstractValue], Length]:
@@ -4819,7 +4826,7 @@ class _Solver:
                     self.constructed.setdefault(site, set())
                     self.dense_sites.add(site)
                     self.add(self.table_keys(site), NUMBER)
-                    self.split_pieces(site, args[:3])
+                    self.split_pieces(site, args[:3], self.keys[args[0]][0])
 
                     def split_result(texts):
                         if any(splits(text) for text in texts):

@@ -26,7 +26,8 @@ def test_console_calls_use_raw_defaults_and_boolean_results():
         assert symbol + '(' in generated
     assert re.search(r'bool \w+ = p8_btn_raw\(', generated)
     assert 'RT_INT(-1)' in generated
-    assert 'RT_INT(1)' in generated
+    # spr tells the width it takes by default from one the call passes by how many it passes
+    assert re.search(r'p8_spr_raw\((\w+, ){5}3\);', generated)
     assert 'rt_value q[' not in generated
 
 

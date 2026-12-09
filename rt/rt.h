@@ -1112,6 +1112,15 @@ static inline int16_t rt_arg_opt_int(const rt_value* args, uint16_t nargs, uint1
 static inline fix32_t rt_arg_num(const rt_value* args, uint16_t nargs, uint16_t i, fix32_t dflt) {
     return rt_num_value(rt_arg(args, nargs, i), dflt);
 }
+// The _or helpers read a number argument as pico-8's console functions read theirs, by how many arguments the call
+// passes: only one it doesn't pass is `absent`, and one it passes reads as a number, nil as 0. The opt helpers above
+// take nil for their default too, as Lua's optional arguments do (unpack's, sub's, map's sizes).
+static inline int16_t rt_arg_int_or(const rt_value* args, uint16_t nargs, uint16_t i, int16_t absent) {
+    return i < nargs ? rt_arg_int(args, nargs, i) : absent;
+}
+static inline fix32_t rt_arg_num_or(const rt_value* args, uint16_t nargs, uint16_t i, fix32_t absent) {
+    return i < nargs ? rt_num_value(args[i], __ZERO) : absent;
+}
 bool rt_arg_opt_bool(const rt_value* args, uint16_t nargs, uint16_t i, bool dflt);
 
 // ---- console hooks, implemented by the engine (or the test host) ----
@@ -1261,7 +1270,7 @@ static inline int32_t rt_std_bnot(rt_value a) {
 
 // Bumped whenever what carts and the firmware pass between them changes without changing the names below (a
 // value's layout, how it's passed): carts built for another number would load and then misbehave.
-#define RT_ABI 20
+#define RT_ABI 21
 
 // Every out-of-line symbol compiled carts may reference: the ELF loader resolves carts against this list,
 // so a function added above but missing here fails to load instead of linking against garbage.

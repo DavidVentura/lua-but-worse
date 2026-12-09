@@ -225,7 +225,7 @@ def test_normal_stdlib_matches_generic_entries(tmp_path, run_cart):
         __internal_debug_assert_eq(via_setmetatable(b, meta), b)
         __internal_debug_assert_eq(getmetatable(a), via_getmetatable(b))
         __internal_debug_assert_eq(getmetatable(3), via_getmetatable(3))
-        __internal_debug_assert_eq(rawequal(), via_rawequal())
+        __internal_debug_assert_eq(rawequal(nil, nil), via_rawequal(nil, nil))
         __internal_debug_assert_eq(pack().n, via_pack().n)
         printh("ok")
         return 0

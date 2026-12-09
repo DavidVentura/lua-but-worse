@@ -80,7 +80,7 @@ def test_rnd_numeric_and_add_calls_skip_output_protocol():
     # a limit that may be a number's text is read as the runtime reads it
     assert 'rt_std_rnd_number(' in generated
     # no limit reads as 1, which compiling knows
-    assert 'rt_rnd_limit((int32_t)0x00010000)' in generated
+    assert 'rt_rnd_limit(((int32_t)0x00010000))' in generated
     # a nil position adds at the end, straight into the array as add does
     assert generated.count('rt_append_number(') == 2
     assert 'rt_std_insert(' in generated

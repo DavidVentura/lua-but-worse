@@ -23,6 +23,11 @@ static rt_value arg_table(const rt_value* args, uint16_t nargs, uint8_t i, const
     return t;
 }
 
+// Lua's raw functions read every argument they take, nil among them, and a call passing fewer is an error
+static void args_passed(uint16_t nargs, uint16_t wanted, const char* fname) {
+    if (nargs < wanted) rt_raise("bad argument #%u to '%s' (value expected)", nargs + 1, fname);
+}
+
 static rt_value get(rt_value t, int16_t i) {
     rt_value v = RT_NIL_V;
     rt_rawget(&v, t, RT_INT(i));
@@ -329,9 +334,15 @@ void rt_bi_del(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs
 }
 
 void rt_bi_deli(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
+    // like add and del, nothing on nil, passed or not
+    if (rt_arg(args, nargs, 0).tag == RT_NIL) {
+        rt_return(out, nout, NULL, 0);
+        return;
+    }
     rt_value t = arg_table(args, nargs, 0, "deli");
     uint16_t len = rt_rawlen(t);
-    int16_t at = rt_arg_opt_int(args, nargs, 1, len);
+    // a nil position is 0, which removes nothing
+    int16_t at = rt_arg_int_or(args, nargs, 1, len);
     if (at < 1 || at > len) {
         rt_return(out, nout, NULL, 0);
         return;
@@ -592,10 +603,12 @@ rt_value rt_std_setmetatable(rt_value t, rt_value meta) {
 }
 
 void rt_bi_setmetatable(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
+    args_passed(nargs, 2, "setmetatable");
     ret1_owned(out, nout, rt_std_setmetatable(rt_arg(args, nargs, 0), rt_arg(args, nargs, 1)));
 }
 
 void rt_bi_getmetatable(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
+    args_passed(nargs, 1, "getmetatable");
     ret1_owned(out, nout, rt_std_getmetatable(rt_arg(args, nargs, 0)));
 }
 
@@ -610,6 +623,7 @@ rt_value rt_std_rawget(rt_value t, rt_value key) {
 }
 
 void rt_bi_rawget(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
+    args_passed(nargs, 2, "rawget");
     ret1_owned(out, nout, rt_std_rawget(rt_arg(args, nargs, 0), rt_arg(args, nargs, 1)));
 }
 
@@ -624,6 +638,7 @@ rt_value rt_std_rawset(rt_value t, rt_value key, rt_value value) {
 }
 
 void rt_bi_rawset(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
+    args_passed(nargs, 3, "rawset");
     ret1_owned(out, nout, rt_std_rawset(rt_arg(args, nargs, 0), rt_arg(args, nargs, 1), rt_arg(args, nargs, 2)));
 }
 
@@ -632,6 +647,7 @@ rt_value rt_std_rawequal(rt_value a, rt_value b) {
 }
 
 void rt_bi_rawequal(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
+    args_passed(nargs, 2, "rawequal");
     ret1(out, nout, rt_std_rawequal(rt_arg(args, nargs, 0), rt_arg(args, nargs, 1)));
 }
 
@@ -759,7 +775,8 @@ void rt_bi_split(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nar
     rt_value s = RT_NIL_V;
     rt_tostring(&s, arg);
     rt_value sep = rt_arg(args, nargs, 1);
-    bool convert = rt_arg_opt_bool(args, nargs, 2, true);
+    // only a call that doesn't pass it converts by default; a nil it passes is false
+    bool convert = nargs > 2 ? rt_truthy(args[2]) : true;
     const uint8_t* data = rt_str_data(s);
     uint16_t len = rt_str_len(s);
     // pico-8 adds the pieces one by one to an empty table
@@ -864,8 +881,9 @@ int32_t rt_rnd_limit(int32_t limit) {
     return rng_next() % (uint32_t)limit;
 }
 
+// a limit the call passes reads as a number, nil as 0; rnd() with none is rnd(1), which the compiler passes for it
 int32_t rt_std_rnd_number(rt_value a) {
-    return rt_rnd_limit(rt_num_value(a, __ONE).bits);
+    return rt_rnd_limit(rt_num_value(a, __ZERO).bits);
 }
 
 rt_value rt_std_rnd(rt_value a) {
@@ -877,7 +895,7 @@ rt_value rt_std_rnd(rt_value a) {
 
 void rt_bi_rnd(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
     // an empty table gives nil, as pico-8's does
-    ret1_owned(out, nout, rt_std_rnd(rt_arg(args, nargs, 0)));
+    ret1_owned(out, nout, nargs == 0 ? RT_NUM_BITS(rt_rnd_limit(__ONE.bits)) : rt_std_rnd(args[0]));
 }
 
 void rt_bi_band(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {

@@ -76,9 +76,10 @@ BUILTINS = {
     "type": Builtin(results=ResultCount(1), type=STR, retains=Retains.NOTHING, reads=False, writes=False,
                     array_writes=False, allocates=False, external=False, suspends=False, calls=Calls.NEVER,
                     numeric=None, fails=False),
+    # rawequal and getmetatable fail for an argument the call doesn't pass, as Lua's do
     "rawequal": Builtin(results=ResultCount(1), type=BOOL, retains=Retains.NOTHING, reads=False, writes=False,
                         array_writes=False, allocates=False, external=False, suspends=False, calls=Calls.NEVER,
-                        numeric=None, fails=False),
+                        numeric=None, fails=True),
     # assert and select give back their own arguments
     "assert": Builtin(results=VARYING, type=ANY, retains=Retains.EVERYTHING, reads=False, writes=False,
                       array_writes=False, allocates=False, external=False, suspends=False, calls=Calls.NEVER,
@@ -113,7 +114,7 @@ BUILTINS = {
     # a metatable is a heap table, which the analyses must see as a foreign result
     "getmetatable": Builtin(results=ResultCount(1), type=TAB | NIL, retains=Retains.EVERYTHING, reads=True,
                             writes=False, array_writes=False, allocates=False, external=False, suspends=False,
-                            calls=Calls.NEVER, numeric=None, fails=False),
+                            calls=Calls.NEVER, numeric=None, fails=True),
     # next gives nothing past the last key, inext one nil past the last element
     "next": Builtin(results=VARYING, type=ANY, retains=Retains.CONTENTS, reads=True, writes=False,
                     array_writes=False, allocates=False, external=False, suspends=False, calls=Calls.NEVER,

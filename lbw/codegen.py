@@ -195,6 +195,9 @@ class NativeEntry:
     # the generic entry gives one value, never nil, or none, which this entry gives as nil: so a call whose results
     # are expanded passes on one value or none by its nil
     nil_for_none: bool = False
+    # it takes last how many arguments the call passes, as a builtin that reads an argument a call doesn't pass
+    # otherwise than the nil it would read for it needs to know
+    counted: bool = False
 
     def signature(self, name: str) -> str:
         args = list(STORAGE_PARAMETER if self.storage else ()) + (["rt_closure* self"] if self.captures else [])
@@ -237,8 +240,9 @@ def native_builtin(name: str, entry: NativeEntry, fewest: int = 0, most: Optiona
 NATIVE_BUILTINS: dict[str, tuple[DirectCall, ...]] = {
     "all": native_builtin("all", NativeEntry(ReturnKind.VALUE, (ANY,))),
     "pack": native_builtin("pack", NativeEntry(ReturnKind.VALUE, (), vararg=True)),
-    "getmetatable": native_builtin("getmetatable", NativeEntry(ReturnKind.VALUE, (ANY,))),
-    "rawequal": native_builtin("rawequal", NativeEntry(ReturnKind.SCALAR, (ANY, ANY))),
+    # Lua's raw functions fail for an argument the call doesn't pass, which the generic entries see
+    "getmetatable": native_builtin("getmetatable", NativeEntry(ReturnKind.VALUE, (ANY,)), fewest=1),
+    "rawequal": native_builtin("rawequal", NativeEntry(ReturnKind.SCALAR, (ANY, ANY)), fewest=2),
     "rawlen": native_builtin("rawlen", NativeEntry(ReturnKind.NUMBER, (ANY,))),
     # a missing position or end reads as nil does
     "sub": native_builtin("sub", NativeEntry(ReturnKind.VALUE, (ANY, ANY, ANY), nil_for_none=True)),
@@ -299,6 +303,12 @@ def direct_calls(header: Path, macro: str) -> dict[str, tuple[DirectCall, ...]]:
             raise ParseError(f"{header}: {symbol} has an empty argument-count range")
         if result not in DIRECT_RESULTS:
             raise ValueError(f"{header}: {symbol} has an unknown result {result}")
+        counted = bool(params) and params[-1] == Identifier("COUNT")
+        if counted:
+            params = params[:-1]
+        if counted and params and (params == [Identifier("ARGS")]
+                                   or isinstance(params[-1], Invocation) and params[-1].name == "NUMS"):
+            raise ParseError(f"{header}: {symbol} takes arguments as an array, which comes with its count")
         if params == [Identifier("ARGS")]:
             entry = NativeEntry(DIRECT_RESULTS[result], (), layout=ArgumentLayout.PACKED)
         else:
@@ -317,7 +327,8 @@ def direct_calls(header: Path, macro: str) -> dict[str, tuple[DirectCall, ...]]:
                 else:
                     # defaults are kept for the trailing parameters, so a VALUE can't follow a NUM
                     raise ValueError(f"{header}: {symbol} has an unsupported parameter {param}")
-            entry = NativeEntry(DIRECT_RESULTS[result], tuple(types), defaults=tuple(defaults), words=words)
+            entry = NativeEntry(DIRECT_RESULTS[result], tuple(types), defaults=tuple(defaults), words=words,
+                                counted=counted)
         call = DirectCall(symbol, fewest, most, entry)
         calls.setdefault(name, []).append(call)
     return {name: tuple(entries) for name, entries in calls.items()}

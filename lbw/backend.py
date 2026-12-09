@@ -2582,7 +2582,7 @@ class FunctionEmitter:
         elif self.is_num(owner):
             self.define_number(result, f"rt_rnd_limit({self.number_c(owner)})")
         elif owner in self.flow.constants:
-            bits = self.cart.evaluator.number(self.flow.constants[owner], 0x10000)
+            bits = self.cart.evaluator.number(self.flow.constants[owner], 0)
             self.define_number(result, f"rt_rnd_limit((int32_t)0x{bits & 0xFFFFFFFF:08x})")
         else:
             self.define_number(result, f"rt_std_rnd_number({self.value_c(owner)})")
@@ -3149,7 +3149,7 @@ class FunctionEmitter:
             return False
         entry = found.entry
         return entry.layout == ArgumentLayout.POSITIONAL and not entry.vararg and entry.words is None \
-            and not entry.storage and NUM not in entry.params
+            and not entry.storage and NUM not in entry.params and not entry.counted
 
     def expand_optional(self, bundle: ir.Value, item: Emitted) -> None:
         """The results of a call that gives one value or none, which its nil stands for, expanded as expand does."""
@@ -3373,6 +3373,8 @@ class FunctionEmitter:
                     arg = self.new_label("a")
                     self.declare(CType.NUMBER if t == NUM else CType.VALUE, arg, value + (".num.bits" if t == NUM else ""))
                     args.append(arg)
+                if entry.counted:
+                    args.append(size)
                 if entry.vararg:
                     base = len(entry.params)
                     args += [f"({size} > {base} ? {array} + {base} : NULL)", f"({size} > {base} ? {size} - {base} : 0)"]
@@ -3388,6 +3390,9 @@ class FunctionEmitter:
                 else:
                     self.declare(CType.NUMBER if t == NUM else CType.VALUE, arg, value + (".num.bits" if t == NUM else ""))
                 args.append(arg)
+            if entry.counted:
+                assert count.value is not None, "a counted entry's count is known or read from the array"
+                args.append(str(known))
             if forward_varargs:
                 args += list(self.varargs())
             elif entry.vararg:

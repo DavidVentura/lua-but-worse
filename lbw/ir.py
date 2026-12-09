@@ -694,6 +694,10 @@ class BuiltinAction(Enum):
 BUILTIN_ACTIONS = {"rawget": BuiltinAction.RAW_GET, "rawset": BuiltinAction.RAW_SET,
                    "add": BuiltinAction.ADD, "rnd": BuiltinAction.RANDOM,
                    "setmetatable": BuiltinAction.SET_METATABLE}
+# the arguments an action reads that the builtin tells apart from nil when a call doesn't pass them: rawget, rawset and
+# setmetatable fail, and rnd() is rnd(1)
+ACTION_ARGUMENTS = {BuiltinAction.RAW_GET: 2, BuiltinAction.RAW_SET: 3, BuiltinAction.RANDOM: 1,
+                    BuiltinAction.SET_METATABLE: 2}
 
 
 def may_walk(target: Direct | Indirect | Method | Builtin) -> bool:
@@ -1044,6 +1048,11 @@ class Lowerer:
         # rnd({}) and add() with no table, which the builtins themselves handle
         if action in (BuiltinAction.RANDOM, BuiltinAction.ADD) and whole_results:
             action = None
+        # the action would read an argument the call may not pass as nil, so the builtin, which sees how many it
+        # passes, decides; rnd() passes none at all, which is rnd(1)
+        absent = action in ACTION_ARGUMENTS and len(args.prefix) < ACTION_ARGUMENTS[action]
+        if absent and not (action == BuiltinAction.RANDOM and args == Arguments(())):
+            action = None
         target = Direct(callee.index) if callee is not None else Builtin(builtin) if builtin is not None else Indirect(function)
         self.calls[self.res.ordinal(e)] = Invocation(result, target, args)
         if action == BuiltinAction.RAW_GET:
@@ -1051,7 +1060,7 @@ class Lowerer:
             key = self.pick(args, 1)
             self.emit(LoadIndex(result, owner, key, IndexMode.RAW))
         elif action == BuiltinAction.RANDOM:
-            self.emit(Random(result, self.pick(args, 0)))
+            self.emit(Random(result, self.constant(1 << 16) if absent else self.pick(args, 0)))
         elif action == BuiltinAction.RAW_SET:
             owner = self.pick(args, 0)
             key = self.pick(args, 1)
