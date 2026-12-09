@@ -27,6 +27,16 @@ def test_a_division_by_zero_is_left_to_the_runtime():
         assert folded_operator(operator, (ONE, Num(0))) is None
 
 
+def test_bitwise_operators_on_constants_are_pico8s():
+    assert folded_operator("&", (Num(0x12345678), Num(0x00ff00ff))) == Num(0x00340078)
+    assert folded_operator("<<", (ONE, Num(15 << 16))) == Num(-(1 << 31))
+    assert folded_operator(">>>", (Num(-(1 << 16)), ONE)) == Num(0x7fff8000)
+    assert folded_operator("<<>", (Num(-0x7fffffff), ONE)) == Num(3)
+    assert folded_operator("~", (Num(0),)) == Num(-1)
+    # pico-8 converts a string operand at runtime, which the solve leaves to it
+    assert folded_operator("&", (Str(b"3"), ONE)) is None
+
+
 def test_comparisons_of_constants_are_constants():
     assert folded_operator("<", (ONE, TWO)) == Primitive.TRUE
     assert folded_operator(">=", (ONE, TWO)) == Primitive.FALSE
@@ -185,3 +195,16 @@ def test_a_folded_call_ending_a_constructor_is_stored_in_it():
     constants = {op.result: op.value for op in ops if isinstance(op, ir.Constant)}
     stored = sorted((constants[op.key], constants[op.value]) for op in ops if isinstance(op, ir.StoreIndex))
     assert stored == [(1 << 16, 1 << 16), (2 << 16, 2 << 16), (3 << 16, 3 << 16)]
+
+
+def test_a_bitwise_operator_on_constants_is_a_constant():
+    cart = compiled('''
+    function main()
+      local mask = 1 << 4 | 0x0.8
+      printh(mask)
+      return 0
+    end
+    ''')
+    info = next(info for info in valueflow._infos(cart.res).values() if info.node is not None and info.node.name == "main")
+    var = next(var for var in info.locals if var.name == "mask")
+    assert cart.flow.variable(var) == {Num((16 << 16) | 0x8000)}

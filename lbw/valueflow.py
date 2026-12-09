@@ -22,7 +22,8 @@ from functools import partial
 from typing import TYPE_CHECKING, Callable, Iterable, Optional, TypeVar, final
 
 from . import ir, p8scii
-from .fix32 import ARITHMETIC as FIX32_ARITHMETIC, COMPARISON as FIX32_COMPARISON, Fix32, negate, reads_as_number
+from .fix32 import ARITHMETIC as FIX32_ARITHMETIC, BITWISE as FIX32_BITWISE, COMPARISON as FIX32_COMPARISON, Fix32, \
+    bitwise_not, negate, reads_as_number
 from .evaluate import Evaluation, Folded, FoldedTable
 from .builtin_facts import NUMERIC, Builtin
 from .results import ResultCount, VARYING
@@ -563,11 +564,15 @@ def folded(value: AbstractValue) -> Folded:
 
 
 def folded_operator(operator: str, operands: tuple[AbstractValue, ...]) -> Optional[AbstractValue]:
-    """What an arithmetic or comparison operator gives constant operands, as pico-8 works it out, or None where that
-    isn't a constant the solve can name: a division by zero is left to the runtime, as lowering leaves it."""
+    """What an arithmetic, bitwise or comparison operator gives constant operands, as pico-8 works it out, or None
+    where that isn't a constant the solve can name: a division by zero is left to the runtime, as lowering leaves
+    it."""
     if operator == "-" and len(operands) == 1:
         (operand,) = operands
         return Num(negate(Fix32(operand.bits)).bits) if isinstance(operand, Num) else None
+    if operator == "~":
+        (operand,) = operands
+        return Num(bitwise_not(Fix32(operand.bits)).bits) if isinstance(operand, Num) else None
     if operator == "#":
         (operand,) = operands
         return Num(Fix32.wrapping(len(operand.value) << 16).bits) if isinstance(operand, Str) else None
@@ -575,6 +580,8 @@ def folded_operator(operator: str, operands: tuple[AbstractValue, ...]) -> Optio
     if isinstance(left, Num) and isinstance(right, Num):
         if operator in FIX32_ARITHMETIC and not (operator in ("/", "%", "\\") and right.bits == 0):
             return Num(FIX32_ARITHMETIC[operator](Fix32(left.bits), Fix32(right.bits)).bits)
+        if operator in FIX32_BITWISE:
+            return Num(FIX32_BITWISE[operator](Fix32(left.bits), Fix32(right.bits)).bits)
         if operator in FIX32_COMPARISON:
             return Primitive.TRUE if FIX32_COMPARISON[operator](Fix32(left.bits), Fix32(right.bits)) else Primitive.FALSE
         return None
@@ -3739,8 +3746,11 @@ class _Solver:
             return
         if operator in BITWISE or operator == "~":
             def numeric(_new):
-                if all(self.bits_held(node) for node in inputs):
-                    self.add(result, NUMBER)
+                if not all(self.bits_held(node) for node in inputs):
+                    return
+                constants = self.constants_held(inputs)
+                found = None if constants is None else folded_operator(operator, constants)
+                self.add(result, NUMBER if found is None else {found})
             for node in inputs:
                 self.watch(node, numeric)
             return

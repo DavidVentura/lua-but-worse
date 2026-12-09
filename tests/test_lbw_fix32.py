@@ -182,3 +182,38 @@ int main(void) {
     subprocess.run(["gcc", *([machine] if machine else []), "-O2", f"-I{root}", str(source), "-o", str(binary)],
                    check=True)
     assert subprocess.run([str(binary)]).returncode == 0
+
+
+# what pico-8 0.2.7 gives (checked with pico8 -x): a shift takes the integer part of its amount, a negative amount
+# shifts the other way, 32 or more shifts everything out, and rotates take the amount modulo 32
+@pytest.mark.parametrize("operator, a, b, expected", [
+    ("&", 0x12345678, 0x00ff00ff, 0x00340078),
+    ("|", 0x12345678, -0x10000, -0x0000a988),
+    ("^^", 0x12345678, 0x7fffffff, 0x6dcba987),
+    ("<<", 0x10000, 0xf0000, -0x80000000),
+    ("<<", 0x10000, 0x100000, 0),
+    ("<<", 0x10000, 0x18000, 0x20000),
+    ("<<", -0x10000, -0x10000, 0x7fff8000),
+    ("<<", -0x10000, -0x80000000, 0),
+    (">>", -0x10000, 0x10000, -0x8000),
+    (">>", -0x10000, 0x280000, -1),
+    (">>", 0x40000000, -0x10000, -0x80000000),
+    (">>", 0x40000000, -0x18000, 0),
+    (">>>", -0x10000, 0x10000, 0x7fff8000),
+    (">>>", -0x10000, 0x200000, 0),
+    (">>>", 0x10000, -0x20000, 0x40000),
+    ("<<>", -0x7fffffff, 0x10000, 0x00000003),
+    ("<<>", -0x7fffffff, 0x210000, 0x00000003),
+    ("<<>", -0x7fffffff, -0x10000, -0x40000000),
+    ("<<>", 0x12345678, 0x200000, 0x12345678),
+    (">><", 0x00000003, 0x10000, -0x7fffffff),
+    (">><", 0x00000003, -0x10000, 0x00000006),
+    (">><", 0x12345678, 0x1fc000, 0x2468acf0),
+])
+def test_bitwise_operators_are_pico8s(operator, a, b, expected):
+    assert const_fold.BITWISE[operator](Fix32(a), Fix32(b)) == Fix32.wrapping(expected)
+
+
+def test_bitwise_not_flips_every_bit():
+    assert const_fold.bitwise_not(Fix32(0x12345678)) == Fix32.wrapping(~0x12345678)
+    assert const_fold.bitwise_not(Fix32(0)) == Fix32(-1)

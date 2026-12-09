@@ -103,6 +103,58 @@ ARITHMETIC: dict[str, Callable[[Fix32, Fix32], Fix32]] = {
     '\\': lambda a, b: _floor(_div(a, b)),
 }
 
+def _shifted_left(a: Fix32, y: int) -> Fix32:
+    return Fix32(0) if y >= 32 else Fix32.wrapping(a.bits << y)
+
+
+def _shifted_right(a: Fix32, y: int) -> Fix32:
+    return Fix32(0) if y >= 32 else Fix32.wrapping((a.bits & 0xFFFFFFFF) >> y)
+
+
+# shift amounts are the integer part, and a negative amount shifts the other way, as fix32.h has them; >> is
+# arithmetic and >>> logical
+def _shl(a: Fix32, b: Fix32) -> Fix32:
+    return _shifted_right(a, -b.integer) if b.integer < 0 else _shifted_left(a, b.integer)
+
+
+def _lshr(a: Fix32, b: Fix32) -> Fix32:
+    return _shifted_left(a, -b.integer) if b.integer < 0 else _shifted_right(a, b.integer)
+
+
+def _shr(a: Fix32, b: Fix32) -> Fix32:
+    if b.integer < 0:
+        return _shifted_left(a, -b.integer)
+    return Fix32(a.bits >> min(b.integer, 31))
+
+
+def _rotl(a: Fix32, b: Fix32) -> Fix32:
+    y = b.integer & 0x1F
+    bits = a.bits & 0xFFFFFFFF
+    return Fix32.wrapping(bits << y | bits >> ((32 - y) & 0x1F))
+
+
+def _rotr(a: Fix32, b: Fix32) -> Fix32:
+    y = b.integer & 0x1F
+    bits = a.bits & 0xFFFFFFFF
+    return Fix32.wrapping(bits >> y | bits << ((32 - y) & 0x1F))
+
+
+BITWISE: dict[str, Callable[[Fix32, Fix32], Fix32]] = {
+    '&': lambda a, b: Fix32(a.bits & b.bits),
+    '|': lambda a, b: Fix32(a.bits | b.bits),
+    '^^': lambda a, b: Fix32(a.bits ^ b.bits),
+    '<<': _shl,
+    '>>': _shr,
+    '>>>': _lshr,
+    '<<>': _rotl,
+    '>><': _rotr,
+}
+
+
+def bitwise_not(a: Fix32) -> Fix32:
+    return Fix32(~a.bits)
+
+
 COMPARISON: dict[str, Callable[[Fix32, Fix32], bool]] = {
     '<': lambda a, b: a.bits < b.bits,
     '<=': lambda a, b: a.bits <= b.bits,
