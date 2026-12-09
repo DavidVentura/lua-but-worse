@@ -14,7 +14,7 @@ from .definitions import Definitions, Position
 from .fieldcode import Reach
 from .flow_facts import FunctionFacts, operation_key
 from .idioms import Idioms
-from .lattice import NIL, NUM, TAB, only
+from .lattice import NIL, TAB
 from .ownership import Ownerships
 from .representation import Repr, Representations
 from .resolve import BindingKey, FunctionInfo, LocalRef, binding_order
@@ -274,7 +274,7 @@ class _Planner:
                 return {}
             case ir.StoreIndex(owner, key_value, value):
                 reach = Reach.WITHIN if id(op) in self.facts.kept_elements else Reach.TESTED
-                write = index_write(owner, key_value, reach, self.facts, self.is_num, self.cart)
+                write = index_write(owner, key_value, reach, self.facts, self.reprs.is_numeric, self.cart)
                 return {value: ending(value)} if index_write_takes(write) else {}
             case ir.FoldedAllocate(keys=keys, grown=grown) if keys or op.positional or grown:
                 values = [op.held[piece.index] if isinstance(piece, ir.Held) else None
@@ -294,9 +294,6 @@ class _Planner:
             case ir.Closure(_, captures, function) if self.writes.captures(function):
                 return self.captured(captures, ending)
         return {}
-
-    def is_num(self, value: ir.Value) -> bool:
-        return self.reprs.is_number(value) or only(self.facts.get(value), NUM)
 
     def built(self, allocate: ir.Allocate[ir.Lowered], values: Sequence[Optional[ir.Value]],
               ending: Callable[[ir.Value], Optional[Live]]) -> dict[ir.Value, Optional[Live]]:

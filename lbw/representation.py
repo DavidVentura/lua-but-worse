@@ -63,9 +63,15 @@ class Representations:
     numbers: frozenset[ir.Value]
     # the calls whose results are expanded into an array
     expanded: frozenset[ir.Value]
+    # the values that are numbers: those emitted as fix32 bits, and those the solve found only numbers for
+    numeric: frozenset[ir.Value]
 
     def is_number(self, value: ir.Value) -> bool:
         return value in self.numbers
+
+    def is_numeric(self, value: ir.Value) -> bool:
+        assert value in self.values, "a value the emitter defines"
+        return value in self.numeric
 
 
 @dataclass(frozen=True)
@@ -79,6 +85,12 @@ class CartReads:
     is_builtin: Callable[[str], bool]
     dispatches: Mapping[ir.Value, "Dispatch"]
     routing: Routing
+
+
+def constant_repr(value: ir.ConstantValue) -> Repr:
+    if type(value) is int:
+        return Repr.NUMBER
+    return Repr.VALUE if isinstance(value, bytes) else Repr.SCALAR
 
 
 def returned(kind: "ReturnKind") -> Representation:
@@ -187,7 +199,8 @@ class _Representer:
                 self.operation(op)
         return Representations(MappingProxyType(self.values), MappingProxyType(self.items),
                                MappingProxyType(self.routes), MappingProxyType(self.targets), frozenset(self.numbers),
-                               frozenset(self.expanded))
+                               frozenset(self.expanded),
+                               frozenset(value for value in self.values if self.is_num(value)))
 
     def operation(self, op: ir.Operation[ir.Lowered]) -> None:
         if isinstance(op, UNUSED_SKIPPED) and op.result not in self.used:
@@ -203,8 +216,7 @@ class _Representer:
             return
         match op:
             case ir.Constant(result, value):
-                self.set(result, Representation(Repr.NUMBER) if type(value) is int
-                         else BORROWED_VALUE if isinstance(value, bytes) else PLAIN_SCALAR)
+                self.set(result, Representation(constant_repr(value)))
             case ir.Load(result, binding):
                 self.load(result, binding)
             case ir.Store(binding, value) if is_local(binding, self.info) \

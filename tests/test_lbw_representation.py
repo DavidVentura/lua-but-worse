@@ -1,7 +1,7 @@
 from conftest import emitted_function
 from lbw import ir
 from lbw.callplan import EntryRoute, NumericRoute
-from lbw.lattice import Body
+from lbw.lattice import NUM, Body, only
 from lbw.representation import Repr
 
 
@@ -47,3 +47,19 @@ def test_a_call_routes_through_numeric_code_or_a_native_entry_by_how_its_argumen
     flr, = [op for op in results_of(emitter, ir.Call) if isinstance(op.target, ir.Builtin) and op.target.name == "flr"]
     assert [item.repr for item in emitter.reprs.items[flr.result]] == [Repr.NUMBER]
 
+
+
+def test_a_value_is_numeric_where_it_is_emitted_as_a_number_or_found_only_numbers():
+    source = '''
+    function f(t)
+        local n = t.x + 1
+        return n, t
+    end
+    function main() printh(f({x = flr(rnd(3))})) return 0 end
+    '''
+    emitter = emitted_function(source, "f", body=Body.GENERIC)
+    reprs, facts = emitter.reprs, emitter.flow
+    assert reprs.numbers <= reprs.numeric
+    for value in reprs.values:
+        assert reprs.is_numeric(value) == (value in reprs.numbers or only(facts.get(value), NUM))
+    assert any(value in reprs.numeric for value in reprs.values)

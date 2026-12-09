@@ -28,7 +28,7 @@ from .resumable import resumable_tail_calls
 from .borrows import CartEffects, borrows
 from .callplan import Dispatched, Expanded, Fixed, JoinedNumber, NativeFirst, NativeRoute, NumericRoute, OptionalValue, \
     ResumableTail, Routing, TailCall, call_plans
-from .representation import CartReads, Repr, representations
+from .representation import CartReads, Repr, constant_repr, representations
 from .releases import FunctionWrites, release_plan, reference_holders
 from .writes import AppendForm, CartWrites, ElementStore, ElementsSet, GenericWrite, NamedWrite, StoreForm, append_form, \
     counted_values, index_write, written_elements
@@ -371,9 +371,15 @@ class FunctionEmitter:
     def is_constant(self, value: Member) -> bool:
         return not isinstance(value, ir.Value) or value in self.flow.constants
 
+    def repr_of(self, value: Member) -> Repr:
+        """How a value is held, as representation.py planned it."""
+        if isinstance(value, ir.Value):
+            return self.reprs.values[value].repr
+        return constant_repr(value.value)
+
     def number_c(self, value: Member) -> str:
         e = self.emitted(value)
-        if e.repr == Repr.NUMBER:
+        if self.repr_of(value) == Repr.NUMBER:
             return e.c
         constant = self.constant_of(value)
         # text spelling a number, read once here rather than each time the code runs
@@ -387,11 +393,11 @@ class FunctionEmitter:
         return f"rt_tonumber_arith({self.value_c(value)}).bits"
 
     def condition_c(self, value: ir.Value) -> str:
-        e = self.values[value]
-        if e.repr == Repr.BOOLEAN:
+        e, repr = self.values[value], self.reprs.values[value].repr
+        if repr == Repr.BOOLEAN:
             return e.c
         t = self.flow.get(value)
-        if e.repr == Repr.NUMBER or t != NONE and not t & FALSY:
+        if repr == Repr.NUMBER or t != NONE and not t & FALSY:
             return "true"
         if t != NONE and not t & ~FALSY:
             return "false"
@@ -408,7 +414,9 @@ class FunctionEmitter:
         return f"rt_truthy({v})"
 
     def is_num(self, value: Member) -> bool:
-        return isinstance(value, ir.Value) and self.reprs.is_number(value) or only(self.type_of(value), NUM)
+        if isinstance(value, ir.Value):
+            return self.reprs.is_numeric(value)
+        return only(constant_type(value.value), NUM)
 
     # ---- defining values ----
 
