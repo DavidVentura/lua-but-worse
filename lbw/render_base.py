@@ -342,6 +342,7 @@ class Renderer:
         self.reprs = representations(self.function, self.info, self.flow, self.definitions, self.uses, self.bundles,
                                      self.locals, self.owners, self.borrows, self.idioms, self.walks,
                                      self.iterator_plans, self.call_plans,
+                                     self.native_entry.result if self.native_entry is not None else None,
                                      CartReads(self.cart.fields, self.cart.tables, self.cart.elements_of,
                                                self.cart.type_summaries.globals.keys(), self.cart.is_builtin,
                                                self.cart.dispatches[self.info.index],

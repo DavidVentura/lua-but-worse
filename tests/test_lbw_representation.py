@@ -63,3 +63,26 @@ def test_a_value_is_numeric_where_it_is_emitted_as_a_number_or_found_only_number
     for value in reprs.values:
         assert reprs.is_numeric(value) == (value in reprs.numbers or only(facts.get(value), NUM))
     assert any(value in reprs.numeric for value in reprs.values)
+
+
+def test_varargs_are_expanded_by_a_consumer_that_takes_them_as_an_array():
+    source = '''
+    function f(...)
+        printh(...)
+        local t = {...}
+        return t, ...
+    end
+    function g(...)
+        local t = {...}
+        return t
+    end
+    function main() printh(f(1, 2)) printh(f(flr(rnd(2)))) printh(g(1, flr(rnd(2)))[2]) return 0 end
+    '''
+    emitter = emitted_function(source, "f", body=Body.GENERIC)
+    varargs = [op.result for op in results_of(emitter, ir.Variadic)]
+    assert len(varargs) == 3
+    assert emitter.reprs.expanded_varargs == frozenset(varargs)
+    assert all(emitter.reprs.is_expanded(value) for value in varargs)
+    # as many as the flow found, which a constructor's list stores one by one
+    known = emitted_function(source, "g")
+    assert not known.reprs.expanded_varargs

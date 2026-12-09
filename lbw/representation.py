@@ -12,7 +12,7 @@ from .bindings import BindingKind, Bindings, is_local
 from .borrows import Borrows
 from .builtin_facts import rnd_picks
 from .callplan import CallPlan, Dispatched, EntryRoute, Expanded, Fixed, Handing, JoinedNumber, NativeFirst, \
-    NativeRoute, OptionalValue, ResumableTail, Routing, TailCall, route
+    NativeRoute, NumericRoute, OptionalValue, ResumableTail, Routing, TailCall, route
 from .calls import Invocation, known_passed
 from .definitions import Definitions
 from .fieldcode import FieldCode, Form, Guard, Reach, element_form
@@ -23,6 +23,7 @@ from .ownership import Ownership, Ownerships
 from .resolve import Binding, FunctionInfo, GlobalRef, LocalRef, UpvalueRef
 from .slots import Elements, read_elements
 from .uses import UNUSED_SKIPPED, Bundle, Uses
+from .writes import AppendForm, append_form
 from .walks import AllWalk, CalledWalk, IteratorPlan, TableWalk, Walked, WalkStep
 
 if TYPE_CHECKING:
@@ -63,11 +64,16 @@ class Representations:
     numbers: frozenset[ir.Value]
     # the calls whose results are expanded into an array
     expanded: frozenset[ir.Value]
+    # the varargs expanded into an array by what takes every one of them
+    expanded_varargs: frozenset[ir.Value]
     # the values that are numbers: those emitted as fix32 bits, and those the solve found only numbers for
     numeric: frozenset[ir.Value]
 
     def is_number(self, value: ir.Value) -> bool:
         return value in self.numbers
+
+    def is_expanded(self, bundle: ir.Value) -> bool:
+        return bundle in self.expanded or bundle in self.expanded_varargs
 
     def is_numeric(self, value: ir.Value) -> bool:
         assert value in self.values, "a value the emitter defines"
@@ -128,7 +134,7 @@ class _Representer:
                  defined: Definitions, used: Uses,
                  bundles: Mapping[ir.Value, Bundle], held: Bindings, owners: Ownerships, borrows: Borrows,
                  idioms: Idioms, walks: Mapping[ir.Value, WalkStep], loops: Mapping[ir.Value, IteratorPlan],
-                 calls: Mapping[ir.Value, CallPlan], cart: CartReads):
+                 calls: Mapping[ir.Value, CallPlan], returns: Optional["ReturnKind"], cart: CartReads):
         self.function = function
         self.info = info
         self.facts = facts
@@ -142,6 +148,7 @@ class _Representer:
         self.walks = walks
         self.loops = loops
         self.calls = calls
+        self.returns = returns
         self.cart = cart
         self.values: dict[ir.Value, Representation] = {}
         self.items: dict[ir.Value, tuple[Representation, ...]] = {}
@@ -199,8 +206,51 @@ class _Representer:
                 self.operation(op)
         return Representations(MappingProxyType(self.values), MappingProxyType(self.items),
                                MappingProxyType(self.routes), MappingProxyType(self.targets), frozenset(self.numbers),
-                               frozenset(self.expanded),
+                               frozenset(self.expanded), self.expanded_varargs(),
                                frozenset(value for value in self.values if self.is_num(value)))
+
+    def expanded_varargs(self) -> frozenset[ir.Value]:
+        """The varargs whose consumer takes them as an array: every consumer but a native entry passed them one by
+        one or handed them as they are, a native body's return, which gives only the first, and add() or a
+        constructor's list given as many as the flow found."""
+        found = set()
+        for block in self.function.blocks:
+            for op in block.operations:
+                if not isinstance(op, ir.Variadic):
+                    continue
+                consumer = self.bundles[op.result].consumer
+                match consumer:
+                    case None:
+                        continue
+                    case ir.Call(result):
+                        expands = self.call_expands(result)
+                    case ir.Return():
+                        expands = self.returns is None
+                    case ir.Append():
+                        expands = append_form(consumer, self.facts, self.expanded) == AppendForm.ARGUMENTS
+                    case ir.AppendResults():
+                        expands = self.facts.count(op.result).value is None
+                    case _:
+                        raise AssertionError(f"varargs taken by {consumer!r}")
+                if expands:
+                    found.add(op.result)
+        return frozenset(found)
+
+    def call_expands(self, call: ir.Value) -> bool:
+        """Whether a call passing the varargs last passes them as an array: through anything but a native entry,
+        or through one reading its arguments from an array that the flow knows no count for."""
+        match self.calls[call]:
+            case OptionalValue():
+                route: Optional[NativeRoute] = self.routes[call]
+            case NativeFirst():
+                route = self.routes.get(call)
+            case Dispatched():
+                route = self.targets[call][0]
+            case _:
+                return True
+        if isinstance(route, NumericRoute):
+            return False
+        return route is None or route.packed and route.count.value is None
 
     def operation(self, op: ir.Operation[ir.Lowered]) -> None:
         if isinstance(op, UNUSED_SKIPPED) and op.result not in self.used:
@@ -451,7 +501,9 @@ def representations(function: ir.Function[ir.Lowered], info: FunctionInfo, facts
                     defined: Definitions, used: Uses,
                     bundles: Mapping[ir.Value, Bundle], held: Bindings, owners: Ownerships, borrows: Borrows,
                     idioms: Idioms, walks: Mapping[ir.Value, WalkStep], loops: Mapping[ir.Value, IteratorPlan],
-                    calls: Mapping[ir.Value, CallPlan], cart: CartReads) -> Representations:
-    """How the emitted code holds each value of the function, and the routes of its calls that reads."""
+                    calls: Mapping[ir.Value, CallPlan], returns: Optional["ReturnKind"],
+                    cart: CartReads) -> Representations:
+    """How the emitted code holds each value of the function, and the routes of its calls that reads. A native
+    entry of the function's body gives returns, None for a closure's body."""
     return _Representer(function, info, facts, defined, used, bundles, held, owners, borrows, idioms, walks, loops, calls,
-                        cart).run()
+                        returns, cart).run()

@@ -101,6 +101,7 @@ class FunctionEmitter(Calls, Tables, Loops, Frame):
             planned_items = self.reprs.items.get(bundle, ())
             assert [e.repr for e in items] == [item.repr for item in planned_items], (bundle, items, planned_items)
         assert self.values.keys() == self.reprs.values.keys()
+        assert self.expanded.keys() == self.reprs.expanded | self.reprs.expanded_varargs, "expanded as planned"
 
     def check_takes(self) -> None:
         """That the operation at hand asked to take over each reference the release plan has it take, as the path

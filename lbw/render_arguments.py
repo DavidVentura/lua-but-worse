@@ -11,7 +11,7 @@ class Arguments(Renderer):
     def arguments_array(self, arguments: ir.Arguments) -> str:
         prefix = [self.value_c(v) for v in arguments.prefix]
         tail = arguments.tail
-        if tail is not None and tail in self.expanded:
+        if tail is not None and self.reprs.is_expanded(tail):
             array, count, fixed = self.expanded[tail]
             for i, value in enumerate(prefix):
                 self.emit(f"{array}[{i}] = {value};")
@@ -24,7 +24,7 @@ class Arguments(Renderer):
         return array
 
     def arguments_count(self, arguments: ir.Arguments) -> str:
-        if arguments.tail is not None and arguments.tail in self.expanded:
+        if arguments.tail is not None and self.reprs.is_expanded(arguments.tail):
             return self.expanded[arguments.tail][1]
         return str(len(arguments.prefix) + (len(self.items(arguments.tail)) if arguments.tail is not None else 0))
 
@@ -56,6 +56,7 @@ class Arguments(Renderer):
 
     def expand(self, bundle: ir.Value, call_emit: Optional[Callable[[str, str], None]]) -> None:
         """Every result of a call or the varargs, into an array that also has room for the consumer's prefix."""
+        assert bundle not in self.expanded, "a bundle is expanded once, by what takes all of it"
         fixed = self.bundles[bundle].fixed
         array, count, inline = self.expansion(fixed, f"{fixed} + RT_EXPAND_INLINE")
         self.declare_expansion(CType.COUNT, count)
@@ -78,10 +79,10 @@ class Arguments(Renderer):
 
     def prepare_tail(self, arguments: ir.Arguments) -> None:
         tail = arguments.tail
-        if tail is not None and isinstance(self.definitions.operation(tail), ir.Variadic) and tail not in self.expanded:
+        if tail is not None and tail in self.reprs.expanded_varargs:
             self.expand(tail, None)
 
     def finish_tail(self, op: Node, arguments: ir.Arguments) -> None:
         tail = arguments.tail
-        if tail is not None and tail in self.expanded and self.bundles[tail].consumer is op:
+        if tail is not None and self.reprs.is_expanded(tail) and self.bundles[tail].consumer is op:
             self.end_expansion(tail)

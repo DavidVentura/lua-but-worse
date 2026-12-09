@@ -129,7 +129,7 @@ class Calls(Arguments):
             else:
                 self.values[result] = Emitted(Repr.SCALAR, "RT_NIL_V")
             return
-        if bundle in self.expanded:
+        if bundle in self.reprs.expanded:
             array, count, fixed = self.expanded[bundle]
             # the expansion is freed once its consumer has run
             self.define(result, CExpression(f"rt_arg({array}, {count}, {fixed + index})"))
@@ -406,7 +406,7 @@ class Calls(Arguments):
             case ir.Method(name):
                 key = f"RT_CONST_STR({self.cart.const_str(name)})"
                 # the receiver goes first in the arguments, which are then the method's own
-                if op.arguments.tail is not None and op.arguments.tail in self.expanded:
+                if op.arguments.tail is not None and self.reprs.is_expanded(op.arguments.tail):
                     array, count, fixed = self.expanded[op.arguments.tail]
                     for i, value in enumerate(op.arguments.prefix):
                         self.emit(f"{array}[{i}] = {self.value_c(value)};")
@@ -453,7 +453,7 @@ class Calls(Arguments):
         this way, as a game's modes do, keeps one frame for them rather than one more each time."""
         self.prepare_tail(op.arguments)
         arguments = op.arguments
-        if arguments.tail is not None and arguments.tail in self.expanded:
+        if arguments.tail is not None and self.reprs.is_expanded(arguments.tail):
             array, count, fixed = self.expanded[arguments.tail]
             for i, value in enumerate(arguments.prefix):
                 self.emit(f"{array}[{i}] = {self.value_c(value)};")
@@ -507,18 +507,15 @@ class Calls(Arguments):
         else:
             symbol = route.callee
         tail = arguments.tail
-        tail_source = self.definitions.operation(tail) if tail is not None else None
         known = len(arguments.prefix) + (count.value if count.value is not None else 0)
-        assert expanded == (tail is not None and tail in self.expanded), "a route made for the expansion there is"
+        assert expanded == (tail is not None and tail in self.reprs.expanded), "a route made for the expansion there is"
         args = [storage or "NULL"] if entry.storage else []
         if entry.captures:
             assert isinstance(route.callee, int), "only a cart function's entry takes captures"
             args.append(closure if closure is not None else
                         f"rt_closure_get(G[{self.cart.global_index(self.cart.function_globals[route.callee])}])")
         if route.packed:
-            if tail is not None and count.value is None and not expanded:
-                if isinstance(tail_source, ir.Variadic):
-                    self.prepare_tail(arguments)
+            self.prepare_tail(arguments)
             array, size = self.arguments_array(arguments), self.arguments_count(arguments)
             if entry.layout == ArgumentLayout.PACKED:
                 args += [array, size]
@@ -659,14 +656,13 @@ class Calls(Arguments):
         tail = values.tail
         if tail is not None and tail in self.tail_calls:
             return set()
-        if tail is not None and isinstance(self.definitions.operation(tail), ir.Variadic) and tail not in self.expanded:
-            self.prepare_tail(values)
+        self.prepare_tail(values)
         array, count = self.arguments_array(values), self.arguments_count(values)
         if array == "NULL":
             self.emit("rt_return(out, nout, NULL, 0);")
         else:
             self.emit(f"rt_return(out, nout, {array}, {count});")
-        if tail is not None and tail in self.expanded:
+        if tail is not None and self.reprs.is_expanded(tail):
             self.end_expansion(tail)
         return set()
 
@@ -675,7 +671,7 @@ class Calls(Arguments):
             return self.values[values.prefix[0]]
         if values.tail is None:
             return None
-        if values.tail in self.expanded:
+        if self.reprs.is_expanded(values.tail):
             array, count, fixed = self.expanded[values.tail]
             return Emitted(Repr.VALUE, f"rt_arg({array}, {count}, 0)")
         if isinstance(self.definitions.operation(values.tail), ir.Variadic):

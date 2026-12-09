@@ -659,9 +659,9 @@ class Tables(Arguments):
             self.give_up(taken)
 
     def append_results(self, owner: ir.Value, start: int, bundle: ir.Value) -> None:
-        if isinstance(self.definitions.operation(bundle), ir.Variadic) and self.flow.count(bundle).value is None:
+        if bundle in self.reprs.expanded_varargs:
             self.expand(bundle, None)
-        if bundle in self.expanded:
+        if self.reprs.is_expanded(bundle):
             array, count, _ = self.expanded[bundle]
             self.emit(f"rt_table_setlist({self.value_c(owner)}, {start}, {array}, {count});")
             self.end_expansion(bundle)
