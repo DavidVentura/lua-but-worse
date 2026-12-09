@@ -1078,6 +1078,42 @@ class _KeyedCall:
     entered_contexts: list["Context"] = field(default_factory=list)
 
 
+class EntryPart(Enum):
+    """Which of a table's entries a generic for's step gives as its first two values."""
+    KEY = auto()
+    VALUE = auto()
+
+
+@dataclass(frozen=True)
+class _EntryPick:
+    step: ir.Value
+    part: EntryPart
+
+
+class CopiedName(Enum):
+    """How a copy writes what the walked tables hold under a name."""
+    BY_NAME = auto()
+    UNDER_ANY_STRING = auto()
+
+
+@dataclass
+class _Copy:
+    """A write copying the entries a generic for walks (copy_entries): the tables it walks and the batches of tables
+    it writes, as they come, and how many tables those are, whether any walked table has number keys, the keys it
+    has copied that are strings, the walked tables that have each name, how it copies each name it has decided on
+    (decide_names) and whether a decision is waiting, and whether it has become a write of any key with any
+    value."""
+    sources: list[int] = field(default_factory=list)
+    batches: list[frozenset[int]] = field(default_factory=list)
+    numbered: bool = False
+    names: set[AbstractValue] = field(default_factory=set)
+    carried: dict[bytes, list[int]] = field(default_factory=dict)
+    decided: dict[bytes, CopiedName] = field(default_factory=dict)
+    deciding: bool = False
+    written: int = 0
+    widened: bool = False
+
+
 @dataclass
 class _ChainFollowers:
     """What follows a site's chain of __index or __newindex tables: for each key read or written along it, what
@@ -1394,6 +1430,10 @@ class _Solver:
         self.bundles: set[tuple[int, ir.Value]] = set()
         # (context, result) of the generic for steps, and by function and result their starts
         self.steps: set[tuple[Context, ir.Value]] = set()
+        # the node of each key and value a generic for's step picks, by the step and which of them it is: a write of
+        # the one with the other, picked by the same step, copies an entry of the walked table (copy_entries)
+        self.entry_picks: dict[int, _EntryPick] = {}
+        self.step_ops: dict[int, dict[ir.Value, ir.IterationStep[ir.Solved]]] = {}
         self.starts: dict[tuple[int, ir.Value], ir.IterationStart[ir.Solved]] = {
             (index, op.result): op for index, lowered in functions.items() for block in lowered.blocks
             for op in block.operations if isinstance(op, ir.IterationStart)}
@@ -2216,7 +2256,7 @@ class _Solver:
                     return point
         return None
 
-    def record_write(self, key, names):
+    def record_write(self, key: tuple[object, ...], names: Iterable[AbstractValue]) -> None:
         point = self.write_point(key)
         if point is None:
             if self.frame(key) == MERGED:
@@ -3399,6 +3439,204 @@ class _Solver:
                              lambda sites, keys: [self.store_sites(key, sites, k, value, mode) for k in keys],
                              _number_key)
 
+    def entry_step(self, function: int, key: ir.Value, value: ir.Value) -> Optional[ir.Value]:
+        """The generic for step whose key and value a write's key and value surely are, the step's two values of
+        one entry, through the variables the loop gave them."""
+        assert isinstance(function, Context)
+        picks = []
+        for operand in (key, value):
+            loaded = self.load_bindings.get((function, operand))
+            picks.append(self.entry_picks.get(self.v(function, operand) if loaded is None else loaded[1]))
+        found, given = picks
+        if found is None or given is None or found.step != given.step:
+            return None
+        if found.part != EntryPart.KEY or given.part != EntryPart.VALUE:
+            return None
+        return found.step
+
+    def copy_entries(self, key: tuple[object, ...], function: int, step: ir.Value, owner: int, field_key: int,
+                     value: int, mode: ir.IndexMode) -> None:
+        """A write of a key with its value, both of the entry a pairs or next walk gives at one step, which copies
+        the walked tables' entries into those it writes: each name gets what the walked tables hold under it, rather
+        than every value under every name. Where the loop can be anything else, a __pairs's say, its key and value
+        aren't one entry, and it writes as any write does."""
+        lowered = self.functions[function]
+        ops = self.step_ops.get(lowered.index)
+        if ops is None:
+            ops = self.step_ops[lowered.index] = {op.result: op for block in lowered.blocks for op in block.operations
+                                                  if isinstance(op, ir.IterationStep)}
+        start = self.starts[lowered.index, ops[step].start]
+        copy = _Copy()
+
+        # an access stores one node under number keys (stored_numbers), the copy's elements, which a write of the
+        # value under any key then joins, as the elements are some of what the value is
+        def uncorrelated() -> None:
+            if not copy.widened:
+                copy.widened = True
+                copied = self.node(("copied elements", key))
+                self.edge(value, copied)
+                self.write(key, owner, field_key, copied, mode)
+
+        def walks(new: frozenset[AbstractValue]) -> None:
+            if any(not isinstance(walk, Walking) or walk.kind is None or walk.kind.visit != ir.Visit.ENTRIES
+                   for walk in new):
+                uncorrelated()
+
+        def custom(new: frozenset[AbstractValue]) -> None:
+            if any(map(_callable, new)):
+                uncorrelated()
+        self.watch(self.node(("walking", function, ops[step].loop)), walks)
+        self.watch(self.node(("custom handlers", "custom", function, step)), custom)
+
+        # the access's own call of __newindex takes any of its keys with any of its values, as a write's does
+        def first(sites: frozenset[int]) -> None:
+            if mode == ir.IndexMode.LUA:
+                self.chain_calls(b"__newindex", key, sites, field_key, value)
+
+        def unkeyed(_sites: frozenset[int], _keys: frozenset[AbstractValue]) -> None:
+            pass
+        self.tables_and_keys(owner, field_key, first, unkeyed, _number_key)
+
+        # walking or writing past MEGAMORPHIC tables, one write of any of the walked tables' keys with any of their
+        # values, as past MEGAMORPHIC callees (invoke_each), so that a copy isn't followed once for each table it
+        # walks, each it writes and each name they have
+        def bounded(sources: int, written: int) -> bool:
+            if sources > MEGAMORPHIC or written > MEGAMORPHIC:
+                uncorrelated()
+            return not copy.widened
+
+        def walked(site: int) -> None:
+            if not bounded(len(copy.sources) + 1, copy.written):
+                return
+            copy.sources.append(site)
+
+            def keys(new: frozenset[AbstractValue]) -> None:
+                self.copied_keys(key, copy, site, new, mode)
+            self.watch(self.table_keys(site), keys)
+            for batch in tuple(copy.batches):
+                self.copy_tables(key, copy, site, batch, mode)
+
+        def written(batch: frozenset[int]) -> None:
+            if not bounded(len(copy.sources), copy.written + len(batch)):
+                return
+            copy.batches.append(batch)
+            copy.written += len(batch)
+            self.add(self.node(("normal access", key)), {Primitive.TRUE})
+            if GLOBALS in batch and copy.names:
+                self.record_write(key, frozenset(copy.names))
+            if copy.numbered:
+                self.stored_numbers(key, batch, mode, self.node(("copied elements", key)))
+            for site in tuple(copy.sources):
+                self.copy_tables(key, copy, site, batch, mode)
+        self.each_table(self.v(function, start.result), walked)
+        self.each_batch(owner, written)
+
+    def copied_keys(self, key: tuple[object, ...], copy: _Copy, site: int, new: frozenset[AbstractValue],
+                    mode: ir.IndexMode) -> None:
+        """What a copy does with the keys of a walked table that are its own: its number keys write the table's
+        elements as the copy's, a name it writes to the global table is a global it can change, and a name copied
+        by name is copied from each table that has it, as decided (decide_names)."""
+        names: set[AbstractValue] = set()
+        numbered = False
+        for k in new:
+            if isinstance(k, Str):
+                names.add(k)
+                carried = copy.carried.setdefault(k.value, [])
+                carried.append(site)
+                held = copy.decided.get(k.value)
+                if held is not None:
+                    for batch in tuple(copy.batches):
+                        self.copy_name(site, batch, mode, k, held)
+                elif not copy.deciding:
+                    copy.deciding = True
+                    self.at_rest.append(lambda: self.decide_names(copy, mode))
+            elif k == Primitive.STRING:
+                names.add(k)
+            elif k == Primitive.NUMBER or isinstance(k, Num):
+                numbered = True
+        names -= copy.names
+        if names:
+            copy.names |= names
+            if any(GLOBALS in batch for batch in copy.batches):
+                self.record_write(key, frozenset(names))
+        if not numbered:
+            return
+        elements = self.node(("copied elements", key))
+        self.edge_without(self.elements(site), elements, NIL_VALUE)
+        if copy.numbered:
+            return
+        copy.numbered = True
+        for batch in tuple(copy.batches):
+            self.stored_numbers(key, batch, mode, elements)
+
+    def decide_names(self, copy: _Copy, mode: ir.IndexMode) -> Optional[Callable[[], None]]:
+        """Which names a copy copies by name, decided once the solve has nothing else to do, from every name it has
+        then: the MEGAMORPHIC that the most walked tables have, the same number by name, whichever order they came
+        in. The rest write what they hold under any string, as a write past MEGAMORPHIC names does (keys_of). A name
+        once under any string stays there, and one that leaves the MEGAMORPHIC goes there too, so a decision only
+        widens what an earlier one wrote."""
+        copy.deciding = False
+        ranked = sorted(copy.carried, key=lambda name: (-len(copy.carried[name]), name))
+        chosen = set(ranked[:MEGAMORPHIC])
+        changed: dict[bytes, CopiedName] = {}
+        for name in ranked:
+            held = copy.decided.get(name)
+            if held == CopiedName.UNDER_ANY_STRING:
+                continue
+            wanted = CopiedName.BY_NAME if name in chosen else CopiedName.UNDER_ANY_STRING
+            if held != wanted:
+                changed[name] = wanted
+        if not changed:
+            return None
+
+        def act() -> None:
+            copy.decided.update(changed)
+            for name, held in changed.items():
+                for site in tuple(copy.carried[name]):
+                    for batch in tuple(copy.batches):
+                        self.copy_name(site, batch, mode, Str(name), held)
+        return act
+
+    def copy_name(self, site: int, batch: frozenset[int], mode: ir.IndexMode, name: Str, held: "CopiedName") -> None:
+        """A copy writing what site's tables hold under name to batch's, under the name or under any string."""
+        if held == CopiedName.UNDER_ANY_STRING:
+            self.copy_strings(site, batch, mode, self.field(site, name.value))
+            return
+        stored = self.batch_spread(("sites stored", name, mode), batch, partial(self.site_stored, k=name, mode=mode))
+        self.edge_without(self.field(site, name.value), stored, NIL_VALUE)
+        self.edge_without(self.strings(site), stored, NIL_VALUE)
+
+    def copy_tables(self, key: tuple[object, ...], copy: _Copy, site: int, batch: frozenset[int],
+                    mode: ir.IndexMode) -> None:
+        """What copying site's entries into batch's tables writes under each key other than a number: under each
+        name, as decided (decide_names), or what a string not a constant one finds there. Once the copy widens to a
+        write of any key with any value, that write has them all."""
+        if not self.once(("copy tables", key, site, batch, mode)):
+            return
+        for name, held in copy.decided.items():
+            if site in copy.carried[name]:
+                self.copy_name(site, batch, mode, Str(name), held)
+
+        def keys(new: frozenset[AbstractValue]) -> None:
+            if copy.widened:
+                return
+            for k in new:
+                layout = _layout_key(k)
+                if k == Primitive.STRING:
+                    self.copy_strings(site, batch, mode, self.strings(site))
+                elif layout == OTHER_KEYS:
+                    self.add(self.batch_spread(("tables keys",), batch, self.table_keys), {k})
+                    self.edge_without(self.others(site), self.batch_spread(
+                        ("sites stored", layout, mode), batch, partial(self.site_stored, k=layout, mode=mode)),
+                        NIL_VALUE)
+        self.watch(self.table_keys(site), keys)
+
+    def copy_strings(self, site: int, batch: frozenset[int], mode: ir.IndexMode, values: int) -> None:
+        """A copy writing values of site's tables to batch's under any string."""
+        stored = self.batch_spread(("sites stored", Primitive.STRING, mode), batch,
+                                   partial(self.site_stored, k=Primitive.STRING, mode=mode))
+        self.edge_without(values, stored, NIL_VALUE)
+
     def store_sites(self, key: tuple, sites: frozenset[int], k: AbstractValue, value: int, mode: ir.IndexMode):
         if k == Primitive.NIL:
             return
@@ -4071,12 +4309,18 @@ class _Solver:
             case ir.StoreIndex(owner, key, value, mode, slot):
                 if self.stores_at_end(function.function, op):
                     self.end_stores.add(("store", function, id(op)))
+                access = ("store", function, id(op))
                 if slot is not None:
-                    self.construction_stores.add(("store", function, id(op)))
-                else:
-                    access = ("store", function, id(op))
-                    self.take_bound(function, id(op), access, lambda: self.lapse_store(access))
-                self.write(("store", function, id(op)), self.v(function, owner), self.v(function, key), self.v(function, value), mode)
+                    self.construction_stores.add(access)
+                    self.write(access, self.v(function, owner), self.v(function, key), self.v(function, value), mode)
+                    return
+                self.take_bound(function, id(op), access, lambda: self.lapse_store(access))
+                step = self.entry_step(function, key, value)
+                if step is None:
+                    self.write(access, self.v(function, owner), self.v(function, key), self.v(function, value), mode)
+                    return
+                self.copy_entries(access, function, step, self.v(function, owner), self.v(function, key),
+                                  self.v(function, value), mode)
             case ir.Compute():
                 self.compute(function, op)
             case ir.ReadMemory(result, _, _):
@@ -4142,8 +4386,10 @@ class _Solver:
                 # the loop's body only runs once a step's first value isn't the nil that ends it; the step's other
                 # values can still be nil
                 self.edge_without(self.bundled(function, bundle, 0), self.v(function, result), NIL_VALUE)
+                self.entry_picks[self.v(function, result)] = _EntryPick(bundle, EntryPart.KEY)
             case ir.IterationPick(result, bundle, 1) if (function, bundle) in self.steps:
                 self.edge(self.node(("iteration value", function, bundle, 1)), self.v(function, result))
+                self.entry_picks[self.v(function, result)] = _EntryPick(bundle, EntryPart.VALUE)
             case ir.Pick(result, bundle, index):
                 self.edge(self.bundled(function, bundle, index), self.v(function, result))
             case ir.Closure(result, captures, callee):

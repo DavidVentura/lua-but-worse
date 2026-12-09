@@ -1403,3 +1403,116 @@ def test_an_access_reading_many_tables_calls_their_index_functions_without_a_cal
     joined = [node for node, targets in enumerate(solver.edges) if targets is not None
               and handlers & set(valueflow._targets(targets, solver.find))]
     assert len(joined) <= 4, len(joined)
+
+
+def test_a_pairs_copy_writes_each_name_what_the_walked_table_holds_under_it():
+    flow, infos = solved('''
+    function copy(a,b) for k,v in pairs(a) do b[k]=v end return b end
+    function main()
+      local x=copy({p=1,q="s"},{})
+      local y=copy({r=true,[1]=2},{})
+      local p,q,r,e=x.p,x.q,y.r,y[1]
+      return p,q,r,e
+    end
+    ''')
+    assert flow.variable(variable(infos, "main", "p")) == {ONE, Primitive.NIL}
+    assert flow.variable(variable(infos, "main", "q")) == {Str(b"s"), Primitive.NIL}
+    assert flow.variable(variable(infos, "main", "r")) == {Primitive.TRUE, Primitive.NIL}
+    assert flow.variable(variable(infos, "main", "e")) == {Num(2 << 16), Primitive.NIL}
+
+
+def test_a_copy_through_pairs_a_table_takes_over_writes_whatever_its_handler_gives():
+    flow, infos = solved('''
+    function copy(a,b) for k,v in pairs(a) do b[k]=v end return b end
+    function main()
+      local odd=setmetatable({p=1},{__pairs=function(t) return function(t,k) if k==nil then return "z","w" end end,t,nil end})
+      local x=copy(odd,{})
+      local z=x.z
+      return z
+    end
+    ''')
+    assert Str(b"w") in flow.variable(variable(infos, "main", "z"))
+
+
+def test_a_copy_of_number_keys_a_handler_takes_over_later_writes_its_elements_once():
+    flow, infos = solved('''
+    function main()
+      local x={}
+      for k,v in pairs({1,2}) do x[k]=v end
+      local odd=setmetatable({},{__pairs=function(t) return function(t,k) if k==nil then return 1,"w" end end,t,nil end})
+      local walked={1,2}
+      for i=1,2 do
+        for k,v in pairs(walked) do x[k]=v end
+        walked=odd
+      end
+      local e=x[1]
+      return e
+    end
+    ''')
+    assert Str(b"w") in flow.variable(variable(infos, "main", "e"))
+
+
+def test_a_copy_of_more_tables_than_megamorphic_writes_any_of_their_values_under_any_of_their_keys():
+    count = valueflow.MEGAMORPHIC + 1
+    tables = " or ".join(f'(rnd()<0.5 and {{n="v",m="w{i}"}})' for i in range(count))
+    flow, infos = solved(f'''
+    function main()
+      local x={{}}
+      local walked={tables} or {{}}
+      for k,v in pairs(walked) do x[k]=v end
+      local n=x.n
+      return n
+    end
+    ''')
+    # one write rather than a copy for each table, as a call past MEGAMORPHIC callees is one call of all of them
+    assert Str(b"w0") in flow.variable(variable(infos, "main", "n"))
+
+
+def test_a_copy_into_more_tables_than_megamorphic_writes_any_of_their_values_under_any_of_their_keys():
+    count = valueflow.MEGAMORPHIC + 1
+    tables = " or ".join(f"(rnd()<0.5 and {{}})" for i in range(count))
+    flow, infos = solved(f'''
+    function main()
+      local x={tables} or {{}}
+      for k,v in pairs({{n="v",m="w"}}) do x[k]=v end
+      local n=x.n
+      return n
+    end
+    ''')
+    assert Str(b"w") in flow.variable(variable(infos, "main", "n"))
+
+
+def test_a_copy_writes_the_names_past_megamorphic_of_all_it_walks_as_any_string_the_same_whichever_come_first():
+    count = valueflow.MEGAMORPHIC // 2 + 3
+    ones = ",".join(f'a{i}="v{i}"' for i in range(count))
+    others = ",".join(f'b{i}="w{i}"' for i in range(count))
+    flow, infos = solved(f'''
+    function main()
+      local x={{}}
+      local walked=rnd()<0.5 and {{{others}}} or {{{ones}}}
+      for k,v in pairs(walked) do x[k]=v end
+      local one,other=x.a0,x.b0
+      return one,other
+    end
+    ''')
+    # as many tables have each name, so the names go by their bytes: every a before any b
+    one = flow.variable(variable(infos, "main", "one"))
+    other = flow.variable(variable(infos, "main", "other"))
+    last = max(f"b{i}" for i in range(count))
+    assert Str(b"w" + last[1:].encode()) in one
+    assert not any(isinstance(v, Str) and v.value.startswith(b"v") for v in other)
+
+
+def test_a_copy_of_more_names_than_megamorphic_writes_them_as_any_string():
+    count = valueflow.MEGAMORPHIC + 6
+    fields = ",".join(f'k{i}="v{i}"' for i in range(count))
+    flow, infos = solved(f'''
+    function copy(a,b) for k,v in pairs(a) do b[k]=v end return b end
+    function main()
+      local x=copy({{{fields}}},{{}})
+      local first=x.k0
+      return first
+    end
+    ''')
+    # one node of every name's values for each written table, as a write past MEGAMORPHIC names has
+    assert Str(f"v{count - 1}".encode()) in flow.variable(variable(infos, "main", "first"))
