@@ -499,9 +499,11 @@ def walk_of(callee: Optional[frozenset], callee_value: bool, function: frozenset
         kind = _called_walk(callee, callee_value, _CALLED_WALKS)
         if kind is not None:
             return Walking(kind)
-    if not function or not control:
-        return None
     named = function - NIL_VALUE
+    # a loop of only nil so far calls nothing yet: taken as a call of whatever it holds, it would stay one once next
+    # came after the nil a lookup of it gives, and not had next come first
+    if not named or not control:
+        return None
     if len(named) == 1:
         (only,) = named
         kind = _STEP_WALKS.get(only.name) if isinstance(only, Native) else None
