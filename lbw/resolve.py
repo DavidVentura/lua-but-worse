@@ -44,6 +44,11 @@ class Var:
     def boxed(self) -> bool:
         return self.captured and self.reassigned
 
+    # compared by identity, and hashed by its place in the source rather than its address, which changes from one
+    # process to the next, and so would the order sets of variables are walked in
+    def __hash__(self) -> int:
+        return self.ordinal
+
 
 @dataclass(frozen=True)
 class LocalRef:
@@ -100,6 +105,11 @@ class FunctionInfo:
     # variables of enclosing functions this one needs, in order; includes ones only passed down to nested functions
     upvalues: list[Var] = field(default_factory=list)
     children: list["FunctionInfo"] = field(default_factory=list)
+
+    # compared by identity, and hashed by its index rather than its address, which changes from one process to the
+    # next, and so would the order sets of functions are walked in
+    def __hash__(self) -> int:
+        return self.index
 
     @property
     def definition(self) -> ast.Function:

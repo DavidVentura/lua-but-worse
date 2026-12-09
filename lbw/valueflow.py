@@ -15,6 +15,7 @@ from __future__ import annotations
 import heapq
 import itertools
 import random
+import zlib
 from collections import Counter, defaultdict, deque
 from collections.abc import Iterator as Iterating, Set
 from dataclasses import dataclass, field
@@ -51,9 +52,14 @@ class Primitive(Enum):
     # a string that isn't one of the cart's constants: computed, or given by the console
     STRING = "string"
 
-    # each member is the one object equal to it, and Enum's own hash runs Python code each time a set of values is
-    # built
-    __hash__ = object.__hash__
+    # each member is the one object equal to it, so its hash only tells it from the others. Enum's own hashes the
+    # member's name, which like object's (its address) changes from one process to the next, and so would the order
+    # sets of values are walked in; and it runs more Python code each time a set of values is built
+    def __init__(self, value: str) -> None:
+        self.hashed = zlib.crc32(value.encode())
+
+    def __hash__(self) -> int:
+        return self.hashed
 
 
 @dataclass(frozen=True)

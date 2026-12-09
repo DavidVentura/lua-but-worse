@@ -50,9 +50,11 @@ class IndexMode(Enum):
     RAW = auto()
     LUA = auto()
 
-    # each member is the one object equal to it, and Enum's own hash runs Python code on every lookup of a field
-    # known by its mode
-    __hash__ = object.__hash__
+    # each member is the one object equal to it, so its hash only tells it from the other. Enum's own hashes the
+    # member's name, which like object's (its address) changes from one process to the next, and so would the order
+    # sets keyed by modes are walked in; and it runs more Python code on every lookup of a field known by its mode
+    def __hash__(self) -> int:
+        return self._value_
 
 
 class Condition(Enum):
@@ -285,7 +287,9 @@ class Held:
 Piece = Union[Scalar, Held]
 
 
-# compared and hashed by identity: a folded table can hold very many pieces, and operations are hashed often
+# compared by identity: a folded table can hold very many pieces, and operations are hashed often. Hashed by its
+# size rather than its address, which changes from one process to the next, and so would the order sets of
+# operations are walked in
 @dataclass(frozen=True, eq=False)
 class Contents:
     """What a folded table holds once built: its elements from 1, then its other entries in the order the runtime
@@ -296,6 +300,9 @@ class Contents:
 
     def __len__(self) -> int:
         return len(self.array) + len(self.hash)
+
+    def __hash__(self) -> int:
+        return hash((len(self.array), len(self.hash)))
 
     def entries(self) -> Iterator[tuple[Scalar, Piece]]:
         """Each key and what it holds, in the order the constructor stores them."""
