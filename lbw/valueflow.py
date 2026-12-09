@@ -4984,7 +4984,10 @@ class _Solver:
             types = [kinds(self.held(node)) for node in tracked_args]
             # an entry taking words is only for builtins whose results don't vary (builtins_from)
             entry = next((entry for entry in entries if entry.fits(arity_found, types, [False] * len(types))), None)
-            self.add_count(result, VARYING if entry is None else ResultCount(int(entry.entry.result.name != "NONE")))
+            if entry is None or entry.entry.nil_for_none:
+                self.add_count(result, VARYING)
+                return
+            self.add_count(result, ResultCount(int(entry.entry.result.name != "NONE")))
         if name not in ("assert", "coresume", "yield"):
             self.add(normal, {Primitive.TRUE})
         # a call in the cart is a site of its own; a builtin the cart's values make run elsewhere (as __index, from
@@ -5473,26 +5476,30 @@ class _Solver:
 
     def console(self, name: str, out: list[int], arity: ResultCount, fewest: int):
         """A builtin that only talks to the console: what its direct entries or facts say it gives, from the entries
-        a call passing arity arguments, at least fewest of them, can reach when that's known; a call no entry takes goes through the builtin's
-        generic entry, which its facts describe."""
+        a call passing arity arguments, at least fewest of them, can reach when that's known; a call no entry takes
+        goes through the builtin's generic entry, which its facts describe."""
         # a call takes the first entry, in order of preference, that fits it (DirectCall.fits); one that needs
         # number arguments may be passed over for a later one, or for the generic entry, but one that takes
         # whatever is passed is always taken
-        t, count, settled = NONE, ResultCount(1), False
+        builtin = self.facts[name]
+        t, count, settled, optional = NONE, ResultCount(1), False, False
         for entry in self.direct.get(name, ()):
             params = entry.entry.params if arity.value is None else entry.entry.params[:arity.value]
             if arity.value is None and not (entry.fewest == 0 and entry.most is None and NUM not in params):
                 continue
             if arity.value is not None and not arity.fits(entry.fewest, entry.most):
                 continue
-            t |= entry.entry.result.type
+            # one whose nil stands for no result gives the generic entry's one value or none
+            t |= builtin.type if entry.entry.nil_for_none else entry.entry.result.type
+            optional |= entry.entry.nil_for_none
             if NUM not in params:
                 settled = True
                 break
-        builtin = self.facts[name]
         if not settled:
             t |= builtin.type
             count = builtin.results_for(arity, fewest)
+        if optional:
+            count = VARYING
         values = primitives(t & CONSOLE_KINDS) | NIL_VALUE if t & ~CONSOLE_KINDS else primitives(t)
         if count.value is None:
             for node in out:

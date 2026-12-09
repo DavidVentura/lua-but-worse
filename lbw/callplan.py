@@ -238,10 +238,15 @@ class _Planner:
     def optional_entry(self, op: ir.Call[ir.Lowered]) -> Optional["DirectCall"]:
         """The native entry of a call whose nil stands for no result, if it has one."""
         from .codegen import NATIVE_BUILTINS
-        if not isinstance(op.target, ir.Builtin) or op.target.name in self.direct \
-                or op.target.name not in NATIVE_BUILTINS:
+        if not isinstance(op.target, ir.Builtin):
             return None
-        native = self.facts.fitting_entry(NATIVE_BUILTINS[op.target.name], op.arguments)
+        name = op.target.name
+        if name in self.direct:
+            native = self.facts.direct_entry(name, op.arguments)
+        elif name in NATIVE_BUILTINS:
+            native = self.facts.fitting_entry(NATIVE_BUILTINS[name], op.arguments)
+        else:
+            return None
         if native is None or not native.entry.nil_for_none:
             return None
         return native

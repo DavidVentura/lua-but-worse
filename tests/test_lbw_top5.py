@@ -52,7 +52,7 @@ def test_mixed_arguments_keep_ordinary_entries_and_expansion():
 
 def test_void_console_result_counts_propagate():
     generated = compile_source(EVALUATOR, '''
-    function sound(n) return sfx(n) end
+    function sound(n) return music(n) end
     function sprite(n) return spr(n) end
     function clear(n) return cls(n) end
     function main() sound(1) sprite(1) clear(1) end

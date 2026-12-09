@@ -280,8 +280,10 @@ class Builtins:
     evaluator: Evaluator                            # the runtime's builtins, run at compile time
 
 
-DIRECT_RESULTS = {"NONE": ReturnKind.NONE, "NUMBER": ReturnKind.NUMBER, "BOOLEAN": ReturnKind.BOOLEAN,
-                  "SCALAR": ReturnKind.SCALAR}
+# a direct entry's result as the header names it, and whether its nil stands for no result (NativeEntry.nil_for_none)
+DIRECT_RESULTS = {"NONE": (ReturnKind.NONE, False), "NUMBER": (ReturnKind.NUMBER, False),
+                  "BOOLEAN": (ReturnKind.BOOLEAN, False), "SCALAR": (ReturnKind.SCALAR, False),
+                  "OPTIONAL": (ReturnKind.SCALAR, True)}
 
 
 def native_layout(info: FunctionInfo, params: tuple[int, ...], extra: tuple[str, ...]) -> ArgumentLayout:
@@ -319,8 +321,9 @@ def direct_calls(header: Path, macro: str) -> dict[str, tuple[DirectCall, ...]]:
         if counted and params and (params == [Identifier("ARGS")]
                                    or isinstance(params[-1], Invocation) and params[-1].name == "NUMS"):
             raise ParseError(f"{header}: {symbol} takes arguments as an array, which comes with its count")
+        kind, nil_for_none = DIRECT_RESULTS[result]
         if params == [Identifier("ARGS")]:
-            entry = NativeEntry(DIRECT_RESULTS[result], (), layout=ArgumentLayout.PACKED)
+            entry = NativeEntry(kind, (), layout=ArgumentLayout.PACKED, nil_for_none=nil_for_none)
         else:
             types, defaults, words = [], [], None
             if params and isinstance(params[-1], Invocation) and params[-1].name == "NUMS":
@@ -337,8 +340,8 @@ def direct_calls(header: Path, macro: str) -> dict[str, tuple[DirectCall, ...]]:
                 else:
                     # defaults are kept for the trailing parameters, so a VALUE can't follow a NUM
                     raise ValueError(f"{header}: {symbol} has an unsupported parameter {param}")
-            entry = NativeEntry(DIRECT_RESULTS[result], tuple(types), defaults=tuple(defaults), words=words,
-                                counted=counted)
+            entry = NativeEntry(kind, tuple(types), defaults=tuple(defaults), words=words, counted=counted,
+                                nil_for_none=nil_for_none)
         call = DirectCall(symbol, fewest, most, entry)
         calls.setdefault(name, []).append(call)
     return {name: tuple(entries) for name, entries in calls.items()}
