@@ -309,7 +309,8 @@ class Renderer:
         self.bundles = result_bundles(self.function, self.uses)
         self.locals = bindings(self.function, self.flow, self.info, self.definitions, self.idioms, self.walks.keys(),
                                self.info.index in self.cart.coroutine_bodies, self.resumable)
-        self.owners = ownerships(self.function, self.flow, self.cart.flow, self.definitions, self.locals.kinds.keys(),
+        self.owners = ownerships(self.function, self.flow, self.cart.flow, self.body, self.definitions,
+                                 self.locals.kinds.keys(),
                                  Lifetimes(self.cart.captured_functions, self.cart.framed, self.cart.pinned))
         self.resumable_tails = resumable_tail_calls(self.function, self.uses, self.flow, self.cart.resumable) \
             if self.resumable else frozenset()

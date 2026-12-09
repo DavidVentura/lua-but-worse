@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Container, Iterable, Mapping
 from . import ir
 from .definitions import Definitions
 from .flow_facts import FunctionFacts
-from .lattice import ANY, FUN, NONE, SCALAR, STR, only
+from .lattice import ANY, FUN, NONE, SCALAR, STR, Body, only
 from .resolve import LocalRef
 from .slots import Counts
 from .valueflow import AbstractValue, Fn, Native, Num, Primitive, Str, Table, ValueFlow, kind
@@ -109,15 +109,16 @@ class Ownerships:
         return self.locals[binding]
 
 
-def ownerships(function: ir.Function[ir.Lowered], facts: FunctionFacts, flow: ValueFlow, defined: Definitions,
-               locals: Iterable[LocalRef | ir.Cell], lifetimes: Lifetimes) -> Ownerships:
+def ownerships(function: ir.Function[ir.Lowered], facts: FunctionFacts, flow: ValueFlow, body: Body,
+               defined: Definitions, locals: Iterable[LocalRef | ir.Cell], lifetimes: Lifetimes) -> Ownerships:
     """How each value and local of a function owns its references: by its types, and the lifetime of every
     candidate of the solve it can hold that has one of those types."""
     def owned(types: int, candidates: Iterable[AbstractValue]) -> Ownership:
         found = frozenset(v for v in candidates if kind(v) & types)
         return classify(types, lifetime_of(found, lifetimes.captured_functions, lifetimes.framed, lifetimes.pinned))
 
-    values = {value: owned(facts.get(value), flow.value(function.index, value)) for value in defined.at}
+    values = {value: owned(facts.get(value), flow.body_value(function.index, body, value))
+              for value in defined.at}
     held = {binding: owned(facts.var_types.get(id(binding.var), ANY), flow.variable(binding.var))
             for binding in locals if isinstance(binding, LocalRef)}
     return Ownerships(MappingProxyType(values), MappingProxyType(held))
