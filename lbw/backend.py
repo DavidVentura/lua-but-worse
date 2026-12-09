@@ -29,6 +29,7 @@ from .borrows import CartEffects, borrows
 from .callplan import Dispatched, Expanded, Fixed, JoinedNumber, NativeFirst, NativeRoute, NumericRoute, OptionalValue, \
     ResumableTail, Routing, TailCall, call_plans
 from .representation import CartReads, Repr, constant_repr, representations
+from .kindchecks import checked_kinds
 from .releases import FunctionWrites, release_plan, reference_holders
 from .writes import AppendForm, CartWrites, ElementStore, ElementsSet, GenericWrite, NamedWrite, StoreForm, append_form, \
     counted_values, index_write, written_elements
@@ -335,6 +336,7 @@ class FunctionEmitter:
                                                self.cart.dispatches[self.info.index],
                                                Routing(self.flow, self.definitions, self.cart.direct.keys(),
                                                        self.cart.native_functions)))
+        self.checked = checked_kinds(self.function, self.flow, self.reprs, self.cart.kind_checks)
         self.holders = reference_holders(self.function, self.info, self.definitions, self.bundles, self.locals,
                                          self.borrows, self.reprs)
         self.live = liveness(self.function, self.info, self.uses, self.locals, self.idioms)
@@ -643,8 +645,8 @@ class FunctionEmitter:
                 self.asked = set()
                 self.operation(op)
                 self.check_takes()
-                if self.cart.kind_checks == KindChecks.CHECKED:
-                    self.check_kinds(ir.results(op))
+                for value, types in self.checked.results.get(self.position, ()):
+                    self.emit(f"rt_check_kind({self.value_c(value)}, {kinds(types)}, {self.where()});")
                 self.release_set(self.releases.released.get(self.position, ()))
             self.position = Position(block.index, len(block.operations))
             self.asked = set()
@@ -671,15 +673,6 @@ class FunctionEmitter:
         it was written by does."""
         assert self.asked == self.releases.taken(self.position).keys(), (self.position, self.asked)
 
-    def check_kinds(self, values: Iterable[ir.Value]) -> None:
-        # numbers and booleans held unboxed were converted from values already checked here
-        for value in values:
-            e = self.values.get(value)
-            t = self.flow.get(value)
-            if e is None or e.repr in (Repr.NUMBER, Repr.BOOLEAN) or t in (NONE, ANY):
-                continue
-            self.emit(f"rt_check_kind({self.value_of(e)}, {kinds(t)}, {self.where()});")
-
     def where(self) -> str:
         return self.cart.c_string(f"{self.cart.source_name}:{self.line} in {self.c_name}".encode())
 
@@ -692,9 +685,8 @@ class FunctionEmitter:
             arg = argument_or_nil(i)
             if positional is not None:
                 arg = f"RT_NUM_BITS(a{i})" if positional.params[i] == NUM else f"a{i}"
-            t = self.flow.initial.get(binding, ANY)
-            if self.cart.kind_checks == KindChecks.CHECKED and t not in (NONE, ANY):
-                self.emit(f"rt_check_kind({arg}, {kinds(t)}, {self.where()});")
+            if i in self.checked.params:
+                self.emit(f"rt_check_kind({arg}, {kinds(self.checked.params[i])}, {self.where()});")
             if kind == BindingKind.NUM:
                 name = self.c_locals.reference(self.locals.colors.get(var, f"n_{var.name}_{i}" if var.name.isidentifier() else f"n{i}"))
                 self.declare(CType.NUMBER, name, f"a{i}" if positional is not None and positional.params[i] == NUM
