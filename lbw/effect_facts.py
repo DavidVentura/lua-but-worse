@@ -1,6 +1,6 @@
 from dataclasses import dataclass
 from enum import Enum
-from typing import Callable, Iterable, TypeGuard
+from typing import Callable, Iterable, Mapping, TypeGuard
 from . import ir
 from .builtin_facts import Builtin, Calls
 from .lattice import TypeSummaries
@@ -47,9 +47,7 @@ UNKNOWN_TABLE = UnknownTable()
 class Effects:
     global_reads: frozenset[GlobalRef] = frozenset()
     global_writes: frozenset[GlobalRef] = frozenset()
-    captured_reads: frozenset[Var] = frozenset()
     captured_writes: frozenset[Var] = frozenset()
-    table_reads: Origins = frozenset()
     table_writes: Origins = frozenset()
     # the writes among those that can reach integer keys, the part all() walks; a field write by name can't
     array_writes: Origins = frozenset()
@@ -72,9 +70,7 @@ class Effects:
     def join(self, other: "Effects") -> "Effects":
         return Effects(
             global_reads=self.global_reads | other.global_reads, global_writes=self.global_writes | other.global_writes,
-            captured_reads=self.captured_reads | other.captured_reads,
-            captured_writes=self.captured_writes | other.captured_writes,
-            table_reads=self.table_reads | other.table_reads, table_writes=self.table_writes | other.table_writes,
+            captured_writes=self.captured_writes | other.captured_writes, table_writes=self.table_writes | other.table_writes,
             array_writes=self.array_writes | other.array_writes,
             callbacks=self.callbacks or other.callbacks, suspends=self.suspends or other.suspends,
             unknown=self.unknown or other.unknown, external=self.external or other.external,
@@ -96,9 +92,7 @@ class GatheredEffects:
     def __init__(self, start: Effects):
         self.global_reads = set(start.global_reads)
         self.global_writes = set(start.global_writes)
-        self.captured_reads = set(start.captured_reads)
         self.captured_writes = set(start.captured_writes)
-        self.table_reads = set(start.table_reads)
         self.table_writes = set(start.table_writes)
         self.array_writes = set(start.array_writes)
         self.callbacks, self.suspends, self.unknown = start.callbacks, start.suspends, start.unknown
@@ -107,9 +101,7 @@ class GatheredEffects:
     def take(self, effect: Effects) -> None:
         self.global_reads.update(effect.global_reads)
         self.global_writes.update(effect.global_writes)
-        self.captured_reads.update(effect.captured_reads)
         self.captured_writes.update(effect.captured_writes)
-        self.table_reads.update(effect.table_reads)
         self.table_writes.update(effect.table_writes)
         self.array_writes.update(effect.array_writes)
         self.callbacks = self.callbacks or effect.callbacks
@@ -124,9 +116,7 @@ class GatheredEffects:
         gained = Effects(
             global_reads=effect.global_reads - self.global_reads,
             global_writes=effect.global_writes - self.global_writes,
-            captured_reads=effect.captured_reads - self.captured_reads,
             captured_writes=effect.captured_writes - self.captured_writes,
-            table_reads=effect.table_reads - self.table_reads,
             table_writes=effect.table_writes - self.table_writes,
             array_writes=effect.array_writes - self.array_writes,
             callbacks=effect.callbacks and not self.callbacks, suspends=effect.suspends and not self.suspends,
@@ -136,8 +126,8 @@ class GatheredEffects:
         return None if gained == NO_EFFECTS else gained
 
     def effects(self) -> Effects:
-        return Effects(frozenset(self.global_reads), frozenset(self.global_writes), frozenset(self.captured_reads),
-                       frozenset(self.captured_writes), frozenset(self.table_reads), frozenset(self.table_writes),
+        return Effects(frozenset(self.global_reads), frozenset(self.global_writes), frozenset(self.captured_writes),
+                       frozenset(self.table_writes),
                        frozenset(self.array_writes), self.callbacks, self.suspends, self.unknown, self.external,
                        self.allocates, self.may_error)
 
@@ -176,11 +166,8 @@ class WriteItem:
 
 
 class EffectKind(Enum):
-    GLOBAL_READ = "global read"
     GLOBAL_WRITE = "global write"
-    CAPTURED_READ = "captured read"
     CAPTURED_WRITE = "captured write"
-    TABLE_READ = "table read"
     TABLE_WRITE = "table write"
     ARRAY_WRITE = "array write"
 
@@ -188,7 +175,7 @@ class EffectKind(Enum):
 @dataclass(frozen=True)
 class EffectItem:
     """A part of what a context of a function does, which effect_flow passes on to the contexts calling it: a table it
-    reads or writes by where the table comes from, as Effects has them, or a global or captured variable."""
+    writes by where the table comes from, as Effects has them, or a global or captured variable."""
     kind: EffectKind
     target: GlobalRef | Var | TableOrigin
 
@@ -204,11 +191,8 @@ def from_items(items: Iterable[object]) -> Effects:
         if isinstance(item, EffectItem):
             found[item.kind].add(item.target)
     return Effects(
-        global_reads=frozenset(t for t in found[EffectKind.GLOBAL_READ] if isinstance(t, GlobalRef)),
         global_writes=frozenset(t for t in found[EffectKind.GLOBAL_WRITE] if isinstance(t, GlobalRef)),
-        captured_reads=frozenset(t for t in found[EffectKind.CAPTURED_READ] if isinstance(t, Var)),
         captured_writes=frozenset(t for t in found[EffectKind.CAPTURED_WRITE] if isinstance(t, Var)),
-        table_reads=frozenset(t for t in found[EffectKind.TABLE_READ] if is_origin(t)),
         table_writes=frozenset(t for t in found[EffectKind.TABLE_WRITE] if is_origin(t)),
         array_writes=frozenset(t for t in found[EffectKind.ARRAY_WRITE] if is_origin(t)))
 
@@ -245,9 +229,10 @@ def passed_origins(origins: Origins, arguments: ir.Arguments, of: Callable[[ir.V
     return frozenset(result)
 
 
-def table_origins(function: ir.Function[ir.Lowered]) -> dict[ir.Value, Origins]:
+def table_origins(function: ir.Function[ir.Stage], builtins: Mapping[str, Builtin]) -> dict[ir.Value, Origins]:
     """Where each value's tables can come from, as the function's own code says: a parameter, a field of one, a
-    global or captured variable, a constructor of its own, or anywhere (UNKNOWN_TABLE)."""
+    global or captured variable, a constructor of its own or a builtin call making its tables, or anywhere
+    (UNKNOWN_TABLE)."""
     origins: dict[ir.Value, Origins] = {}
     aliases: dict[LocalRef | ir.Cell, Origins] = {binding: frozenset({Parameter(i)})
                                                   for i, binding in enumerate(function.params)}
@@ -258,7 +243,7 @@ def table_origins(function: ir.Function[ir.Lowered]) -> dict[ir.Value, Origins]:
     def put(value: ir.Value, found: Origins) -> None:
         origins[value] = get(value) | found
 
-    def follow(op: ir.Operation[ir.Lowered]) -> None:
+    def follow(op: ir.Operation[ir.Stage]) -> None:
         match op:
             case ir.Load(result, GlobalRef() as binding):
                 put(result, frozenset({GlobalTable(binding)}))
@@ -280,6 +265,9 @@ def table_origins(function: ir.Function[ir.Lowered]) -> dict[ir.Value, Origins]:
                 put(result, frozenset(o for _, value in op.incoming for o in get(value)))
             case ir.Alias(result, value) | ir.SetMetatable(result, value, _) | ir.IteratorState(result, _, value) | ir.Pick(result, value, 0):
                 put(result, get(value))
+            case ir.Call(result, ir.Builtin(name), _, source) if builtins[name].fresh:
+                # as the constructor the call becomes where it folds (valueflow._folded_calls)
+                put(result, frozenset({FreshTable(source.expression)}))
             case ir.Pick(result, _, _) | ir.Call(result, _, _, _) | ir.Variadic(result) | ir.Random(result, _) \
                     | ir.IteratorNext(result, _, _, _, _, _) | ir.IteratorControl(result, _, _) | ir.Compute(result, _, _) \
                     | ir.IterationStep(result):
@@ -314,8 +302,7 @@ def _calls_back(name: str, calls: Calls, summaries: TypeSummaries) -> bool:
 def builtin_tables(builtin: Builtin) -> Effects:
     """What a builtin does to the tables it is passed, by the parameter each is passed at."""
     first = frozenset({Parameter(0)})
-    return Effects(table_reads=first if builtin.reads else frozenset(),
-                   table_writes=first if builtin.writes else frozenset(),
+    return Effects(table_writes=first if builtin.writes else frozenset(),
                    array_writes=first if builtin.array_writes else frozenset())
 
 
@@ -323,6 +310,6 @@ def builtin_effects(name: str, summaries: TypeSummaries) -> Effects:
     builtin = summaries.facts[name]
     callbacks = _calls_back(name, builtin.calls, summaries)
     tables = builtin_tables(builtin)
-    return Effects(table_reads=tables.table_reads, table_writes=tables.table_writes, array_writes=tables.array_writes,
+    return Effects(table_writes=tables.table_writes, array_writes=tables.array_writes,
                    allocates=builtin.allocates, external=builtin.external, suspends=builtin.suspends,
                    callbacks=callbacks, may_error=True)

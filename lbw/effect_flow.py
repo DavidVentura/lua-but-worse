@@ -1,24 +1,22 @@
 """What each context of the solve does to globals, captured variables and tables, and what it writes, its callees'
-included, as a stratum over the solve's final solution: nothing the solve finds depends on it.
+included, followed in the solve (EffectGraph) as it reaches each operation of a context and each context a call
+enters: the forwarding of fields in the solve asks what each call can write as the solve finds it.
 
-Each context's own items come from the operations the solve ran in it that the code compiled keeps, on the tables
-the solve found there. A call's
-callees pass theirs on to it over the graph of contexts calling each other, one strongly connected component at a
-time, the components in the order a callee's comes before its callers'. What a callee writes through a parameter
-is joined over the contexts its calls entered, and each call takes only the writes to the sites of the tables it
-passes there, a mask of each call's own."""
+Each context's own items come from the operations the solve runs in it, on the tables the solve finds there. A call's
+callees pass theirs on to it. What a callee writes through a parameter is joined over the contexts its calls entered,
+and each call takes only the writes to the sites of the tables it passes there."""
 from dataclasses import dataclass
 from enum import Enum
-from typing import TYPE_CHECKING, Callable, Iterable, Mapping, Optional
+from typing import TYPE_CHECKING, Callable, Iterable, Optional
 
 from . import ir, p8scii
-from .builtin_facts import Builtin
-from .effect_facts import (UNKNOWN_TABLE, EffectItem, EffectKind, FreshTable, Key, KeyClass, Origins, Parameter,
-                           Reached, WriteItem, builtin_tables, folded_keys, reached_origin)
+from .effect_facts import (UNKNOWN_TABLE, CapturedTable, EffectItem, EffectKind, FreshTable, GlobalTable, Key, KeyClass,
+                           Parameter, Reached, TableOrigin, WriteItem, builtin_tables, folded_keys, is_origin,
+                           reached_origin)
 from .resolve import GlobalRef, LocalRef, UpvalueRef, Var
 
 if TYPE_CHECKING:
-    from .valueflow import Context
+    from .valueflow import AbstractValue, Context, _Solver
 
 
 @dataclass(frozen=True)
@@ -28,6 +26,8 @@ class Running:
 
 
 FlowItem = EffectItem | WriteItem | Running
+# what the nodes of the effect graph hold: the items, and where the tables of values come from
+GraphItem = FlowItem | TableOrigin
 
 
 class Depth(Enum):
@@ -53,46 +53,29 @@ class OwnCall:
 
 
 @dataclass(frozen=True)
-class EffectInputs:
-    """What the solve found that the stratum asks: of the functions as compiled, the operations each context ran,
-    each call's own callees, and of each function's values the sites of their tables, the keys they can write under
-    and whether they can be numbers."""
-    functions: Mapping[int, ir.Function[ir.Lowered]]
-    ran: Mapping["Context", list[ir.Operation[ir.Lowered]]]
-    # by function, where the tables of each of its values come from (table_origins)
-    origins: Mapping[int, Mapping[ir.Value, Origins]]
-    calls: Mapping[tuple["Context", ir.Value], OwnCall]
-    # the contexts each call entered, by the context running it and the call's result
-    entered: Mapping[tuple["Context", ir.Value], frozenset["Context"]]
-    # the contexts whose facts are the functions': those the solve retired left theirs to others
-    live: frozenset["Context"]
-    sites: Callable[[int, ir.Value], frozenset[int]]
-    keys: Callable[[int, ir.Value], frozenset[Key]]
-    numbers: Callable[[int, ir.Value], bool]
-    builtins: Mapping[str, Builtin]
-    globals_site: int
-
-
-@dataclass(frozen=True)
 class EffectFlow:
-    """The stratum's items by function, by call and by a call's argument, each the bits of items."""
-    items: list[FlowItem]
+    """The effect graph's items by function, by call and by a call's argument, each the bits of items."""
+    items: list[GraphItem]
     bits: dict[tuple[object, ...], int]
 
     def get(self, *key: object) -> int:
         return self.bits.get(key, 0)
 
-    def members(self, bits: int) -> list[FlowItem]:
+    def members(self, bits: int) -> list[GraphItem]:
         return [self.items[index] for index in bit_indices(bits)]
 
 
 def bit_indices(bits: int) -> list[int]:
     """The indices of the bits set in bits, lowest first."""
     # the items' universe is large and a set of them can hold many: taking the lowest bit off one at a time copies
-    # the whole set again for each
-    digits = bin(bits)
-    top = len(digits) - 1
-    return [top - position for position in range(top, 1, -1) if digits[position] == "1"]
+    # the whole set again for each, and looking at each digit in turn looks at the whole universe
+    digits = bin(bits)[:1:-1]
+    found = []
+    position = digits.find("1")
+    while position >= 0:
+        found.append(position)
+        position = digits.find("1", position + 1)
+    return found
 
 
 @dataclass(frozen=True)
@@ -104,221 +87,567 @@ class _Passed:
     part: Part
 
 
-class _Stratum:
-    def __init__(self, inputs: EffectInputs):
-        self.inputs = inputs
-        self.items: list[FlowItem] = []
-        self.item_index: dict[EffectItem | Running, int] = {}
-        # by constructor, the bits of the writes to it
-        self.site_writes: dict[int, int] = {}
-        # the index of each write's item by its site and key, as making the item to look it up costs more, and the
-        # bits of the writes to sets of sites under sets of keys, which many operations share
-        self.write_index: dict[tuple[int, Key], int] = {}
-        self.products: dict[tuple[frozenset[int], frozenset[Key]], int] = {}
-        # the effects through a callee's parameters, which each call passing its own tables there names otherwise
-        self.passable = 0
+
+
+class _ItemGraph:
+    """Nodes holding sets of items, as bits of an index of their own, which pass what they gain along their edges and
+    tell their watchers of it. The items are apart from the solve's values: a set of items numbered among the values
+    the solve has met by then would be as wide as all of them. The nodes of a cycle of plain edges hold the same
+    items, so each run makes such a cycle one node first."""
+
+    def __init__(self) -> None:
         self.ids: dict[tuple[object, ...], int] = {}
         self.keys: list[tuple[object, ...]] = []
         self.sets: list[int] = []
-        # the nodes each node passes all its items to, in the order they were added
-        self.plain: list[dict[int, None]] = []
-        self.masked: list[list[tuple[int, frozenset[int]]]] = []
-        self.mapped: list[list[tuple[int, _Passed]]] = []
-        # by a call's map and an item's index, the items the call has of it
-        self.passed_found: dict[tuple[_Passed, int], int] = {}
-        self.done: set[tuple[object, ...]] = set()
-        # the functions of each set of contexts calls enter
-        self.called: dict[frozenset["Context"], frozenset[int]] = {}
-        # the builtins each call's effects took in, by the call's function and result
-        self.builtins_done: dict[tuple[int, ir.Value], set[str]] = {}
-        self.origin_effects_found: dict[tuple[int, ir.Value, EffectKind, Depth], tuple[int, int]] = {}
-        # the nodes of each context's effects and writes, which the functions' are joined from
-        self.context_nodes: list[tuple[str, "Context", tuple[object, ...], int]] = []
-        self.writes_found: dict[tuple[int, object], int] = {}
+        self.delta: list[int] = []
+        self.representative: list[int] = []
+        self.edges: list[Optional[set[int]]] = []
+        self.watchers: list[Optional[list[Callable[[frozenset[object]], None]]]] = []
+        # by node, the nodes that take what it gains of the writes to sites, by the sites they hold
+        self.masks: list[Optional[list[tuple[int, set[int]]]]] = []
+        self.index: dict[object, int] = {}
+        self.items: list[GraphItem] = []
+        # by site, the bits of the writes to it
+        self.site_writes: dict[int, int] = {}
+        self.pending: list[int] = []
+        self.reactions: list[tuple[Callable[[frozenset[object]], None], int]] = []
+        # by what a node's key names second, its context where it has one, the nodes to clear when it retires
+        self.owned: dict[object, list[int]] = {}
+        # the representatives of nodes made one, whose sets hold what other nodes than a retired context's gave
+        self.merged: set[int] = set()
 
-    def node(self, *key: object) -> int:
-        index = self.ids.get(key)
-        if index is None:
-            index = self.ids[key] = len(self.sets)
-            self.keys.append(key)
-            self.sets.append(0)
-            self.plain.append({})
-            self.masked.append([])
-            self.mapped.append([])
-        return index
+    def node(self, key: tuple[object, ...]) -> int:
+        found = self.ids.get(key)
+        if found is not None:
+            return found
+        found = self.ids[key] = len(self.keys)
+        self.keys.append(key)
+        self.sets.append(0)
+        self.delta.append(0)
+        self.representative.append(found)
+        self.edges.append(None)
+        self.watchers.append(None)
+        self.masks.append(None)
+        self.owned.setdefault(key[1], []).append(found)
+        return found
 
-    def of(self, family: str, context: "Context", *rest: object) -> int:
-        """The node of family of context's: its effects, what it reaches, or its writes."""
-        key = (family, context, *rest)
-        index = self.ids.get(key)
-        if index is None:
-            index = self.node(*key)
-            self.context_nodes.append((family, context, rest, index))
-        return index
+    def find(self, node: int) -> int:
+        representative = self.representative
+        while (parent := representative[node]) != node:
+            representative[node] = node = representative[parent]
+        return node
 
-    def once(self, *key: object) -> bool:
-        if key in self.done:
-            return False
-        self.done.add(key)
-        return True
-
-    def item_bits(self, items: Iterable[EffectItem | Running]) -> int:
-        """The bits of items, which write_bits gives of writes."""
+    def bits(self, items: Iterable[GraphItem]) -> int:
         result = 0
         for item in items:
-            index = self.item_index.get(item)
+            index = self.index.get(item)
             if index is None:
-                index = self.item_index[item] = len(self.items)
+                index = self.index[item] = len(self.items)
                 self.items.append(item)
-                if isinstance(item, EffectItem) and item.through_parameter():
-                    self.passable |= 1 << index
+                if isinstance(item, WriteItem):
+                    self.site_writes[item.site] = self.site_writes.get(item.site, 0) | 1 << index
             result |= 1 << index
         return result
 
-    def edges(self, source: int, *targets: int) -> None:
-        for target in targets:
-            self.plain[source][target] = None
+    def decode(self, bits: int) -> frozenset[object]:
+        return frozenset(self.items[index] for index in bit_indices(bits))
 
-    def seed(self, node: int, bits: int) -> None:
-        self.sets[node] |= bits
+    def held_bits(self, node: int) -> int:
+        return self.sets[self.find(node)]
 
-    def origins(self, function: int, value: ir.Value) -> Origins:
-        return self.inputs.origins[function].get(value, frozenset())
+    def held(self, node: int) -> frozenset[object]:
+        return self.decode(self.held_bits(node))
+
+    def add_bits(self, node: int, bits: int) -> None:
+        node = self.find(node)
+        new = bits & ~self.sets[node]
+        if not new:
+            return
+        self.sets[node] |= new
+        if not self.delta[node]:
+            self.pending.append(node)
+        self.delta[node] |= new
+
+    def edge(self, source: int, target: int) -> None:
+        source, target = self.find(source), self.find(target)
+        if source == target:
+            return
+        targets = self.edges[source]
+        if targets is None:
+            targets = self.edges[source] = set()
+        elif target in targets:
+            return
+        targets.add(target)
+        self.add_bits(target, self.sets[source])
+
+    def watch(self, node: int, react: Callable[[frozenset[object]], None]) -> None:
+        """Calls react with what node holds now, and again with every item it gains."""
+        node = self.find(node)
+        watchers = self.watchers[node]
+        if watchers is None:
+            watchers = self.watchers[node] = []
+        watchers.append(react)
+        if self.sets[node]:
+            self.reactions.append((react, self.sets[node]))
+
+    def masked(self, source: int, target: int, sites: set[int]) -> None:
+        """target takes what source holds of the writes to sites, which can grow."""
+        source = self.find(source)
+        masks = self.masks[source]
+        if masks is None:
+            masks = self.masks[source] = []
+        masks.append((target, sites))
+        self.add_bits(target, self.sets[source] & self.mask(sites))
+
+    def mask(self, sites: Iterable[int]) -> int:
+        found = 0
+        for site in sites:
+            found |= self.site_writes.get(site, 0)
+        return found
+
+    def retire(self, owner: object) -> None:
+        """Clears the nodes of a context the solve no longer keeps, which pass nothing on from then."""
+        for node in self.owned.get(owner, ()):
+            if self.representative[node] != node or node in self.merged:
+                continue
+            self.edges[node] = None
+            self.watchers[node] = None
+            self.masks[node] = None
+            self.sets[node] = 0
+            self.delta[node] = 0
+
+    def busy(self) -> bool:
+        return bool(self.pending or self.reactions)
+
+    def run(self) -> None:
+        """Passes on what the nodes gained until nothing more is."""
+        while self.pending or self.reactions:
+            if self.reactions:
+                reactions, self.reactions = self.reactions, []
+                for react, bits in reactions:
+                    react(self.decode(bits))
+                continue
+            roots = [node for node in self.pending if self.representative[node] == node and self.delta[node]]
+            self.pending = []
+            for component in self.components(roots, self.plain_targets):
+                if len(component) > 1:
+                    self.merge(component)
+            roots = [node for node in roots + self.pending if self.representative[node] == node and self.delta[node]]
+            self.pending = []
+            # a component at a time, each after those passing it items: a node then passes on in one go what it
+            # gains from all the nodes before it
+            for component in self.components(roots, self.targets):
+                waiting = [node for node in component if self.delta[node]]
+                while waiting:
+                    node = waiting.pop()
+                    new, self.delta[node] = self.delta[node], 0
+                    if not new:
+                        continue
+                    self.pass_on(node, new)
+                    if len(component) > 1:
+                        waiting.extend(node for node in component if self.delta[node])
+            self.pending = [node for node in self.pending if self.delta[node]]
+
+    def pass_on(self, node: int, new: int) -> None:
+        for target in self.edges[node] or ():
+            self.add_bits(target, new)
+        for target, sites in self.masks[node] or ():
+            self.add_bits(target, new & self.mask(sites))
+        for react in self.watchers[node] or ():
+            self.reactions.append((react, new))
+
+    def merge(self, component: list[int]) -> None:
+        """Makes the nodes of a cycle of plain edges one, which passes on what each of them hadn't yet."""
+        held = 0
+        for node in component:
+            held |= self.sets[node]
+        head = min(component)
+        members = set(component)
+        edges: set[int] = set()
+        masks: list[tuple[int, set[int]]] = []
+        watchers: list[Callable[[frozenset[object]], None]] = []
+        for node in component:
+            # what the others held, which node's edges and watchers haven't passed on
+            unseen = held & ~(self.sets[node] & ~self.delta[node])
+            for target in self.edges[node] or ():
+                target = self.find(target)
+                if target not in members:
+                    edges.add(target)
+                    self.add_bits(target, unseen)
+            for target, sites in self.masks[node] or ():
+                if self.find(target) not in members:
+                    self.add_bits(target, unseen & self.mask(sites))
+            masks.extend(self.masks[node] or ())
+            for react in self.watchers[node] or ():
+                if unseen:
+                    self.reactions.append((react, unseen))
+            watchers.extend(self.watchers[node] or ())
+            self.representative[node] = head
+            self.edges[node] = self.masks[node] = self.watchers[node] = None
+            self.sets[node] = self.delta[node] = 0
+        self.sets[head] = held
+        self.delta[head] = 0
+        self.edges[head] = edges
+        self.masks[head] = masks
+        self.watchers[head] = watchers
+        self.merged.add(head)
+
+    def plain_targets(self, node: int) -> list[int]:
+        return [self.find(target) for target in self.edges[node] or ()]
+
+    def targets(self, node: int) -> list[int]:
+        return [*self.plain_targets(node), *(self.find(target) for target, _ in self.masks[node] or ())]
+
+    def components(self, roots: list[int], targets: Callable[[int], list[int]]) -> list[list[int]]:
+        """The strongly connected components of the nodes roots reach along targets, each after every one with an
+        edge into it."""
+        index: dict[int, int] = {}
+        low: dict[int, int] = {}
+        stack: list[int] = []
+        on_stack: set[int] = set()
+        found: list[list[int]] = []
+        for root in roots:
+            if root in index:
+                continue
+            index[root] = low[root] = len(index)
+            stack.append(root)
+            on_stack.add(root)
+            walk = [(root, iter(targets(root)))]
+            while walk:
+                node, rest = walk[-1]
+                advanced = False
+                for target in rest:
+                    if target not in index:
+                        index[target] = low[target] = len(index)
+                        stack.append(target)
+                        on_stack.add(target)
+                        walk.append((target, iter(targets(target))))
+                        advanced = True
+                        break
+                    if target in on_stack:
+                        low[node] = min(low[node], index[target])
+                if advanced:
+                    continue
+                walk.pop()
+                if walk:
+                    parent = walk[-1][0]
+                    low[parent] = min(low[parent], low[node])
+                if low[node] != index[node]:
+                    continue
+                component = []
+                while True:
+                    member = stack.pop()
+                    on_stack.discard(member)
+                    component.append(member)
+                    if member == node:
+                        break
+                found.append(component)
+        found.reverse()
+        return found
+
+
+# the families of a context's nodes, joined by function over the contexts the solve keeps, and of a call's, by its
+# function and result, which the passes after the solve read (EffectFlow)
+CONTEXT_FAMILIES = ("parameter effects", "passed writes")
+CALL_FAMILIES = ("written",)
+# a context's effects, what it reaches and its writes to older tables pass to each caller the same way, so one node
+# holds all three, and one a call's; each item's kind tells which family it is of
+OUTWARD = "outward"
+CALL_OUTWARD = "call outward"
+OUTWARD_FAMILIES = {EffectItem: "effects", Running: "reaches", WriteItem: "older writes"}
+
+
+class _Call:
+    """The nodes of a function's call, and those of what its callees write through each parameter, made as the solve
+    finds a callee with the parameter."""
+
+    def __init__(self, graph: "EffectGraph", function: int, result: ir.Value, arguments: ir.Arguments, outward: int,
+                 passed: int):
+        self.graph, self.function, self.result, self.arguments = graph, function, result, arguments
+        self.outward, self.passed = outward, passed
+        self.written_nodes: dict[int, tuple[int, int]] = {}
+
+    def passed_writes(self, index: int) -> int:
+        return self.nodes(index)[0]
+
+    def written(self, index: int) -> int:
+        return self.nodes(index)[1]
+
+    def nodes(self, index: int) -> tuple[int, int]:
+        found = self.written_nodes.get(index)
+        if found is not None:
+            return found
+        graph = self.graph
+        passed = graph.node("call passed writes", self.function, self.result, index)
+        written = graph.node("written", self.function, ("call", self.result, index))
+        # the table written is the one passed, which can only have been built where the argument's are: what each
+        # context of the caller passes there joined, as the solve gives the function's values, and what each context
+        # of the callee writes there joined, as its record has it
+        graph.masked(passed, graph.value(self.function, self.arguments.prefix[index]), written)
+        found = self.written_nodes[index] = passed, written
+        return found
+
+
+class EffectGraph:
+    """What each context writes to globals, captured variables and tables, as nodes of an item graph the solve runs
+    once the rest of it is at rest: each operation a context runs gives its own as the solve reaches it, and each
+    call takes its callees' as it enters their contexts. A node's key is its family, then the context or the call's
+    function, so the solve retires a context's nodes with it."""
+
+    def __init__(self, solver: "_Solver", globals_site: int, site: Callable[["AbstractValue"], Optional[int]],
+                 key: Callable[["AbstractValue"], Key], number: Callable[["AbstractValue"], bool],
+                 builtin: Callable[["AbstractValue"], Optional[str]]):
+        """site gives the constructor of the table a value is, or None for any other value; key the key a write by
+        a key holding the value writes under; number whether the value is a number; builtin the name of the builtin
+        a value is, if it is one."""
+        self.solver, self.globals_site, self.site, self.key = solver, globals_site, site, key
+        self.graph = _ItemGraph()
+        self.calls: dict[tuple[int, ir.Value], _Call] = {}
+        self.joined_contexts: set["Context"] = set()
+        self.joined_calls: set[tuple[_Call, int]] = set()
+        # by context and call, how many of its arguments' writes go where their origins say
+        self.routed: dict[tuple["Context", ir.Value], int] = {}
+        self.number, self.builtin = number, builtin
+        # by node of what a value holds, what waits for it to hold a table
+        self.waiting: dict[int, Optional[list[Callable[[], None]]]] = {}
+
+    def node(self, family: str, *rest: object) -> int:
+        return self.graph.node((family, *rest))
+
+    def value(self, function: int, value: ir.Value) -> int:
+        return self.solver.node(("v", function, value))
+
+    def items(self, items: Iterable[GraphItem]) -> int:
+        return self.graph.bits(items)
+
+    def origins(self, function: int, value: ir.Value) -> int:
+        """The node of where the tables of function's value come from, as the operations the solve reaches say."""
+        return self.node("origins", function, value)
+
+    def origin_rule(self, function: int, op: ir.Operation[ir.Solved]) -> None:
+        """Where op's results' tables come from (effect_facts.table_origins), the first time a context reaches it."""
+        if not self.solver.once(("fx origin rule", function, id(op))):
+            return
+        edge, add = self.graph.edge, self.graph.add_bits
+
+        def put(result: ir.Value, origin: TableOrigin) -> None:
+            add(self.origins(function, result), self.items((origin,)))
+        match op:
+            case ir.Load(result, GlobalRef() as binding):
+                put(result, GlobalTable(binding))
+            case ir.Load(result, UpvalueRef(var)):
+                put(result, CapturedTable(var))
+            case ir.Load(result, LocalRef(var) as binding):
+                edge(self.node("local origins", function, binding), self.origins(function, result))
+                # a closure sharing the variable can have stored any table in it
+                if var.boxed:
+                    put(result, UNKNOWN_TABLE)
+            case ir.Load(result, ir.Cell() as cell):
+                edge(self.node("local origins", function, cell), self.origins(function, result))
+            case ir.Store(LocalRef() | ir.Cell() as binding, value):
+                edge(self.origins(function, value), self.node("local origins", function, binding))
+            case ir.Allocate(result, source, _):
+                put(result, FreshTable(source.expression))
+            case ir.LoadIndex(result, owner, _, _):
+                # a field of a table is put down to the table itself; a field of a fresh one could be anything
+                target = self.origins(function, result)
+                self.graph.watch(self.origins(function, owner), lambda origins: add(target, self.items(
+                    reached_origin(origin) for origin in origins if is_origin(origin))))
+            case ir.Alias(result, value) | ir.SetMetatable(result, value, _) | ir.Pick(result, value, 0):
+                edge(self.origins(function, value), self.origins(function, result))
+            case ir.Call(result, ir.Builtin(name), _, source) if self.solver.facts[name].fresh:
+                # as the constructor the call becomes where it folds (valueflow._folded_calls)
+                put(result, FreshTable(source.expression))
+            case ir.Pick(result, _, _) | ir.Call(result, _, _, _) | ir.Variadic(result) | ir.Random(result, _) \
+                    | ir.Compute(result, _, _) | ir.IterationStep(result):
+                put(result, UNKNOWN_TABLE)
+
+    def edge_taken(self, function: int, predecessor: int, block: ir.Block[ir.Solved]) -> None:
+        """Some context of function takes the edge from predecessor into block, so the tables of its phis can come
+        from what the edge brings: compiling drops the edges no context takes, and a phi's tables are only those
+        of the edges kept."""
+        if not self.solver.once(("fx edge taken", function, predecessor, block.index)):
+            return
+        for op in block.operations:
+            if not isinstance(op, ir.Phi):
+                continue
+            for source, value in op.incoming:
+                if source == predecessor:
+                    self.graph.edge(self.origins(function, value), self.origins(function, op.result))
 
     def origin_effects(self, function: int, value: ir.Value, kind: EffectKind, depth: Depth) -> tuple[int, int]:
-        """The effects of kind on the tables of value, or on those reached through their fields: those through
-        function's parameters, and the others."""
-        key = (function, value, kind, depth)
-        found = self.origin_effects_found.get(key)
-        if found is None:
-            items = [EffectItem(kind, reached_origin(origin) if depth == Depth.FIELDS else origin)
-                     for origin in self.origins(function, value)]
-            found = self.origin_effects_found[key] = (
-                self.item_bits(item for item in items if item.through_parameter()),
-                self.item_bits(item for item in items if not item.through_parameter()))
-        return found
+        """The nodes of the effects of kind on the tables of value, or on those reached through their fields: those
+        through function's parameters, and the others."""
+        through = self.node("origin effects", function, value, kind, depth, Part.THROUGH)
+        others = self.node("origin effects", function, value, kind, depth, Part.OTHERS)
+        if self.solver.once(("fx origin effects", function, value, kind, depth)):
+            def gained(origins: frozenset[object]) -> None:
+                # a table the call made itself is no table its callers knew of before it, which is all the passes
+                # after the solve ask of writes; such a table that nothing observes isn't even built
+                items = [EffectItem(kind, target) for origin in origins if is_origin(origin)
+                         if not isinstance(target := reached_origin(origin) if depth == Depth.FIELDS else origin,
+                                           FreshTable)]
+                self.graph.add_bits(through, self.items(item for item in items if item.through_parameter()))
+                self.graph.add_bits(others, self.items(item for item in items if not item.through_parameter()))
+            self.graph.watch(self.origins(function, value), gained)
+        return through, others
 
-    def passed_effects(self, function: int, arguments: ir.Arguments, kind: EffectKind,
-                       origin: Parameter | Reached) -> tuple[int, int]:
-        """What a callee does of kind to the tables passed at origin's parameter, or reached through them, as a call
-        of function's passing arguments does it (passed_origins)."""
+    def passed_effects(self, function: int, arguments: ir.Arguments, kind: EffectKind, origin: Parameter | Reached,
+                       targets: tuple[int, int]) -> None:
+        """targets take what a callee does of kind to the tables passed at origin's parameter, or reached through
+        them, as a call of function's passing arguments does it (passed_origins): those through function's
+        parameters, and the others."""
         if origin.index >= len(arguments.prefix):
-            if arguments.tail is None:
-                return 0, 0
-            return 0, self.item_bits((EffectItem(kind, UNKNOWN_TABLE),))
-        # what the caller built holds tables older than it, so through its fields it is no longer fresh
-        return self.origin_effects(function, arguments.prefix[origin.index], kind,
-                                   Depth.FIELDS if isinstance(origin, Reached) else Depth.TABLE)
+            if arguments.tail is not None:
+                self.graph.add_bits(targets[1], self.items((EffectItem(kind, UNKNOWN_TABLE),)))
+            return
+        argument = arguments.prefix[origin.index]
 
-    def passed(self, passed: _Passed, bits: int) -> int:
-        """The items a call has of a callee's items of bits through its parameters."""
-        result = 0
-        # few of the items are through a parameter, so their bits are taken off one at a time
-        bits &= self.passable
-        while bits:
-            low = bits & -bits
-            index = low.bit_length() - 1
-            found = self.passed_found.get((passed, index))
-            if found is None:
-                item = self.items[index]
-                assert isinstance(item, EffectItem) and isinstance(item.target, (Parameter, Reached)), item
-                through, others = self.passed_effects(passed.function, passed.arguments, item.kind, item.target)
-                found = self.passed_found[passed, index] = through if passed.part == Part.THROUGH else others
-            result |= found
-            bits ^= low
-        return result
+        def take() -> None:
+            # what the caller built holds tables older than it, so through its fields it is no longer fresh
+            found = self.origin_effects(function, argument, kind,
+                                        Depth.FIELDS if isinstance(origin, Reached) else Depth.TABLE)
+            for source, target in zip(found, targets):
+                self.graph.edge(source, target)
+        self.when_table(function, argument, take)
 
-    def write_bits(self, sites: frozenset[int], keys: frozenset[Key]) -> int:
-        """The bits of the writes to each of sites under each of keys."""
-        found = self.products.get((sites, keys))
-        if found is not None:
-            return found
-        found = 0
-        known = self.write_index
-        for site in sites:
-            for key in keys:
-                index = known.get((site, key))
-                if index is None:
-                    index = known[site, key] = len(self.items)
-                    self.items.append(WriteItem(site, key))
-                    self.site_writes[site] = self.site_writes.get(site, 0) | 1 << index
-                found |= 1 << index
-        self.products[sites, keys] = found
-        return found
+    def passed(self, passed: _Passed, items: Iterable[object], target: int) -> None:
+        """target takes the items a call has of a callee's items through its parameters."""
+        for item in items:
+            assert isinstance(item, EffectItem) and isinstance(item.target, (Parameter, Reached)), item
+            if not self.solver.once(("fx passed", passed, item)):
+                continue
+            # the part of a callee's item it isn't goes nowhere
+            ignored = self.node("passed elsewhere", passed.function)
+            targets = (target, ignored) if passed.part == Part.THROUGH else (ignored, target)
+            self.passed_effects(passed.function, passed.arguments, item.kind, item.target, targets)
+
+    def when_table(self, function: int, value: ir.Value, then: Callable[[], None]) -> None:
+        """Calls then once the value holds a table in some context: the effects on the tables of a value that can't
+        be one are on none, as compiling makes it the constant it is (known.settle)."""
+        node = self.value(function, value)
+        waiting = self.waiting.get(node, [])
+        if waiting is None:
+            then()
+            return
+        waiting.append(then)
+        if node in self.waiting:
+            return
+        self.waiting[node] = waiting
+
+        def gained(values: frozenset["AbstractValue"]) -> None:
+            if self.waiting[node] is None or not any(self.site(value) is not None for value in values):
+                return
+            found = self.waiting[node]
+            self.waiting[node] = None
+            assert found is not None
+            for each in found:
+                each()
+        self.solver.watch(node, gained)
+
+    def sites(self, node: int, react: Callable[[frozenset[int]], None]) -> None:
+        """Tells react of the sites of the tables node holds, as it gains them."""
+        found: set[int] = set()
+
+        def gained(values: frozenset["AbstractValue"]) -> None:
+            new = frozenset(site for value in values if (site := self.site(value)) is not None) - found
+            if new:
+                found.update(new)
+                react(new)
+        self.solver.watch(node, gained)
 
     def written(self, function: int, marker: object, table: ir.Value, keys: ir.Value | frozenset[Key]) -> int:
-        """The writes of function's operation of marker to the tables of table under keys, or the keys a key value
-        can be."""
-        found = self.writes_found.get((function, marker))
-        if found is not None:
-            return found
+        """The node of the writes of function's operation of marker to the tables of table under keys, or the keys a
+        key value can be, as the solve finds them in any context."""
+        node = self.node("op writes", function, marker)
+        if not self.solver.once(("fx op writes", function, marker)):
+            return node
         if isinstance(keys, ir.Value):
-            constant = self.inputs.functions[function].constants.get(keys)
+            constant = self.solver.functions[function].constants.get(keys)
             if isinstance(constant, (bytes, int)) and not isinstance(constant, bool):
                 keys = frozenset({constant})
-            else:
-                keys = self.inputs.keys(function, keys)
-        found = self.writes_found[function, marker] = self.write_bits(self.inputs.sites(function, table), keys)
-        return found
+        sites: set[int] = set()
+        found_keys: set[Key] = set()
 
-    def routes(self, context: "Context", table: ir.Value) -> list[int]:
-        """Where context's writes to the tables of table go, as their origins say: to the writes of the tables its
-        callers hold, and to those of each parameter's."""
+        def add(new_sites: Iterable[int], new_keys: Iterable[Key]) -> None:
+            self.graph.add_bits(node, self.items(WriteItem(site, key) for site in new_sites for key in new_keys))
+
+        def gained_sites(new: frozenset[int]) -> None:
+            sites.update(new)
+            add(new, found_keys)
+        if isinstance(keys, frozenset):
+            found_keys.update(keys)
+        else:
+            def gained_keys(values: frozenset["AbstractValue"]) -> None:
+                new = {self.key(value) for value in values} - found_keys
+                if new:
+                    found_keys.update(new)
+                    add(sites, new)
+            self.solver.watch(self.value(function, keys), gained_keys)
+        self.sites(self.value(function, table), gained_sites)
+        return node
+
+    def routes(self, context: "Context", table: ir.Value, writes: int) -> None:
+        """Where context's writes, of node writes, to the tables of table go, as their origins say: to the writes of
+        the tables its callers hold, and to those of each parameter's."""
         # a table built during the call didn't exist before it, so nothing a caller knows can be one; a parameter's
         # table is exactly the one passed, which the caller tells apart by what it passes
-        found = []
-        origins = self.origins(context.function, table)
-        if any(not isinstance(origin, (Parameter, FreshTable)) for origin in origins):
-            found.append(self.of("older writes", context))
-        found += [self.of("passed writes", context, origin.index) for origin in origins
-                  if isinstance(origin, Parameter)]
-        return found
+        def gained(origins: frozenset[object]) -> None:
+            for origin in origins:
+                if isinstance(origin, Parameter):
+                    self.graph.edge(writes, self.node("passed writes", context, origin.index))
+                elif is_origin(origin) and not isinstance(origin, FreshTable):
+                    self.graph.edge(writes, self.node(OUTWARD, context))
+        self.graph.watch(self.origins(context.function, table), gained)
 
     def table_written(self, context: "Context", marker: object, table: ir.Value, keys: ir.Value | frozenset[Key]) -> None:
-        bits = self.written(context.function, marker, table, keys)
-        for target in self.routes(context, table):
-            self.seed(target, bits)
+        self.routes(context, table, self.written(context.function, marker, table, keys))
 
     def table_effects(self, context: "Context", kind: EffectKind, table: ir.Value) -> None:
-        through, others = self.origin_effects(context.function, table, kind, Depth.TABLE)
-        self.seed(self.of("parameter effects", context), through)
-        self.seed(self.of("effects", context), others)
+        def take() -> None:
+            through, others = self.origin_effects(context.function, table, kind, Depth.TABLE)
+            self.graph.edge(through, self.node("parameter effects", context))
+            self.graph.edge(others, self.node(OUTWARD, context))
+        self.when_table(context.function, table, take)
 
     def effects(self, context: "Context", kind: EffectKind, targets: Iterable[GlobalRef | Var]) -> None:
-        self.seed(self.of("effects", context), self.item_bits(EffectItem(kind, target) for target in targets))
+        self.graph.add_bits(self.node(OUTWARD, context), self.items(EffectItem(kind, target) for target in targets))
 
     def builtin_effects(self, function: int, name: str, arguments: ir.Arguments, targets: tuple[int, int]) -> None:
         """What a builtin called with arguments does to the tables they hold, which targets take: those through
         function's parameters, and the others."""
-        tables = builtin_tables(self.inputs.builtins[name])
-        for kind, origins in ((EffectKind.TABLE_READ, tables.table_reads), (EffectKind.TABLE_WRITE, tables.table_writes),
+        tables = builtin_tables(self.solver.facts[name])
+        for kind, origins in ((EffectKind.TABLE_WRITE, tables.table_writes),
                               (EffectKind.ARRAY_WRITE, tables.array_writes)):
             for origin in origins:
                 assert isinstance(origin, Parameter)
-                through, others = self.passed_effects(function, arguments, kind, origin)
-                self.seed(targets[0], through)
-                self.seed(targets[1], others)
+                self.passed_effects(function, arguments, kind, origin, targets)
 
     def own_targets(self, context: "Context") -> tuple[int, int]:
-        return self.of("parameter effects", context), self.of("effects", context)
+        return self.node("parameter effects", context), self.node(OUTWARD, context)
 
-    def operation(self, context: "Context", op: ir.Operation[ir.Lowered]) -> None:
-        """What op does to captured variables, globals and tables, which each call of context does too."""
+    def running(self, context: "Context") -> None:
+        """context runs its function's code, whose effects the solve doesn't follow are its own too."""
+        self.graph.add_bits(self.node(OUTWARD, context), self.items((Running(context.function),)))
         function = context.function
+        if self.solver.once(("fx parameters", function)):
+            for index, binding in enumerate(self.solver.functions[function].params):
+                self.graph.add_bits(self.node("local origins", function, binding), self.items((Parameter(index),)))
+
+    def operation(self, context: "Context", op: ir.Operation[ir.Solved]) -> None:
+        """What op writes to captured variables, globals and tables, which each call of context does too."""
+        function = context.function
+        self.origin_rule(function, op)
         match op:
-            case ir.Load(_, UpvalueRef(var)) | ir.Load(_, LocalRef(var)) if var.captured:
-                self.effects(context, EffectKind.CAPTURED_READ, (var,))
             case ir.Store(GlobalRef(name) as binding, _):
                 self.effects(context, EffectKind.GLOBAL_WRITE, (binding,))
                 # the globals are the global table's fields, which a read through an __index chain can find
-                self.seed(self.of("older writes", context),
-                          self.write_bits(frozenset({self.inputs.globals_site}), frozenset({p8scii.encode(name)})))
+                self.graph.add_bits(self.node(OUTWARD, context),
+                                     self.items((WriteItem(self.globals_site, p8scii.encode(name)),)))
             case ir.Store(UpvalueRef(var), _):
                 self.effects(context, EffectKind.CAPTURED_WRITE, (var,))
             case ir.Store(LocalRef(var), _) if var.boxed:
                 self.effects(context, EffectKind.CAPTURED_WRITE, (var,))
-            case ir.LoadIndex(_, owner, _, _):
-                self.table_effects(context, EffectKind.TABLE_READ, owner)
             case ir.FoldedAllocate(result, contents=contents) if not op.fields and len(contents):
                 # as a constructor's stores without slots
                 self.table_effects(context, EffectKind.TABLE_WRITE, result)
@@ -333,9 +662,11 @@ class _Stratum:
             case ir.StoreIndex(owner, key, _, _):
                 self.table_effects(context, EffectKind.TABLE_WRITE, owner)
                 # what all() walks: a write by a key that can be a number
-                if not isinstance(self.inputs.functions[function].constants.get(key), bytes) \
-                        and self.inputs.numbers(function, key):
-                    self.table_effects(context, EffectKind.ARRAY_WRITE, owner)
+                if not isinstance(self.solver.functions[function].constants.get(key), bytes):
+                    def numbers(values: frozenset["AbstractValue"]) -> None:
+                        if any(map(self.number, values)) and self.solver.once(("fx array write", context, id(op))):
+                            self.table_effects(context, EffectKind.ARRAY_WRITE, owner)
+                    self.solver.watch(self.value(function, key), numbers)
                 self.table_written(context, id(op), owner, key)
             case ir.Append(owner, _, _, _):
                 self.builtin_effects(function, "add", ir.Arguments((owner,)), self.own_targets(context))
@@ -349,241 +680,144 @@ class _Stratum:
             case ir.SetMetatable(_, owner, _):
                 self.builtin_effects(function, "setmetatable", ir.Arguments((owner,)), self.own_targets(context))
                 self.table_written(context, id(op), owner, frozenset({KeyClass.METATABLE}))
-            case ir.IteratorState(_, kind, table):
-                self.builtin_effects(function, kind.builtin, ir.Arguments((table,)), self.own_targets(context))
-            case ir.IteratorNext(_, _, state, _, _, _):
-                self.table_effects(context, EffectKind.TABLE_READ, state)
 
     def call_nodes(self, function: int, result: ir.Value, source: str) -> tuple[int, int]:
         """What function's call of result does to the tables passed through what it calls of source, its callees'
         or its builtins': those through function's parameters, and the others."""
-        return (self.node("call parameter effects", source, function, result),
-                self.node("call other effects", source, function, result))
+        return (self.node("call parameter effects", function, result, source),
+                self.node("call other effects", function, result, source))
 
-    def own_call(self, context: "Context", result: ir.Value, call: OwnCall) -> None:
+    def own_call(self, context: "Context", result: ir.Value, arguments: ir.Arguments, builtin: Optional[str],
+                 callees: Optional[int]) -> None:
+        """context runs a call or operator of result passing arguments, which calls builtin, or what the node
+        callees holds."""
         function = context.function
         through, others = self.call_nodes(function, result, "callee")
         builtin_through, builtin_others = self.call_nodes(function, result, "builtin")
-        made = self.node("call effects", function, result)
+        made = self.node(CALL_OUTWARD, function, result)
         own_through, own_others = self.own_targets(context)
-        self.edges(through, own_through, made)
-        self.edges(others, own_others, made)
-        self.edges(builtin_through, own_through)
-        self.edges(builtin_others, own_others)
-        for name in call.builtins:
-            # what the builtin does to the tables passed is the same in each context: the solve's tables of each
-            # value are the function's
-            done = self.builtins_done.setdefault((function, result), set())
-            if name not in done:
-                done.add(name)
-                self.builtin_effects(function, name, call.arguments, (builtin_through, builtin_others))
-            builtin = self.inputs.builtins[name]
+        for source, targets in ((through, (own_through, made)), (others, (own_others, made)),
+                                (builtin_through, (own_through,)), (builtin_others, (own_others,))):
+            for target in targets:
+                self.graph.edge(source, target)
+
+        def builtin_called(name: str) -> None:
+            # what the builtin does to the tables passed is the same in each context: the tables of each value are
+            # the function's
+            if self.solver.once(("fx builtin effects", function, result, name)):
+                self.builtin_effects(function, name, arguments, (builtin_through, builtin_others))
+            facts = self.solver.facts[name]
             # one among a call's results could be any table the cart holds, which TableWrites takes as anything
-            if not builtin.writes or not call.arguments.prefix:
-                continue
+            if not facts.writes or not arguments.prefix or not self.solver.once(("fx builtin writes", context, result, name)):
+                return
+            keys: ir.Value | frozenset[Key]
             if name == "rawset":
                 # rawset writes the one key its second argument names
-                keys: ir.Value | frozenset[Key] = call.arguments.prefix[1] if len(call.arguments.prefix) > 1 \
-                    else frozenset({KeyClass.ANY})
+                keys = arguments.prefix[1] if len(arguments.prefix) > 1 else frozenset({KeyClass.ANY})
             else:
-                keys = frozenset({KeyClass.NUMBERS if builtin.array_writes else KeyClass.ANY})
-            self.table_written(context, (result, name), call.arguments.prefix[0], keys)
+                keys = frozenset({KeyClass.NUMBERS if facts.array_writes else KeyClass.ANY})
+            self.table_written(context, (result, name), arguments.prefix[0], keys)
+        if builtin is not None:
+            builtin_called(builtin)
+        if callees is None:
+            return
 
-    def callees(self, caller: "Context", result: ir.Value, call: OwnCall, callees: frozenset["Context"]) -> None:
-        """caller's call of result runs callees, whose effects and writes are the call's, its arguments for their
-        parameters."""
-        function = caller.function
-        # what the callees do, joined once for every call running the same ones: a megamorphic call runs many
-        for family in ("effects", "reaches", "older writes", "parameter effects"):
-            joined = self.node("callees", family, callees)
-            if self.once("callees", family, callees):
-                for callee in callees:
-                    self.edges(self.of(family, callee), joined)
-            if family != "parameter effects":
-                self.edges(joined, self.of(family, caller), self.node("call " + family, function, result))
-                continue
-            # what the callees do through their parameters, which the call's arguments then say the tables of: the
-            # same in each context, which the call can find running different callees
-            passed = self.node("callee parameter effects", function, result)
-            self.edges(joined, passed)
-            if self.once("passed from", function, result):
-                through, others = self.call_nodes(function, result, "callee")
-                self.mapped[passed] += [(through, _Passed(function, call.arguments, Part.THROUGH)),
-                                        (others, _Passed(function, call.arguments, Part.OTHERS))]
-        for callee in callees:
-            # what each context writes through a parameter is joined over the function's contexts the calls entered
-            if self.once("passed writes of", callee):
-                for index in range(len(self.inputs.functions[callee.function].params)):
-                    self.edges(self.of("passed writes", callee, index),
-                               self.node("passed writes joined", callee.function, index))
-            if call.arguments.tail is not None:
-                # what the tail passes is anything the caller holds
-                for index in range(len(call.arguments.prefix), len(self.inputs.functions[callee.function].params)):
-                    self.edges(self.of("passed writes", callee, index), self.of("older writes", caller),
-                               self.node("call older writes", function, result))
-        called = self.called.get(callees)
-        if called is None:
-            called = self.called[callees] = frozenset(callee.function for callee in callees)
-        self.passed_writes(caller, result, call, called)
+        def called(values: frozenset["AbstractValue"]) -> None:
+            for value in values:
+                name = self.builtin(value)
+                if name is not None:
+                    builtin_called(name)
+        self.solver.watch(callees, called)
 
-    def passed_writes(self, caller: "Context", result: ir.Value, call: OwnCall, called: frozenset[int]) -> None:
-        """What caller's call of result writes through the parameters of the functions of called."""
+    def entered(self, caller: "Context", result: ir.Value, arguments: ir.Arguments, callee: "Context") -> None:
+        """caller's call of result passing arguments entered callee, whose effects and writes are the call's, its
+        arguments for its parameters. The solve tells of each callee each time it finds the call reaching it."""
         function = caller.function
+        edge = self.graph.edge
+        call = self.calls.get((function, result))
+        if call is None:
+            call = self.calls[function, result] = self.call(function, result, arguments)
+        outward, caller_outward = self.node(OUTWARD, callee), self.node(OUTWARD, caller)
+        edge(outward, caller_outward)
+        edge(outward, call.outward)
+        edge(self.node("parameter effects", callee), call.passed)
+        params = len(self.solver.functions[callee.function].params)
+        # what each context writes through a parameter is joined over the function's contexts the calls entered
+        if callee not in self.joined_contexts:
+            self.joined_contexts.add(callee)
+            for index in range(params):
+                edge(self.node("passed writes", callee, index), self.node("passed writes joined", callee.function, index))
+        if arguments.tail is not None:
+            # what the tail passes is anything the caller holds
+            for index in range(len(arguments.prefix), params):
+                edge(self.node("passed writes", callee, index), caller_outward)
+                edge(self.node("passed writes", callee, index), call.outward)
         # a parameter nothing is passed to is nil, which no write goes through
-        for index in range(min(max(len(self.inputs.functions[callee].params) for callee in called),
-                               len(call.arguments.prefix))):
-            # what the functions write through the parameter, joined once for every call running the same ones
-            joined = self.node("passed writes called", called, index)
-            if self.once("passed writes called", called, index):
-                for callee in called:
-                    if index < len(self.inputs.functions[callee].params):
-                        self.edges(self.node("passed writes joined", callee, index), joined)
-            passed = self.node("call passed writes", function, result, index)
-            self.edges(joined, passed)
-            if not self.once("routes", caller, result, index):
-                continue
-            # the table written is the one passed, which can only have been built where the argument's are: what
-            # each context of the caller passes there joined, as the solve gives the function's values, and what
-            # each context of the callee writes there joined, as its record has it
-            argument = call.arguments.prefix[index]
-            written = self.node("written", function, ("call", result, index))
-            if self.once("passed writes within", function, result, index):
-                self.masked[passed].append((written, self.inputs.sites(function, argument)))
-            self.edges(written, *self.routes(caller, argument))
+        count = min(params, len(arguments.prefix))
+        if (call, callee.function) not in self.joined_calls:
+            self.joined_calls.add((call, callee.function))
+            for index in range(count):
+                edge(self.node("passed writes joined", callee.function, index), call.passed_writes(index))
+        routed = self.routed.get((caller, result), 0)
+        if routed < count:
+            self.routed[caller, result] = count
+            for index in range(routed, count):
+                self.routes(caller, arguments.prefix[index], call.written(index))
 
-    def build(self) -> None:
-        for context, operations in self.inputs.ran.items():
-            self.seed(self.of("reaches", context), self.item_bits((Running(context.function),)))
-            for op in operations:
-                self.operation(context, op)
-        for (context, result), call in self.inputs.calls.items():
-            self.own_call(context, result, call)
-        for (caller, result), callees in self.inputs.entered.items():
-            self.callees(caller, result, self.inputs.calls[caller, result], callees)
+    def passer(self, mapping: _Passed, target: int) -> Callable[[frozenset[object]], None]:
+        return lambda items: self.passed(mapping, items, target)
 
-    def masks(self) -> list[list[tuple[int, int]]]:
-        """Each masked edge's sites as the bits of the writes to them, now that every write is an item."""
-        found: dict[frozenset[int], int] = {}
-        result: list[list[tuple[int, int]]] = []
-        for edges in self.masked:
-            row = []
-            for target, sites in edges:
-                mask = found.get(sites)
-                if mask is None:
-                    mask = 0
-                    for site in sites:
-                        mask |= self.site_writes.get(site, 0)
-                    found[sites] = mask
-                row.append((target, mask))
-            result.append(row)
-        return result
+    def call(self, function: int, result: ir.Value, arguments: ir.Arguments) -> "_Call":
+        """The nodes of function's call of result, which pass what its callees do through their parameters on as the
+        call's arguments say: the same in each context, which the call can find running different callees."""
+        passed = self.node("callee parameter effects", function, result)
+        through, others = self.call_nodes(function, result, "callee")
+        for target, part in ((through, Part.THROUGH), (others, Part.OTHERS)):
+            mapping = _Passed(function, arguments, part)
+            self.graph.watch(passed, self.passer(mapping, target))
+        return _Call(self, function, result, arguments, self.node(CALL_OUTWARD, function, result), passed)
 
-    def components(self) -> list[list[int]]:
-        """The strongly connected components of the nodes, each before those its nodes pass items to."""
-        count = len(self.sets)
-        successors = [list(self.plain[node]) + [target for target, _ in self.masked[node]]
-                      + [target for target, _ in self.mapped[node]] for node in range(count)]
-        index = [-1] * count
-        low = [0] * count
-        on_stack = [False] * count
-        stack: list[int] = []
-        found: list[list[int]] = []
-        counter = 0
-        for root in range(count):
-            if index[root] != -1:
-                continue
-            work = [(root, 0)]
-            index[root] = low[root] = counter
-            counter += 1
-            stack.append(root)
-            on_stack[root] = True
-            while work:
-                node, position = work[-1]
-                if position < len(successors[node]):
-                    work[-1] = (node, position + 1)
-                    target = successors[node][position]
-                    if index[target] == -1:
-                        index[target] = low[target] = counter
-                        counter += 1
-                        stack.append(target)
-                        on_stack[target] = True
-                        work.append((target, 0))
-                    elif on_stack[target]:
-                        low[node] = min(low[node], index[target])
-                    continue
-                work.pop()
-                if work:
-                    parent = work[-1][0]
-                    low[parent] = min(low[parent], low[node])
-                if low[node] != index[node]:
-                    continue
-                component = []
-                while True:
-                    member = stack.pop()
-                    on_stack[member] = False
-                    component.append(member)
-                    if member == node:
-                        break
-                found.append(component)
-        # Tarjan's order finishes a component after every one it reaches
-        found.reverse()
-        return found
+    def masked(self, writes: int, table: int, target: int) -> None:
+        """target gets the writes of writes to the sites of the tables table holds."""
+        sites: set[int] = set()
+        self.graph.masked(writes, target, sites)
 
-    def propagate(self) -> EffectFlow:
-        """Each node's items, passed on one component at a time: once a component's nodes have passed theirs on,
-        only what the functions and calls are made of is kept of them."""
-        masked = self.masks()
-        sets = self.sets
-        joined: dict[int, tuple[object, ...]] = {}
-        for family, context, rest, node in self.context_nodes:
-            if context in self.inputs.live:
-                joined[node] = (family, context.function, *rest)
-        kept = {node for key, node in self.ids.items()
-                if key[0] in ("call effects", "call reaches", "call older writes", "written")}
+        def gained_sites(new: frozenset[int]) -> None:
+            sites.update(new)
+            self.graph.add_bits(target, self.graph.held_bits(writes) & self.graph.mask(new))
+        self.sites(table, gained_sites)
+
+    def flow(self, live: Callable[["Context"], bool], site: Callable[[int], int]) -> EffectFlow:
+        """What the passes after the solve read: each context family joined over the function's contexts that live,
+        and each call's, the sites of writes as site gives them."""
+        graph = self.graph
+        kinds: dict[str, int] = {}
+        for index, item in enumerate(graph.items):
+            family = OUTWARD_FAMILIES.get(type(item))
+            if family is not None:
+                kinds[family] = kinds.get(family, 0) | 1 << index
         bits: dict[tuple[object, ...], int] = {}
-        component_of = [0] * len(sets)
-        components = self.components()
-        for number, component in enumerate(components):
-            for node in component:
-                component_of[node] = number
-        for number, component in enumerate(components):
-            delta = {node: sets[node] for node in component if sets[node]}
-            pending = list(delta)
-            while pending:
-                node = pending.pop()
-                new = delta.pop(node, 0)
-                if not new:
+
+        def put(key: tuple[object, ...], held: int) -> None:
+            if held:
+                bits[key] = bits.get(key, 0) | held
+        for key, node in graph.ids.items():
+            family, owner, rest = str(key[0]), key[1], key[2:]
+            held = graph.held_bits(node)
+            if family in (OUTWARD, *CONTEXT_FAMILIES):
+                if not live(owner):  # type: ignore[arg-type]
                     continue
-                outgoing = [(target, new) for target in self.plain[node]]
-                outgoing += [(target, new & mask) for target, mask in masked[node]]
-                outgoing += [(target, self.passed(passed, new)) for target, passed in self.mapped[node]]
-                for target, found in outgoing:
-                    if not found:
-                        continue
-                    if component_of[target] != number:
-                        # a later component's node passes on all it holds once its component's turn comes
-                        sets[target] |= found
-                        continue
-                    gained = found & ~sets[target]
-                    if not gained:
-                        continue
-                    sets[target] |= gained
-                    if target not in delta:
-                        pending.append(target)
-                    delta[target] = delta.get(target, 0) | gained
-            for node in component:
-                key = joined.get(node)
-                if key is not None:
-                    bits[key] = bits.get(key, 0) | sets[node]
-                if node in kept:
-                    bits[self.keys[node]] = sets[node]
-                sets[node] = 0
-        return EffectFlow(self.items, {key: found for key, found in bits.items() if found})
-
-
-def solve_effects(inputs: EffectInputs) -> EffectFlow:
-    """What each function and each call does, its callees' effects included, joined over the function's
-    contexts."""
-    stratum = _Stratum(inputs)
-    stratum.build()
-    return stratum.propagate()
+                function = owner.function  # type: ignore[attr-defined]
+                if family != OUTWARD:
+                    put((family, function, *rest), held)
+                    continue
+                for name, mask in kinds.items():
+                    put((name, function), held & mask)
+            elif family == CALL_OUTWARD:
+                for name, mask in kinds.items():
+                    put(("call " + name, owner, *rest), held & mask)
+            elif family in CALL_FAMILIES:
+                put(key, held)
+        items: list[GraphItem] = [WriteItem(site(item.site), item.key) if isinstance(item, WriteItem) else item
+                                 for item in graph.items]
+        return EffectFlow(items, bits)

@@ -4,14 +4,14 @@ from typing import TYPE_CHECKING, Mapping
 from . import ir
 from .calls import Invocation, known_passed, resolve as resolve_callees
 from .resolve import GlobalRef, LocalRef, UpvalueRef
-from .effect_facts import (Effects, FreshTable, Key, KeyClass, Origins, Parameter, UNKNOWN_TABLE, builtin_effects,
-                           from_items, passed_origins, table_origins)
-from .lattice import NUM, FunctionRecord, TypeSummaries
+from .effect_facts import (Effects, FreshTable, Origins, Parameter, UNKNOWN_TABLE, builtin_effects, from_items,
+                           passed_origins, table_origins)
+from .lattice import FunctionRecord, TypeSummaries
 from .loops import domains
 from .types import FunctionAnalyses
-from .flow_facts import FunctionFacts, Reach, operation_key
-from .effect_flow import EffectFlow, EffectInputs, Running, solve_effects
-from .valueflow import GLOBALS, AbstractValue, Num, Primitive, Str, Table, ValueFlow, kinds
+from .flow_facts import FunctionFacts, operation_key
+from .effect_flow import EffectFlow, Running
+from .valueflow import ValueFlow
 
 
 if TYPE_CHECKING:
@@ -69,15 +69,14 @@ def _unfollowed(local: Effects) -> Effects:
     """What of a function's own effects the solve doesn't follow: its flags, the tables it can't name, and the
     globals its code reads once settled, which loads a direct call no longer makes."""
     unknown = frozenset({UNKNOWN_TABLE})
-    return replace(local, global_writes=frozenset(), captured_reads=frozenset(),
-                   captured_writes=frozenset(), table_reads=local.table_reads & unknown,
+    return replace(local, global_writes=frozenset(), captured_writes=frozenset(),
                    table_writes=local.table_writes & unknown, array_writes=local.array_writes & unknown)
 
 
 class FunctionEffects:
     def __init__(self, function: ir.Function[ir.Lowered], analysis: FunctionFacts, summaries: TypeSummaries):
         self.flow = analysis
-        self.origins = table_origins(function)
+        self.origins = table_origins(function, summaries.facts)
         operations = [op for block in function.blocks for op in block.operations]
         assert summaries.flow is not None
         # an operator that may run a metamethod calls what the flow found it can, with what handler_arguments says
@@ -95,8 +94,7 @@ class FunctionEffects:
         return self.origins.get(value, frozenset())
 
     def instantiate(self, effects: Effects, arguments: ir.Arguments) -> Effects:
-        return replace(effects, table_reads=passed_origins(effects.table_reads, arguments, self.get),
-                       table_writes=passed_origins(effects.table_writes, arguments, self.get),
+        return replace(effects, table_writes=passed_origins(effects.table_writes, arguments, self.get),
                        array_writes=passed_origins(effects.array_writes, arguments, self.get))
 
     def runs_code(self, op: ir.Operation[ir.Lowered]) -> bool:
@@ -123,8 +121,6 @@ class FunctionEffects:
         match op:
             case ir.Load(_, GlobalRef() as binding):
                 return Effects(global_reads=frozenset({binding}))
-            case ir.Load(_, UpvalueRef(var)) | ir.Load(_, LocalRef(var)) if var.captured:
-                return Effects(captured_reads=frozenset({var}))
             case ir.Store(GlobalRef() as binding, _):
                 return Effects(global_writes=frozenset({binding}))
             case ir.Store(UpvalueRef(var), _):
@@ -132,7 +128,7 @@ class FunctionEffects:
             case ir.Store(LocalRef(var), _) if var.boxed:
                 return Effects(captured_writes=frozenset({var}))
             case ir.LoadIndex(_, owner, _, _):
-                return Effects(table_reads=self.get(owner), may_error=True, callbacks=self.runs_code(op))
+                return Effects(may_error=True, callbacks=self.runs_code(op))
             case ir.StoreIndex(owner, key, _, _):
                 chain = self.flow.operation_facts[operation_key(op)].chain
                 assert chain is not None
@@ -170,8 +166,8 @@ class FunctionEffects:
                 return self.call_local(op)
             case ir.IteratorState(_, kind, table):
                 return self.builtin(kind.builtin, table)
-            case ir.IteratorNext(_, _, state, _, _, _):
-                return Effects(table_reads=self.get(state), may_error=True, callbacks=self.runs_code(op))
+            case ir.IteratorNext():
+                return Effects(may_error=True, callbacks=self.runs_code(op))
             case ir.NumericState():
                 return Effects(may_error=True)
         return Effects()
@@ -183,55 +179,10 @@ def infer_effects(lowered: dict[int, ir.Function[ir.Lowered]],
     types = analyses.summaries
     assert types.flow is not None
     scans = {fid: FunctionEffects(function, analyses.body(fid), types) for fid, function in lowered.items()}
-    summaries = EffectSummaries(scans, types.flow, _solved_effects(lowered, analyses.reach, scans, types))
+    summaries = EffectSummaries(scans, types.flow, types.flow.effect_flow)
     found = {fid: replace(record, effect=summaries.record(fid) if fid in scans else Effects())
              for fid, record in types.functions.items()}
     return found, summaries
-
-
-def write_key(value: AbstractValue) -> Key:
-    """The key a write by a key holding value writes: a computed string can equal any name, and other keys aren't
-    told apart from each other."""
-    if isinstance(value, Str):
-        return value.value
-    if value == Primitive.NUMBER or isinstance(value, Num):
-        return KeyClass.NUMBERS
-    if value == Primitive.STRING:
-        return KeyClass.STRINGS
-    return KeyClass.ANY
-
-
-def _solved_effects(lowered: dict[int, ir.Function[ir.Lowered]], reach: Mapping[int, Reach],
-                    scans: Mapping[int, "FunctionEffects"], types: TypeSummaries) -> EffectFlow:
-    """What effect_flow finds each context does, from the operations it ran that the compiled code keeps: compiling
-    drops the loads, picks and calls whose values nothing uses, and folds others, which do nothing then."""
-    flow = types.flow
-    assert flow is not None
-    ran = {context: [op for block in lowered[fid].blocks for op in block.operations
-                     if operation_key(op) in found.operations]
-           for fid, contexts in reach.items() for context, found in contexts.items()}
-    ran_keys = {(context, operation_key(op)) for context, found in ran.items() for op in found}
-    calls = {key: call for key, call in flow.own_calls.items() if key in ran_keys}
-    entered = {key: callees for key, callees in flow.entered.items() if key in ran_keys}
-    # by the bits of a value, the sites of its tables: most values that hold tables hold the same few large sets
-    found_sites: dict[frozenset[object], frozenset[int]] = {}
-
-    def sites(function: int, value: ir.Value) -> frozenset[int]:
-        held = flow.value(function, value)
-        found = found_sites.get(held)
-        if found is None:
-            found = found_sites[held] = frozenset(flow.constructors.get(table.site, table.site)
-                                                  for table in held if isinstance(table, Table))
-        return found
-
-    def written_keys(function: int, value: ir.Value) -> frozenset[Key]:
-        return frozenset(write_key(found) for found in flow.value(function, value))
-
-    def numbers(function: int, value: ir.Value) -> bool:
-        return bool(kinds(flow.value(function, value)) & NUM)
-    return solve_effects(EffectInputs(lowered, ran, {fid: scan.origins for fid, scan in scans.items()}, calls,
-                                      entered, flow.contexts, sites, written_keys, numbers, types.facts,
-                                      flow.constructors.get(GLOBALS, GLOBALS)))
 
 
 def borrowed_loops(writes: "TableWrites", operations: "Mapping[OperationKey, OperationEffect]",

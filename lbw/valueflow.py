@@ -29,7 +29,8 @@ from .fix32 import ARITHMETIC as FIX32_ARITHMETIC, BITWISE as FIX32_BITWISE, COM
 from .evaluate import Evaluation, Folded, FoldedTable
 from .builtin_facts import NUMERIC, Builtin
 from .results import ResultCount, VARYING
-from .effect_flow import OwnCall
+from .effect_facts import Key as WriteKey, KeyClass
+from .effect_flow import EffectFlow, EffectGraph, OwnCall
 from .lattice import ARITHMETIC, BITWISE, BOOL, COMPARISON, FALSE, FUN, METAMETHODS, NIL, NONE, \
     NUM, STR, TAB, THREAD, TRUE, Body, Contents, FunctionRecord, Parameters, Shapes, TypeSummaries, operator_metamethods
 from .bounds import Bound, Condition, Range, access_bounds
@@ -659,6 +660,21 @@ def constant(value: bytes | int | bool | None) -> AbstractValue:
     return Str(value)
 
 
+def write_key(value: AbstractValue) -> WriteKey:
+    """The key a write by a key holding value writes: a computed string can equal any name, and other keys aren't
+    told apart from each other. A key the solve finds is one number writes under that number, as one the code holds
+    as a constant does: a key that can be several numbers holds any number, which a write under it covers."""
+    if isinstance(value, Str):
+        return value.value
+    if isinstance(value, Num):
+        return value.bits
+    if value == Primitive.NUMBER:
+        return KeyClass.NUMBERS
+    if value == Primitive.STRING:
+        return KeyClass.STRINGS
+    return KeyClass.ANY
+
+
 @dataclass(frozen=True)
 class CartNames:
     """The cart names (as the cart writes them, "#name" or "name.p8") its load() and reload() calls can be given."""
@@ -723,6 +739,8 @@ class ValueFlow:
     # the texts the solve gave as constants which the cart's code still makes as it runs: a concatenation or builtin
     # call that folds in each context but runs in one body for all, or gives its pieces in a table the builtin builds
     made_texts: frozenset[bytes] = frozenset()
+    # what each context and each call does, its callees included (effect_flow.EffectGraph)
+    effect_flow: EffectFlow = field(default_factory=lambda: EffectFlow([], {}))
 
     def __post_init__(self):
         # sets joined over contexts or sites can hold several numbers, which together are any number
@@ -1638,6 +1656,12 @@ class _Solver:
         # in once solved: as nothing in the solve reads a lookup, an edge for each key an access can read from each of
         # its tables would only cost their product while solving
         self.index_summaries: list[tuple[int, int, int]] = []
+        # by function, its context of the merged call, which every call entering it shares
+        self.merged_contexts: dict[int, Context] = {}
+        self.effect_graph = EffectGraph(
+            self, GLOBALS, lambda value: self.constructors.get(value.site, value.site) if isinstance(value, Table) else None,
+            write_key, lambda value: bool(kind(value) & NUM),
+            lambda value: value.name if isinstance(value, Native) else None)
 
     # ---- the graph ----
 
@@ -1971,7 +1995,9 @@ class _Solver:
         return True
 
     def run(self):
-        while self.pending or self.reactions or self.count_pending or self.apart or self.at_rest or self.growing:
+        effects = self.effect_graph.graph
+        while (self.pending or self.reactions or self.count_pending or self.apart or self.at_rest or self.growing
+               or effects.busy()):
             if not (self.pending or self.reactions or self.count_pending):
                 # the calls enter their contexts before anything else is decided: a decision that ranks what the
                 # solve has, as which names a copy takes by name, would otherwise rank it before the calls of a
@@ -1989,7 +2015,12 @@ class _Solver:
                         if act is not None:
                             act()
                     continue
-                self.make_apart()
+                if self.apart:
+                    self.make_apart()
+                    continue
+                # last: what the effects pass on doesn't change what the solve holds, and passing it on once the rest
+                # is at rest passes each item along each edge once
+                effects.run()
                 continue
             if self.count_pending:
                 counted, count = self.next_count()
@@ -2391,6 +2422,33 @@ class _Solver:
         own = self.own_call(key)
         if own is not None:
             self.links.append((own[0], own[1], callee))
+            self.effects_entered(own[0], own[1], callee)
+
+    def effects_entered(self, caller: Context, result: ir.Value, callee: Context | tuple[str]) -> None:
+        """The call's effects take those of callee, a context it entered, or of each context of the merged call of
+        a function its code calls: a builtin it calls can call others with the same key, which aren't its own."""
+        call = self.own_calls[caller, result]
+        if call.builtin is not None:
+            return
+        if call.callees is None:
+            assert isinstance(callee, Context), "a direct call is never merged"
+            self.effect_graph.entered(caller, result, call.arguments, callee)
+            return
+        graph, arguments = self.effect_graph, call.arguments
+
+        def called(values: frozenset[AbstractValue]) -> None:
+            for value in values:
+                if not isinstance(value, Fn):
+                    continue
+                if callee == MERGED:
+                    merged = self.merged_contexts.get(value.function)
+                    if merged is None:
+                        merged = self.merged_contexts[value.function] = Context(value.function, MERGED,
+                                                                                EntryMode.GENERIC)
+                    graph.entered(caller, result, arguments, merged)
+                elif isinstance(callee, Context) and value.function == callee.function:
+                    graph.entered(caller, result, arguments, callee)
+        self.watch(self.node(call.callees), called)
 
     def own_call(self, key: tuple[object, ...]) -> Optional[tuple[Context, ir.Value]]:
         """The context and call of a key a call or operator calls its own callees with."""
@@ -2693,6 +2751,7 @@ class _Solver:
         for admitted in self.context_admitted.pop(context).values():
             admitted.retired = True
         self.retired.add(context)
+        self.effect_graph.graph.retire(context)
         del self.context_sources[context]
         for node in self.context_nodes[context]:
             if self.representative[node] != node or node in self.merged_heads:
@@ -4245,6 +4304,8 @@ class _Solver:
             case _:
                 raise AssertionError(op.target)
         self.own_calls[function, op.result] = own
+        self.effect_graph.own_call(function, op.result, op.arguments, own.builtin,
+                                   None if own.callees is None else self.node(own.callees))
         match op.target:
             case ir.Direct(callee):
                 self.invoke(key, Fn(callee), args, result, through_value=False)
@@ -4311,6 +4372,8 @@ class _Solver:
                 assert isinstance(function, Context)
                 self.own_calls[function, op.result] = _OwnCall(
                     ir.Arguments(op.inputs), ("operator handlers", "operator", function, op.result, 1), None, 1)
+                self.effect_graph.own_call(function, op.result, ir.Arguments(op.inputs), None,
+                                           self.node(("operator handlers", "operator", function, op.result, 1)))
             left = inputs[0]
             for step, right in enumerate(inputs[1:], 1):
                 target = result if step == len(inputs) - 1 else self.node(("concat", function, op.result, step))
@@ -4322,6 +4385,8 @@ class _Solver:
         assert isinstance(function, Context)
         self.own_calls[function, op.result] = _OwnCall(
             arguments, ("operator handlers", "operator", function, op.result, 0), None, 0)
+        self.effect_graph.own_call(function, op.result, arguments, None,
+                                   self.node(("operator handlers", "operator", function, op.result, 0)))
         self.compute_operands(function, op, [self.v(function, value) for value in arguments.prefix], result, 0)
 
     def compute_operands(self, function: int, op: ir.Compute[ir.Solved], inputs: list[int], result: int, step: int):
@@ -4744,6 +4809,8 @@ class _Solver:
         if not self.once(("function", function)):
             return
         lowered = self.functions[function]
+        if isinstance(function, Context):
+            self.effect_graph.running(function)
         self.bundles |= {(function, op.result) for block in lowered.blocks for op in block.operations
                          if isinstance(op, (ir.Call, ir.Variadic, ir.IterationStep))}
         self.steps |= {(function, op.result) for block in lowered.blocks for op in block.operations
@@ -4800,7 +4867,7 @@ class _Solver:
             if target is not None:
                 self.edge(self.field(GLOBALS, name.value), target)
 
-    def activate_edge(self, function: int, predecessor: int, target: int):
+    def activate_edge(self, function: Context, predecessor: int, target: int):
         if not self.once(("cfg edge", function, predecessor, target)):
             return
         block = self.block_definitions[function, target]
@@ -4866,6 +4933,7 @@ class _Solver:
                         self.edge(self.v(function, value), self.v(function, op.result))
         def taken():
             self.done.add(("taken edge", function, predecessor, target))
+            self.effect_graph.edge_taken(function.function, predecessor, block)
             self.activate(function, target)
         if not narrowed:
             self.reactions.append((lambda _: taken(), self.bits({Primitive.TRUE})))
@@ -5059,6 +5127,7 @@ class _Solver:
                 self.watch(signal, resume)
 
             self.points.add((function, index, offset))
+            self.effect_graph.operation(function, op)
             if isinstance(op, (ir.Call, ir.IterationStep, ir.LoadIndex, ir.StoreIndex, ir.Compute, ir.Load, ir.Store)):
                 marker = id(op) if isinstance(op, (ir.StoreIndex, ir.Store)) else op.result
                 point = (function, index, offset)
@@ -6182,6 +6251,9 @@ def _finish(solver: _Solver) -> ValueFlow:
     # several contexts' sites decode to the one site
     values = [Table(constructors[value.site]) if isinstance(value, Table) and value.site in constructors else value
               for value in solver.values]
+    # a write's site is its constructor's already, but for the builtin calls folded into constructors of their own
+    effect_flow = solver.effect_graph.flow(lambda context: context not in retired,
+                                           lambda site: folded_sites.get(site, site))
     flow = ValueFlow(bits, values, frozenset(solver.through_values),
                      constructed, frozenset(solver.initialized),
                      frozenset(solver.invoked), CartNames(frozenset(solver.cart_names), solver.cart_names_unknown),
@@ -6195,7 +6267,8 @@ def _finish(solver: _Solver) -> ValueFlow:
                      frozenset(constructors.get(site, site) for site in solver.keyed_sites),
                      {site: tuple(part.function if isinstance(part, Context) else part for part in key)
                       for key, site in solver.builtin_sites.items() if site not in folded_sites},
-                     *_own_calls(solver), dict(constructors), folded_calls, _made_texts(solver, folded_calls))
+                     *_own_calls(solver), dict(constructors), folded_calls, _made_texts(solver, folded_calls),
+                     effect_flow)
     # the reactions close over the solver, so it would wait for a collection, which compile_cart pauses, to free all
     # it built: without them it goes as soon as it's done
     solver.watchers = solver.count_watchers = None

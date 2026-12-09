@@ -452,9 +452,8 @@ def _site_facts(facts: _Facts, names: _Names, cart: CartGen, flow: ValueFlow) ->
 def _effects(names: _Names, effect: Effects) -> list[str]:
     found = [f"global read {binding.name}" for binding in effect.global_reads]
     found += [f"global write {binding.name}" for binding in effect.global_writes]
-    found += [f"captured read {names.var(var)}" for var in effect.captured_reads]
     found += [f"captured write {names.var(var)}" for var in effect.captured_writes]
-    for kind, origins in (("table read", effect.table_reads), ("table write", effect.table_writes),
+    for kind, origins in (("table write", effect.table_writes),
                           ("array write", effect.array_writes)):
         found += [f"{kind} {names.origin(origin)}" for origin in origins]
     flags = {"callbacks": effect.callbacks, "suspends": effect.suspends, "unknown": effect.unknown,

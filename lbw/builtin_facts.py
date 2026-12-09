@@ -52,6 +52,8 @@ class Builtin:
     fails: bool
     # what a call passing 0, 1, ... arguments gives, where it isn't `results`, which a call passing more gives
     fewer: tuple[ResultCount, ...] = ()
+    # every table among its results is one the call makes
+    fresh: bool = False
 
     def results_for(self, arity: ResultCount, fewest: int) -> ResultCount:
         """How many results a call passing `arity` arguments gives, which passes at least `fewest` where `arity`
@@ -156,11 +158,11 @@ BUILTINS = {
     # a number it gives nothing
     "split": Builtin(results=VARYING, type=TAB | NIL, retains=Retains.EVERYTHING, reads=False, writes=False,
                      array_writes=False, allocates=True, external=False, suspends=False, calls=Calls.NEVER,
-                     numeric=None, fails=False),
+                     numeric=None, fails=False, fresh=True),
     # pack keeps its arguments in the table it gives
     "pack": Builtin(results=ResultCount(1), type=TAB, retains=Retains.EVERYTHING, reads=False, writes=False,
                     array_writes=False, allocates=True, external=False, suspends=False, calls=Calls.NEVER,
-                    numeric=None, fails=False),
+                    numeric=None, fails=False, fresh=True),
     # a coroutine keeps its body
     "cocreate": Builtin(results=ResultCount(1), type=THREAD, retains=Retains.EVERYTHING, reads=False, writes=False,
                         array_writes=False, allocates=True, external=False, suspends=False, calls=Calls.NEVER,
