@@ -86,6 +86,18 @@ def test_a_constructors_keys_and_what_it_stores_are_named_by_its_site_and_key():
     assert named["c4.key[b'a']"] == frozenset({"s:a"})
 
 
+def test_a_values_kinds_are_those_codegen_reads_after_the_solve():
+    source = """
+    function f(p) p.x = flr(rnd(3)) printh(p.x) end
+    local p = {} f(p) p.x = nil f(p)
+    """
+    found = dump(EVALUATOR, source, "forwarded", [], Worklist.QUEUED)
+    # the read of p.x is forwarded after the solve to the number just stored, though the solve found the field's nil
+    forwarded = [key for key, kinds in found.sets["kind"].items()
+                 if kinds == {"number"} and found.sets["value"].get(key) == {"nil", "number"}]
+    assert forwarded, found.sets["kind"]
+
+
 def solution(facts: dict[str, dict[str, frozenset[str] | str]]) -> Solution:
     sets: dict[str, dict[str, frozenset[str]]] = {family: {} for family in SET_FAMILIES}
     ones: dict[str, dict[str, str]] = {family: {} for family in ONE_FAMILIES}
@@ -167,6 +179,8 @@ def solution(facts: dict[str, dict[str, frozenset[str] | str]]) -> Solution:
     ({"lookup": {"c5 string LUA": frozenset({"number"})}},
      {"lookup": {"c5 string LUA": frozenset({"number"}), "c5 s:x LUA": frozenset({"number", "nil"})}},
      (Direction.WIDER, Category.KINDS)),
+    ({"kind": {"f1 generic v3": frozenset({"nil", "table"})}}, {"kind": {"f1 generic v3": frozenset({"table"})}},
+     (Direction.NARROWER, Category.KINDS)),
 ])
 def test_a_fact_is_wider_as_its_family_orders_it(old, new, expected):
     before, after = solution(old), solution(new)

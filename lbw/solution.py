@@ -95,6 +95,8 @@ FAMILIES: dict[str, Family] = {
     "method": Family(Order.VALUES, Category.VALUES),
     "operator": Family(Order.VALUES, Category.VALUES),
     "variable": Family(Order.VALUES, Category.VALUES),
+    # the lattice kinds codegen reads of each value per body, which rules after the solve can narrow
+    "kind": Family(Order.VALUES, Category.KINDS),
     "count": Family(Order.COUNT, Category.COUNTS),
     "reached": Family(Order.MAY, Category.REACHED),
     "edges": Family(Order.MAY, Category.REACHED),
@@ -469,6 +471,8 @@ def _store(op: ir.StoreIndex[ir.Lowered]) -> str:
 
 
 def _body_facts(facts: _Facts, fid: int, body: Body, found: FunctionFacts) -> None:
+    for value, held in found.values.items():
+        facts.may("kind", f"f{fid} {body.value} v{value.index}", (name for bit, name in _KIND_NAMES.items() if held & bit))
     for value, count in found.counts.items():
         if count is not None:
             facts.one("count", f"f{fid} {body.value} v{value.index}", _count(count))
@@ -603,10 +607,10 @@ class Change:
     detail: str
 
 
-_KINDS = {"nil": NIL, "false": FALSE, "true": TRUE, "number": NUM, "string": STR}
 _KIND_PREFIXES = {"s:": STR, "num:": NUM, "t:": TAB, "f:": FUN, "n:": FUN, "i:": FUN, "co:": THREAD}
 _KIND_NAMES = {NIL: "nil", FALSE: "false", TRUE: "true", NUM: "number", STR: "string", TAB: "table", FUN: "function",
                THREAD: "thread"}
+_KINDS = {name: bit for bit, name in _KIND_NAMES.items()}
 
 
 def _value_kinds(names: Iterable[str]) -> int:
