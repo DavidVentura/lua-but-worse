@@ -308,10 +308,14 @@ class _Numbering:
         match self.calls[result]:
             case ResumableTail() | TailCall() | Expanded() | Fixed(0) | JoinedNumber():
                 pass
-            case OptionalValue():
-                # an owned result handed on expanded moves into the expansion, which keeps the slot to the end
+            case OptionalValue(as_value):
                 slot = self.fresh() if routed(self.reprs.routes[result]).owned else None
                 self.results[result] = (slot,)
+                # an owned result handed on expanded moves into the expansion, which releases it, so its slot is
+                # empty again once the call has handed it on
+                if slot is not None:
+                    assert not as_value, "a value handed on as the one argument is owned by what gave it"
+                    self.free.append(slot)
             case Dispatched(dispatch, wanted):
                 self.dispatched(op, dispatch, wanted)
             case NativeFirst(wanted, otherwise):
