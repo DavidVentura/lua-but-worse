@@ -29,6 +29,8 @@ from .idioms import DataRun, idioms
 from .bindings import BindingKind, Live, bindings, is_local
 from .value_liveness import liveness
 from .resumable import resumable_tail_calls
+from .callplan import Dispatched, Expanded, Fixed, JoinedNumber, NativeFirst, OptionalValue, ResumableTail, TailCall, \
+    call_plans
 from .uses import UNUSED_SKIPPED, Node, Uses, result_bundles, value_uses
 from .slots import Counting, Handle, Holds, Kept, Layout, Placement, Repr as SlotRepr, SlotKind, read_elements, written_as
 from . import access
@@ -362,6 +364,11 @@ class FunctionEmitter:
                                self.info.index in self.cart.coroutine_bodies, self.resumable)
         self.owners = ownerships(self.function, self.flow, self.cart.flow, self.definitions, self.locals.kinds.keys(),
                                  Lifetimes(self.cart.captured_functions, self.cart.framed, self.cart.pinned))
+        self.resumable_tails = resumable_tail_calls(self.function, self.uses, self.flow, self.cart.resumable) \
+            if self.resumable else frozenset()
+        self.call_plans = call_plans(self.function, self.flow, self.bundles, self.idioms, self.resumable_tails,
+                                     self.cart.dispatches[self.info.index], self.cart.direct.keys(),
+                                     self.native_entry is not None)
         self.iterator_plans = iterator_plans(self.function, self.flow, self.walks, self.cart.borrowed_loops, self.locals,
                                              self.definitions, self.cart.elements_of)
         self.live = liveness(self.function, self.info, self.uses, self.locals, self.idioms)
@@ -794,8 +801,6 @@ class FunctionEmitter:
             for op in block.operations:
                 if isinstance(op, (ir.Load, ir.Store)) and op.binding in self.locals.kinds:
                     self.binding_c(op.binding)
-        self.resumable_tails = resumable_tail_calls(self.function, self.uses, self.flow, self.cart.resumable) \
-            if self.resumable else frozenset()
         for block in self.function.blocks:
             self.label(f"B{block.index}")
             # a block's own temporaries are used only within it, so scoping them to it lets the C compiler give
@@ -2106,12 +2111,6 @@ class FunctionEmitter:
 
     # ---- results of calls and varargs ----
 
-    def wanted(self, op: ir.Call[ir.Lowered]) -> ResultCount:
-        bundle = self.bundles[op.result]
-        if bundle.consumer is not None:
-            return self.flow.count(op.result)
-        return ResultCount(bundle.picks)
-
     def items(self, bundle: ir.Value) -> list[Emitted]:
         if bundle not in self.bundles:
             # a builtin lowered to its own operation gives exactly its one value
@@ -2271,78 +2270,57 @@ class FunctionEmitter:
     # ---- calls ----
 
     def call(self, op: ir.Call[ir.Lowered]) -> None:
-        wanted = self.wanted(op).value
-        bundle = self.bundles[op.result]
-        if operation_key(op) in self.resumable_tails:
-            self.resumable_tail_call(op)
-            self.tail_calls.add(op.result)
-            return
-        if operation_key(op) in self.idioms.joined_numbers:
-            self.joined_number(op, wanted)
-            return
-        if wanted is None:
-            if self.returns_straight(bundle.consumer):
+        plan = self.call_plans[op.result]
+        match plan:
+            case ResumableTail():
+                self.resumable_tail_call(op)
+                self.tail_calls.add(op.result)
+            case JoinedNumber(wanted, as_value):
+                self.joined_number(op, wanted, as_value)
+            case TailCall():
                 self.tail_call(op)
-                return
-            optional = self.optional_result(op)
-            if optional is not None:
-                self.pass_optional(op.result, optional)
-                return
-            self.expand(op.result, lambda out, nout: self.call_into(op, out, nout))
-            return
-        # storage planned for the one result can only be passed through the native entry, and the values past it
-        # are nil
-        dispatch = self.cart.dispatches[self.info.index].get(op.result)
-        if dispatch is not None and (wanted <= 1 or op.result_storage != ir.HEAP_STORAGE):
-            self.bundle_items[op.result] = self.dispatched_call(op, dispatch, wanted)
-            return
-        if wanted <= 1 or op.result_storage != ir.HEAP_STORAGE:
-            native = self.native_call(op)
-            if native is not None:
+            case OptionalValue(as_value):
+                item = self.native_call(op)
+                assert item is not None, "a fitting native entry made no call"
+                self.pass_optional(op.result, item, as_value)
+            case Expanded():
+                self.expand(op.result, lambda out, nout: self.call_into(op, out, nout))
+            case Dispatched(dispatch, wanted):
+                self.bundle_items[op.result] = self.dispatched_call(op, dispatch, wanted)
+            case NativeFirst(wanted, otherwise):
+                native = self.native_call(op)
+                if native is None:
+                    self.unplanned_call(op, otherwise)
+                    return
                 self.bundle_items[op.result] = [native] if wanted >= 1 or native.owned is not None else []
-                return
-        if wanted > 1 and self.takes_results_packed(bundle.consumer):
-            # results in fixed slots would each be copied into the consumer's array and released after, C that
-            # grows with their count; expanded, they move into the array, which the consumer releases at once
-            if self.returns_straight(bundle.consumer):
-                self.tail_call(op)
-                return
-            self.expand(op.result, lambda out, nout: self.call_into(op, out, nout))
-            return
-        if wanted == 0:
-            self.call_into(op, "NULL", "0")
-            return
-        if wanted == 1:
-            target = self.result_slot_item()
-            self.call_into(op, f"&{target.c}", "1")
-            self.bundle_items[op.result] = [target]
-            return
-        base = self.nslots
-        self.nslots += wanted
-        self.call_into(op, f"&{self.slot_ref(base)}", str(wanted))
-        self.bundle_items[op.result] = [Emitted(Repr.VALUE, self.slot_ref(base + i), owned=base + i) for i in range(wanted)]
+            case TailCall() | Expanded() | Fixed():
+                self.unplanned_call(op, plan)
 
-    def returns_straight(self, consumer: Optional[Node]) -> bool:
-        """Whether a consumer returns a call's results, and nothing before them, from this function's generic entry."""
-        return isinstance(consumer, ir.Return) and not consumer.values.prefix and self.native_entry is None
+    def unplanned_call(self, op: ir.Call[ir.Lowered], plan: TailCall | Expanded | Fixed) -> None:
+        """A call made through none of the entries that plans one: into the caller's results, expanded, or into
+        slots of its own."""
+        match plan:
+            case TailCall():
+                self.tail_call(op)
+            case Expanded():
+                self.expand(op.result, lambda out, nout: self.call_into(op, out, nout))
+            case Fixed(0):
+                self.call_into(op, "NULL", "0")
+            case Fixed(1):
+                target = self.result_slot_item()
+                self.call_into(op, f"&{target.c}", "1")
+                self.bundle_items[op.result] = [target]
+            case Fixed(wanted):
+                base = self.nslots
+                self.nslots += wanted
+                self.call_into(op, f"&{self.slot_ref(base)}", str(wanted))
+                self.bundle_items[op.result] = [Emitted(Repr.VALUE, self.slot_ref(base + i), owned=base + i)
+                                                for i in range(wanted)]
 
     def tail_call(self, op: ir.Call[ir.Lowered]) -> None:
         # a tail call writes straight into our caller's result slots
         self.call_into(op, "out", "nout")
         self.tail_calls.add(op.result)
-
-    def takes_results_packed(self, consumer: Optional[Node]) -> bool:
-        """Whether a consumer of a call's results takes them all as one array of arguments, which an expansion
-        can be: a call's or add()'s trailing arguments, a constructor's list, or what a function returns. A native
-        entry of this function returns only the first value, read where it is."""
-        match consumer:
-            case None:
-                return False
-            case ir.Return():
-                return self.native_entry is None
-            case ir.Call() | ir.Append() | ir.AppendResults():
-                return True
-        raise AssertionError(f"a call's results consumed by {consumer!r}")
 
     def dispatched_call(self, op: ir.Call[ir.Lowered] | ir.Compute[ir.Lowered], dispatch: "Dispatch",
                         wanted: int) -> list[Emitted]:
@@ -2513,60 +2491,26 @@ class FunctionEmitter:
             return
         self.emit(f"{out.c} = {self.value_of(item)};")
 
-    def joined_number(self, op: ir.Call[ir.Lowered], wanted: Optional[int]) -> None:
+    def joined_number(self, op: ir.Call[ir.Lowered], wanted: Optional[int], as_value: bool) -> None:
         from .codegen import ReturnKind
         parts = self.idioms.joined_numbers[operation_key(op)]
         array = self.new_label("cat")
         self.array(array, str(len(parts)), tuple(self.value_c(v) for v in parts))
         item = self.native_result(ReturnKind.SCALAR, f"rt_tonum_joined({array}, {len(parts)})", op.result)
         if wanted is None:
-            self.pass_optional(op.result, item)
+            self.pass_optional(op.result, item, as_value)
             return
         self.bundle_items[op.result] = [item] if wanted >= 1 else []
 
-    def optional_result(self, op: ir.Call[ir.Lowered]) -> Optional[Emitted]:
-        """The call through a native entry whose nil stands for no result, made, if it has one."""
-        from .codegen import NATIVE_BUILTINS
-        if not isinstance(op.target, ir.Builtin) or op.target.name in self.cart.direct \
-                or op.target.name not in NATIVE_BUILTINS:
-            return None
-        native = self.flow.fitting_entry(NATIVE_BUILTINS[op.target.name], op.arguments)
-        if native is None or not native.entry.nil_for_none:
-            return None
-        item = self.native_call(op)
-        assert item is not None, "a fitting native entry made no call"
-        return item
-
-    def pass_optional(self, bundle: ir.Value, item: Emitted) -> None:
+    def pass_optional(self, bundle: ir.Value, item: Emitted, as_value: bool) -> None:
         """Hands on a call's one value or none, which its nil stands for: as the value to a positional entry, which
         reads a missing argument as nil, and expanded to anything else."""
-        if item.owned is None and self.takes_missing_as_nil(self.bundles[bundle].consumer, bundle):
+        if as_value:
+            assert item.owned is None, "a value handed on as the one argument is owned by what gave it"
             self.bundle_items[bundle] = [item]
             self.value_tails.add(bundle)
             return
         self.expand_optional(bundle, item)
-
-    def takes_missing_as_nil(self, consumer: Optional[Node], bundle: ir.Value) -> bool:
-        """Whether the call consuming `bundle` as its tail goes through a builtin's positional entry taking no
-        numbers, where a nil argument and a missing one are the same."""
-        from .codegen import NATIVE_BUILTINS, ArgumentLayout
-        if not isinstance(consumer, ir.Call) or consumer.arguments.tail != bundle or not isinstance(consumer.target, ir.Builtin):
-            return False
-        wanted = self.wanted(consumer).value
-        if wanted is None or wanted > 1 or consumer.result_storage != ir.HEAP_STORAGE:
-            return False
-        name = consumer.target.name
-        if name in self.cart.direct:
-            found = self.flow.direct_entry(name, consumer.arguments)
-        elif name in NATIVE_BUILTINS:
-            found = self.flow.fitting_entry(NATIVE_BUILTINS[name], consumer.arguments)
-        else:
-            return False
-        if found is None:
-            return False
-        entry = found.entry
-        return entry.layout == ArgumentLayout.POSITIONAL and not entry.vararg and entry.words is None \
-            and not entry.storage and NUM not in entry.params and not entry.counted
 
     def expand_optional(self, bundle: ir.Value, item: Emitted) -> None:
         """The results of a call that gives one value or none, which its nil stands for, expanded as expand does."""
