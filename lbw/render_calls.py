@@ -312,8 +312,8 @@ class Calls(Arguments):
         match op.target:
             case ir.Indirect(value):
                 return self.value_c(value)
-            case ir.Method(name):
-                method = self.named_read(op.arguments.prefix[0], name)
+            case ir.Method():
+                method = self.named_read(op.result, op.arguments.prefix[0])
                 assert method is not None and method.form == Form.VALUE, "a dispatched method has a planned read"
                 return method.code
         raise AssertionError(op.target)
@@ -413,7 +413,7 @@ class Calls(Arguments):
                 else:
                     args, n = self.arguments_array(op.arguments), self.arguments_count(op.arguments)
                 # a resumed call finds its callee again, which only the runtime's lookup may do
-                method = None if self.resumable else self.named_read(op.arguments.prefix[0], name)
+                method = None if self.resumable else self.named_read(op.result, op.arguments.prefix[0])
                 # calling a number errors, which the runtime's lookup and call report
                 if method is not None and method.form == Form.VALUE:
                     self.emit(f"rt_call_method({out}, {nout}, {method.code}, {self.cart.const_str(name)}, {args}, {n});")

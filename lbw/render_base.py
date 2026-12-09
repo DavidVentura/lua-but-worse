@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from enum import Enum, auto
 from typing import TYPE_CHECKING, Callable, Iterable, Optional, Sequence, TypeGuard
 
-from . import ir, access
+from . import ir
 from .c import KindChecks, Locals as CLocals, Type as CType, argument_or_nil, arguments_from
 from .lattice import BOOL, FALSE, FALSY, NIL, NONE, NUM, STR, TAB, TRUE, Body, constant_type, only
 from .resolve import Binding, FunctionInfo, GlobalRef, LocalRef, UpvalueRef
@@ -633,12 +633,10 @@ class Renderer:
         types = self.flow.get(owner)
         return Guard.NONE if only(types, TAB) else Guard.ERROR if only(types, TAB | NIL) else Guard.LOOKUP
 
-    def named_read(self, owner: ir.Value, name: ir.ConstantValue) -> Optional[CRead]:
-        """The C of a read by a constant string key, when its tables are all known and have layouts."""
-        shapes = self.flow.shape(owner)
-        if not isinstance(name, bytes) or shapes.unknown or not self.flow.get(owner) & TAB:
-            return None
-        planned = access.read(shapes.sites, name, self.cart.tables)
+    def named_read(self, result: ir.Value, owner: ir.Value) -> Optional[CRead]:
+        """The C of a read by a constant string key, or of a method's callee, when representation planned it through
+        the tables' layouts."""
+        planned = self.reprs.reads.get(result)
         if planned is None:
             return None
         return self.cart.fields.read(self.value_c(owner), planned, self.guard(owner))

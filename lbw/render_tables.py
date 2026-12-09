@@ -105,7 +105,7 @@ class Tables(Arguments):
         if mode == ir.IndexMode.RAW:
             self.define_owned(result, f"rt_std_rawget({o}, {k})")
             return
-        named = self.named_read(owner, self.flow.constants.get(key))
+        named = self.named_read(result, owner)
         if named is not None:
             assert (named.form == Form.NUMBER) == self.reprs.is_number(result), "a read of the form it was planned"
             self.define(result, CExpression(named.code))

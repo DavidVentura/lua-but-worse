@@ -68,6 +68,9 @@ class Representations:
     expanded_varargs: frozenset[ir.Value]
     # the values that are numbers: those emitted as fix32 bits, and those the solve found only numbers for
     numeric: frozenset[ir.Value]
+    # by read of a constant string key, and by call of a method, the read through the tables' layouts, where they
+    # are all known and have one
+    reads: Mapping[ir.Value, access.Read]
 
     def is_number(self, value: ir.Value) -> bool:
         return value in self.numbers
@@ -155,6 +158,7 @@ class _Representer:
         self.routes: dict[ir.Value, NativeRoute] = {}
         self.targets: dict[ir.Value, tuple[Optional[NativeRoute], ...]] = {}
         self.numbers: set[ir.Value] = set()
+        self.reads: dict[ir.Value, access.Read] = {}
         # the bundles whose results are expanded, and those of calls handing on their one value or nil
         self.expanded: set[ir.Value] = set()
         self.one_values: set[ir.Value] = set()
@@ -207,7 +211,8 @@ class _Representer:
         return Representations(MappingProxyType(self.values), MappingProxyType(self.items),
                                MappingProxyType(self.routes), MappingProxyType(self.targets), frozenset(self.numbers),
                                frozenset(self.expanded), self.expanded_varargs(),
-                               frozenset(value for value in self.values if self.is_num(value)))
+                               frozenset(value for value in self.values if self.is_num(value)),
+                               MappingProxyType(self.reads))
 
     def expanded_varargs(self) -> frozenset[ir.Value]:
         """The varargs whose consumer takes them as an array: every consumer but a native entry passed them one by
@@ -336,24 +341,31 @@ class _Representer:
         if mode == ir.IndexMode.RAW:
             self.define_owned(result)
             return
-        name = self.facts.constants.get(key)
-        shapes = self.facts.shape(owner)
-        if isinstance(name, bytes) and not shapes.unknown and self.facts.get(owner) & TAB:
-            planned = access.read(shapes.sites, name, self.cart.tables)
-            if planned is not None:
-                form = self.cart.fields.read_form(planned, guard(self.facts, owner))
-                self.define(result, Repr.NUMBER if form == Form.NUMBER else Repr.VALUE)
-                return
+        planned = self.named_read(result, owner, self.facts.constants.get(key))
+        if planned is not None:
+            form = self.cart.fields.read_form(planned, guard(self.facts, owner))
+            self.define(result, Repr.NUMBER if form == Form.NUMBER else Repr.VALUE)
+            return
         if not self.is_num(key):
             self.define(result, Repr.VALUE)
             return
-        kind = read_elements(shapes, self.facts.get(owner), self.cart.elements_of)
+        kind = read_elements(self.facts.shape(owner), self.facts.get(owner), self.cart.elements_of)
         if kind is None:
             self.define(result, Repr.VALUE)
             return
         reach = Reach.WITHIN if result in self.facts.found_elements else Reach.TESTED
         form = element_form(kind, guard(self.facts, owner), reach)
         self.define(result, Repr.NUMBER if form == Form.NUMBER else Repr.VALUE)
+
+    def named_read(self, result: ir.Value, owner: ir.Value, name: ir.ConstantValue) -> Optional[access.Read]:
+        """The read of name from owner's tables, when they are all known and have layouts, planned for result."""
+        shapes = self.facts.shape(owner)
+        if not isinstance(name, bytes) or shapes.unknown or not self.facts.get(owner) & TAB:
+            return None
+        planned = access.read(shapes.sites, name, self.cart.tables)
+        if planned is not None:
+            self.reads[result] = planned
+        return planned
 
     def compute(self, op: ir.Compute[ir.Lowered]) -> None:
         operator, inputs, result = op.operator.value, op.inputs, op.result
@@ -401,6 +413,8 @@ class _Representer:
 
     def call(self, op: ir.Call[ir.Lowered]) -> None:
         result = op.result
+        if isinstance(op.target, ir.Method):
+            self.named_read(result, op.arguments.prefix[0], op.target.name)
         match self.calls[result]:
             case ResumableTail() | TailCall() | Fixed(0):
                 pass
