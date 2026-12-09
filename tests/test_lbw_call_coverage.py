@@ -66,16 +66,21 @@ def test_rnd_of_a_table_gives_one_result():
 def test_rnd_numeric_and_add_calls_skip_output_protocol():
     generated = compile_source(EVALUATOR, '''
     function main()
+        local limits = {3, "2"}
         local a = rnd(3)
-        local b = rnd()
+        local b = rnd(limits[rnd(2) \\ 1 + 1])
+        local f = rnd()
         local c = add({}, 4)
         local d = add({}, 5, nil)
         local e = add({}, 6, 1)
-        return a,b,c,d,e
+        return a,b,c,d,e,f
     end
     ''', test_hooks=True)
-    assert 'rt_rnd_limit(' in generated
+    assert 'rt_rnd_limit(((int32_t)0x00030000))' in generated
+    # a limit that may be a number's text is read as the runtime reads it
     assert 'rt_std_rnd_number(' in generated
+    # no limit reads as 1, which compiling knows
+    assert 'rt_rnd_limit((int32_t)0x00010000)' in generated
     # a nil position adds at the end, straight into the array as add does
     assert generated.count('rt_append_number(') == 2
     assert 'rt_std_insert(' in generated
