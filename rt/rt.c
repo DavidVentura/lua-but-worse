@@ -53,7 +53,7 @@ static void* hot_realloc(void* p, size_t n) {
 }
 #endif
 
-static void slots_grow(handle_slots* slots) {
+RT_COLD static void slots_grow(handle_slots* slots) {
     uint16_t old_cap = slots->cap;
     uint32_t cap = old_cap ? (uint32_t)old_cap * 2 : 64;
     if (cap > 32768) rt_error("out of object handles");
@@ -104,7 +104,7 @@ static uint16_t slots_take(handle_slots* slots, handle_reuse reuse) {
 }
 
 // the first n handles, before any other is taken, for objects made later at a handle known in advance
-static void slots_reserve(handle_slots* slots, uint16_t n) {
+RT_COLD static void slots_reserve(handle_slots* slots, uint16_t n) {
     if (slots->live != 0) rt_error("handles reserved after others were taken");
     while (slots->cap < n) slots_grow(slots);
     for (uint16_t idx = 0; idx < n; idx++) slots_mark(slots, idx, idx / 32);
@@ -316,7 +316,7 @@ void rt_frame_end(void) {
 
 // weak: the compiler links the runtime with an rt_error of its own, which gives up on working out a call at compile
 // time where this one would end the cart
-__attribute__((weak)) _Noreturn void rt_error(const char* fmt, ...) {
+RT_COLD __attribute__((weak)) _Noreturn void rt_error(const char* fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
     printf("runtime error: ");
@@ -383,7 +383,7 @@ static void check_pinned(rt_value v, rt_slot_kind kind, const char* where) {
     rt_error("%s: a %s of handle %u whose tag says it is %s", where, rt_typename(v), v.idx, v.tag & RT_COUNTED ? "counted" : "pinned");
 }
 
-void rt_check_kind(rt_value v, uint8_t kinds, const char* where) {
+RT_COLD void rt_check_kind(rt_value v, uint8_t kinds, const char* where) {
     uint8_t kind = 0;
     switch (rt_type_of(v)) {
         case RT_TYPE_NIL: kind = RT_KIND_NIL; break;
@@ -406,7 +406,7 @@ void rt_check_kind(rt_value v, uint8_t kinds, const char* where) {
     if (!(kind & kinds)) rt_error("%s: a %s, which the compiler proved it can't be (kinds 0x%02x)", where, rt_typename(v), kinds);
 }
 
-void rt_check_empty(rt_value v, const char* where) {
+RT_COLD void rt_check_empty(rt_value v, const char* where) {
     if (v.tag != RT_NIL) rt_error("%s: a slot holds a %s, which the compiler proved it can't hold anything yet", where, rt_typename(v));
 }
 
@@ -575,7 +575,7 @@ static rt_value name_value(runtime_name name) {
     return RT_CONST_STR(name_ids[name]);
 }
 
-void rt_register_cart_strs(const char* bytes, const uint16_t* offsets, uint16_t n, uint16_t* ids) {
+RT_COLD void rt_register_cart_strs(const char* bytes, const uint16_t* offsets, uint16_t n, uint16_t* ids) {
     if (string_slots.live != 0) rt_error("a cart's constants must be the runtime's first strings");
     strings_start();
     for (uint16_t i = 0; i < n; i++) {
@@ -684,7 +684,7 @@ static uint16_t live_place(const rt_table_storage* storage) {
 static rt_table_storage** grown_tables;
 static uint16_t grown_count, grown_cap;
 
-void rt_register_arena(rt_arena* cart_arena) {
+RT_COLD void rt_register_arena(rt_arena* cart_arena) {
     frame_arena = cart_arena;
     *frame_arena = (rt_arena){0};
 }
@@ -871,7 +871,7 @@ static void view_publish(void) {
 }
 
 static rt_value env_table;
-void rt_register_env(rt_value env) {
+RT_COLD void rt_register_env(rt_value env) {
     env_table = env;
 }
 bool rt_is_env(rt_value t) {
@@ -897,7 +897,7 @@ static inline __attribute__((always_inline)) void table_hot_grow(void) {
     view_publish();
 }
 
-void rt_register_tables(rt_tables_view* view, const rt_layout* const* layouts, uint16_t n, uint16_t pinned_tables) {
+RT_COLD void rt_register_tables(rt_tables_view* view, const rt_layout* const* layouts, uint16_t n, uint16_t pinned_tables) {
     arena_reserve(&tables, pinned_tables);
     table_hot_grow();
     pinned.tabs = pinned_tables;
@@ -1320,7 +1320,7 @@ static int32_t data_number_code(uint64_t code) {
 }
 
 // borrowed: a table is the run's own reference to it
-static rt_value data_item(const uint8_t** at, const rt_value* refs) {
+RT_COLD static rt_value data_item(const uint8_t** at, const rt_value* refs) {
     switch (*(*at)++) {
         case DATA_NIL:
             return RT_NIL_V;
@@ -1340,7 +1340,7 @@ static rt_value data_item(const uint8_t** at, const rt_value* refs) {
 
 // a handle slot's or element's value as the data has it, owned, for the caller to check against its kind: a string
 // is a cart's constant, by its handle plus one, which is pinned, and a table is the run's reference plus one
-static rt_value data_handle(const uint8_t** at, rt_slot_kind kind, const rt_value* refs) {
+RT_COLD static rt_value data_handle(const uint8_t** at, rt_slot_kind kind, const rt_value* refs) {
     uint32_t data = data_count(at);
     if (!data) return RT_NIL_V;
     rt_value value = rt_kind_type(kind) == RT_TYPE_STR ? RT_CONST_STR(data - 1u) : refs[data - 1];
@@ -1349,7 +1349,7 @@ static rt_value data_handle(const uint8_t** at, rt_slot_kind kind, const rt_valu
 }
 
 // n elements kept as `elements` into an array part that holds nothing yet, each with its reference
-static void data_elements(const uint8_t** at, rt_slot_kind elements, rt_slot_counting counting, void* arr, uint16_t n,
+RT_COLD static void data_elements(const uint8_t** at, rt_slot_kind elements, rt_slot_counting counting, void* arr, uint16_t n,
                           const rt_value* refs) {
     for (uint16_t i = 0; i < n; i++) {
         switch (rt_kind_repr(elements)) {
@@ -1430,7 +1430,7 @@ static void data_slots(const uint8_t** at, rt_value tv, rt_value* fields, const 
     }
 }
 
-void rt_tables_from_data(const uint8_t* data, rt_table_storage* const* storages, const rt_value* inputs,
+RT_COLD void rt_tables_from_data(const uint8_t* data, rt_table_storage* const* storages, const rt_value* inputs,
                          rt_value* outputs) {
     const uint8_t* at = data;
     uint32_t ntables = data_count(&at), ninputs = data_count(&at), noutputs = data_count(&at);
@@ -1606,7 +1606,7 @@ static void table_destroy(rt_table* t) {
     if (table_owns_block(t)) pool_release(t, sizeof(rt_table) + layout->bytes);
 }
 
-void rt_pin_table(rt_value* table, uint16_t handle) {
+RT_COLD void rt_pin_table(rt_value* table, uint16_t handle) {
     rt_value t = *table;
     if (handle >= pinned.tabs) rt_error("table handle %u was not reserved for a pinned table", handle);
     if (tables.items[handle] != NULL) rt_error("the pinned table of handle %u was built twice", handle);
@@ -2077,7 +2077,7 @@ static uint32_t lua_array_end(const rt_table* t) {
 // t at a position past 32767, as Lua's luaH_getint reads it: Lua's array part has slots there no key reaches, and
 // past those Lua looks the position up in its hash part as the number it wraps to. Out of line, as only a table that
 // long comes here.
-static __attribute__((noinline)) rt_value position_past_keys(rt_table* t, int32_t pos) {
+RT_COLD static __attribute__((noinline)) rt_value position_past_keys(rt_table* t, int32_t pos) {
     const rt_table_parts* parts = &t->parts;
     if (pos <= parts->arr_len) return element_load(t, (uint16_t)(pos - 1));
     uint32_t array = lua_array_end(t);
@@ -2390,7 +2390,7 @@ static void keep_sizes_past_keys(rt_value tv, rt_table* t) {
     counts_of(tv)->lua_free = used ? (uint16_t)(nodes - used) : RT_LUA_NO_NODES;
 }
 
-void rt_rawseti_past_keys(rt_value tv, uint32_t pos, rt_value value) {
+RT_COLD void rt_rawseti_past_keys(rt_value tv, uint32_t pos, rt_value value) {
     rt_table* t = tab(tv);
     if (!lua_kept(t)) {
         if (pos != t->parts.arr_len + 1u) rt_error("a position past the end of a table the compiler proved has no holes");
@@ -2432,7 +2432,7 @@ static inline __attribute__((always_inline)) uint32_t next_position(rt_table* t,
 
 // The element at position 32768 was given as key -32768, which next() finds as a key of the hash part's or not at all,
 // as pico-8's does. Out of line, as only a walk of a table that long comes here.
-static __attribute__((noinline)) uint32_t after_position_32768(rt_table* t, const rt_table_parts* parts,
+RT_COLD static __attribute__((noinline)) uint32_t after_position_32768(rt_table* t, const rt_table_parts* parts,
                                                                const rt_layout* layout) {
     return next_position(t, parts, layout, RT_INT(32768));
 }
@@ -2787,7 +2787,7 @@ rt_closure* rt_closure_get(rt_value f) {
     return closures.items[f.idx];
 }
 
-void rt_register_closures(uint16_t end) {
+RT_COLD void rt_register_closures(uint16_t end) {
     if (end < RT_RUNTIME_CLOSURES) rt_error("a cart's closures must come after the runtime's");
     arena_reserve(&closures, end);
     pinned.funs = end;
@@ -2986,11 +2986,11 @@ void rt_call_method(rt_value* out, uint8_t nout, rt_value method, uint16_t name,
 
 static rt_co* co_current;
 
-void rt_check_outside_coroutines(const char* where) {
+RT_COLD void rt_check_outside_coroutines(const char* where) {
     if (co_current != NULL) rt_error("%s: runs in a coroutine, which the compiler proved it never does", where);
 }
 
-static void co_set_transfer(rt_co* co, const rt_value* values, uint16_t n) {
+RT_COLD static void co_set_transfer(rt_co* co, const rt_value* values, uint16_t n) {
     for (uint16_t i = 0; i < co->ntransfer; i++) rt_release(&co->transfer[i]);
     free(co->transfer);
     co->transfer = n ? xmalloc(n * sizeof(rt_value)) : NULL;
@@ -3007,7 +3007,7 @@ static void frame_free(rt_frame* f) {
 }
 
 // what its frames own, for a coroutine dropped while suspended in them or ended by an error in them
-static void co_drop_frames(rt_co* co) {
+RT_COLD static void co_drop_frames(rt_co* co) {
     for (uint16_t i = co->depth; i > 0; i--) {
         co->frames[i - 1]->release(co->frames[i - 1]);
         frame_free(co->frames[i - 1]);
@@ -3055,7 +3055,7 @@ static _Noreturn void co_fail(rt_value message) {
     longjmp(catching->at, 1);
 }
 
-_Noreturn void rt_raise(const char* fmt, ...) {
+RT_COLD _Noreturn void rt_raise(const char* fmt, ...) {
     va_list ap, measure;
     va_start(ap, fmt);
     va_copy(measure, ap);
@@ -3228,7 +3228,7 @@ void rt_tail_call(rt_value* out, uint8_t nout, void* frame, rt_tail* tail) {
     held_tail_release(&held.base);
 }
 
-bool rt_yield_point(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
+RT_COLD bool rt_yield_point(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
     rt_co* co = co_current;
     if (co == NULL) rt_error("attempt to yield from outside a coroutine");
     if (co->resuming) {
@@ -3249,7 +3249,7 @@ bool rt_yield_point(rt_value* out, uint8_t nout, const rt_value* args, uint16_t 
     return true;
 }
 
-void rt_bi_cocreate(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
+RT_COLD void rt_bi_cocreate(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
     rt_value body = rt_arg(args, nargs, 0);
     if (!rt_is_fun(body)) rt_raise("bad argument #1 to 'cocreate' (function expected, got %s)", rt_typename(body));
     rt_co* co = xcalloc(1, sizeof(rt_co));
@@ -3331,19 +3331,19 @@ static void co_returned(rt_co* co, rt_value* out, uint8_t nout) {
 // Whether co_run came back without an error ending the coroutine. The C library's setjmp, whose longjmp knows to
 // spill the ESP32's register windows, in a function of its own, as one that calls setjmp keeps nothing in registers
 // across it, which in coresume would slow every resume.
-static __attribute__((noinline)) bool co_run_caught(rt_co* co, co_catch* catching) {
+RT_COLD static __attribute__((noinline)) bool co_run_caught(rt_co* co, co_catch* catching) {
     if (setjmp(catching->at) != 0) return false;
     co_run(co);
     return true;
 }
 
-static void co_return_failure(rt_value* out, uint8_t nout, rt_value owned_message) {
+RT_COLD static void co_return_failure(rt_value* out, uint8_t nout, rt_value owned_message) {
     rt_value failed[2] = {RT_FALSE_V, owned_message};
     rt_return(out, nout, failed, 2);
     rt_decref(owned_message);
 }
 
-void rt_bi_coresume(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
+RT_COLD void rt_bi_coresume(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
     rt_value cov = rt_arg(args, nargs, 0);
     if (cov.tag != RT_THREAD) rt_raise("bad argument #1 to 'coresume' (coroutine expected, got %s)", rt_typename(cov));
     rt_co* co = coroutines.items[cov.idx];
@@ -3380,7 +3380,7 @@ void rt_bi_coresume(rt_value* out, uint8_t nout, const rt_value* args, uint16_t 
     rt_decref(cov);
 }
 
-void rt_bi_costatus(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
+RT_COLD void rt_bi_costatus(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
     rt_value cov = rt_arg(args, nargs, 0);
     if (cov.tag != RT_THREAD) rt_raise("bad argument #1 to 'costatus' (coroutine expected, got %s)", rt_typename(cov));
     _Static_assert(NAME_SUSPENDED + CO_RUNNING == NAME_RUNNING && NAME_SUSPENDED + CO_NORMAL == NAME_NORMAL
@@ -3389,7 +3389,7 @@ void rt_bi_costatus(rt_value* out, uint8_t nout, const rt_value* args, uint16_t 
     rt_return(out, nout, &s, 1);
 }
 
-void rt_bi_yield(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
+RT_COLD void rt_bi_yield(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
     // compiled yields are suspension points; reaching the builtin means yield was called as a value
     rt_error("attempt to yield across a call that can't be resumed (yield called indirectly)");
 }
@@ -3585,7 +3585,7 @@ static inline __attribute__((always_inline)) bool reads_as(const rt_table* t, rt
     return t->elements == kind || reads_as_another(t, kind);
 }
 
-rt_table* rt_checked_elements(rt_value t, rt_slot_kind kind, rt_slot_counting counting) {
+RT_COLD rt_table* rt_checked_elements(rt_value t, rt_slot_kind kind, rt_slot_counting counting) {
     if (!rt_is_table(t)) rt_index_fail(t);
     rt_table* table = tab(t);
     if (!reads_as(table, kind)) rt_error("element access to an array of another kind");
@@ -3595,7 +3595,7 @@ rt_table* rt_checked_elements(rt_value t, rt_slot_kind kind, rt_slot_counting co
     return table;
 }
 
-rt_table* rt_checked_element(rt_value t, int32_t key, rt_slot_kind kind, rt_slot_counting counting) {
+RT_COLD rt_table* rt_checked_element(rt_value t, int32_t key, rt_slot_kind kind, rt_slot_counting counting) {
     rt_table* table = rt_checked_elements(t, kind, counting);
     uint16_t i;
     if (!rt_element_index(&table->parts, key, &i) || element_load(table, i).tag == RT_NIL) {
@@ -3611,7 +3611,7 @@ static rt_table* typed_table(rt_value obj, rt_slot_kind elements) {
     return t;
 }
 
-void rt_check_elements(rt_value t, rt_slot_kind kind) {
+RT_COLD void rt_check_elements(rt_value t, rt_slot_kind kind) {
     if (rt_is_table(t)) (void)typed_table(t, kind);
 }
 
@@ -4033,26 +4033,26 @@ void rt_index(rt_value* out, rt_value obj, rt_value key) {
     rt_raise("loop in gettable");
 }
 
-_Noreturn void rt_index_fail(rt_value t) {
+RT_COLD _Noreturn void rt_index_fail(rt_value t) {
     rt_raise("attempt to index a %s value", rt_typename(t));
 }
 
 // a checking build's compiled access verifies the compiler's proof here: a wrong one would read another table's memory
-rt_value* rt_checked_values(rt_value obj, const rt_layout* layout) {
+RT_COLD rt_value* rt_checked_values(rt_value obj, const rt_layout* layout) {
     if (!rt_is_table(obj)) rt_error("field access to a %s value", rt_typename(obj));
     const rt_layout* found = table_layout(tab(obj));
     if (found == NULL || found->id != layout->id) rt_error("field access to a table of another shape");
     return table_values(tab(obj));
 }
 
-rt_value rt_checked_meta(rt_value obj) {
+RT_COLD rt_value rt_checked_meta(rt_value obj) {
     if (!rt_is_table(obj)) rt_error("metatable of a %s value", rt_typename(obj));
     uint16_t meta = tab(obj)->meta;
     if (meta == 0) rt_error("a table the compiler proved has a metatable has none");
     return rt_handle_value(pinned, RT_SLOT_TABLE, meta - 1u);
 }
 
-uint32_t rt_checked_place(rt_value obj, const uint32_t* row, uint16_t n) {
+RT_COLD uint32_t rt_checked_place(rt_value obj, const uint32_t* row, uint16_t n) {
     if (!rt_is_table(obj)) rt_error("field access to a %s value", rt_typename(obj));
     const rt_layout* found = table_layout(tab(obj));
     uint16_t i = found != NULL ? found->id : 0u;
@@ -4118,7 +4118,7 @@ void rt_setindex(rt_value obj, rt_value key, rt_value value) {
     rt_raise("loop in settable");
 }
 
-_Noreturn void rt_arith_fail(uint32_t tag) {
+RT_COLD _Noreturn void rt_arith_fail(uint32_t tag) {
     rt_raise("attempt to perform arithmetic on a %s value", rt_typename((rt_value){.tag = tag}));
 }
 
@@ -4532,7 +4532,7 @@ bool rt_arg_opt_bool(const rt_value* args, uint16_t nargs, uint16_t i, bool dflt
 #ifdef ESP_PLATFORM
 #include "esp_memory_utils.h"
 // how many of the hot arrays ended up in PSRAM, which hot_realloc only falls back to
-uint8_t rt_debug_hot_external(void) {
+RT_COLD uint8_t rt_debug_hot_external(void) {
     const void* hot[] = {table_refs, table_shape, strs, strings_owned, intern, tables.items,
                          closures.items, boxes.items, tables.slots.used, string_slots.used};
     uint8_t external = 0;
@@ -4541,7 +4541,7 @@ uint8_t rt_debug_hot_external(void) {
 }
 
 // how many live tables keep their struct and fields in internal RAM, which malloc gives small blocks while it can
-uint16_t rt_debug_tables_internal(void) {
+RT_COLD uint16_t rt_debug_tables_internal(void) {
     uint16_t internal = 0;
     for (uint16_t i = 0; i < tables.slots.cap; i++) {
         if (!(tables.slots.used[i / 32] >> (i % 32) & 1) || tables.items[i] == NULL) continue;
@@ -4552,7 +4552,7 @@ uint16_t rt_debug_tables_internal(void) {
 
 // prints each pool class's free blocks by placement, and the live tables by kind and placement: what decides
 // which tables a cart reads from PSRAM
-void rt_debug_pool(void) {
+RT_COLD void rt_debug_pool(void) {
     for (uint8_t k = 0; k < POOL_CLASSES; k++) {
         if (pool_count[k] == 0 && pool_taken[k] == 0) continue;
         uint32_t internal = 0;
@@ -4598,7 +4598,7 @@ static void debug_tables(void) {
            (unsigned long)arrays, (unsigned long)hashes, (unsigned long)handles, (unsigned)table_hot_cap);
 }
 
-void rt_debug_heap_use(void) {
+RT_COLD void rt_debug_heap_use(void) {
     for (uint8_t k = 0; k < POOL_CLASSES; k++) {
         const PoolUse* u = &pool_use[k];
         if (u->reused + u->fresh == 0) continue;
@@ -4616,21 +4616,21 @@ void rt_debug_heap_use(void) {
     debug_tables();
 }
 
-uint16_t rt_debug_tables_used(void) {
+RT_COLD uint16_t rt_debug_tables_used(void) {
     return tables.slots.live;
 }
 
-uint16_t rt_debug_strings_used(void) {
+RT_COLD uint16_t rt_debug_strings_used(void) {
     // the one-byte strings come with the table, whatever the cart does
     return string_slots.live == 0 ? 0 : string_slots.live - RT_CHAR_STRS - names_added;
 }
 
-uint32_t rt_debug_objects_used(void) {
+RT_COLD uint32_t rt_debug_objects_used(void) {
     return (uint32_t)rt_debug_tables_used() + rt_debug_strings_used() + rt_debug_closures_used() + boxes.slots.live
            + coroutines.slots.live;
 }
 
-uint16_t rt_debug_closures_used(void) {
+RT_COLD uint16_t rt_debug_closures_used(void) {
     uint16_t n = 0;
     for (uint16_t i = 0; i < closures.slots.cap; i++) {
         if (i >= pinned.funs && (closures.slots.used[i / 32] & (1u << (i % 32)))) n++;
@@ -4638,7 +4638,7 @@ uint16_t rt_debug_closures_used(void) {
     return n;
 }
 
-uint16_t rt_debug_max_refcount(void) {
+RT_COLD uint16_t rt_debug_max_refcount(void) {
     uint16_t max = 0;
     for (uint16_t i = 0; i < string_slots.cap; i++) {
         if (i >= pinned.strs && (string_slots.used[i / 32] & (1u << (i % 32))) && strs[i].refs > max) max = strs[i].refs;
@@ -4708,7 +4708,7 @@ void rt_tostr_text(rt_value v, char* buf) {
     rt_error("no tostr text for a %s value", rt_typename(v));
 }
 
-void rt_print_value(rt_value v) {
+RT_COLD void rt_print_value(rt_value v) {
     if (rt_is_str(v)) {
         print_p8scii(rt_str_data(v), rt_str_len(v));
         putchar('\n');
@@ -4724,7 +4724,7 @@ void rt_print_value(rt_value v) {
 // ======================================================================
 
 // A cart reset has no surviving handles, so its high-water capacity need not occupy internal RAM.
-static void arena_clear(arena* a, void (*release)(void* item)) {
+RT_COLD static void arena_clear(arena* a, void (*release)(void* item)) {
     for (uint16_t i = 0; i < a->slots.cap; i++) {
         if (a->slots.used[i / 32] & (1u << (i % 32))) release(a->items[i]);
     }
@@ -4752,7 +4752,7 @@ static void release_coroutine(void* item) {
     free(co);
 }
 
-void rt_reset(void) {
+RT_COLD void rt_reset(void) {
     // the buffers of the tables in frame storage that an error left live, which no handle reaches
     for (uint16_t i = 0; i < grown_count; i++) {
         rt_table* t = &grown_tables[i]->header;

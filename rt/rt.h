@@ -9,6 +9,19 @@
 #include <stdint.h>
 #include "../fix32.h"
 
+// The ESP firmware keeps the runtime in IRAM, which is small, as every table access, call and refcount of a cart runs
+// through it. What a cart runs at most a few times a frame (setting up and tearing down, errors, debugging, kind
+// checks, switching coroutines, positions past 32767) is RT_COLD: it goes in a section that the firmware's linker
+// fragment (picopico's esp/linker.lf) places in flash. Each function has a section of its own, as -ffunction-sections
+// gives, so the linker can still drop the unused ones.
+#ifdef ESP_PLATFORM
+#define RT_COLD_SECTION(n) __attribute__((section(".rt_cold." #n)))
+#define RT_COLD_NUMBERED(n) RT_COLD_SECTION(n)
+#define RT_COLD RT_COLD_NUMBERED(__COUNTER__)
+#else
+#define RT_COLD
+#endif
+
 // What a value is, the low bits of its tag
 typedef enum {
     RT_TYPE_NIL = 0,

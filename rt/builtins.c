@@ -56,7 +56,7 @@ static __attribute__((noinline)) bool owned_table_equals(rt_value owned, rt_valu
 
 // ---- output and conversion ----
 
-void rt_bi_printh(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
+RT_COLD void rt_bi_printh(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
     // printh() prints nothing at all, printh(nil) the text of nil
     if (nargs > 0) rt_print_value(args[0]);
     rt_return(out, nout, NULL, 0);
@@ -71,7 +71,7 @@ void rt_bi_tostring(rt_value* out, uint8_t nout, const rt_value* args, uint16_t 
 // trace([coroutine,] [message [, level]]), pico-8's debug.traceback: the message and a line under it, then the stack
 // traceback's heading. Compiled code keeps no record of the calls it's in, so the heading has no frames under it. A
 // message that is neither a string, a number nor nil comes back as it is.
-void rt_bi_trace(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
+RT_COLD void rt_bi_trace(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
     uint16_t first = nargs > 0 && args[0].tag == RT_THREAD ? 1 : 0;
     rt_value message = rt_arg(args, nargs, first);
     if (message.tag != RT_NIL && !rt_is_str(message) && message.tag != RT_NUM) {
@@ -994,19 +994,19 @@ void rt_bi_bnot(rt_value* out, uint8_t nout, const rt_value* args, uint16_t narg
 
 // ---- test hooks ----
 
-void rt_bi___internal_debug_tables_used(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
+RT_COLD void rt_bi___internal_debug_tables_used(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
     ret1(out, nout, RT_INT(rt_debug_tables_used()));
 }
 
-void rt_bi___internal_debug_str_used(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
+RT_COLD void rt_bi___internal_debug_str_used(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
     ret1(out, nout, RT_INT(rt_debug_strings_used()));
 }
 
-void rt_bi___internal_debug_objects_used(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
+RT_COLD void rt_bi___internal_debug_objects_used(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
     ret1(out, nout, RT_INT((int16_t)rt_debug_objects_used()));
 }
 
-void rt_bi___internal_debug_assert_eq(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
+RT_COLD void rt_bi___internal_debug_assert_eq(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
     rt_value got = rt_arg(args, nargs, 0), expected = rt_arg(args, nargs, 1);
     if (!rt_eq(got, expected)) {
         printf("Expected: ");
