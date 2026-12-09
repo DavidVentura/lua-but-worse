@@ -4,7 +4,7 @@
 from collections import Counter
 from dataclasses import dataclass
 from enum import Enum, auto
-from typing import TYPE_CHECKING, Callable, Iterable, Iterator, Optional, Sequence, TypeGuard
+from typing import TYPE_CHECKING, AbstractSet, Callable, Iterable, Iterator, Optional, Sequence, TypeGuard
 
 from . import ast, ir
 from .c import Declaration as CDeclaration, KindChecks, Locals as CLocals, Type as CType, argument_or_nil, arguments_from, \
@@ -27,7 +27,8 @@ from .construction import first_metatables
 from .valueflow import kind as value_kind
 from .walks import WalkStep, walk_steps
 from .definitions import definitions
-from .idioms import DataRun, end_inputs, idioms, operation_inputs
+from .idioms import DataRun, idioms
+from .uses import UNUSED_SKIPPED, Node, Uses, result_bundles, value_uses
 from .slots import Bound, Counting, Handle, Holds, Kept, Layout, Placement, Repr as SlotRepr, SlotKind, joined, written_as
 from . import access
 from .fieldcode import CRead, ElementKey, Form, Guard, Reach
@@ -152,8 +153,6 @@ class Disturbance(Enum):
 ValueSource = Binding | ir.Cell | FieldSource | GlobalSource | ir.Value
 # what liveness follows: values, and the bindings a frame holds references in
 Live = ir.Value | Binding | ir.Cell
-# what a block runs: its operations, then its end
-Node = ir.Operation[ir.Lowered] | ir.Terminator
 
 
 @dataclass(frozen=True)
@@ -194,13 +193,6 @@ class Taken:
     item: Live
 
 
-@dataclass
-class Bundle:
-    picks: int = 0                      # how many leading results are picked
-    consumer: Optional[Node] = None     # the operation taking every result as its trailing arguments
-    fixed: int = 0                      # how many values that consumer puts before them
-
-
 def _present(values: Sequence[Optional[Member]]) -> list[Member]:
     present = [value for value in values if value is not None]
     assert len(present) == len(values), "a constructor's value missing where it is built"
@@ -217,8 +209,6 @@ def constant_emitted(value: ir.ConstantValue, const_str: Callable[[bytes], int])
     return Emitted(Repr.VALUE, f"RT_CONST_STR({const_str(value)})", pinned=True)
 
 
-# operations that do nothing but give a value, so none is written for a value nothing uses
-UNUSED_SKIPPED = (ir.Load, ir.Pick, ir.Alias, ir.Closure, ir.Constant)
 ARITH_C = {"+": "add", "-": "sub", "*": "mul", "/": "div", "\\": "idiv", "%": "mod", "^": "pow"}
 BITWISE_FIX32 = {"&": "band", "|": "bor", "^^": "bxor", "<<": "shl", ">>": "shr", ">>>": "lshr", "<<>": "rotl", ">><": "rotr"}
 DIVISION_FIX32 = {"/": "div", "\\": "fdiv", "%": "mod"}
@@ -302,13 +292,13 @@ class FunctionEmitter:
         if value not in self.definitions:
             return False
         block = self.definitions[value].position.block
-        return all(b == block for b, _ in self.storage_uses.get(value, []))
+        return all(b == block for b, _ in self.uses.storage.get(value, []))
 
     def value_local(self, value: ir.Value) -> bool:
         if value not in self.definitions:
             return False
         block, position = self.definitions[value].position
-        uses = self.storage_uses.get(value, ())
+        uses = self.uses.storage.get(value, ())
         if any(b != block for b, _ in uses):
             return False
         segment = self.segments[block]
@@ -387,9 +377,8 @@ class FunctionEmitter:
             self.segments[block.index] = marks + [segment]
         self.idioms = idioms(self.function, self.flow, self.info, self.definitions, self.walks.keys(),
                              self.cart.unread_globals)
-        self.uses = self.find_uses()
-        self.storage_uses: dict[ir.Value, set[tuple[int, int]]] = self.find_storage_uses()
-        self.bundles = self.find_bundles()
+        self.uses: Uses = value_uses(self.function, self.idioms, self.walks.keys())
+        self.bundles = result_bundles(self.function, self.uses)
         self.borrows = self.find_borrows()
         # generic for loops call their iterator at their own statement: those calls are loop steps too
         self.loop_steps = {op.source.expression for block in self.function.blocks for op in block.operations
@@ -403,7 +392,6 @@ class FunctionEmitter:
                 variables = frozenset(b.var for b, k in self.kinds.items() if k == kind and isinstance(b, LocalRef))
                 for var, color in color_locals(self.function, variables).items():
                     self.colors[var] = f"{prefix}{color}"
-        self.uses_at = self.block_uses()
         self.liveness()
 
     def find_borrows(self) -> dict[Live, tuple[Live, ...]]:
@@ -474,107 +462,16 @@ class FunctionEmitter:
         source = self.definitions.operation(control) if control is not None else None
         return isinstance(source, ir.Load) and isinstance(source.binding, ir.Cell)
 
-    def find_bundles(self) -> dict[ir.Value, Bundle]:
-        bundles: dict[ir.Value, Bundle] = {}
-        self.pick_counts: dict[tuple[ir.Value, int], int] = {}
-        for block in self.function.blocks:
-            for op in block.operations:
-                if isinstance(op, (ir.Call, ir.Variadic, ir.IteratorNext)):
-                    bundles.setdefault(op.result, Bundle())
-        for block in self.function.blocks:
-            for node in (*block.operations, block.end):
-                if isinstance(node, ir.Pick) and node.bundle in bundles and node.result in self.uses:
-                    bundles[node.bundle].picks = max(bundles[node.bundle].picks, node.index + 1)
-                    self.pick_counts[node.bundle, node.index] = self.pick_counts.get((node.bundle, node.index), 0) + 1
-                for arguments in self.trailing_arguments(node):
-                    if arguments.tail is not None and arguments.tail in bundles:
-                        bundle = bundles[arguments.tail]
-                        assert bundle.consumer is None, "results expanded twice"
-                        bundle.consumer, bundle.fixed = node, len(arguments.prefix)
-                if isinstance(node, ir.AppendResults):
-                    bundle = bundles[node.bundle]
-                    bundle.consumer, bundle.fixed = node, 0
-        return bundles
-
-    @staticmethod
-    def trailing_arguments(op: Node) -> list[ir.Arguments]:
-        match op:
-            case ir.Call(_, _, arguments, _):
-                return [arguments]
-            case ir.Return(values, _):
-                return [values]
-            case ir.Append(_, _, _, arguments) if arguments is not None:
-                return [arguments]
-        return []
-
-    def find_uses(self) -> dict[ir.Value, list[tuple[int, int]]]:
-        uses: dict[ir.Value, list[tuple[int, int]]] = {}
-        for block in self.function.blocks:
-            for i, op in enumerate(block.operations):
-                where = (block.index, i)
-                if operation_key(op) in self.idioms.folded:
-                    continue
-                if isinstance(op, ir.StoreIndex) and operation_key(op) in self.idioms.constructors:
-                    where = self.idioms.constructor_ends[self.idioms.constructors[operation_key(op)].owner]
-                    # the table only exists once its last store builds it: a table nothing reads after that dies
-                    # there, not at its Allocate
-                    if where == (block.index, i):
-                        uses.setdefault(op.owner, []).append(where)
-                for value in operation_inputs(op, self.idioms, self.walks.keys()):
-                    uses.setdefault(value, []).append(where)
-                if isinstance(op, ir.Phi):
-                    for predecessor, value in op.incoming:
-                        if predecessor in self.blocks:
-                            uses.setdefault(value, []).append((predecessor, len(self.blocks[predecessor].operations)))
-            for value in end_inputs(block.end):
-                uses.setdefault(value, []).append((block.index, len(block.operations)))
-        # a read whose result nothing uses writes no code, so what it reads isn't used there either: a statement's
-        # call is picked from by picks nothing reads, which would keep its result alive past the call
-        reads = [(block.index, i, op) for block in self.function.blocks for i, op in enumerate(block.operations)
-                 if isinstance(op, UNUSED_SKIPPED) and operation_key(op) not in self.idioms.folded]
-        dropped: set[tuple[int, int]] = set()
-        changed = True
-        while changed:
-            changed = False
-            for b, i, op in reads:
-                if op.result in uses or (b, i) in dropped:
-                    continue
-                dropped.add((b, i))
-                for value in operation_inputs(op, self.idioms, self.walks.keys()):
-                    uses[value].remove((b, i))
-                    if not uses[value]:
-                        del uses[value]
-                        changed = True
-        return uses
-
-    def find_storage_uses(self) -> dict[ir.Value, set[tuple[int, int]]]:
-        aliases = {}
-        for block in self.function.blocks:
-            for op in block.operations:
-                if isinstance(op, ir.Alias):
-                    aliases[op.result] = op.value
-                elif isinstance(op, ir.Pick):
-                    aliases[op.result] = op.bundle
-        uses = {value: set(positions) for value, positions in self.uses.items()}
-        for value, positions in self.uses.items():
-            seen = {value}
-            while value in aliases:
-                value = aliases[value]
-                assert value not in seen, "cyclic storage aliases"
-                seen.add(value)
-                uses.setdefault(value, set()).update(positions)
-        return uses
-
     def liveness(self) -> None:
         use_sets, def_sets = {}, {}
         for block in self.function.blocks:
             used, defined = set(), set()
             for i, op in enumerate(block.operations):
-                for item in self.with_sources(self.uses_at[block.index][i] | self.binding_uses(op)):
+                for item in self.with_sources(self.uses.by_position[block.index][i] | self.binding_uses(op)):
                     if item not in defined:
                         used.add(item)
                 defined |= set(ir.results(op)) | self.binding_definitions(op)
-            end = self.with_sources(self.uses_at[block.index][len(block.operations)])
+            end = self.with_sources(self.uses.by_position[block.index][len(block.operations)])
             used |= end - defined
             use_sets[block.index], def_sets[block.index] = used, defined
         # a phi's result is defined on entry to its block, so predecessors don't keep it alive
@@ -643,7 +540,7 @@ class FunctionEmitter:
         if validity == Validity.ALWAYS:
             return None
         block_index, position = self.definitions[value].position
-        uses = self.storage_uses.get(value, ())
+        uses = self.uses.storage.get(value, ())
         if any(b != block_index for b, _ in uses):
             return Disturbance.UNKNOWN
         if not uses:
@@ -948,7 +845,7 @@ class FunctionEmitter:
         candidates = frozenset(v for v in flow.variable(binding.var) if value_kind(v) & t)
         return classify(t, lifetime_of(candidates, self.cart.captured_functions, self.cart.framed, self.cart.pinned))
 
-    def block_liveness(self, block: ir.Block[ir.Lowered], uses_at: list[set[Live]]) -> Iterator[tuple[set[Live], set[Live]]]:
+    def block_liveness(self, block: ir.Block[ir.Lowered], uses_at: Sequence[AbstractSet[Live]]) -> Iterator[tuple[set[Live], set[Live]]]:
         """What is live after each operation, and before it, in order."""
         count = len(block.operations)
         live = self.live_out[block.index] | self.phi_inputs(block)
@@ -974,7 +871,7 @@ class FunctionEmitter:
             before -= dying
             before |= defined
 
-    def with_sources(self, items: set[Live]) -> set[Live]:
+    def with_sources(self, items: AbstractSet[Live]) -> set[Live]:
         # a borrowed value is only as alive as what it was read from
         result, pending = set(items), list(items)
         while pending:
@@ -985,7 +882,7 @@ class FunctionEmitter:
                     pending.append(source)
         return result
 
-    def release_after(self, op: ir.Operation[ir.Lowered], live_after: set[Live], used: set[Live]) -> None:
+    def release_after(self, op: ir.Operation[ir.Lowered], live_after: set[Live], used: AbstractSet[Live]) -> None:
         defined = self.binding_definitions(op)
         # what wasn't live before this operation holds nothing, unless the operation filled it: a local's slot
         # isn't, since a store nothing reads is skipped
@@ -1084,7 +981,7 @@ class FunctionEmitter:
             scoped = not self.resumable
             if scoped:
                 self.emit("{")
-            uses_at = self.uses_at[block.index]
+            uses_at = self.uses.by_position[block.index]
             self.c_locals.begin_statement()
             for (i, op), (live_after, live_before) in zip(enumerate(block.operations),
                                                           self.block_liveness(block, uses_at), strict=True):
@@ -1117,14 +1014,6 @@ class FunctionEmitter:
 
     def where(self) -> str:
         return self.cart.c_string(f"{self.cart.source_name}:{self.line} in {self.c_name}".encode())
-
-    def block_uses(self) -> dict[int, list[set[Live]]]:
-        uses_at: dict[int, list[set[Live]]] = {block.index: [set() for _ in range(len(block.operations) + 1)]
-                                               for block in self.function.blocks}
-        for value, positions in self.uses.items():
-            for b, p in positions:
-                uses_at[b][p].add(value)
-        return uses_at
 
     def parameters(self) -> None:
         from .codegen import ArgumentLayout
@@ -1227,7 +1116,7 @@ class FunctionEmitter:
         self.bindings[binding] = (kind, name)
         return kind, name
 
-    def terminator(self, block: ir.Block[ir.Lowered], used: set[Live]) -> None:
+    def terminator(self, block: ir.Block[ir.Lowered], used: AbstractSet[Live]) -> None:
         end = block.end
         # what dies with this block goes on its edges, after any phi there has read it
         dying = self.with_sources(used | self.phi_inputs(block)) - self.live_out[block.index]
@@ -2474,7 +2363,7 @@ class FunctionEmitter:
             return
         item = items[index]
         # the only pick of a result, next to the call, takes its reference; any other reads it from the call
-        claims = self.pick_counts.get((bundle, index)) == 1 and self.bundles[bundle].consumer is None \
+        claims = self.bundles[bundle].pick_counts.get(index) == 1 and self.bundles[bundle].consumer is None \
             and self.definitions[bundle].position.block == self.definitions[result].position.block
         picked = Emitted(item.repr, item.c, owned=item.owned if claims else None,
                          validity=item.validity if item.owned is None else Validity.ALWAYS, source=item.source,
