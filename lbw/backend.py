@@ -4,14 +4,13 @@
 from collections import Counter
 from dataclasses import dataclass
 from enum import Enum, auto
-from typing import TYPE_CHECKING, AbstractSet, Callable, Iterable, Iterator, Optional, Sequence, TypeGuard
+from typing import TYPE_CHECKING, AbstractSet, Callable, Iterable, Optional, Sequence, TypeGuard
 
 from . import ast, ir
 from .c import Declaration as CDeclaration, KindChecks, Locals as CLocals, Type as CType, argument_or_nil, arguments_from, \
     closure_signature, kinds, render_scratch
 from .lattice import ANY, BOOL, FALSE, FALSY, FUN, NIL, NONE, NUM, SCALAR, STR, TAB, TRUE, Body, constant_type, only, \
     operator_metamethods
-from .liveness import solve
 from .resolve import Binding, BindingKey, FunctionInfo, GlobalRef, LocalRef, UpvalueRef, binding_order
 from .builtin_facts import NUMERIC, rnd_picks
 from .results import ResultCount
@@ -28,6 +27,7 @@ from .walks import WalkStep, walk_steps
 from .definitions import definitions
 from .idioms import DataRun, idioms
 from .bindings import BindingKind, Live, bindings, is_local
+from .value_liveness import liveness
 from .uses import UNUSED_SKIPPED, Node, Uses, result_bundles, value_uses
 from .slots import Bound, Counting, Handle, Holds, Kept, Layout, Placement, Repr as SlotRepr, SlotKind, joined, written_as
 from . import access
@@ -355,7 +355,6 @@ class FunctionEmitter:
         self.flow = self.cart.analyses.body(self.info.index, self.body)
         self.blocks = {block.index: block for block in self.function.blocks}
         self.walks = walk_steps(self.function, self.flow, self.cart.borrowed_loops)
-        self.order = [block.index for block in self.function.blocks]
         self.definitions = definitions(self.function)
         # the statement each operation belongs to, counted from its block's start; its end shares the last one
         self.segments: dict[int, list[int]] = {}
@@ -374,45 +373,7 @@ class FunctionEmitter:
                                self.info.index in self.cart.coroutine_bodies, self.resumable)
         self.owners = ownerships(self.function, self.flow, self.cart.flow, self.definitions, self.locals.kinds.keys(),
                                  Lifetimes(self.cart.captured_functions, self.cart.framed, self.cart.pinned))
-        self.liveness()
-
-    def liveness(self) -> None:
-        use_sets, def_sets = {}, {}
-        for block in self.function.blocks:
-            used, defined = set(), set()
-            for i, op in enumerate(block.operations):
-                for item in self.with_sources(self.uses.by_position[block.index][i] | self.binding_uses(op)):
-                    if item not in defined:
-                        used.add(item)
-                defined |= set(ir.results(op)) | self.binding_definitions(op)
-            end = self.with_sources(self.uses.by_position[block.index][len(block.operations)])
-            used |= end - defined
-            use_sets[block.index], def_sets[block.index] = used, defined
-        # a phi's result is defined on entry to its block, so predecessors don't keep it alive
-        self.live_in, self.live_out = solve([self.blocks[index] for index in self.order], use_sets, def_sets,
-                                            lambda target, live: live - self.phi_results(target))
-
-    def binding_uses(self, op: ir.Operation[ir.Lowered]) -> set[Live]:
-        # a box is in use while anything reads it, writes through it or a closure captures it
-        match op:
-            case ir.Load(result, binding) if self.is_local_binding(binding) and result in self.uses:
-                return {binding}
-            case ir.Store(binding, _, False) if self.locals.kind(binding) == BindingKind.BOX:
-                return {binding}
-            case ir.Store(binding, _, _) if operation_key(op) in self.idioms.appends:
-                return {binding}
-            case ir.Closure(_, captures, _):
-                return {c.binding for c in captures if isinstance(c, ir.CaptureCell) and self.is_local_binding(c.binding)}
-        return set()
-
-    def binding_definitions(self, op: ir.Operation[ir.Lowered]) -> set[Live]:
-        if isinstance(op, ir.Store) and self.is_local_binding(op.binding) \
-                and (op.fresh or self.locals.kind(op.binding) != BindingKind.BOX):
-            return {op.binding}
-        return set()
-
-    def phi_results(self, index: int) -> set[Live]:
-        return {op.result for op in self.blocks[index].operations if isinstance(op, ir.Phi)}
+        self.live = liveness(self.function, self.info, self.uses, self.locals, self.idioms)
 
     def is_local_binding(self, binding: Binding | ir.Cell) -> TypeGuard[LocalRef | ir.Cell]:
         return is_local(binding, self.info)
@@ -693,7 +654,7 @@ class FunctionEmitter:
         after it: an owned slot the value is in, or the slot of the local it was read from."""
         return self.reference_ending(value, self.ending, self.live_before)
 
-    def reference_ending(self, value: ir.Value, ending: set[Live], held: set[Live]) -> Optional["Taken"]:
+    def reference_ending(self, value: ir.Value, ending: AbstractSet[Live], held: AbstractSet[Live]) -> Optional["Taken"]:
         """Where the reference a value is holds it, when that is a slot nothing reads after: of the items `held`
         hold references, those in `ending` aren't read again."""
         e = self.values[value]
@@ -751,49 +712,12 @@ class FunctionEmitter:
         elif kind == BindingKind.BUILDER:
             self.emit(f"rt_builder_clear(&{name});")
 
-    def block_liveness(self, block: ir.Block[ir.Lowered], uses_at: Sequence[AbstractSet[Live]]) -> Iterator[tuple[set[Live], set[Live]]]:
-        """What is live after each operation, and before it, in order."""
-        count = len(block.operations)
-        live = self.live_out[block.index] | self.phi_inputs(block)
-        live |= self.with_sources(uses_at[count])
-        # only what each operation changes is kept, and the two sets given are changed in place by it: a set per
-        # operation would grow with the operations times what is live across them, which a long block building the
-        # cart's data makes too much to hold, or to copy
-        changes: list[tuple[set[Live], set[Live]]] = []
-        for i in range(count - 1, -1, -1):
-            op = block.operations[i]
-            used = self.with_sources(uses_at[i]) | self.binding_uses(op)
-            defined = {item for item in set(ir.results(op)) | self.binding_definitions(op)
-                       if item in live and item not in used}
-            dying = {item for item in used if item not in live}
-            live -= defined
-            live |= dying
-            changes.append((defined, dying))
-        before, after = live, set(live)
-        for defined, dying in reversed(changes):
-            after -= dying
-            after |= defined
-            yield after, before
-            before -= dying
-            before |= defined
-
-    def with_sources(self, items: AbstractSet[Live]) -> set[Live]:
-        # a borrowed value is only as alive as what it was read from
-        result, pending = set(items), list(items)
-        while pending:
-            item = pending.pop()
-            for source in self.locals.borrows.get(item, ()):
-                if source not in result:
-                    result.add(source)
-                    pending.append(source)
-        return result
-
     def release_after(self, op: ir.Operation[ir.Lowered], live_after: set[Live], used: AbstractSet[Live]) -> None:
-        defined = self.binding_definitions(op)
+        defined = self.live.binding_definitions(op)
         # what wasn't live before this operation holds nothing, unless the operation filled it: a local's slot
         # isn't, since a store nothing reads is skipped
         results = set(ir.results(op))
-        items = {item for item in self.with_sources(results | used | self.binding_uses(op) | defined)
+        items = {item for item in self.live.with_sources(results | used | self.live.binding_uses(op) | defined)
                  if item in self.live_before or item in results
                  or item in defined and self.locals.kind(item) != BindingKind.SLOT}
         self.release_set(items - live_after - self.taken_here)
@@ -801,13 +725,14 @@ class FunctionEmitter:
     def edge(self, source: ir.Block[ir.Lowered], target: int, dying: set[Live]) -> list[str]:
         # phis take their values before what the target doesn't need is released
         saved, self.lines = self.lines, []
-        leaving = (self.live_out[source.index] - self.live_in[target]) | (dying - self.live_in[target])
+        live_in = self.live.live_in[target]
+        leaving = set(self.live.live_out[source.index] - live_in) | (dying - live_in)
         phis = [(op.result, dict(op.incoming)[source.index]) for op in self.blocks[target].operations
                 if isinstance(op, ir.Phi)]
         incoming_counts = Counter(incoming for _, incoming in phis)
         phi_slots = {self.values[phi].c for phi, _ in phis}
         for phi, incoming in phis:
-            taken = self.reference_ending(incoming, leaving, self.live_out[source.index] | dying) \
+            taken = self.reference_ending(incoming, leaving, self.live.live_out[source.index] | dying) \
                 if self.values[phi].repr == Repr.VALUE and incoming_counts[incoming] == 1 else None
             if taken is None or taken.c in phi_slots:
                 self.assign_phi(phi, incoming)
@@ -890,12 +815,12 @@ class FunctionEmitter:
             uses_at = self.uses.by_position[block.index]
             self.c_locals.begin_statement()
             for (i, op), (live_after, live_before) in zip(enumerate(block.operations),
-                                                          self.block_liveness(block, uses_at), strict=True):
+                                                          self.live.block_liveness(block), strict=True):
                 if isinstance(op, ir.Line):
                     self.c_locals.end_statement()
                     self.c_locals.begin_statement()
                     self.line = op.number
-                self.ending = self.with_sources(uses_at[i] | self.binding_uses(op)) - live_after
+                self.ending = self.live.with_sources(uses_at[i] | self.live.binding_uses(op)) - live_after
                 self.taken_here = set()
                 self.live_here = live_after
                 self.live_before = live_before
@@ -1025,7 +950,7 @@ class FunctionEmitter:
     def terminator(self, block: ir.Block[ir.Lowered], used: AbstractSet[Live]) -> None:
         end = block.end
         # what dies with this block goes on its edges, after any phi there has read it
-        dying = self.with_sources(used | self.phi_inputs(block)) - self.live_out[block.index]
+        dying = self.live.with_sources(used | self.live.phi_inputs(block)) - self.live.live_out[block.index]
         match end:
             case ir.Unreachable():
                 if self.cart.kind_checks == KindChecks.CHECKED:
@@ -1046,7 +971,7 @@ class FunctionEmitter:
             case ir.Return(values, _):
                 self.ending, self.taken_here = dying, set()
                 emptied = self.return_values(values)
-                self.exit_slots |= self.held_slots(self.with_sources(used)) - emptied
+                self.exit_slots |= self.held_slots(self.live.with_sources(used)) - emptied
                 self.emit("goto exit;")
 
     def held_slots(self, items: set[Live]) -> set[str]:
@@ -1064,14 +989,6 @@ class FunctionEmitter:
             if e is not None and e.owned is not None:
                 slots.add(self.slot_ref(e.owned))
         return slots
-
-    def phi_inputs(self, block: ir.Block[ir.Lowered]) -> set[Live]:
-        inputs: set[Live] = set()
-        for successor in ir.successors(block.end):
-            for op in self.blocks[successor].operations:
-                if isinstance(op, ir.Phi):
-                    inputs |= {v for pred, v in op.incoming if pred == block.index}
-        return inputs
 
     def release_set(self, items: set[Live]) -> None:
         for item in sorted(items, key=self.sort_key):
