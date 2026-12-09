@@ -1864,8 +1864,16 @@ class _Solver:
         return True
 
     def run(self):
-        while self.pending or self.reactions or self.count_pending or self.apart or self.at_rest:
+        while self.pending or self.reactions or self.count_pending or self.apart or self.at_rest or self.growing:
             if not (self.pending or self.reactions or self.count_pending):
+                # the calls enter their contexts before anything else is decided: a decision that ranks what the
+                # solve has, as which names a copy takes by name, would otherwise rank it before the calls of a
+                # context bring it there
+                if self.growing:
+                    growing = list(self.growing.values())
+                    self.growing = {}
+                    self.enter_grown(growing)
+                    continue
                 if self.at_rest:
                     # every decision from the same sets, before any of them is acted on
                     decided = [decide() for decide in self.at_rest]
@@ -2435,14 +2443,7 @@ class _Solver:
         work in."""
         if call.by_site:
             return
-        if not self.growing:
-            self.at_rest.append(self.decide_entries)
         self.growing[call.bundle] = call
-
-    def decide_entries(self) -> Callable[[], None]:
-        growing = list(self.growing.values())
-        self.growing = {}
-        return lambda: self.enter_grown(growing)
 
     def call_facts(self, call: _KeyedCall) -> Optional[Key]:
         # an argument holding nothing yet is one the call can't be made with yet
