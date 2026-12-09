@@ -1548,3 +1548,21 @@ def test_a_copy_of_more_names_than_megamorphic_writes_them_as_any_string():
     ''')
     # one node of every name's values for each written table, as a write past MEGAMORPHIC names has
     assert Str(f"v{count - 1}".encode()) in flow.variable(variable(infos, "main", "first"))
+
+
+def test_a_factory_reading_back_a_field_it_set_keeps_its_table_apart_from_what_callers_write_to_theirs():
+    flow, infos = solved('''
+    function make()
+      local b={}
+      b.r=rnd(1)
+      local r=b.r
+      b.s=r
+      return b
+    end
+    function main()
+      local x=make()
+      x.r=nil
+      return 0
+    end
+    ''')
+    assert flow.variable(variable(infos, "make", "r")) == {Primitive.NUMBER}

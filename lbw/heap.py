@@ -13,8 +13,8 @@ from .resolve import LocalRef
 CALL_NODES = frozenset({"v", "param", "normal", "normal access", "normal operation", "normal return"})
 # the tables along a site's chains of __index or __newindex tables, its own included, any other held by a metatable
 # already; and the tables an access or operator calls a metamethod with, as a call's arguments are
-CHAIN_NODES = frozenset({"chain", "chains", "merged chain", "chained", "asking", "askings", "custom tables",
-                         "index tables", "newindex tables"})
+CHAIN_NODES = frozenset({"chain", "chains", "keyed chain", "keyed chains", "merged chain", "chained", "asking",
+                         "askings", "custom tables", "index tables", "newindex tables"})
 # what a write stores on its way into the tables it writes, each of which looks at what it gains for itself
 STORE_NODES = frozenset({"site stored", "sites stored", "slot written", "merged stored", "number stored",
                          "numbers stored", "number chained", "numbers chained", "tables keys"})
