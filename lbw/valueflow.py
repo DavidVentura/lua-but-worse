@@ -2939,14 +2939,14 @@ class _Solver:
 
     # ---- reading and writing tables ----
 
-    def keys_of(self, field_key: int, new: frozenset, named: bool) -> frozenset:
-        """The keys an access uses: past MEGAMORPHIC constant strings, any string, which every field answers to,
-        so that one access isn't followed once per name the cart has. named is whether the access has had a
-        constant string: past MEGAMORPHIC it uses any string then, whichever key took it past."""
-        if self.bits_held(field_key).bit_count() <= MEGAMORPHIC:
-            return new
-        found = frozenset(k for k in new if not isinstance(k, Str))
-        return found | {Primitive.STRING} if named else found
+    def fixed_key(self, field_key: int) -> bool:
+        """Whether field_key's node is a constant's, which holds that one key however the solve goes on."""
+        match self.keys[field_key]:
+            case ("const", frozenset() as values):
+                return len(values) <= MEGAMORPHIC
+            case ("v", function, ir.Value() as value):
+                return value in self.functions[function].constants
+        return False
 
     def tables_and_keys(self, owner: int, field_key: int, first: Callable[[frozenset[int]], None],
                         react: Callable[[frozenset[int], frozenset], None],
@@ -2957,12 +2957,36 @@ class _Solver:
         reaction for every table. The tables a node gains come in the same batches for the many accesses the same
         values reach, so what reading or writing a key does to a batch is gathered once, for every access gaining
         it, rather than by each access for each table: once calls are merged (megamorphic), most of the cart's
-        accesses reach most of its tables."""
+        accesses reach most of its tables.
+        Past MEGAMORPHIC constant strings an access uses any string, which every field answers to, so that one
+        access isn't followed once per name the cart has; it does from the key that takes it past, once it has had
+        a constant string. Before that it uses each name by itself, decided once the solve has nothing else to do,
+        from every name it has then: a name used the moment it came would be used or not by how many came before
+        it, which hangs on the order the solve takes its work in. A constant's key is the one name it ever has, and
+        is used at once."""
         batches: list[frozenset[int]] = []
         seen: set[AbstractValue] = set()
         named = False
-        # every site has had these: one that came later had all seen keys then, as keys_of gave them
+        fixed = self.fixed_key(field_key)
+        # every site has had these, which a site that came later had all of then
         sent: set[AbstractValue] = set()
+        # the names waiting for the solve to rest
+        waiting: set[Str] = set()
+
+        def send(keys: Iterable[AbstractValue]) -> None:
+            projected = frozenset(map(project, keys)) - sent
+            if not projected:
+                return
+            sent.update(projected)
+            for batch in tuple(batches):
+                react(batch, projected)
+
+        def decide() -> Optional[Callable[[], None]]:
+            names = frozenset(waiting)
+            waiting.clear()
+            if self.bits_held(field_key).bit_count() > MEGAMORPHIC:
+                return None
+            return lambda: send(names)
 
         def tables(new):
             found = self.table_sites(new)
@@ -2972,23 +2996,25 @@ class _Solver:
             if not seen:
                 return
             first(found)
-            react(found, frozenset(map(project, self.keys_of(field_key, frozenset(seen), named))))
+            if sent:
+                react(found, frozenset(sent))
 
         def keys(new):
             nonlocal named
             fresh = not seen
             seen.update(new)
             named = named or any(isinstance(k, Str) for k in new)
-            # most keys an access gains past MEGAMORPHIC, or that aren't strings or numbers, are one to the tables
-            projected = frozenset(map(project, self.keys_of(field_key, new, named))) - sent
-            sent.update(projected)
             if fresh:
                 for batch in tuple(batches):
                     first(batch)
-            if not projected:
-                return
-            for batch in tuple(batches):
-                react(batch, projected)
+            past = self.bits_held(field_key).bit_count() > MEGAMORPHIC
+            names = [k for k in new if isinstance(k, Str)]
+            if names and not fixed and not past:
+                if not waiting:
+                    self.at_rest.append(decide)
+                waiting.update(names)
+            send([k for k in new if not isinstance(k, Str) or fixed]
+                 + ([Primitive.STRING] if past and named else []))
         self.watch(owner, tables)
         self.watch(field_key, keys)
 
