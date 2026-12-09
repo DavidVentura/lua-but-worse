@@ -61,6 +61,8 @@ class Representations:
     targets: Mapping[ir.Value, tuple[Optional[NativeRoute], ...]]
     # the values emitted as fix32 bits
     numbers: frozenset[ir.Value]
+    # the calls whose results are expanded into an array
+    expanded: frozenset[ir.Value]
 
     def is_number(self, value: ir.Value) -> bool:
         return value in self.numbers
@@ -184,7 +186,8 @@ class _Representer:
             for op in block.operations:
                 self.operation(op)
         return Representations(MappingProxyType(self.values), MappingProxyType(self.items),
-                               MappingProxyType(self.routes), MappingProxyType(self.targets), frozenset(self.numbers))
+                               MappingProxyType(self.routes), MappingProxyType(self.targets), frozenset(self.numbers),
+                               frozenset(self.expanded))
 
     def operation(self, op: ir.Operation[ir.Lowered]) -> None:
         if isinstance(op, UNUSED_SKIPPED) and op.result not in self.used:

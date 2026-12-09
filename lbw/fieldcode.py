@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from enum import Enum, auto
 from typing import Callable, Mapping, Optional
 
-from .access import Absence, Exact, Global, Inherit, Metatables, Missing, Read, Rows, Through
+from .access import Absence, Exact, Global, Inherit, Metatables, Missing, Read, Rows, Through, Write
 from .c import KindChecks
 from .slots import Counting, Holds, Kept, Layout, Repr, SlotKind, read_as, written_as
 
@@ -113,6 +113,26 @@ class CRead:
     code: str
 
 
+class WriteForm(Enum):
+    """How a write by a constant string key into slots goes, by how its slot keeps the key."""
+    # through the row of where the key is, into a number every layout the tables reach keeps
+    PLACE_NUMBER = auto()
+    # through the row, handing the runtime the value
+    PLACE_PUT = auto()
+    # into the one layout's slot, as its kind keeps it
+    NUMBER = auto()
+    MAYBE_NUMBER = auto()
+    TRUTH = auto()
+    HANDLE = auto()
+    # handing the runtime the value for the one layout's slot: one that may count, or a write that may ask __newindex
+    PUT = auto()
+
+    @property
+    def puts(self) -> bool:
+        """Whether the runtime is handed the value, whose reference it can take over."""
+        return self in (WriteForm.PLACE_PUT, WriteForm.PUT)
+
+
 @dataclass(frozen=True)
 class Slot:
     """Where a write goes: how its slot keeps it when every layout the access reaches keeps the key as one kind, the
@@ -173,6 +193,24 @@ def element_form(kept: Kept, guard: Guard, reach: Reach) -> Form:
     return Form.VALUE
 
 
+def exact_write_form(kept: Kept, asks: bool) -> WriteForm:
+    """How a write goes into the one layout's slot kept so, which asks __newindex over a nil where asks."""
+    match kept.kind:
+        # a number slot is never nil, so no write over it asks __newindex
+        case SlotKind.NUMBER:
+            return WriteForm.NUMBER
+        case _ if asks:
+            return WriteForm.PUT
+        case SlotKind.MAYBE_NUMBER:
+            return WriteForm.MAYBE_NUMBER
+        case SlotKind.TRUTH:
+            return WriteForm.TRUTH
+        # a handle into a slot that never counts has no reference to take or release, so no call into the runtime
+        case kind if kind.facts.repr == Repr.HANDLE and kept.holds == Holds.NEVER_COUNTED:
+            return WriteForm.HANDLE
+    return WriteForm.PUT
+
+
 class FieldCode:
     def __init__(self, layout: Callable[[tuple[bytes, ...]], tuple[int, Layout]],
                  arranged: Callable[[tuple[bytes, ...]], Layout], keys: Mapping[int, tuple[bytes, ...]],
@@ -211,19 +249,43 @@ class FieldCode:
         """The row of where key is, with how its slots in these sites' layouts keep it and whether all have it; a site
         of no keys builds tables of no layout, whose entry is the row's first."""
         entries = self.rows.setdefault(key, {})
-        kinds: list[Kept] = []
-        complete = True
         for site in sites:
             if not self.keys.get(site):
                 entries[0] = None
-                complete = False
                 continue
             n, layout, slot = self.kept(site, key)
             entries[n + 1] = None if slot is None else place_c(layout, slot)
-            complete &= slot is not None
-            if slot is not None:
-                kinds.append(layout.kinds[slot])
+        kinds, complete = self.row_kinds(key, sites)
         return f"ROW{self.const_str(key)}", kinds, complete
+
+    def row_kinds(self, key: bytes, sites: tuple[int, ...]) -> tuple[list[Kept], bool]:
+        """How the slots of key in these sites' layouts keep it, and whether all have it."""
+        kinds: list[Kept] = []
+        complete = True
+        for site in sites:
+            keys = self.keys.get(site)
+            if not keys or key not in keys:
+                complete = False
+                continue
+            layout = self.arranged(keys)
+            kinds.append(layout.kinds[layout.slots[keys.index(key)]])
+        return kinds, complete
+
+    def write_form(self, write: Write) -> WriteForm:
+        """How a write goes, from how the slots it reaches keep its key: the slot's own kind only where the tables
+        have one layout."""
+        match write.placement:
+            case Rows(members):
+                kinds, complete = self.row_kinds(write.key, members)
+                kept = written_as(kinds)
+                if kept is not None and kept.kind == SlotKind.NUMBER and complete:
+                    return WriteForm.PLACE_NUMBER
+                return WriteForm.PLACE_PUT
+            case Exact(site):
+                keys = self.keys[site]
+                layout = self.arranged(keys)
+                return exact_write_form(layout.kinds[layout.slots[keys.index(write.key)]], write.asks)
+        raise AssertionError(write.placement)
 
     def place_of(self, o: str, row: str, guard: Guard, constant: Constant = written) -> str:
         if self.checks == KindChecks.CHECKED:
