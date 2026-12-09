@@ -57,9 +57,7 @@ def run_once(functions: Mapping[int, ir.Function[ir.Lowered]], starts: Iterable[
 def held_by_folded_table(function: ir.Function[ir.Lowered], table: ir.Value) -> bool:
     """Whether a folded table is stored into another of its run's, which then holds it before anything else could
     pin it."""
-    folded = {op.result for block in function.blocks for op in block.operations
-              if isinstance(op, ir.Allocate) and op.construction == ir.Construction.DATA}
-    return any(isinstance(op, ir.StoreIndex) and op.value == table and op.owner in folded
+    return any(isinstance(op, ir.FoldedAllocate) and op.construction == ir.Construction.DATA and table in op.held
                for block in function.blocks for op in block.operations)
 
 

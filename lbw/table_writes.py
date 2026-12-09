@@ -18,7 +18,7 @@ from . import ir, p8scii
 from .flow_facts import OperationKey, operation_key
 from .calls import Callees, Invocation, known_passed
 from .effect_facts import Key as Key, KeyClass as KeyClass, Parameter, WriteItem
-from .effect_facts import Effects
+from .effect_facts import Effects, folded_keys
 from .effects import EffectSummaries
 from .resolve import GlobalRef
 from .effect_flow import Running
@@ -210,6 +210,9 @@ class TableWrites:
                 redirected = Write(None, self.to_sites(access.redirected.sites, keys))
                 return Writes(anything=access.invokes or access.redirected.unknown,
                               writes=(self.written(fid, owner, keys), redirected))
+            case ir.FoldedAllocate(result, contents=contents) if not op.fields and len(contents):
+                # as a constructor's stores without slots
+                return Writes(writes=(self.written(fid, result, folded_keys(contents)),))
             case ir.Append(owner, _, _, _) | ir.AppendResults(owner, _, _):
                 return Writes(writes=(self.written(fid, owner, NUMBER_KEYS),))
             case ir.Call():

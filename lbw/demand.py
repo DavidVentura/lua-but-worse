@@ -123,6 +123,12 @@ def _graph(function: ir.Function[ir.Solved]) -> _Graph:
                         inspected.update(_env_owner(binding, variable))
                 case ir.Variadic(result):
                     sources[result].update(_Position(index) for index in range(_position(len(function.params)), REST + 1))
+                case ir.FoldedAllocate(result, held=held, contents=contents):
+                    # its stores, as a constructor's own
+                    allocated.add(result)
+                    if len(contents):
+                        inspected.add(result)
+                    stored.extend((value, result) for value in held)
                 case ir.Allocate(result):
                     allocated.add(result)
                 case ir.LoadIndex(_, owner, key):
@@ -278,6 +284,9 @@ def _keeping(function: ir.Function[ir.Solved]) -> _Keeping:
                         kept.add(value)
                 case ir.Variadic(result):
                     sources[result].update(_Position(index) for index in range(_position(len(function.params)), REST + 1))
+                case ir.FoldedAllocate(result, held=held):
+                    allocated.add(result)
+                    kept.update(held)
                 case ir.Allocate(result):
                     allocated.add(result)
                 case ir.Phi(result, incoming):

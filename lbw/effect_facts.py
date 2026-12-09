@@ -158,6 +158,15 @@ class KeyClass(Enum):
 Key = bytes | int | KeyClass
 
 
+def folded_keys(contents: ir.Contents) -> frozenset[Key]:
+    """The keys a folded table's constructor writes: a boolean one is among any key."""
+    found: set[Key] = set()
+    for key, _ in contents.entries():
+        assert key is not None, "a folded table has no nil key"
+        found.add(KeyClass.ANY if type(key) is bool else key)
+    return frozenset(found)
+
+
 @dataclass(frozen=True)
 class WriteItem:
     """A write by a context to the tables of an allocation site under a key, which the solve passes on to the

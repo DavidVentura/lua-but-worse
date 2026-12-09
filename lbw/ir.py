@@ -1,10 +1,10 @@
 from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from functools import cached_property
-from typing import Callable, Generic, Optional, Sequence, TypeVar, Union
+from typing import Callable, Generic, Iterator, Optional, Sequence, TypeVar, Union
 
 from . import ast, p8scii
-from .evaluate import Evaluation, Folded, FoldedTable, LuaSizes, constructor_sizes
+from .evaluate import Evaluation, Folded, FoldedTable, LuaSizes, Scalar, constructor_sizes
 from .startfold import StartFold
 from .fix32 import ARITHMETIC, COMPARISON, Fix32, negate
 from .folding import Folder
@@ -274,6 +274,47 @@ class Allocate(Generic[Stage]):
     def positional(self) -> bool:
         # a constructor of only positional values, whose stores name their element like a layout's name their slot
         return not self.keys and self.array == self.fields > 0
+
+
+@dataclass(frozen=True)
+class Held:
+    """A piece of a folded table that is a table: its FoldedAllocate's held value at index."""
+    index: int
+
+
+Piece = Union[Scalar, Held]
+
+
+# compared and hashed by identity: a folded table can hold very many pieces, and operations are hashed often
+@dataclass(frozen=True, eq=False)
+class Contents:
+    """What a folded table holds once built: its elements from 1, then its other entries in the order the runtime
+    iterates them. Kept apart from the operation's fields, which operands goes through, as no piece is a value but
+    the held ones."""
+    array: tuple[Piece, ...]
+    hash: tuple[tuple[Scalar, Piece], ...]
+
+    def __len__(self) -> int:
+        return len(self.array) + len(self.hash)
+
+    def entries(self) -> Iterator[tuple[Scalar, Piece]]:
+        """Each key and what it holds, in the order the constructor stores them."""
+        for index, piece in enumerate(self.array):
+            yield (index + 1) << 16, piece
+        yield from self.hash
+
+
+@dataclass(frozen=True)
+class FoldedAllocate(Allocate[Stage]):
+    """A table a fold gave, built with what it holds: one operation however many pieces it holds, where a
+    constructor of the cart's makes a store of each. A layout or positional one stores its entries in their slots,
+    in order."""
+    held: tuple[Value, ...] = field(kw_only=True)
+    contents: Contents = field(kw_only=True)
+
+    def slot(self, entry: int) -> Optional[int]:
+        """The slot the constructor's entry at this place among its entries stores into, if it has slots."""
+        return entry if self.fields else None
 
 
 @dataclass(frozen=True)
@@ -1109,34 +1150,39 @@ class Lowerer:
 
     def constructor(self, result: Value, source: Source, table: FoldedTable, construction: Construction,
                     built: Optional[dict[int, Value]] = None) -> list[Operation[Solved]]:
-        """The operations of a constructor that makes a folded table, as the cart's own constructor of those
-        constants would be lowered; a table within it that is in `built` is the value there."""
+        """The operations of a constructor that makes a folded table: its FoldedAllocate, after those of the tables
+        within it; a table within it that is in `built` is the value there."""
         operations: list[Operation[Solved]] = []
+        held: list[Value] = []
 
-        def constant(item: Folded) -> Value:
-            if isinstance(item, FoldedTable) and built is not None and id(item) in built:
-                return built[id(item)]
-            value = self.value()
-            if isinstance(item, FoldedTable):
+        def piece(item: Folded) -> Piece:
+            if not isinstance(item, FoldedTable):
+                return item
+            if built is not None and id(item) in built:
+                value = built[id(item)]
+            else:
                 # made just before the table holding it, a constructor of its own
+                value = self.value()
                 nested = Source(self.folder.nested_site(), source.region, source.repeated)
                 operations.extend(self.constructor(value, nested, item, construction, built))
-            else:
-                operations.append(Constant(value, item))
-            return value
+            held.append(value)
+            return Held(len(held) - 1)
 
-        keys = [key for key, _ in table.hash]
+        def scalar(key: Folded) -> Scalar:
+            assert not isinstance(key, FoldedTable), "a fold giving a table keyed by a table isn't taken"
+            return key
+
+        array = tuple(piece(item) for item in table.array)
+        contents = Contents(array, tuple((scalar(key), piece(item)) for key, item in table.hash))
+        keys = [key for key, _ in contents.hash]
         names = tuple(key for key in keys if type(key) is bytes)
         layout = not table.array and 0 < len(keys) <= MAX_KEYS and len(names) == len(keys)
         elements = 0 < len(table.array) <= MAX_ELEMENTS and not table.hash
         slotted = len(keys) if layout else len(table.array) if elements else 0
-        operations.append(Allocate(result, source, slotted, keys=names if layout else (),
-                                   array=0 if layout else len(table.array), hash=0 if layout else len(keys),
-                                   construction=construction, sizes=table.sizes))
-        slots = iter(range(slotted)) if slotted else None
-        entries = [((i + 1) << 16, item) for i, item in enumerate(table.array)] + list(table.hash)
-        for key, item in entries:
-            operations.append(StoreIndex(result, constant(key), constant(item), IndexMode.RAW, next(slots) if slots else None))
+        operations.append(FoldedAllocate(result, source, slotted, keys=names if layout else (),
+                                         array=0 if layout else len(table.array), hash=0 if layout else len(keys),
+                                         construction=construction, sizes=table.sizes, held=tuple(held),
+                                         contents=contents))
         return operations
 
     def make_folded_tables(self) -> None:

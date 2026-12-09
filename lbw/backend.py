@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Callable, Iterable, Iterator, Mapping, Optiona
 from . import ast, ir
 from .c import Declaration as CDeclaration, KindChecks, Locals as CLocals, Type as CType, argument_or_nil, arguments_from, \
     closure_signature, kinds, render_scratch
-from .lattice import ANY, BOOL, FALSE, FALSY, FUN, NIL, NONE, NUM, SCALAR, STR, TAB, TRUE, Body, only, \
+from .lattice import ANY, BOOL, FALSE, FALSY, FUN, NIL, NONE, NUM, SCALAR, STR, TAB, TRUE, Body, constant_type, only, \
     operator_metamethods
 from .liveness import color_locals, solve
 from .resolve import Binding, BindingKey, FunctionInfo, GlobalRef, LocalRef, UpvalueRef, Var, binding_order
@@ -182,6 +182,16 @@ class Emitted:
 
 
 @dataclass(frozen=True)
+class FoldedPiece:
+    """A constant a folded table is built with, which no value of the code is (ir.FoldedAllocate)."""
+    value: ir.ConstantValue
+
+
+# what a constructor's slot or element is given
+Member = ir.Value | FoldedPiece
+
+
+@dataclass(frozen=True)
 class Taken:
     """A reference an operation takes over from where it was held."""
     c: str
@@ -191,12 +201,11 @@ class Taken:
 
 @dataclass(frozen=True)
 class DataRun:
-    """Tables built once whose stores, right after them, give constants and each other (ir.Construction.DATA),
-    built from the cart's data where the first of them is."""
-    tables: tuple[ir.Allocate[ir.Lowered], ...]
-    # each table's stores, in order
-    stores: dict[ir.Value, tuple[ir.StoreIndex[ir.Lowered], ...]]
-    # what its stores give that the run doesn't make: tables built before it
+    """Folded tables built once (ir.Construction.DATA), one after another, built from the cart's data where the first
+    of them is."""
+    # each after the tables it holds
+    tables: tuple[ir.FoldedAllocate[ir.Lowered], ...]
+    # the tables they hold that the run doesn't make: tables built before it
     inputs: tuple[ir.Value, ...]
 
 
@@ -207,32 +216,24 @@ class Bundle:
     fixed: int = 0                      # how many values that consumer puts before them
 
 
-def _present(values: Sequence[Optional[ir.Value]]) -> list[ir.Value]:
+def _present(values: Sequence[Optional[Member]]) -> list[Member]:
     present = [value for value in values if value is not None]
     assert len(present) == len(values), "a constructor's value missing where it is built"
     return present
 
 
-def holders_last(tables: list[ir.Allocate[ir.Lowered]],
-                 stores: dict[ir.Value, list[ir.StoreIndex[ir.Lowered]]]) -> tuple[ir.Allocate[ir.Lowered], ...]:
-    """The tables each after the tables it holds, which a constructor makes after its own Allocate."""
-    allocates = {table.result: table for table in tables}
-    ordered: list[ir.Allocate[ir.Lowered]] = []
-    placed: set[ir.Value] = set()
+def _built_from_data(op: ir.Operation[ir.Lowered]) -> TypeGuard[ir.FoldedAllocate[ir.Lowered]]:
+    return isinstance(op, ir.FoldedAllocate) and op.construction == ir.Construction.DATA
 
-    def place(table: ir.Allocate[ir.Lowered], holding: frozenset[ir.Value]) -> None:
-        assert table.result not in holding, "a folded table within itself"
-        if table.result in placed:
-            return
-        for store in stores[table.result]:
-            if store.value in allocates:
-                place(allocates[store.value], holding | {table.result})
-        placed.add(table.result)
-        ordered.append(table)
 
-    for table in tables:
-        place(table, frozenset())
-    return tuple(ordered)
+def constant_emitted(value: ir.ConstantValue, const_str: Callable[[bytes], int]) -> Emitted:
+    if value is None:
+        return Emitted(Repr.SCALAR, "RT_NIL_V")
+    if isinstance(value, bool):
+        return Emitted(Repr.SCALAR, "RT_TRUE_V" if value else "RT_FALSE_V")
+    if isinstance(value, int):
+        return Emitted(Repr.NUMBER, f"((int32_t)0x{value & 0xFFFFFFFF:08x})")
+    return Emitted(Repr.VALUE, f"RT_CONST_STR({const_str(value)})", pinned=True)
 
 
 # operations that do nothing but give a value, so none is written for a value nothing uses
@@ -447,7 +448,7 @@ class FunctionEmitter:
         pending: dict[ir.Value, int] = {}
         for block in self.function.blocks:
             for i, op in enumerate(block.operations):
-                if isinstance(op, ir.Allocate) and (op.keys or op.positional):
+                if isinstance(op, ir.Allocate) and not isinstance(op, ir.FoldedAllocate) and (op.keys or op.positional):
                     pending[op.result] = len(op.keys) or op.fields
                 elif isinstance(op, ir.StoreIndex) and op.slot is not None:
                     found[id(op)] = (op.owner, op.slot)
@@ -463,6 +464,8 @@ class FunctionEmitter:
         if id(op) in self.data_runs:
             return list(self.data_runs[id(op)].inputs)
         match op:
+            case ir.FoldedAllocate(held=held):
+                return list(held)
             case ir.Load() | ir.Constant() | ir.Variadic() | ir.Line() | ir.Allocate():
                 return []
             case ir.Store(_, value):
@@ -649,56 +652,27 @@ class FunctionEmitter:
         return []
 
     def find_data_runs(self) -> None:
-        """Each run of ir.Construction.DATA tables, by the id of its first Allocate, which builds them all: their
-        operations are folded into it but for the constants, which the backend writes no code for."""
+        """Each run of ir.Construction.DATA tables, by the id of its first FoldedAllocate, which builds them all: the
+        others are folded into it."""
         self.data_runs: dict[int, DataRun] = {}
-        built = {op.result for block in self.function.blocks for op in block.operations
-                 if isinstance(op, ir.Allocate) and op.construction == ir.Construction.DATA}
-        in_runs: set[int] = set()
         for block in self.function.blocks:
             start = 0
             while start < len(block.operations):
-                head = block.operations[start]
-                if not (isinstance(head, ir.Allocate) and head.result in built):
+                if not _built_from_data(block.operations[start]):
                     start += 1
                     continue
-                run, end = self.data_run(block, start, built)
-                self.data_runs[id(head)] = run
-                building = {id(op) for op in block.operations[start:end + 1] if not isinstance(op, ir.Constant)}
-                self.folded |= building - {id(head)}
-                in_runs |= building
+                end = start
+                while end + 1 < len(block.operations) and _built_from_data(block.operations[end + 1]):
+                    end += 1
+                tables = [op for op in block.operations[start:end + 1] if isinstance(op, ir.FoldedAllocate)]
+                made = {table.result for table in tables}
+                inputs = list(dict.fromkeys(value for table in tables for value in table.held if value not in made))
+                for value in inputs:
+                    defined_in, defined_at, _ = self.definitions[value]
+                    assert defined_in != block.index or defined_at < start, "a folded table holds what comes after it"
+                self.data_runs[id(tables[0])] = DataRun(tuple(tables), tuple(inputs))
+                self.folded |= {id(table) for table in tables[1:]}
                 start = end + 1
-        # a store into one of these tables anywhere else would find nothing to store into
-        assert all(id(op) in in_runs for block in self.function.blocks for op in block.operations
-                   if isinstance(op, ir.StoreIndex) and op.owner in built), "a folded table's stores are apart from it"
-
-    def data_run(self, block: ir.Block[ir.Lowered], start: int, built: set[ir.Value]) -> tuple[DataRun, int]:
-        """The run of folded tables whose first Allocate is at `start`, and where its last operation is: the
-        constants among its operations are the only others it takes in."""
-        tables: list[ir.Allocate[ir.Lowered]] = []
-        stores: dict[ir.Value, list[ir.StoreIndex[ir.Lowered]]] = {}
-        end = start
-        for position in range(start, len(block.operations)):
-            op = block.operations[position]
-            if isinstance(op, ir.Allocate) and op.result in built:
-                tables.append(op)
-                stores[op.result] = []
-            elif isinstance(op, ir.StoreIndex) and op.owner in stores:
-                stores[op.owner].append(op)
-            elif not isinstance(op, ir.Constant):
-                break
-            if not isinstance(op, ir.Constant):
-                end = position
-        inputs: list[ir.Value] = []
-        for op in (store for held in stores.values() for store in held):
-            assert op.key in self.flow.constants, f"a folded table's key isn't a constant: {op!r}"
-            if op.value in stores or op.value in self.flow.constants or op.value in inputs:
-                continue
-            defined_in, defined_at, _ = self.definitions[op.value]
-            assert defined_in != block.index or defined_at < start, "a folded table holds what comes after it"
-            inputs.append(op.value)
-        return DataRun(holders_last(tables, stores), {table: tuple(ops) for table, ops in stores.items()},
-                       tuple(inputs)), end
 
     def find_appends(self) -> None:
         """`s = s .. parts` on a string local appends the parts to the local's bytes at the store, so building a string
@@ -1019,18 +993,32 @@ class FunctionEmitter:
 
     # ---- reading values ----
 
-    def value_c(self, value: ir.Value) -> str:
-        return self.value_of(self.values[value])
+    def value_c(self, value: Member) -> str:
+        return self.value_of(self.emitted(value))
 
-    def number_c(self, value: ir.Value) -> str:
-        e = self.values[value]
+    def emitted(self, value: Member) -> Emitted:
+        if isinstance(value, ir.Value):
+            return self.values[value]
+        return constant_emitted(value.value, self.cart.const_str)
+
+    def type_of(self, value: Member) -> int:
+        return self.flow.get(value) if isinstance(value, ir.Value) else constant_type(value.value)
+
+    def constant_of(self, value: Member) -> Optional[ir.ConstantValue]:
+        return self.flow.constants.get(value) if isinstance(value, ir.Value) else value.value
+
+    def is_constant(self, value: Member) -> bool:
+        return not isinstance(value, ir.Value) or value in self.flow.constants
+
+    def number_c(self, value: Member) -> str:
+        e = self.emitted(value)
         if e.repr == Repr.NUMBER:
             return e.c
-        constant = self.flow.constants.get(value)
+        constant = self.constant_of(value)
         # text spelling a number, read once here rather than each time the code runs
         if type(constant) is bytes and reads_as_number(constant):
             return f"((int32_t)0x{self.cart.evaluator.number(constant, 0) & 0xFFFFFFFF:08x})"
-        t = self.flow.get(value)
+        t = self.type_of(value)
         if only(t, NUM):
             return f"{e.c}.num.bits"
         if t != NONE and not t & STR:
@@ -1058,8 +1046,8 @@ class FunctionEmitter:
             return f"({v}.tag != RT_BOOL)" if not t & TRUE else f"({v}.tag != RT_BOOL || {v}.b)"
         return f"rt_truthy({v})"
 
-    def is_num(self, value: ir.Value) -> bool:
-        return self.values[value].repr == Repr.NUMBER or only(self.flow.get(value), NUM)
+    def is_num(self, value: Member) -> bool:
+        return self.emitted(value).repr == Repr.NUMBER or only(self.type_of(value), NUM)
 
     # ---- defining values ----
 
@@ -1593,6 +1581,8 @@ class FunctionEmitter:
                 self.store(binding, value, fresh)
             case ir.Variadic():
                 pass
+            case ir.FoldedAllocate():
+                self.folded_table(op)
             case ir.Allocate(result, _, fields, _, keys, array, hash, grown):
                 if keys or op.positional:
                     self.pending_constructors[result] = [None] * (len(keys) or fields)
@@ -1602,11 +1592,7 @@ class FunctionEmitter:
                     self.pending_constructors[result] = []
                     self.construct(result)
                 else:
-                    elements = self.cart.array_kind(op.source.expression)
-                    self.define_owned(result, f"rt_table_new_typed({array}, {hash}, {elements.kind.c}, "
-                                              f"{elements.counting.c})")
-                    self.keep_sizes(op, self.value_c(result))
-                    self.pin(result)
+                    self.new_table(op)
             case ir.LoadIndex(result, owner, key, mode):
                 self.load_index(result, owner, key, mode)
             case ir.StoreIndex(owner, key, value, mode):
@@ -1674,16 +1660,9 @@ class FunctionEmitter:
                 raise AssertionError(f"unhandled operation {op!r}")
 
     def constant(self, result: ir.Value, value: ir.ConstantValue) -> None:
-        if value is None:
-            self.values[result] = Emitted(Repr.SCALAR, "RT_NIL_V")
-        elif isinstance(value, bool):
-            self.values[result] = Emitted(Repr.SCALAR, "RT_TRUE_V" if value else "RT_FALSE_V")
-        elif isinstance(value, int):
-            self.values[result] = Emitted(Repr.NUMBER, f"((int32_t)0x{value & 0xFFFFFFFF:08x})")
-        else:
-            index = self.cart.const_str(value)
-            self.values[result] = Emitted(Repr.VALUE, f"RT_CONST_STR({index})", pinned=True)
-            self.const_strs[result] = index
+        self.values[result] = constant_emitted(value, self.cart.const_str)
+        if isinstance(value, bytes):
+            self.const_strs[result] = self.cart.const_str(value)
 
     def load(self, result: ir.Value, binding: Binding | ir.Cell) -> None:
         from .codegen import CodegenError
@@ -1999,10 +1978,10 @@ class FunctionEmitter:
                 put()
         return True
 
-    def proof(self, kept: Kept, value: ir.Value) -> tuple[Proof, str]:
+    def proof(self, kept: Kept, value: Member) -> tuple[Proof, str]:
         """How a value goes into an unboxed slot or element kept so: its stored form when the compiler proved it
         has that kind, or the value itself for the runtime to convert."""
-        e, t = self.values[value], self.flow.get(value)
+        e, t = self.emitted(value), self.type_of(value)
         if t == NIL:
             return Proof.ABSENT, ""
         kind = kept.kind
@@ -2023,7 +2002,7 @@ class FunctionEmitter:
                 return Proof.PRESENT, f"(uint16_t)({self.value_c(value)}.idx + 1)"
         return Proof.UNPROVEN, self.value_c(value)
 
-    def store_unboxed(self, values_c: str, place: Placement, value: ir.Value) -> Proof:
+    def store_unboxed(self, values_c: str, place: Placement, value: Member) -> Proof:
         """Writes a value into an unboxed slot or element, nil as 0, but for a maybe-number's presence bit, which
         the caller sets with the others in its word before."""
         slot = f"RT_SLOT({values_c}, {place.kind.facts.repr.c_type}, {place.offset})"
@@ -2047,7 +2026,7 @@ class FunctionEmitter:
                 self.emit(f"{slot} = {shape_handle(place.kept, c)};")
         return proof
 
-    def stored_number(self, value: ir.Value) -> str:
+    def stored_number(self, value: Member) -> str:
         """The fix32 a slot or element that keeps only numbers stores for a value, checked unless proven."""
         proof, c = self.proof(Kept.of(SlotKind.NUMBER), value)
         assert proof != Proof.ABSENT, "a nil going where only numbers are kept"
@@ -2060,17 +2039,14 @@ class FunctionEmitter:
         given = {value: TableRef(len(run.tables) + i) for i, value in enumerate(run.inputs)}
         storages: list[str] = []
 
-        def item(value: ir.Value) -> Item:
-            if value in made:
-                return made[value]
-            if value in given:
-                return given[value]
-            constant = self.flow.constants[value]
-            return StringConstant(self.cart.const_str(constant)) if isinstance(constant, bytes) else constant
+        def item(allocate: ir.FoldedAllocate[ir.Lowered], piece: ir.Piece) -> Item:
+            if isinstance(piece, ir.Held):
+                value = allocate.held[piece.index]
+                return made[value] if value in made else given[value]
+            return StringConstant(self.cart.const_str(piece)) if isinstance(piece, bytes) else piece
 
         tables = []
         for allocate in run.tables:
-            stores = run.stores[allocate.result]
             target = self.storage_target(allocate.storage)
             storage = None
             if target is not None:
@@ -2078,32 +2054,28 @@ class FunctionEmitter:
                 storages.append(target)
             site = allocate.source.expression
             begin: Positional | Shaped | Dictionary
-            slotted = {store.slot: store.value for store in stores if store.slot is not None}
-            entries = [store for store in stores if store.slot is None]
+            pieces = [(item(allocate, key), item(allocate, piece)) for key, piece in allocate.contents.entries()]
+            entries: list[tuple[Item, Item]] = []
             if allocate.positional:
-                assert not entries and sorted(slotted) == list(range(allocate.fields))
-                begin = Positional(self.cart.array_kind(site), tuple(item(slotted[i]) for i in range(allocate.fields)))
+                begin = Positional(self.cart.array_kind(site), tuple(value for _, value in pieces))
             elif allocate.keys or allocate.grown:
                 n, arranged = self.cart.layout(allocate.keys + allocate.grown)
-                assert sorted(slotted) == list(range(len(allocate.keys)))
                 # a grown key's slot starts nil, but for one that keeps only numbers: the key is then written after
                 # the run and before anything can read it, so it starts 0, as construct leaves it
                 values: list[Item] = [0 if kept.kind == SlotKind.NUMBER else None for kept in arranged.kinds]
-                for i, value in slotted.items():
-                    values[arranged.slots[i]] = item(value)
+                for i, (_, value) in enumerate(pieces):
+                    values[arranged.slots[i]] = value
                 begin = Shaped(n + 1, arranged, tuple(values))
             else:
-                assert not slotted
                 # the entries from 1 up go straight into the array part, as rawset would have put them
                 elements: list[Item] = []
-                for store in entries:
-                    if len(elements) == allocate.array or self.flow.constants[store.key] != (len(elements) + 1) << 16 \
-                            or item(store.value) is None:
+                for key, value in pieces:
+                    if len(elements) == allocate.array or key != (len(elements) + 1) << 16:
                         break
-                    elements.append(item(store.value))
-                entries = entries[len(elements):]
+                    elements.append(value)
+                entries = pieces[len(elements):]
                 begin = Dictionary(self.cart.array_kind(site), allocate.array, allocate.hash, tuple(elements))
-            tables.append(TableData(begin, storage, tuple((item(store.key), item(store.value)) for store in entries),
+            tables.append(TableData(begin, storage, tuple(entries),
                                     allocate.sizes if self.cart.keeps_sizes(site) else None))
         outputs = tuple(i for i, table in enumerate(run.tables) if table.result in self.uses)
         data = self.cart.static_data("uint8_t", tuple(map(str, encode(Run(tuple(tables), len(run.inputs), outputs)))))
@@ -2132,12 +2104,21 @@ class FunctionEmitter:
                 assert table.source.expression not in self.cart.pinned, "a pinned table nothing reads after its run"
 
     def construct(self, result: ir.Value) -> None:
+        self.build(self.allocation(result), _present(self.pending_constructors.pop(result)))
+
+    def ownership_of(self, value: Member) -> Ownership:
+        if isinstance(value, ir.Value):
+            return self.ownership[value]
+        return Ownership.IMMORTAL_REFERENCE if isinstance(value.value, bytes) else Ownership.SCALAR
+
+    def build(self, allocate: ir.Allocate[ir.Lowered], values: Sequence[Member]) -> None:
+        """Builds a constructor's table of a layout or of only positional values, given each slot's or element's
+        value in order."""
         from .codegen import CodegenError
-        allocate = self.allocation(result)
-        values = _present(self.pending_constructors.pop(result))
+        result = allocate.result
         lent = self.lent_fields(allocate, values)
         counted = [i for i, value in enumerate(values)
-                   if self.ownership[value] not in (Ownership.SCALAR, Ownership.IMMORTAL_REFERENCE) and i not in lent]
+                   if self.ownership_of(value) not in (Ownership.SCALAR, Ownership.IMMORTAL_REFERENCE) and i not in lent]
         # the values nothing reads after give the table their references, rather than lend them for it to take its own
         given = self.given_values(values, counted)
         checked = [i for i in counted if i not in given]
@@ -2163,7 +2144,7 @@ class FunctionEmitter:
                                          frozenset(allocate.keys[i] for i in lent))
             begin = f"rt_shape_begin(&LAYOUT{n}, {storage}, {kind.value}, &{target})"
         self.declare(CType.VALUES, fields, begin)
-        by_slot: list[Optional[ir.Value]] = [None] * len(arranged.slots)
+        by_slot: list[Optional[Member]] = [None] * len(arranged.slots)
         for i, value in enumerate(values):
             by_slot[arranged.slots[i]] = value
         # a key grown onto the constructor starts nil; the slots between those are written as runs, so a run of
@@ -2208,6 +2189,26 @@ class FunctionEmitter:
         self.values[result] = Emitted(Repr.VALUE, target, owned=slot)
         self.pin(result)
 
+    def new_table(self, allocate: ir.Allocate[ir.Lowered]) -> None:
+        """Begins a constructor's table of no layout, empty, for the stores after it to fill."""
+        elements = self.cart.array_kind(allocate.source.expression)
+        self.define_owned(allocate.result, f"rt_table_new_typed({allocate.array}, {allocate.hash}, {elements.kind.c}, "
+                                           f"{elements.counting.c})")
+        self.keep_sizes(allocate, self.value_c(allocate.result))
+        self.pin(allocate.result)
+
+    def folded_table(self, allocate: ir.FoldedAllocate[ir.Lowered]) -> None:
+        """Builds a folded table with what it holds, as a constructor's stores would."""
+        entries = [(key, allocate.held[piece.index] if isinstance(piece, ir.Held) else FoldedPiece(piece))
+                   for key, piece in allocate.contents.entries()]
+        if allocate.keys or allocate.positional or allocate.grown:
+            self.build(allocate, [value for _, value in entries])
+            return
+        self.new_table(allocate)
+        table = self.value_c(allocate.result)
+        for key, value in entries:
+            self.emit(f"rt_rawset({table}, {self.value_c(FoldedPiece(key))}, {self.value_c(value)});")
+
     def keep_sizes(self, allocate: ir.Allocate[ir.Lowered], table: str) -> None:
         """A table of a site that keeps Lua's sizes starts keeping them once begun, before anything stores into it
         through rt_rawset."""
@@ -2220,7 +2221,7 @@ class FunctionEmitter:
         if handle is not None:
             self.emit(f"rt_pin_table(&{self.values[table].c}, {handle});")
 
-    def lent_fields(self, allocate: ir.Allocate[ir.Lowered], values: list[ir.Value]) -> frozenset[int]:
+    def lent_fields(self, allocate: ir.Allocate[ir.Lowered], values: Sequence[Member]) -> frozenset[int]:
         """Of a constructor's values, by position, those a table in this frame's storage holds without a reference
         of its own: each kept alive for the whole call by something else, under a key nothing else writes, so the
         table neither takes a reference when built nor releases one when it dies."""
@@ -2232,16 +2233,19 @@ class FunctionEmitter:
             return frozenset()
         site = allocate.source.expression
         return frozenset(i for i, value in enumerate(values)
-                         if self.ownership[value] not in (Ownership.SCALAR, Ownership.IMMORTAL_REFERENCE)
+                         if isinstance(value, ir.Value)
+                         and self.ownership[value] not in (Ownership.SCALAR, Ownership.IMMORTAL_REFERENCE)
                          and whole_call(self.definitions_of, self.kinds.get, value)
                          and self.cart.lendable(site, allocate.keys[i]))
 
-    def given_values(self, values: list[ir.Value], counted: list[int]) -> dict[int, Taken]:
+    def given_values(self, values: Sequence[Member], counted: list[int]) -> dict[int, Taken]:
         """Of the values a table is built with, by position, those whose references it can take over: each a slot
         nothing reads after, which no other of them is."""
         given: dict[int, Taken] = {}
         for i in counted:
-            taken = self.take(values[i])
+            value = values[i]
+            assert isinstance(value, ir.Value), "a constant counts no reference"
+            taken = self.take(value)
             if taken is not None:
                 given[i] = taken
         slots = Counter(taken.c for taken in given.values())
@@ -2262,10 +2266,10 @@ class FunctionEmitter:
             self.cart.layouts.append(f"static const uint8_t LR{p}[] = {{{', '.join(map(str, plan))}}};")
         return f"LR{self.cart.constructor_refs[plan]}"
 
-    def write_fields(self, fields: str, values: list[ir.Value]) -> None:
+    def write_fields(self, fields: str, values: Sequence[Member]) -> None:
         """Writes a constructor's values into the fields it starts with: constants all copied from the cart's
         data, numbers alone as their fix32 words and strings alone as their handles."""
-        constants = [self.flow.constants[value] for value in values if value in self.flow.constants]
+        constants = [self.constant_of(value) for value in values if self.is_constant(value)]
         if len(values) < CONSTANT_DATA_LEAST or len(constants) < len(values):
             for i, value in enumerate(values):
                 self.emit(f"{fields}[{i}] = {self.value_c(value)};")
@@ -2283,11 +2287,11 @@ class FunctionEmitter:
         data = self.cart.static_data("rt_value", tuple(self.value_c(value) for value in values))
         self.emit(f"memcpy({fields}, {data}, sizeof({data}));")
 
-    def write_elements(self, elements: str, kept: Kept, values: list[ir.Value], converted: dict[int, str]) -> None:
+    def write_elements(self, elements: str, kept: Kept, values: Sequence[Member], converted: dict[int, str]) -> None:
         """Writes a positional constructor's values as an array part of an unboxed kind keeps them, constants all
         copied from the cart's data, and those in converted as the C there gives them."""
         kind = kept.kind
-        constants = [self.flow.constants[value] for value in values if value in self.flow.constants]
+        constants = [self.constant_of(value) for value in values if self.is_constant(value)]
         if len(values) >= CONSTANT_DATA_LEAST and len(constants) == len(values):
             if kind == SlotKind.NUMBER:
                 numbers = [c for c in constants if isinstance(c, int) and not isinstance(c, bool)]
@@ -2309,7 +2313,7 @@ class FunctionEmitter:
                 continue
             self.store_unboxed(elements, Placement(kept, str(kind.facts.repr.unboxed_size * i), 0), value)
 
-    def construct_array(self, result: ir.Value, allocate: ir.Allocate[ir.Lowered], values: list[ir.Value],
+    def construct_array(self, result: ir.Value, allocate: ir.Allocate[ir.Lowered], values: Sequence[Member],
                         checked: list[int]) -> None:
         storage = self.storage_target(allocate.storage)
         slot = self.slot()
@@ -2345,7 +2349,7 @@ class FunctionEmitter:
             if kept.is_reference:
                 for i in checked:
                     self.emit(f"rt_incref({self.value_c(values[i])});")
-        last = self.flow.get(values[-1])
+        last = self.type_of(values[-1])
         if last == NONE or last & NIL:
             self.emit(f"rt_array_trim({target});")
         self.keep_sizes(allocate, target)

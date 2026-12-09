@@ -34,9 +34,10 @@ def test_split_of_a_constant_string_becomes_a_constructor_of_its_pieces():
     assert "split" not in builtin_calls(operations)
     allocate = next(op for op in operations if isinstance(op, ir.Allocate))
     assert allocate.positional and allocate.fields == 4
-    known = constants(operations)
-    stored = [known[op.value] for op in operations if isinstance(op, ir.StoreIndex) and op.owner == allocate.result]
-    assert stored == [0x10 << 16, b"", b"abc", 0x18000]
+    # one operation holding the pieces, with no store or constant of its own for each
+    assert isinstance(allocate, ir.FoldedAllocate)
+    assert allocate.contents.array == (0x10 << 16, b"", b"abc", 0x18000) and not allocate.contents.hash
+    assert not any(isinstance(op, ir.StoreIndex) for op in operations)
 
 
 def test_a_folded_call_spreads_its_results_into_the_arguments_of_the_next():
@@ -135,9 +136,8 @@ def test_a_cart_function_on_constants_folds_into_a_constructor_of_its_result():
     ''')
     assert direct_calls(operations) == []
     allocate = next(op for op in operations if isinstance(op, ir.Allocate))
-    known = constants(operations)
-    stored = [known[op.value] for op in operations if isinstance(op, ir.StoreIndex) and op.owner == allocate.result]
-    assert stored == [1 << 16, b"a", 2 << 16]
+    assert isinstance(allocate, ir.FoldedAllocate)
+    assert allocate.contents.array == (1 << 16, b"a", 2 << 16)
 
 
 def test_tables_within_a_folded_result_are_constructors_of_their_own_sites():

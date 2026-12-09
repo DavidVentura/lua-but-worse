@@ -464,6 +464,10 @@ class _Body:
                 else:
                     store(key, owner)
                     store(value, owner)
+            case ir.FoldedAllocate(result, held=held):
+                # its stores, as a constructor's own, which nothing redirects
+                for value in held:
+                    store(value, result)
             case ir.Append(owner, value):
                 store(value, owner)
             case ir.AppendResults(owner, _, bundle):
@@ -559,6 +563,9 @@ class _Body:
             match op:
                 case ir.StoreIndex(owner, _, value) | ir.Append(owner, value) | ir.AppendResults(owner, _, value):
                     yield owner, value, 0
+                case ir.FoldedAllocate(result, held=tables):
+                    for value in tables:
+                        yield result, value, 0
                 case ir.Call() | ir.Compute() if op.result in self.callees:
                     # a callee storing what it is handed into what it hands back, or into what else it is handed
                     arguments = passed(op)

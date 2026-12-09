@@ -13,8 +13,8 @@ from typing import TYPE_CHECKING, Callable, Iterable, Mapping, Optional
 
 from . import ir, p8scii
 from .builtin_facts import Builtin
-from .effect_facts import (UNKNOWN_TABLE, EffectItem, EffectKind, FreshTable, Key, KeyClass, Origins,
-                           Parameter, Reached, WriteItem, builtin_tables, reached_origin)
+from .effect_facts import (UNKNOWN_TABLE, EffectItem, EffectKind, FreshTable, Key, KeyClass, Origins, Parameter,
+                           Reached, WriteItem, builtin_tables, folded_keys, reached_origin)
 from .resolve import GlobalRef, LocalRef, UpvalueRef, Var
 
 if TYPE_CHECKING:
@@ -319,6 +319,13 @@ class _Stratum:
                 self.effects(context, EffectKind.CAPTURED_WRITE, (var,))
             case ir.LoadIndex(_, owner, _, _):
                 self.table_effects(context, EffectKind.TABLE_READ, owner)
+            case ir.FoldedAllocate(result, contents=contents) if not op.fields and len(contents):
+                # as a constructor's stores without slots
+                self.table_effects(context, EffectKind.TABLE_WRITE, result)
+                keys = folded_keys(contents)
+                if any(type(key) is int for key in keys):
+                    self.table_effects(context, EffectKind.ARRAY_WRITE, result)
+                self.table_written(context, id(op), result, keys)
             case ir.StoreIndex(_, _, _, _, slot) if slot is not None:
                 # a constructor filling the table it builds changes no table anything else can know of, and settle
                 # drops the tables nothing reads with their constructors

@@ -85,7 +85,10 @@ def _transfer(state: _State, block: ir.Block[ir.Stage], allocation: Optional[ir.
         if allocation is not None and op is allocation:
             if state is not _ESCAPED:
                 escape(state)
-            state = _Fresh(frozenset(), frozenset(), frozenset({allocation.result}))
+            # a folded table is built with its keys
+            keys = frozenset(key for key, _ in allocation.contents.hash if isinstance(key, bytes)) \
+                if isinstance(allocation, ir.FoldedAllocate) else frozenset()
+            state = _Fresh(keys, frozenset(), frozenset({allocation.result}))
             continue
         assert state is not _ESCAPED, "a path without the table goes on only from its constructor"
         # most operations neither touch the table nor bind it, and leave it be

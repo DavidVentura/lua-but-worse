@@ -3660,6 +3660,39 @@ class _Solver:
         else:
             self.edge(self.pos(bundle, 0), result)
 
+    def allocate(self, function: int, op: ir.Allocate[ir.Solved]) -> None:
+        result, source = op.result, op.source
+        site = self.context_site(source.expression, function)
+        if op.hash:
+            self.keyed_sites.add(site)
+        if not op.keys and not op.hash and op.array:
+            # every entry positional: the length is the count, or waits on the trailing call's results
+            self.dense_sites.add(site)
+            if (function.function, result) not in self.appended:
+                self.add(self.node(("lengths", site)), {Length(op.array)})
+        self.add(self.v(function, result), {Table(site)})
+
+    def folded_stores(self, function: int, op: ir.FoldedAllocate[ir.Solved]) -> None:
+        """What a folded table's constructor stores, as its stores would: a write for each key its pieces are
+        told apart by, of what every piece under such a key holds, rather than one for each piece."""
+        # in the order the pieces come, as the order values are first met numbers them, whatever the hash seed
+        stored: dict[AbstractValue, tuple[dict[AbstractValue, None], dict[ir.Value, None]]] = {}
+        for key, piece in op.contents.entries():
+            values, held = stored.setdefault(constant(key), ({}, {}))
+            if isinstance(piece, ir.Held):
+                held[op.held[piece.index]] = None
+            else:
+                values[constant(piece)] = None
+        owner = self.v(function, op.result)
+        for k, (values, held) in stored.items():
+            access = ("folded store", function, op.result, k)
+            self.construction_stores.add(access)
+            node = self.node(("folded stored", function, op.result, k))
+            self.add(node, values)
+            for value in held:
+                self.edge(self.v(function, value), node)
+            self.write(access, owner, self.constant_node(frozenset({k})), node, ir.IndexMode.RAW)
+
     def callee_node(self, function: Context, call: ir.Call[ir.Solved]) -> int:
         """What the call can call."""
         match call.target:
@@ -3815,16 +3848,11 @@ class _Solver:
                 for j in range(REST + 1):
                     self.edge(self.pos(("va", function), j), self.pos(("b", function, result), j))
                 self.edge(self.pos(("b", function, result), 0), self.v(function, result))
+            case ir.FoldedAllocate(result, source, _):
+                self.allocate(function, op)
+                self.folded_stores(function, op)
             case ir.Allocate(result, source, _):
-                site = self.context_site(source.expression, function)
-                if op.hash:
-                    self.keyed_sites.add(site)
-                if not op.keys and not op.hash and op.array:
-                    # every entry positional: the length is the count, or waits on the trailing call's results
-                    self.dense_sites.add(site)
-                    if (function.function, result) not in self.appended:
-                        self.add(self.node(("lengths", site)), {Length(op.array)})
-                self.add(self.v(function, result), {Table(site)})
+                self.allocate(function, op)
             case ir.LoadIndex(result, owner, key, mode):
                 name = self.functions[function].constants.get(key)
                 if mode == ir.IndexMode.LUA and isinstance(name, bytes):

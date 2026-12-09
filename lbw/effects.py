@@ -142,6 +142,12 @@ class FunctionEffects:
                 return Effects(table_writes=origins,
                                array_writes=origins if self.flow.may_be_element_key(key) else frozenset(),
                                may_error=True, callbacks=access.invokes)
+            case ir.FoldedAllocate(result, contents=contents):
+                # its stores, as a constructor's own, into the table it builds, which no metatable redirects yet
+                origins = self.get(result) if len(contents) else frozenset()
+                elements = any(type(key) is int for key, _ in contents.entries())
+                return Effects(allocates=True, may_error=True, table_writes=origins,
+                               array_writes=origins if elements else frozenset())
             case ir.Allocate() | ir.Closure():
                 return Effects(allocates=True, may_error=True)
             case ir.Append(owner, _, _, _):

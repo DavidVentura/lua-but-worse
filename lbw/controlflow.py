@@ -202,9 +202,9 @@ def walked(function: ir.Function[ir.Solved], blocks: list[ir.Block[ir.Solved]],
 
 def without_unfinished_constructors(blocks: list[ir.Block[ir.Lowered]]) -> list[ir.Block[ir.Lowered]]:
     """The blocks without the constructors whose last store never runs: a field value that always fails leaves a
-    table nothing but the constructor's own stores ever sees."""
+    table nothing but the constructor's own stores ever sees. A folded table is built with what it holds."""
     needed = {op.result: len(op.keys) or op.fields for block in blocks for op in block.operations
-              if isinstance(op, ir.Allocate) and (op.keys or op.positional)}
+              if isinstance(op, ir.Allocate) and not isinstance(op, ir.FoldedAllocate) and (op.keys or op.positional)}
     finished = {op.owner for block in blocks for op in block.operations
                 if isinstance(op, ir.StoreIndex) and op.slot is not None and op.slot == needed[op.owner] - 1}
     unfinished = needed.keys() - finished
