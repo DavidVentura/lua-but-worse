@@ -161,8 +161,7 @@ class _StartOrder:
             function = self.functions[fid]
             invocations = self.invocations[fid] = Invocations(
                 self.summaries, lambda _: ANY, lambda _: ANY_SHAPE,
-                {value: op for block in function.blocks for op in block.operations for value in ir.results(op)},
-                function.constants)
+                {value: op for block in function.blocks for op in block.operations for value in ir.results(op)})
         return invocations.runs_code(op)
 
     def asked(self, fid: int, op: ir.Operation[ir.Solved]) -> int:

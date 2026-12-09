@@ -11,16 +11,15 @@ known, and the operations reading its value read the constant through what picks
 The flow's values are per context, and a body serves the contexts its entry is reached through (ValueFlow.body_value),
 so a value is a constant here only where it is the same constant in each of them.
 """
-from collections.abc import Iterator, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import Optional, TypeGuard, Union
 
 from . import ir
 from .builtin_facts import Builtin, Calls
 from .construction import first_metatables
-from .lattice import NUM, STR, TAB, Body, Shapes
+from .lattice import NUM, STR, TAB, Body
 from .resolve import Binding, LocalRef
-from .table_facts import Access, TableFacts
 from .valueflow import AbstractValue, Num, Primitive, Str, Table, ValueFlow, kinds
 
 _CONSTANTS = {Primitive.NIL: None, Primitive.FALSE: False, Primitive.TRUE: True}
@@ -43,12 +42,11 @@ class _Quiet:
 
     def __init__(self, fid: int, flow: ValueFlow, body: Body, facts: Mapping[str, Builtin]):
         self.fid, self.flow, self.body, self.facts = fid, flow, body, facts
-        self.tables = TableFacts(flow)
 
     def values(self, value: ir.Value) -> frozenset[AbstractValue]:
         return self.flow.body_value(self.fid, self.body, value)
 
-    def __call__(self, op: ir.Operation[ir.Lowered], constants: Mapping[ir.Value, object]) -> bool:
+    def __call__(self, op: ir.Operation[ir.Lowered]) -> bool:
         match op:
             case ir.Constant() | ir.Alias() | ir.Phi() | ir.Closure() | ir.Load():
                 return True
@@ -57,49 +55,17 @@ class _Quiet:
                 return True
             case ir.Compute():
                 return self.operator(op)
-            case ir.LoadIndex(_, owner, key, mode):
+            case ir.LoadIndex(_, owner):
                 owners = self.values(owner)
-                tables = [value for value in owners if isinstance(value, Table)]
-                if not owners or len(tables) != len(owners):
+                if not owners or not all(isinstance(value, Table) for value in owners):
                     return False
-                constant = constants.get(key)
-                named = constant if isinstance(constant, (bytes, int)) and not isinstance(constant, bool) else None
-                sites = frozenset(table.site for table in tables)
-                return not self.tables.index_invokes(Shapes(sites), mode, named) \
-                    and (mode == ir.IndexMode.RAW or all(self.chain_ends(site) for site in sites))
+                chain = self.flow.access_chain(self.fid, self.body, op)
+                return not chain.invokes and not self.flow.chain_cycles(chain)
             case ir.Call(_, ir.Builtin(name)):
                 facts = self.facts[name]
                 return not (facts.fails or facts.writes or facts.array_writes or facts.external or facts.suspends
                             or facts.calls != Calls.NEVER)
         return False
-
-    def chain_ends(self, site: int) -> bool:
-        """Whether every chain of __index tables from the site's tables ends: one that comes back round fails the read
-        once it has gone round often enough."""
-        # depth first with a stack of its own, as a chain can be longer than Python's stack is deep: a chain comes back
-        # round where it reaches a table still on the path to it
-        on_path = {site}
-        ended: set[int] = set()
-        path = [(site, self.next_handlers(site))]
-        while path:
-            below, handlers = path[-1]
-            handler = next(handlers, None)
-            if handler is None:
-                path.pop()
-                on_path.discard(below)
-                ended.add(below)
-                continue
-            if handler in on_path:
-                return False
-            if handler in ended:
-                continue
-            on_path.add(handler)
-            path.append((handler, self.next_handlers(handler)))
-        return True
-
-    def next_handlers(self, site: int) -> Iterator[int]:
-        return iter([handler.site for handler in self.flow.handlers(frozenset({site}), ("__index",))
-                     if isinstance(handler, Table)])
 
     def operator(self, op: ir.Compute[ir.Lowered]) -> bool:
         operands = [self.values(value) for value in op.inputs]
@@ -147,7 +113,7 @@ def settle(function: ir.Function[ir.Lowered], flow: ValueFlow, body: Body, facts
         for op in block.operations:
             results = ir.results(op)
             # a call gives its values as one, of which a pick is what takes the first
-            if isinstance(op, (ir.Constant, ir.Call)) or len(results) != 1 or not quiet(op, constants):
+            if isinstance(op, (ir.Constant, ir.Call)) or len(results) != 1 or not quiet(op):
                 operations.append(op)
                 continue
             known = _constant(quiet.values(results[0]))
@@ -271,10 +237,8 @@ class _Unobserved:
                 table = self.table(owner)
                 if table is None or not self.only(owner, table) or Primitive.NIL in self.quiet.values(key):
                     return None
-                named = self.constants.get(key)
-                writing = self.quiet.tables.indexing(Shapes(frozenset({self.site(table)})), mode,
-                                                     named if isinstance(named, bytes) else None, Access.WRITE)
-                if writing.invokes or writing.redirected.unknown or writing.redirected.sites:
+                writing = self.quiet.flow.access_chain(self.quiet.fid, self.quiet.body, op)
+                if writing.invokes or writing.redirected:
                     return None
                 return table
             case ir.SetMetatable(_, owner, metatable):
@@ -310,4 +274,4 @@ class _Unobserved:
                 return _plain(binding)
             case ir.StoreIndex() | ir.SetMetatable() if self.attached_to(op) is not None:
                 return True
-        return bool(ir.results(op)) and self.quiet(op, self.constants)
+        return bool(ir.results(op)) and self.quiet(op)

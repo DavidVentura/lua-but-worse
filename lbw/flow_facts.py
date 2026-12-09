@@ -8,8 +8,7 @@ from .bounds import Bound, access_bounds
 from .lattice import NIL, NONE, NUM, SCALAR, Body, Contents, Shapes, NO_SHAPES, TypeSummaries, constant_type, only
 from .results import ResultCount
 from .resolve import Binding, LocalRef, Resolution
-from .table_facts import Access, Indexing
-from .valueflow import REST, Context, Table, kinds
+from .valueflow import REST, AccessChain, Context, Table, kinds
 from .invocation import Invocations
 
 if TYPE_CHECKING:
@@ -80,8 +79,8 @@ class OperationFacts:
     invokes: bool
     lookup: bool = False
     custom_iteration: bool = False
-    local_access: Optional[Indexing] = None
-    sites_access: Optional[Indexing] = None
+    # where an index's or method call's chains of __index or __newindex tables take it
+    chain: Optional[AccessChain] = None
 
 
 # what an operation is known by among a function's facts: its first result, or its id if it gives none. Compiling
@@ -204,22 +203,24 @@ def project_body(function: ir.Function[ir.Lowered], summaries: TypeSummaries, bo
                                            for sources in (flow.body_bundle(function.index, body, op.result, position)
                                                            for position in range(REST + 1)))
     invocations = Invocations(summaries, lambda value: values.get(value, NONE),
-                              lambda value: shapes.get(value, NO_SHAPES), definitions, function.constants)
+                              lambda value: shapes.get(value, NO_SHAPES), definitions)
     facts = {}
     for op in operations:
-        lookup = invocations.lookup(op) if isinstance(op, ir.Call) else False
-        custom = invocations.custom(op.kind, op.table) if isinstance(op, ir.IteratorState) else \
-            invocations.custom_state(op.kind, op.state) if isinstance(op, (ir.IteratorControl, ir.IteratorNext)) else False
-        local_access = sites_access = None
-        if isinstance(op, ir.LoadIndex):
-            local_access = invocations.tables.indexing(shapes.get(op.owner, NO_SHAPES), op.mode,
-                                                       function.constants.get(op.key))
-        if isinstance(op, ir.StoreIndex):
-            key = function.constants.get(op.key)
-            local_access = invocations.tables.indexing(shapes.get(op.owner, NO_SHAPES), op.mode, key, Access.WRITE)
-            sites = Shapes(frozenset(v.site for v in flow.value(function.index, op.owner) if isinstance(v, Table)))
-            sites_access = invocations.tables.indexing(sites, op.mode, key, Access.WRITE)
-        facts[operation_key(op)] = OperationFacts(invocations.runs_code(op), lookup, custom, local_access, sites_access)
+        match op:
+            case ir.LoadIndex() | ir.StoreIndex():
+                chain = flow.access_chain(function.index, body, op)
+                facts[operation_key(op)] = OperationFacts(chain.invokes, chain=chain)
+            case ir.Call(_, ir.Method()):
+                chain = flow.access_chain(function.index, body, op)
+                facts[operation_key(op)] = OperationFacts(False, chain.invokes, chain=chain)
+            case ir.IteratorState():
+                facts[operation_key(op)] = OperationFacts(invocations.runs_code(op),
+                                                          custom_iteration=invocations.custom(op.kind, op.table))
+            case ir.IteratorControl() | ir.IteratorNext():
+                facts[operation_key(op)] = OperationFacts(invocations.runs_code(op),
+                                                          custom_iteration=invocations.custom_state(op.kind, op.state))
+            case _:
+                facts[operation_key(op)] = OperationFacts(invocations.runs_code(op))
     bounds = access_bounds(function)
 
     def within(owner: ir.Value, at: ir.Value | int, bound: Optional[Bound]) -> bool:

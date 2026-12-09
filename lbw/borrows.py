@@ -15,6 +15,7 @@ from .lattice import NIL, TAB, only
 from .resolve import Binding, FunctionInfo, GlobalRef, LocalRef, UpvalueRef
 from .table_writes import METATABLE_KEYS, Keys, OperationEffect, TableWrites
 from .uses import UNUSED_SKIPPED, Bundle, Uses
+from .valueflow import AccessChain
 
 if TYPE_CHECKING:
     from .codegen import Dispatch
@@ -80,7 +81,7 @@ class CartEffects:
     # the operators effects.py follows as calls
     callees: AbstractSet[ir.Value]
     writes: TableWrites
-    read_sites: Callable[[frozenset[int]], Optional[frozenset[int]]]
+    read_sites: Callable[[frozenset[int], AccessChain], Optional[frozenset[int]]]
     dispatches: Mapping[ir.Value, "Dispatch"]
     # globals the flow typed, which a read finds in G
     typed_globals: AbstractSet[str]
@@ -237,9 +238,11 @@ class _Borrows:
 
     def field_source(self, owner: ir.Value, key: ir.Value, result: ir.Value) -> Optional[FieldSource]:
         """Where a read of a table's key finds its value, when that's only fields of known tables."""
-        if not only(self.facts.get(owner), TAB | NIL) or self.facts.operation_facts[result].invokes:
+        facts = self.facts.operation_facts[result]
+        if not only(self.facts.get(owner), TAB | NIL) or facts.invokes:
             return None
-        sites = self.cart.read_sites(self.cart.writes.sites(self.function.index, owner))
+        assert facts.chain is not None
+        sites = self.cart.read_sites(self.cart.writes.sites(self.function.index, owner), facts.chain)
         keys = self.cart.writes.keys(self.function.index, key)
         return FieldSource(owner, keys | METATABLE_KEYS | {b"__index"}, sites)
 
@@ -247,7 +250,9 @@ class _Borrows:
         """Why a method call can free the closure it found before the method returns, if it can."""
         assert isinstance(op.target, ir.Method)
         receiver = op.arguments.prefix[0]
-        sites = self.cart.read_sites(self.cart.writes.sites(self.function.index, receiver))
+        chain = self.facts.operation_facts[op.result].chain
+        assert chain is not None
+        sites = self.cart.read_sites(self.cart.writes.sites(self.function.index, receiver), chain)
         return self.disturbs(op, FieldSource(receiver, frozenset({op.target.name}) | METATABLE_KEYS | {b"__index"},
                                              sites))
 

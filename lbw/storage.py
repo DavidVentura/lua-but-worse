@@ -462,9 +462,9 @@ class _Body:
                     ask(owner, HEAP)
                     ask(key, HEAP)
             case ir.StoreIndex(owner, key, value):
-                access = self.facts.operation_facts[operation_key(op)].local_access
-                assert access is not None
-                if access.invokes or access.redirected.sites or access.redirected.unknown:
+                chain = self.facts.operation_facts[operation_key(op)].chain
+                assert chain is not None
+                if chain.invokes or chain.redirected:
                     for each in (owner, key, value):
                         ask(each, HEAP)
                 else:

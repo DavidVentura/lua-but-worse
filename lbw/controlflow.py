@@ -7,12 +7,12 @@ from typing import Optional, Sequence, TypeGuard, TypeVar, cast
 from . import ir
 from .builtin_facts import Builtin
 from .known import settle
-from .lattice import Body, Shapes
+from .lattice import Body
 from .resolve import Binding, LocalRef
-from .table_facts import Access, TableFacts
+from .table_facts import TableFacts
 from .flow_facts import OperationKey, Ran, Reach, body_ran, operation_key
 from .table_writes import KeyClass, OperationEffect, OperationEffects, TableWrites, Writes
-from .valueflow import Context, Primitive, Table, ValueFlow
+from .valueflow import Context, Primitive, ValueFlow
 
 
 @dataclass(frozen=True)
@@ -340,18 +340,16 @@ class _Forwarding:
             return None
         return stored
 
-    def landing(self, owner: ir.Value, key: ir.Value, same: dict[ir.Value, ir.Value]) -> Optional[Field]:
+    def landing(self, op: ir.StoreIndex[ir.Lowered], same: dict[ir.Value, ir.Value]) -> Optional[Field]:
         """The field a write of a table whose metatables have __index stores to, where none of them has a __newindex
         that could take it: the table's own, as a raw write's."""
-        constant = self.constants.get(key)
-        if constant is None or self.plain(owner, ir.IndexMode.LUA) or not self.plain(owner, ir.IndexMode.RAW):
+        constant = self.constants.get(op.key)
+        if constant is None or self.plain(op.owner, ir.IndexMode.LUA) or not self.plain(op.owner, ir.IndexMode.RAW):
             return None
-        sites = frozenset(value.site for value in self.flow.value(self.fid, owner) if isinstance(value, Table))
-        writing = self.tables.indexing(Shapes(sites), ir.IndexMode.LUA, constant if isinstance(constant, bytes) else None,
-                                       Access.WRITE)
-        if writing.invokes or writing.redirected.unknown or writing.redirected.sites:
+        writing = self.flow.access_chain(self.fid, Body.GENERIC, op)
+        if writing.invokes or writing.redirected:
             return None
-        return same.get(owner, owner), constant, ir.IndexMode.RAW
+        return same.get(op.owner, op.owner), constant, ir.IndexMode.RAW
 
     def written(self, op: ir.Operation[ir.Lowered]) -> Writes:
         return self.operations[operation_key(op)].writes
@@ -437,7 +435,7 @@ class _Forwarding:
                 self.kept(fields, self.written(op))
                 self.known(fields, stored_field, value)
                 return None
-            case ir.StoreIndex(owner, key, value, ir.IndexMode.LUA) if (landed := self.landing(owner, key, same)) is not None:
+            case ir.StoreIndex(_, _, value, ir.IndexMode.LUA) if (landed := self.landing(op, same)) is not None:
                 self.kept(fields, self.written(op))
                 self.known(fields, landed, value)
                 return None

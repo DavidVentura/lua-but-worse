@@ -131,10 +131,10 @@ class TableWrites:
         for op in (op for block in function.blocks for op in block.operations):
             match op:
                 case ir.StoreIndex(_, key, _, _):
-                    access = scan.flow.operation_facts[operation_key(op)].sites_access
-                    assert access is not None
-                    anything |= access.invokes or access.redirected.unknown
-                    redirected.append(self.to_sites(access.redirected.sites, self.keys(fid, key)))
+                    chain = scan.flow.operation_facts[operation_key(op)].chain
+                    assert chain is not None
+                    anything |= chain.invokes
+                    redirected.append(self.to_sites(chain.redirected, self.keys(fid, key)))
                 case ir.Call() | ir.Compute() if op.result in scan.callees:
                     callees = scan.callees[op.result]
                     anything |= isinstance(op, ir.Call) and scan.flow.operation_facts[operation_key(op)].lookup
@@ -205,11 +205,11 @@ class TableWrites:
         scan = self.scans[fid]
         match op:
             case ir.StoreIndex(owner, key, _, _):
-                access = scan.flow.operation_facts[operation_key(op)].sites_access
-                assert access is not None
+                chain = scan.flow.operation_facts[operation_key(op)].chain
+                assert chain is not None
                 keys = self.keys(fid, key)
-                redirected = Write(None, self.to_sites(access.redirected.sites, keys))
-                return Writes(anything=access.invokes or access.redirected.unknown,
+                redirected = Write(None, self.to_sites(chain.redirected, keys))
+                return Writes(anything=chain.invokes,
                               writes=(self.written(fid, owner, keys), redirected))
             case ir.FoldedAllocate(result, contents=contents) if not op.fields and len(contents):
                 # as a constructor's stores without slots

@@ -134,14 +134,14 @@ class FunctionEffects:
             case ir.LoadIndex(_, owner, _, _):
                 return Effects(table_reads=self.get(owner), may_error=True, callbacks=self.runs_code(op))
             case ir.StoreIndex(owner, key, _, _):
-                access = self.flow.operation_facts[operation_key(op)].local_access
-                assert access is not None
+                chain = self.flow.operation_facts[operation_key(op)].chain
+                assert chain is not None
                 origins = self.get(owner)
-                if access.redirected.sites or access.redirected.unknown:
+                if chain.redirected:
                     origins |= frozenset({UNKNOWN_TABLE})
                 return Effects(table_writes=origins,
                                array_writes=origins if self.flow.may_be_element_key(key) else frozenset(),
-                               may_error=True, callbacks=access.invokes)
+                               may_error=True, callbacks=chain.invokes)
             case ir.FoldedAllocate(result, contents=contents):
                 # its stores, as a constructor's own, into the table it builds, which no metatable redirects yet
                 origins = self.get(result) if len(contents) else frozenset()
