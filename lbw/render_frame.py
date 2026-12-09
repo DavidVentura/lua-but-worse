@@ -40,8 +40,7 @@ class Frame(Renderer):
                 name = self.new_box()
                 self.emit(f"{name} = rt_box_new({arg});")
             else:
-                slot = self.slot()
-                self.permanent.add(slot)
+                slot = self.slots.bindings[binding]
                 name = self.slot_ref(slot)
                 self.emit(f"rt_store(&{name}, {arg});")
             self.bindings[binding] = (kind, name)
@@ -67,8 +66,7 @@ class Frame(Renderer):
                     self.declare(CType.VALUE, name, "RT_NIL_V")
                     self.values[op.result] = Emitted(Repr.SCALAR, name)
                 else:
-                    slot = self.slot()
-                    self.permanent.add(slot)
+                    slot = self.slots.values[op.result]
                     self.values[op.result] = Emitted(Repr.VALUE, self.slot_ref(slot), owned=slot)
 
     def assign_phi(self, phi: ir.Value, incoming: ir.Value) -> None:
@@ -88,14 +86,14 @@ class Frame(Renderer):
         self.lines = []
         self.emit("exit:;")
         if self.resumable:
-            self.emit(f"for (uint16_t i = 0; i < {max(self.nslots, 1)}; i++) rt_release(&{self.owned}[i]);")
+            self.emit(f"for (uint16_t i = 0; i < {max(self.slots.count, 1)}; i++) rt_release(&{self.owned}[i]);")
             if self.kept_varargs is not None:
                 self.emit(f"rt_values_drop({self.kept_varargs[0]}, {self.kept_varargs[1]});")
         else:
             for slot in sorted(self.exit_slots):
                 self.emit(f"rt_release(&{slot});")
             if self.cart.kind_checks == KindChecks.CHECKED:
-                self.emit(f"for (uint16_t i = 0; i < {max(self.nslots, 1)}; i++) rt_check_empty({self.owned}[i], {self.where()});")
+                self.emit(f"for (uint16_t i = 0; i < {max(self.slots.count, 1)}; i++) rt_check_empty({self.owned}[i], {self.where()});")
         for box in self.boxes:
             self.emit(f"if ({box}) rt_box_decref({box});")
         for builder in self.builders:
@@ -127,7 +125,7 @@ class Frame(Renderer):
             if keeps_record:
                 prologue.append(f"    rt_unwind_push(UNWIND, &H.base, {held}_release);")
         else:
-            prologue = [f"    rt_value {self.owned}[{max(self.nslots, 1)}] = {{0}};"]
+            prologue = [f"    rt_value {self.owned}[{max(self.slots.count, 1)}] = {{0}};"]
             prologue += [f"    rt_box* {box} = NULL;" for box in self.boxes]
             prologue += [f"    rt_builder {builder} = {{0}};" for builder in self.builders]
             if self.cart.kind_checks == KindChecks.CHECKED and self.owns_anything():
@@ -184,7 +182,7 @@ class Frame(Renderer):
         return record + header + prologue + body + ["    return;", "}"]
 
     def owns_anything(self) -> bool:
-        return self.nslots > 0 or bool(self.boxes or self.builders or self.expansions)
+        return self.slots.count > 0 or bool(self.boxes or self.builders or self.expansions)
 
     def released_fields(self, frame: str) -> list[str]:
         """Releasing what a frame owns past its slots, read through frame: its boxes, builders and expansions."""
@@ -200,7 +198,7 @@ class Frame(Renderer):
     def unwind_record(self, keeps_record: bool) -> tuple[list[str], str]:
         """The record a frame keeps on the unwind chain, and its release, for a frame that may run in a coroutine."""
         held = f"{self.c_name}_{self.native_entry.result.value[1]}_held" if self.native_entry else f"{self.c_name}_held"
-        fields = [CDeclaration(CType.VALUE, "r", str(max(self.nslots, 1)))]
+        fields = [CDeclaration(CType.VALUE, "r", str(max(self.slots.count, 1)))]
         fields += [CDeclaration(CType.BOX, self.field_name(box)) for box in self.boxes]
         fields += [CDeclaration(CType.BUILDER, self.field_name(builder)) for builder in self.builders]
         for array, count, _ in self.expansions:
@@ -209,7 +207,7 @@ class Frame(Renderer):
         if keeps_record:
             out += [f"static void {held}_release(rt_unwind* unwind) {{",
                     f"    {held}* H = ({held}*)unwind;",
-                    f"    for (uint16_t i = 0; i < {max(self.nslots, 1)}; i++) rt_release(&H->r[i]);"]
+                    f"    for (uint16_t i = 0; i < {max(self.slots.count, 1)}; i++) rt_release(&H->r[i]);"]
             out += ["    " + line for line in self.released_fields("H->")]
             out += ["}", ""]
         return out, held
@@ -218,7 +216,7 @@ class Frame(Renderer):
         """The function with every C local moved into a heap frame, so it can return at a suspension point and
         later re-enter there with all its state; its slots and boxes are what the frame owns."""
         frame = f"{self.c_name}_frame"
-        fields = [CDeclaration(CType.VALUE, "r", str(max(self.nslots, 1)))]
+        fields = [CDeclaration(CType.VALUE, "r", str(max(self.slots.count, 1)))]
         fields += [CDeclaration(CType.BOX, self.c_locals.raw(box)) for box in self.boxes]
         fields += [CDeclaration(CType.BUILDER, self.c_locals.raw(builder)) for builder in self.builders]
         fields += self.c_locals.fields
@@ -226,7 +224,7 @@ class Frame(Renderer):
             + ["    " + line for line in render_scratch(self.c_locals.scratch)] + [f"}} {frame};", ""]
         out += [f"static void {self.c_name}_release(rt_frame* frame) {{",
                 f"    {frame}* F = ({frame}*)frame;",
-                f"    for (uint16_t i = 0; i < {max(self.nslots, 1)}; i++) rt_release(&F->r[i]);"]
+                f"    for (uint16_t i = 0; i < {max(self.slots.count, 1)}; i++) rt_release(&F->r[i]);"]
         out += ["    " + line for line in self.released_fields("F->")]
         if self.kept_varargs is not None:
             out.append(f"    rt_values_drop({self.kept_varargs[0]}, {self.kept_varargs[1]});")

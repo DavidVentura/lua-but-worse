@@ -24,6 +24,7 @@ from .callplan import Routing, call_plans
 from .representation import CartReads, Repr, constant_repr, representations
 from .kindchecks import checked_kinds
 from .releases import FunctionWrites, release_plan, reference_holders
+from .frame_slots import frame_slots
 from .writes import CartWrites
 from .uses import Uses, result_bundles, value_uses
 from .slots import Counting, Kept
@@ -187,8 +188,6 @@ class Renderer:
         self.local_names: dict[str, bool] = {}
         self.parameter_names: set[str] = set()
         self.label_ids = 0
-        self.nslots = 0
-        self.free_slots: list[int] = []
         self.boxes: list[str] = []
         self.builders: list[str] = []
         # the array, count and fixed prefix of each expansion an error can leave live, which releasing the frame
@@ -204,7 +203,6 @@ class Renderer:
         self.values: dict[ir.Value, Emitted] = {}
         self.bindings: dict[Live, tuple[BindingKind, str]] = {}     # binding -> (kind, C name)
         self.binding_slot: dict[Live, int] = {}
-        self.permanent: set[int] = set()
         self.expanded: dict[ir.Value, tuple[str, str, int]] = {}
         # calls that give one value or none, passed on as the one value or nil to an entry that reads nil as missing
         self.iterators: dict[ir.Value, IteratorSlots] = {}
@@ -237,12 +235,6 @@ class Renderer:
         reference = self.c_locals.temporary(name) if self.resumable and local else self.c_locals.reference(name)
         self.local_names[reference] = local
         return reference
-
-    def block_local(self, value: ir.Value) -> bool:
-        if value not in self.definitions:
-            return False
-        block = self.definitions[value].position.block
-        return all(b == block for b, _ in self.uses.storage.get(value, []))
 
     def value_local(self, value: ir.Value) -> bool:
         if value not in self.definitions:
@@ -285,12 +277,6 @@ class Renderer:
         self.hoisted.append(f"rt_value {name}[{extent}];")
         for i, value in enumerate(values or ()):
             self.emit(f"{name}[{i}] = {value};")
-
-    def slot(self) -> int:
-        if self.free_slots:
-            return self.free_slots.pop()
-        self.nslots += 1
-        return self.nslots - 1
 
     def slot_ref(self, slot: int) -> str:
         return f"{self.owned}[{slot}]"
@@ -358,6 +344,9 @@ class Renderer:
                                      self.owners, self.reprs, self.holders, self.idioms, self.live, self.writes,
                                      FunctionWrites(self.native_entry.result if self.native_entry is not None else None,
                                                     self.closes_over))
+        self.slots = frame_slots(self.function, self.info, self.definitions, self.uses, self.bundles, self.locals,
+                                 self.idioms, self.walks, self.iterator_plans, self.call_plans, self.reprs,
+                                 self.releases, self.cart.dispatches[self.info.index])
 
     def closes_over(self, function: int) -> bool:
         """Whether a closure of the function is made with what it captures: one that runs and has upvalues."""
@@ -438,7 +427,7 @@ class Renderer:
         c = operand.code
         repr = self.reprs.values[value].repr
         if self.reprs.values[value].owned:
-            slot = self.slot()
+            slot = self.slots.values[value]
             self.fill_copy(self.slot_ref(slot), c, self.owners.values[value])
             self.values[value] = Emitted(repr, self.slot_ref(slot), owned=slot)
             return
@@ -475,7 +464,7 @@ class Renderer:
             self.declare(CType.VALUE, name, call)
             self.values[value] = Emitted(Repr.SCALAR, name)
             return
-        slot = self.slot()
+        slot = self.slots.values[value]
         self.fill(self.slot_ref(slot), call)
         self.values[value] = Emitted(Repr.VALUE, self.slot_ref(slot), owned=slot)
 
@@ -485,7 +474,7 @@ class Renderer:
             self.declare(CType.VALUE, name, "RT_NIL_V")
             self.values[value] = Emitted(Repr.SCALAR, name)
             return name
-        slot = self.slot()
+        slot = self.slots.values[value]
         self.values[value] = Emitted(Repr.VALUE, self.slot_ref(slot), owned=slot)
         return self.slot_ref(slot)
 
@@ -519,10 +508,8 @@ class Renderer:
         if e is None or e.owned is None:
             return
         self.emit(self.release_c(self.slot_ref(e.owned), self.owners.values[value]))
-        # a slot another pass through a loop writes again stays this value's, and one still live on another path
-        # through the function can't be handed out again here
-        if e.owned not in self.permanent and self.block_local(value):
-            self.free_slots.append(e.owned)
+        # the slot is handed out again (frame_slots), so whatever it holds next isn't this value's to release
+        if value in self.slots.reused:
             e.owned = None
 
     def take(self, value: ir.Value) -> Optional["Taken"]:
@@ -550,10 +537,7 @@ class Renderer:
             return
         e = self.values[taken.item]
         assert e.owned is not None, "a value's reference is taken from the slot it owns"
-        # a slot another pass through a loop writes again stays this value's, and one still live on another path
-        # through the function can't be handed out again here
-        if e.owned not in self.permanent and self.block_local(taken.item):
-            self.free_slots.append(e.owned)
+        if taken.item in self.slots.reused:
             e.owned = None
 
     def release_c(self, target: str, ownership: Ownership) -> str:
@@ -617,8 +601,7 @@ class Renderer:
         elif kind == BindingKind.ELEMENT:
             name = ""
         else:
-            slot = self.slot()
-            self.permanent.add(slot)
+            slot = self.slots.bindings[binding]
             name = self.slot_ref(slot)
         self.bindings[binding] = (kind, name)
         return kind, name
@@ -728,12 +711,10 @@ class Renderer:
         return Emitted(Repr.VALUE, argument_or_nil(len(self.info.params) + index))
 
     def release_bundle(self, bundle: ir.Value) -> None:
-        local = self.block_local(bundle)
         for item in self.bundle_items.get(bundle, []):
             if item.owned is not None:
                 self.emit(f"rt_release(&{self.slot_ref(item.owned)});")
-                if local:
-                    self.free_slots.append(item.owned)
+                if bundle in self.slots.reused:
                     item.owned = None
 
     def value_of(self, item: Emitted) -> str:

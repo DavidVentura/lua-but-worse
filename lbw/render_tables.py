@@ -342,13 +342,12 @@ class Tables(Arguments):
             inputs_c = self.new_label("in")
             self.array(inputs_c, str(len(run.inputs)), tuple(self.value_c(value) for value in run.inputs))
         # side by side, for the runtime to write them as one array
-        first = self.nslots
-        self.nslots += len(outputs)
-        for j, i in enumerate(outputs):
+        slots = [self.slots.values[run.tables[i].result] for i in outputs]
+        for slot, i in zip(slots, outputs):
             assert self.owners.values[run.tables[i].result] != Ownership.SCALAR
-            self.expect_empty(self.slot_ref(first + j))
-            self.values[run.tables[i].result] = Emitted(Repr.VALUE, self.slot_ref(first + j), owned=first + j)
-        outputs_c = f"&{self.slot_ref(first)}" if outputs else "NULL"
+            self.expect_empty(self.slot_ref(slot))
+            self.values[run.tables[i].result] = Emitted(Repr.VALUE, self.slot_ref(slot), owned=slot)
+        outputs_c = f"&{self.slot_ref(slots[0])}" if outputs else "NULL"
         self.emit(f"rt_tables_from_data({data}, {storages_c}, {inputs_c}, {outputs_c});")
         for table in run.tables:
             if table.result in self.uses:
@@ -376,7 +375,7 @@ class Tables(Arguments):
         refs = self.constructor_refs(arranged, checked)
         given_refs = self.constructor_refs(arranged, list(given))
         storage = self.storage_target(allocate.storage)
-        slot = self.slot()
+        slot = self.slots.values[result]
         target = self.slot_ref(slot)
         self.expect_empty(target)
         # the fields are written where the table keeps them, rather than gathered for the runtime to copy
@@ -541,7 +540,7 @@ class Tables(Arguments):
     def construct_array(self, result: ir.Value, allocate: ir.Allocate[ir.Lowered], values: Sequence[Member],
                         checked: list[int]) -> None:
         storage = self.storage_target(allocate.storage)
-        slot = self.slot()
+        slot = self.slots.values[result]
         target = self.slot_ref(slot)
         self.expect_empty(target)
         elements = self.new_label("f")
@@ -593,12 +592,12 @@ class Tables(Arguments):
             return
         if taken is None:
             self.store_metatable(op, self.value_c(owner))
-            slot = self.slot()
+            slot = self.slots.values[result]
             self.fill_copy(self.slot_ref(slot), self.value_c(owner), self.owners.values[owner])
             self.values[result] = Emitted(Repr.VALUE, self.slot_ref(slot), owned=slot)
             return
         self.store_metatable(op, taken.c)
-        slot = self.slot()
+        slot = self.slots.values[result]
         self.fill(self.slot_ref(slot), taken.c)
         self.give_up(taken)
         self.values[result] = Emitted(Repr.VALUE, self.slot_ref(slot), owned=slot)

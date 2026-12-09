@@ -63,8 +63,7 @@ class Loops(Renderer):
         plan = self.iterator_plans[op.result]
         match plan:
             case AllWalk():
-                table = self.slot()
-                self.permanent.add(table)
+                table = self.slots.loops[op.result].first
                 self.fill_copy(self.slot_ref(table), self.value_c(op.table), self.owners.values[op.table])
                 self.emit(f"rt_all_check({self.slot_ref(table)});")
                 if plan.walked == Walked.TABLES:
@@ -75,13 +74,11 @@ class Loops(Renderer):
                 self.declare(CType.NUMBER, cursor, "1")
                 last = None
                 if plan.keeps_last:
-                    last = self.slot()
-                    self.permanent.add(last)
+                    last = self.slots.last(op.result)
                     self.expect_empty(self.slot_ref(last))
                 state = AllLoop(table, cursor, plan, last)
             case TableWalk():
-                table = self.slot()
-                self.permanent.add(table)
+                table = self.slots.loops[op.result].first
                 self.fill_copy(self.slot_ref(table), self.value_c(op.table), self.owners.values[op.table])
                 self.emit(f"{WALK_CHECKS[op.kind]}({self.slot_ref(table)});")
                 self.reserve(op.result, self.walk_length(self.slot_ref(table)))
@@ -89,14 +86,11 @@ class Loops(Renderer):
                 self.declare(CType.NUMBER, cursor, "0")
                 last = None
                 if plan.keeps_last:
-                    last = self.slot()
-                    self.permanent.add(last)
+                    last = self.slots.last(op.result)
                     self.expect_empty(self.slot_ref(last))
                 state = WalkLoop(table, cursor, last)
             case CalledWalk():
-                base = self.nslots
-                self.nslots += 3
-                self.permanent.update({base, base + 1, base + 2})
+                base = self.slots.loops[op.result].first
                 builtin = "pairs" if op.kind == ir.IteratorKind.PAIRS else "ipairs"
                 array = self.new_label("a")
                 self.array(array, "1", (self.value_c(op.table),))
@@ -115,7 +109,7 @@ class Loops(Renderer):
         if isinstance(state, AllLoop):
             table = self.slot_ref(state.table)
             if state.plan.walked == Walked.STRINGS:
-                slot = self.slot()
+                slot = self.slots.item(op.result, 0)
                 self.fill(self.slot_ref(slot), f"rt_all_next_string({table}, &{state.cursor})")
                 self.bundle_items[op.result] = [Emitted(Repr.VALUE, self.slot_ref(slot), owned=slot)]
                 return
@@ -138,8 +132,7 @@ class Loops(Renderer):
             self.pairs_next(op, state, wanted)
             return
         base = state.triple
-        results = self.nslots
-        self.nslots += wanted
+        results = self.slots.item(op.result, 0)
         array = self.new_label("it")
         self.array(array, "2", (self.slot_ref(base + 1), self.value_c(op.control)))
         self.emit(f"rt_call(&{self.slot_ref(results)}, {wanted}, {self.slot_ref(base)}, {array}, 2);")
@@ -161,7 +154,7 @@ class Loops(Renderer):
             self.declare(CType.VALUE, key, f"rt_pairs_next({table}, {cursor}, {last}, NULL)")
             self.bundle_items[op.result] = [Emitted(Repr.VALUE, key)]
             return
-        slot = self.slot()
+        slot = self.slots.item(op.result, 1)
         self.expect_empty(self.slot_ref(slot))
         self.declare(CType.VALUE, key, f"rt_pairs_next({table}, {cursor}, {last}, &{self.slot_ref(slot)})")
         self.bundle_items[op.result] = [Emitted(Repr.VALUE, key), Emitted(Repr.VALUE, self.slot_ref(slot), owned=slot)]
@@ -179,7 +172,7 @@ class Loops(Renderer):
             self.declare(CType.VALUE, key, f"rt_ipairs_next_borrowed({table}, {cursor}, &{value})")
             self.bundle_items[op.result] = [Emitted(Repr.VALUE, key), Emitted(Repr.VALUE, value)]
             return
-        slot = self.slot()
+        slot = self.slots.item(op.result, 1)
         self.expect_empty(self.slot_ref(slot))
         self.declare(CType.VALUE, key, f"rt_ipairs_next({table}, {cursor}, &{self.slot_ref(slot)})")
         self.bundle_items[op.result] = [Emitted(Repr.VALUE, key),

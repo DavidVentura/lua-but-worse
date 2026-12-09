@@ -262,7 +262,7 @@ class FunctionEmitter(Calls, Tables, Loops, Frame):
             case GlobalRef(name) if name in self.cart.type_summaries.globals:
                 self.define(result, CReference(f"G[{self.cart.global_index(name)}]"))
             case GlobalRef(name) if self.cart.is_builtin(name):
-                slot = self.slot()
+                slot = self.slots.values[result]
                 wrapper = self.cart.builtin_wrapper(name)
                 self.emit(f"rt_closure_static(&{self.slot_ref(slot)}, {wrapper}, {self.cart.closure_handle(wrapper)});")
                 self.values[result] = Emitted(Repr.VALUE, self.slot_ref(slot), owned=slot)
@@ -275,7 +275,7 @@ class FunctionEmitter(Calls, Tables, Loops, Frame):
         from .codegen import CodegenError
         info = self.res_function(function)
         c_name = self.cart.function_name(info)
-        slot = self.slot()
+        slot = self.slots.values[result]
         target = self.slot_ref(slot)
         self.values[result] = Emitted(Repr.VALUE, target, owned=slot)
         if function in self.cart.unreached:

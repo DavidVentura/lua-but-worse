@@ -116,7 +116,6 @@ class Calls(Arguments):
         self.declare(CType.BOOLEAN, truth, f"rt_truthy({item.c})")
         if item.owned is not None:
             self.emit(f"rt_release(&{item.c});")
-            self.free_slots.append(item.owned)
             item.owned = None
         return truth
 
@@ -164,7 +163,8 @@ class Calls(Arguments):
             case TailCall():
                 self.tail_call(op)
             case OptionalValue(as_value):
-                self.pass_optional(op.result, self.native_call(op, self.reprs.routes[op.result]), as_value)
+                self.pass_optional(op.result, self.native_call(op, self.reprs.routes[op.result],
+                                                               self.slots.results[op.result][0]), as_value)
             case Expanded():
                 self.expand(op.result, lambda out, nout: self.call_into(op, out, nout))
             case Dispatched(dispatch, wanted):
@@ -174,7 +174,7 @@ class Calls(Arguments):
                 if route is None:
                     self.unplanned_call(op, otherwise)
                     return
-                native = self.native_call(op, route)
+                native = self.native_call(op, route, self.slots.results[op.result][0])
                 self.bundle_items[op.result] = [native] if wanted >= 1 or native.owned is not None else []
             case TailCall() | Expanded() | Fixed():
                 self.unplanned_call(op, plan)
@@ -190,12 +190,11 @@ class Calls(Arguments):
             case Fixed(0):
                 self.call_into(op, "NULL", "0")
             case Fixed(1):
-                target = self.result_slot_item()
+                target = self.result_slot_item(self.slots.item(op.result, 0))
                 self.call_into(op, f"&{target.c}", "1")
                 self.bundle_items[op.result] = [target]
             case Fixed(wanted):
-                base = self.nslots
-                self.nslots += wanted
+                base = self.slots.item(op.result, 0)
                 self.call_into(op, f"&{self.slot_ref(base)}", str(wanted))
                 self.bundle_items[op.result] = [Emitted(Repr.VALUE, self.slot_ref(base + i), owned=base + i)
                                                 for i in range(wanted)]
@@ -223,7 +222,8 @@ class Calls(Arguments):
         routes = self.reprs.targets[op.result]
         if not dispatch.tested:
             closure = f"rt_closure_get({callee})" if callee is not None else None
-            item = self.dispatch_target(op, dispatch.targets[0], routes[0], closure, wanted)
+            item = self.dispatch_target(op, dispatch.targets[0], routes[0], closure, wanted,
+                                        self.slots.results[op.result][0])
             if held is not None:
                 self.emit(f"rt_decref({held});")
             return [item] if wanted >= 1 or item.owned is not None else []
@@ -245,13 +245,12 @@ class Calls(Arguments):
                 assert value is not None, "a call telling its targets apart has the closure it tests"
                 test = self.identity_test(target, value, closure)
             self.emit(f"{lead}{{" if last else f"{lead}if ({test}) {{")
-            item = self.dispatch_target(op, target, route, closure, wanted)
+            item = self.dispatch_target(op, target, route, closure, wanted, self.slots.results[op.result][i])
             if out is not None:
                 self.take_item(out, item)
             elif item.owned is not None:
                 # a result nothing wants, which the branches can't each hand on
                 self.emit(f"rt_release(&{item.c});")
-                self.free_slots.append(item.owned)
             self.emit("}")
         if isinstance(op, ir.Compute):
             assert out is not None, "an operator gives its value"
@@ -284,7 +283,7 @@ class Calls(Arguments):
         """Where every branch of a dispatch that tells its targets apart gives its result: a comparison's truth, an
         operator's value, a call's one result."""
         if isinstance(op, ir.Call):
-            return self.result_slot_item() if wanted >= 1 else None
+            return self.result_slot_item(self.slots.item(op.result, 0)) if wanted >= 1 else None
         if op.operator.value in COMPARE:
             truth = self.new_label("c")
             self.declare(CType.BOOLEAN, truth, "false")
@@ -332,11 +331,12 @@ class Calls(Arguments):
         return f"{value}.tag == RT_FUN_PINNED && {value}.idx == {self.cart.closure_handle(name)}"
 
     def dispatch_target(self, op: ir.Call[ir.Lowered] | ir.Compute[ir.Lowered], target: int | str,
-                        route: Optional[NativeRoute], closure: Optional[str], wanted: int) -> Emitted:
+                        route: Optional[NativeRoute], closure: Optional[str], wanted: int,
+                        slot: Optional[int]) -> Emitted:
         """One target of a dispatched call called with its arguments: a cart function through its native entry,
         a builtin through the entry a call naming it would take."""
         if route is not None:
-            return self.native_call(op, route, closure)
+            return self.native_call(op, route, slot, closure)
         assert isinstance(target, str), "a dispatched function's native entry fits the call"
         arguments = known_passed(op)
         self.prepare_tail(arguments)
@@ -346,7 +346,8 @@ class Calls(Arguments):
             self.emit(f"{symbol}(NULL, 0, {args}, {n});")
             item = Emitted(Repr.SCALAR, "RT_NIL_V")
         else:
-            item = self.result_slot_item()
+            assert slot is not None, "a builtin's wanted result has a slot"
+            item = self.result_slot_item(slot)
             self.emit(f"{symbol}(&{item.c}, 1, {args}, {n});")
         self.finish_tail(op, arguments)
         return item
@@ -358,7 +359,6 @@ class Calls(Arguments):
             return
         if item.owned is not None:
             self.emit(f"{out.c} = {item.c}; {item.c} = RT_NIL_V;")
-            self.free_slots.append(item.owned)
             item.owned = None
             return
         self.emit(f"{out.c} = {self.value_of(item)};")
@@ -368,7 +368,7 @@ class Calls(Arguments):
         parts = self.idioms.joined_numbers[operation_key(op)]
         array = self.new_label("cat")
         self.array(array, str(len(parts)), tuple(self.value_c(v) for v in parts))
-        item = self.native_result(ReturnKind.SCALAR, f"rt_tonum_joined({array}, {len(parts)})", op.result)
+        item = self.native_result(ReturnKind.SCALAR, f"rt_tonum_joined({array}, {len(parts)})", op.result, None)
         if wanted is None:
             self.pass_optional(op.result, item, as_value)
             return
@@ -396,8 +396,7 @@ class Calls(Arguments):
         self.declare_expansion(CType.VALUES, array, inline)
         self.expanded[bundle] = (array, count, fixed)
 
-    def result_slot_item(self) -> Emitted:
-        slot = self.slot()
+    def result_slot_item(self, slot: int) -> Emitted:
         return Emitted(Repr.VALUE, self.slot_ref(slot), owned=slot)
 
     def call_into(self, op: ir.Call[ir.Lowered], out: str, nout: str) -> None:
@@ -490,7 +489,7 @@ class Calls(Arguments):
         self.emit(f"if ({call}) {{ F->base.resume_at = {k}; return; }}")
 
     def native_call(self, op: ir.Call[ir.Lowered] | ir.Compute[ir.Lowered], route: NativeRoute,
-                    closure: Optional[str] = None) -> Emitted:
+                    slot: Optional[int], closure: Optional[str] = None) -> Emitted:
         """The call made through a native entry or as numeric code, as its route says: its single result (an empty
         item for calls that give none). A call through a value, or an operator calling its metamethod, passes the C
         of the closure whose captures its target takes."""
@@ -559,7 +558,7 @@ class Calls(Arguments):
             elif entry.words is not None:
                 args += self.words(arguments, len(entry.params), entry.words)
         call = f"{symbol}({', '.join(args)})"
-        result = self.native_result(entry.result, call, op.result)
+        result = self.native_result(entry.result, call, op.result, slot)
         self.finish_tail(op, arguments)
         return result
 
@@ -585,7 +584,7 @@ class Calls(Arguments):
         # only the call reads it, so it needs no name and no place in a resumable frame
         return [f"(const int32_t[]){{{', '.join(items)}}}", str(len(items))]
 
-    def native_result(self, kind: "ReturnKind", call: str, value: ir.Value) -> Emitted:
+    def native_result(self, kind: "ReturnKind", call: str, value: ir.Value, slot: Optional[int]) -> Emitted:
         from .codegen import ReturnKind
         if kind == ReturnKind.NONE:
             self.emit(call + ";")
@@ -602,7 +601,7 @@ class Calls(Arguments):
             name = self.new_label("v", value)
             self.declare(CType.VALUE, name, call)
             return Emitted(Repr.SCALAR, name)
-        slot = self.slot()
+        assert slot is not None, "an owned result has a slot"
         self.fill(self.slot_ref(slot), call)
         return Emitted(Repr.VALUE, self.slot_ref(slot), owned=slot)
 
