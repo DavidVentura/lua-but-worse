@@ -14,8 +14,10 @@ from test_lbw_cases import ROOT
 from test_lbw_deterministic import cart_lua
 
 CONSOLE = (ROOT.parent / "src" / "console_api.h", "CONSOLE_API", "p8_", "CONSOLE_DIRECT_API")
-# the console's own carts: many contexts of few functions, chains of __index tables, all() and foreach walks
-CARTS = (ROOT.parent / "carts" / "celeste.p8", ROOT.parent / "carts" / "terranova.p8")
+# the console's own carts: many contexts of few functions, chains of __index tables, all() and foreach walks; and
+# carts where which context a call entered, or which calls kept apart were made first, once hung on the order
+CARTS = tuple(ROOT.parent / "carts" / f"{name}.p8" for name in ("celeste", "terranova", "nano_villager", "pumpkin",
+                                                                "rockets"))
 
 POINTS = '''
 function point(x) return {x=x, y=0} end

@@ -12,6 +12,7 @@ Shared captures, globals and allocation-site heap values are joined across reach
 """
 from __future__ import annotations
 
+import heapq
 import itertools
 import random
 from collections import Counter, defaultdict, deque
@@ -1169,7 +1170,6 @@ class _Schedule:
     pending: Callable[[], int]
     reaction: Callable[[], _Reaction]
     count: Callable[[], _CountReaction]
-    apart: Callable[[], "_CallsApart"]
     watchers: Callable[[list[_Watcher]], Iterable[_Watcher]]
 
 
@@ -1177,19 +1177,18 @@ def _either_end(queue: deque[_Queued], choice: random.Random) -> Callable[[], _Q
     return lambda: queue.popleft() if choice.random() < 0.5 else queue.pop()
 
 
-def _schedule(order: WorklistOrder, pending: deque[int], reactions: deque[_Reaction], counts: deque[_CountReaction],
-              apart: deque["_CallsApart"]) -> _Schedule:
+def _schedule(order: WorklistOrder, pending: deque[int], reactions: deque[_Reaction], counts: deque[_CountReaction]
+              ) -> _Schedule:
     # reactions were always taken last queued first, and the other queues first queued first
     match order:
         case Worklist.QUEUED:
-            return _Schedule(pending.popleft, reactions.pop, counts.popleft, apart.popleft, tuple)
+            return _Schedule(pending.popleft, reactions.pop, counts.popleft, tuple)
         case Worklist.REVERSED:
-            return _Schedule(pending.pop, reactions.popleft, counts.pop, apart.pop,
-                             lambda watchers: tuple(reversed(watchers)))
+            return _Schedule(pending.pop, reactions.popleft, counts.pop, lambda watchers: tuple(reversed(watchers)))
         case Shuffled(seed):
             choice = random.Random(seed)
             return _Schedule(_either_end(pending, choice), _either_end(reactions, choice), _either_end(counts, choice),
-                             _either_end(apart, choice), lambda watchers: choice.sample(watchers, len(watchers)))
+                             lambda watchers: choice.sample(watchers, len(watchers)))
     raise AssertionError(order)
 
 
@@ -1458,10 +1457,11 @@ class _Solver:
         # values a call reaches come in over many steps, and a call merged only after calling some of them on its own
         # would keep their contexts beside the merged one, each with its tables and accesses, though the merged call
         # gives its result all theirs give
-        self.apart: deque[_CallsApart] = deque()
-        schedule = _schedule(order, self.pending, self.reactions, self.count_pending, self.apart)
-        self.next_pending, self.next_reaction, self.next_count, self.next_apart = \
-            schedule.pending, schedule.reaction, schedule.count, schedule.apart
+        # by the rank of the operation they are of (apart_rank), with the ranks waiting as a heap
+        self.apart: dict[tuple[int, str, int, int], list[_CallsApart]] = {}
+        self.apart_ranks: list[tuple[int, str, int, int]] = []
+        schedule = _schedule(order, self.pending, self.reactions, self.count_pending)
+        self.next_pending, self.next_reaction, self.next_count = schedule.pending, schedule.reaction, schedule.count
         self.relevance = relevance(functions)
         # by context keyed by facts, the calls that entered it
         self.context_calls: dict[Context, list[_KeyedCall]] = defaultdict(list)
@@ -1487,6 +1487,8 @@ class _Solver:
         self.captured_vars: set[int] = set()
         # by syntactic call site, callee and entry, the call every context of the caller makes there
         self.site_calls: dict[tuple[object, ...], _KeyedCall] = {}
+        # by bundle, the calls whose keys grew since the solve last rested (enter_at_rest)
+        self.growing: dict[tuple[object, ...], _KeyedCall] = {}
         # contexts keyed by facts: by function, entry and key, and the key, the admission and the argument nodes
         # feeding each position of each
         self.keyed_contexts: dict[tuple[object, ...], Context] = {}
@@ -1866,10 +1868,7 @@ class _Solver:
                         if act is not None:
                             act()
                     continue
-                calls = self.next_apart()
-                if calls.still_apart():
-                    for callee in calls.callees:
-                        self.invoke(calls.key, callee, calls.args, calls.result)
+                self.make_apart()
                 continue
             if self.count_pending:
                 counted, count = self.next_count()
@@ -2416,12 +2415,28 @@ class _Solver:
     def key_watcher(self, call: _KeyedCall, part: _KeyPart) -> Callable[[frozenset[AbstractValue]], None]:
         def react(new: frozenset[AbstractValue]) -> None:
             if part.gain(map(self.key_value, new)):
-                self.enter_keyed(call)
+                self.enter_at_rest(call)
         return react
 
     def count_call(self, call: _KeyedCall, count: ResultCount) -> None:
         call.count = count
-        self.enter_keyed(call)
+        self.enter_at_rest(call)
+
+    def enter_at_rest(self, call: _KeyedCall) -> None:
+        """Which context a call enters is decided once the solve has nothing else to do: a context entered with
+        what a call held part way would stay behind once the call grows past it if other calls share it, and
+        which calls share one part way, and how far each has grown then, hangs on the order the solve takes its
+        work in."""
+        if call.by_site:
+            return
+        if not self.growing:
+            self.at_rest.append(self.decide_entries)
+        self.growing[call.bundle] = call
+
+    def decide_entries(self) -> Callable[[], None]:
+        growing = list(self.growing.values())
+        self.growing = {}
+        return lambda: self.enter_grown(growing)
 
     def call_facts(self, call: _KeyedCall) -> Optional[Key]:
         # an argument holding nothing yet is one the call can't be made with yet
@@ -2429,46 +2444,72 @@ class _Solver:
             return None
         return (call.count, tuple(frozenset(part.values) for part in call.parts))
 
-    def enter_keyed(self, call: _KeyedCall) -> None:
-        if call.by_site:
-            return
-        facts = self.call_facts(call)
-        if facts is None or facts == call.entered:
-            return
-        if sum(len(part.values) for part in call.parts) > KEY_VALUES:
+    def enter_grown(self, growing: list[_KeyedCall]) -> None:
+        """The calls whose keys grew enter the contexts of what they hold now, each decided from what every call
+        holds at once, so that which call goes first changes nothing: the calls of one key join its context, or grow
+        the one context whose every call moved to that key alike, or else make a new one; and a context all of whose
+        calls moved away together is retired."""
+        moving: dict[tuple[int, EntryMode, Key], list[_KeyedCall]] = defaultdict(list)
+        by_site: list[_KeyedCall] = []
+        left: dict[Context, None] = {}
+        for call in growing:
+            facts = self.call_facts(call)
+            if call.by_site or facts is None or facts == call.entered:
+                continue
+            if call.entered_contexts:
+                left[call.entered_contexts[-1]] = None
+            if sum(len(part.values) for part in call.parts) > KEY_VALUES:
+                by_site.append(call)
+                continue
+            moving[call.callee.function, call.entry, facts].append(call)
+        # what each key's calls enter is decided before any call moves, from the contexts the calls were in; a
+        # context another key's calls join keeps its key
+        found = {key: self.keyed_contexts.get(key) for key in moving}
+        joined = set(context for context in found.values() if context is not None)
+        grown = {key: self.grown_alike(calls, key[2], joined) for key, calls in moving.items() if found[key] is None}
+        for call in by_site:
             self.enter_by_site(call)
-            return
-        call.entered = facts
-        function = call.callee.function
-        last = call.entered_contexts[-1] if call.entered_contexts else None
-        found = self.keyed_contexts.get((function, call.entry, facts))
+        for (function, entry, facts), calls in moving.items():
+            for call in calls:
+                call.entered = facts
+            context = found[function, entry, facts]
+            if context is None:
+                context = grown[function, entry, facts]
+                if context is None:
+                    context = self.keyed_context(function, entry, facts, calls[0].relevant)
+                else:
+                    self.grow_context(context, facts)
+            for call in calls:
+                if not call.entered_contexts or call.entered_contexts[-1] is not context:
+                    self.join_context(call, context)
+        # a context keeps the calls that left it before, which still pass it what its key admits, until every call
+        # it has moves on at once
+        moved = {id(call) for calls in moving.values() for call in calls} | {id(call) for call in by_site}
+        for context in left:
+            if context not in self.retired and all(id(call) in moved and call.entered_contexts[-1] is not context
+                                                   for call in self.context_calls[context]):
+                self.retire(context)
+
+    def grown_alike(self, calls: list[_KeyedCall], facts: Key, joined: set[Context]) -> Optional[Context]:
+        """The context that takes the grown key of calls itself: the one context, of those the calls were in, all of
+        whose calls are among them, as deep as the key, and which no other calls join. Left with what its calls held
+        before, it would be a context no call is keyed by any more."""
+        moving = {id(call) for call in calls}
         depth = self.key_depth(facts)
-        if last is not None and self.context_calls[last] == [call]:
-            # a context only this call entered takes the call's grown arguments itself: left with what the call held
-            # before, it would be a context no call is keyed by any more
-            if found is None and self.context_depth[last] == depth:
-                self.grow_context(last, facts)
-                return
-            self.retire(last)
-        if found is not None:
-            self.join_context(call, found)
-            return
-        # likewise a context whose every call grew alike
-        if last is not None and self.context_depth[last] == depth and \
-                all(other.entered_contexts[-1] is last and self.call_facts(other) == facts
-                    for other in self.context_calls[last]):
-            for other in self.context_calls[last]:
-                other.entered = facts
-            self.grow_context(last, facts)
-            return
-        context = Context(function, ("facts", len(self.context_facts)), call.entry)
+        candidates = {call.entered_contexts[-1]: None for call in calls if call.entered_contexts}
+        alike = [context for context in candidates if context not in joined and self.context_depth[context] == depth
+                 and all(id(other) in moving and other.entered_contexts[-1] is context
+                         for other in self.context_calls[context])]
+        return alike[0] if len(alike) == 1 else None
+
+    def keyed_context(self, function: int, entry: EntryMode, facts: Key, relevant: tuple[int, ...]) -> Context:
+        context = Context(function, ("facts", len(self.context_facts)), entry)
         self.context_facts[context] = facts
-        self.context_depth[context] = depth
-        self.keyed_contexts[function, call.entry, facts] = context
+        self.context_depth[context] = self.key_depth(facts)
+        self.keyed_contexts[function, entry, facts] = context
         self.context_sources[context] = []
-        self.context_admitted[context] = {position: _Admitted(values)
-                                          for position, values in zip(call.relevant, facts[1])}
-        self.join_context(call, context)
+        self.context_admitted[context] = {position: _Admitted(values) for position, values in zip(relevant, facts[1])}
+        return context
 
     def key_depth(self, facts: Key) -> int:
         """How deep a context with these facts is: one deeper than the deepest context that made a table its key
@@ -2479,9 +2520,6 @@ class _Solver:
     def enter_by_site(self, call: _KeyedCall) -> None:
         """A call whose key would name more than KEY_VALUES runs in a context of its call site from then on."""
         call.by_site = True
-        for left in call.entered_contexts:
-            if left not in self.retired and self.context_calls[left] == [call]:
-                self.retire(left)
         context = Context(call.callee.function, call.key, call.entry)
         given = self.positions(("context args", context))
         if self.once(("context count", context, call.bundle)):
@@ -2599,6 +2637,37 @@ class _Solver:
                 return Reach.HANDLED, caller.function, operation
         return None
 
+    def keep_apart(self, calls: _CallsApart) -> None:
+        rank = self.apart_rank(calls.key)
+        if rank not in self.apart:
+            self.apart[rank] = []
+            heapq.heappush(self.apart_ranks, rank)
+        self.apart[rank].append(calls)
+
+    def make_apart(self) -> None:
+        """Makes the calls kept apart of the first operation in apart_rank's order, every one still apart: made one
+        at a time in the order they came, the first made would decide which later ones are still apart by what it
+        happened to be, and made all at once, every call one of them takes past MEGAMORPHIC would make its own
+        first."""
+        rank = heapq.heappop(self.apart_ranks)
+        waiting = [calls for calls in self.apart.pop(rank) if calls.still_apart()]
+        for calls in waiting:
+            for callee in calls.callees:
+                self.invoke(calls.key, callee, calls.args, calls.result)
+
+    @classmethod
+    def apart_rank(cls, key: tuple[object, ...]) -> tuple[int, str, int, int]:
+        """Where the calls kept apart of an operation come among the others: by its function and operation, which
+        are the same however the solve goes, the same for each context it runs in. The others' keys are named by
+        what the solve made first (contexts, store ids), so they are made together, before any operation."""
+        record = cls.reach_record(key)
+        if record is None:
+            return 0, "", 0, 0
+        reach, function, operation = record
+        if not isinstance(operation, ir.Value):
+            return 0, "", 0, 0
+        return 1, reach.value, function, operation.index
+
     def recorded_reach(self, record: tuple[Reach, int, ir.Value | int]) -> Reached:
         reach, function, operation = record
         if reach == Reach.CALLEES:
@@ -2628,7 +2697,7 @@ class _Solver:
                 callees.clear()
                 self.megamorphic(key, method, args, result, lambda value: True)
                 return
-            self.apart.append(_CallsApart(key, tuple(new), given, result, lambda: not merged))
+            self.keep_apart(_CallsApart(key, tuple(new), given, result, lambda: not merged))
         self.watch(self.node(("index results", access)), lambda new: call(new, args))
 
         def sites(new):
@@ -2681,7 +2750,7 @@ class _Solver:
                 reached.clear()
                 self.megamorphic(key, callee, args, result, accept)
                 return
-            self.apart.append(_CallsApart(key, tuple(accepted), args, result, lambda: not merged))
+            self.keep_apart(_CallsApart(key, tuple(accepted), args, result, lambda: not merged))
         self.watch(callee, react)
 
     def megamorphic(self, key: tuple, callee: int, args: list[int], result: tuple,
