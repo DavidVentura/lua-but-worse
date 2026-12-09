@@ -317,16 +317,48 @@ def test_split_of_a_constant_string_knows_its_pieces():
     numbers, mixed, kept, chars = "1,2,0x3", "1;a", "1,2", "ab"
     function main()
       local numbers, mixed, kept, chars = split(numbers), split(mixed, ";"), split(kept, ",", false), split(chars, "")
-      local n, m, k, c = numbers[1], mixed[1], kept[1], chars[1]
+      local n, m, s, k, c = numbers[1], mixed[1], mixed[2], kept[1], chars[1]
       return 0
     end
     ''')
     def kinds(name):
         return valueflow.kinds(flow.variable(variable(infos, "main", name))) & ~NIL
     assert kinds("n") == NUM
-    assert kinds("m") == NUM | STR
+    assert kinds("m") == NUM
+    assert kinds("s") == STR
     assert kinds("k") == STR
     assert kinds("c") == STR
+
+
+def test_a_read_at_a_position_finds_what_writes_at_it_put_there():
+    flow, infos = solved('''
+    t, moved, set, appended, inserted = {"name", 1, 2}, {"name", 1}, {}, {"name", true}, {"name", true}
+    function main()
+      t[2] = t[2] + 1
+      for i=3,4 do t[i] = true end
+      t[flr(rnd(9))] = nil
+      for i=0,2 do set[i] = false end
+      set[1] = 0
+      del(moved, "name")
+      add(appended, 1)
+      add(inserted, 1, 1)
+      local a, b, c, d, e, f, m, p, q = t[1], t[2], t[3], t[5], set[0], set[1], moved[2], appended[2], inserted[2]
+      return 0
+    end
+    ''')
+    def held(name):
+        return flow.variable(variable(infos, "main", name))
+    assert held("a") == {Str(b"name"), Primitive.NIL}
+    assert held("b") == {Primitive.NUMBER, Primitive.NIL}
+    assert held("c") == {Num(2 << 16), Primitive.TRUE, Primitive.NIL}
+    assert held("d") == {Primitive.NIL}
+    assert held("e") == {Primitive.FALSE, Primitive.NIL}
+    assert held("f") == {Primitive.FALSE, Num(0), Primitive.NIL}
+    # del moves the elements after the one it takes down a position
+    assert held("m") == {Str(b"name"), Num(1 << 16), Primitive.NIL}
+    # add puts what it adds at a position not known, and moves the elements only when given one
+    assert held("p") == {Primitive.TRUE, Num(1 << 16), Primitive.NIL}
+    assert held("q") == {Str(b"name"), Primitive.TRUE, Num(1 << 16), Primitive.NIL}
 
 
 def test_split_of_more_pieces_than_are_folded_one_by_one_keeps_its_strings():

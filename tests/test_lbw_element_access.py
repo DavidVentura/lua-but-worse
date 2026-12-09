@@ -21,7 +21,7 @@ function main()
     for i=1,3 do
         local a = {i,2,3}
         scale(a, 2)
-        s += dot(a, {4,5,i})
+        s += dot(a, {i+3,i+4,i})
     end
     printh(s)
     return 0
@@ -44,7 +44,7 @@ def test_an_element_proven_there_is_read_and_written_where_its_array_keeps_it(tm
     assert "_element_or_get(" not in dot and "rt_get" not in dot, dot
     assert len(re.findall(r"RT_ELEMENT\(rt_\w*table_of\(&TV, \w+\), int32_t, [012]\) = ", scale)) == 3, scale
     assert "rt_set_element" not in scale, scale
-    assert output(VECTORS, tmp_path, run_cart, checks) == ["144"]
+    assert output(VECTORS, tmp_path, run_cart, checks) == ["172"]
 
 
 INDEXED = '''
@@ -86,6 +86,6 @@ def test_a_checking_build_stops_at_an_element_access_of_an_array_of_another_kind
         source.write_text(c)
         run = runtime.run(runtime.build([source, runtime.runners[Runner.MAIN]], tmp_path / name / "cart"))
         if error is None:
-            assert run.returncode == 0 and run.stdout.splitlines() == ["144"], run.stdout + run.stderr
+            assert run.returncode == 0 and run.stdout.splitlines() == ["172"], run.stdout + run.stderr
         else:
             assert run.returncode != 0 and error in run.stdout + run.stderr, run.stdout + run.stderr

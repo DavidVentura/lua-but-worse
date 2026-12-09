@@ -30,8 +30,8 @@ from .resolve import GlobalRef, Var
 from .results import ResultCount
 from .slots import Bound, Counting, Elements, Holds, Kept, SlotKind
 from .table_writes import Key, KeyClass, Summary
-from .valueflow import GLOBALS, OTHER_KEYS, REST, AbstractValue, Coroutine, Fn, Iterator, Length, Native, Num, Primitive, \
-    Shuffled, Str, Table, ValueFlow, Walking, Worklist, WorklistOrder
+from .valueflow import GLOBALS, OTHER_KEYS, REST, AbstractValue, Coroutine, Fn, Iterator, Length, Native, Num, \
+    Positions, Primitive, Shuffled, Str, Table, ValueFlow, Walking, Worklist, WorklistOrder
 
 FORMAT = 1
 
@@ -412,6 +412,10 @@ def _site_facts(facts: _Facts, names: _Names, cart: CartGen, flow: ValueFlow) ->
         match held:
             case ("field", int(site), bytes(name)):
                 facts.may("field", f"{names.site(site)} {_bytes(name)}", names.values(flow.field(site, name)))
+            # reads at known positions look up keys a solve without positions has no lookups of; what they find is
+            # in what their results hold
+            case ("lookup", int(), Positions(), _):
+                continue
             case ("lookup", int(site), key, ir.IndexMode() as mode):
                 looked_up = "other" if key == OTHER_KEYS else names.value(key)
                 facts.may("lookup", f"{names.site(site)} {looked_up} {mode.name}", names.values(flow._get(held)))

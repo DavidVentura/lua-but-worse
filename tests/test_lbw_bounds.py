@@ -233,7 +233,7 @@ def test_a_class_whose_index_table_has_no_elements_reads_them_from_its_own_array
     function v2(x,y) return setmetatable({x or 0,y or 0},vt) end
     function vec(x,y) return {x=x,y=y} end
     function main()
-        local a=v2(1,2)
+        local a=v2(1+flr(rnd()),2+flr(rnd()))
         local b=vec(a[1],a[2])
         printh(b.x+b.y+a:len())
         return 0

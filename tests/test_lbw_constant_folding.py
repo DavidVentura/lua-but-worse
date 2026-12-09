@@ -160,7 +160,8 @@ def test_split_of_each_of_several_constant_strings_gives_their_pieces():
     function main() printh(parse("a,b")) printh(parse("c")) return 0 end
     ''')
     info = next(info for info in valueflow._infos(cart.res).values() if info.node is not None and info.node.name == "parse")
-    assert cart.flow.result(info.index, 0) == {Str(b"a"), Str(b"b"), Str(b"c")}
+    # the first piece of each, as a read of a position finds what is there
+    assert cart.flow.result(info.index, 0) == {Str(b"a"), Str(b"c")}
 
 
 def test_a_builtin_given_several_constants_at_once_is_its_own_model():

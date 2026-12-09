@@ -73,6 +73,8 @@ def test_chr_of_one_code_and_of_several(tmp_path, run_cart):
     source = '''
     function main()
         local codes={72,105,"33"}
+        -- a write at a key not known leaves no position a constant
+        codes[flr(rnd())+1]=codes[1]
         printh(chr(codes[1])..chr(codes[2])..chr(codes[3]))
         printh(chr(codes[1],codes[2],codes[3]))
         printh(tostr(chr(codes[1])==chr(72)))

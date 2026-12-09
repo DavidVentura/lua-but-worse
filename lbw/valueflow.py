@@ -255,8 +255,8 @@ KEY_DEPTH = 2
 # coroutines one cocreate makes, one per context it runs in, before the rest share one (_Solver.builtin)
 COROUTINE_CONTEXTS = 16
 # the nodes of a table site's sets the solved flow keeps by site, which a context's site gives its constructor's
-SITE_NODES = frozenset({"field", "fields", "elem", "strings", "others", "keys", "entries", "meta", "resized", "lengths",
-                        "lookup", "scattered"})
+SITE_NODES = frozenset({"field", "fields", "elem", "position", "unpositioned", "strings", "others", "keys", "entries",
+                        "meta", "resized", "lengths", "lookup", "scattered"})
 # the nodes of a site a clone of it (_Solver.clone) holds all of besides its own
 CLONED_NODES = SITE_NODES - {"entries", "lookup"}
 # the node of what an access's __index or __newindex calls can call
@@ -283,16 +283,54 @@ _KIND = {Primitive.NIL: NIL, Primitive.FALSE: FALSE, Primitive.TRUE: TRUE, Primi
          Primitive.STRING: STR}
 
 
-def _layout_key(k: AbstractValue):
-    """How a table's layout tells apart key k: by itself if a constant string or any number or string."""
+@dataclass(frozen=True)
+class Positions:
+    """The positions (POSITION_KEYS) a read or write of elements is at: a constant key's one, or every key a loop's
+    variable visits within a constant bound."""
+    keys: tuple[int, ...]
+
+
+# a key as reads and writes of a table's layout tell it apart (_layout_key, _number_key)
+Keyed = AbstractValue | Positions
+
+
+# integer keys from 0 to this are each a position of their own, which a table holds what is written at apart from its
+# other elements: a read of one finds what writes at it put there, and what writes at keys not known did. Past it a
+# key is any number's, as past FOLDED_PIECES a folded table's pieces are
+POSITION_KEYS = FOLDED_PIECES
+
+
+def _position(k: AbstractValue) -> Optional[int]:
+    """The position a number key is, if it is one."""
+    if type(k) is not Num:
+        return None
+    signed = (k.bits + (1 << 31)) % (1 << 32) - (1 << 31)
+    if signed & 0xFFFF or not 0 <= signed >> 16 <= POSITION_KEYS:
+        return None
+    return signed >> 16
+
+
+def _number_layout(k: Num) -> Positions | Primitive:
+    position = _position(k)
+    return Primitive.NUMBER if position is None else Positions((position,))
+
+
+def _numbered(k: object) -> bool:
+    """Whether a key as a layout tells it apart (_layout_key) is an element's."""
+    return k == Primitive.NUMBER or type(k) is Positions
+
+
+def _layout_key(k: Keyed):
+    """How a table's layout tells apart key k: by itself if a constant string or any number or string, and a number
+    by its position, or as any number."""
     if isinstance(k, Num):
-        return Primitive.NUMBER
-    return k if isinstance(k, Str) or k in (Primitive.NUMBER, Primitive.STRING) else OTHER_KEYS
+        return _number_layout(k)
+    return k if isinstance(k, (Str, Positions)) or k in (Primitive.NUMBER, Primitive.STRING) else OTHER_KEYS
 
 
-def _number_key(k: AbstractValue) -> AbstractValue:
-    """A key as a write tells it apart: every number is an element's."""
-    return Primitive.NUMBER if isinstance(k, Num) else k
+def _number_key(k: AbstractValue) -> Keyed:
+    """A key as a write tells it apart: every number is an element's, by its position or at any."""
+    return _number_layout(k) if isinstance(k, Num) else k
 
 
 def _functions(value: AbstractValue) -> bool:
@@ -1768,11 +1806,15 @@ class _Solver:
                 self.edge(clone_node, node)
 
     def site_node(self, family: str, site: int, rest: tuple[object, ...]) -> int:
-        """A site's node of family, made as the solve makes it: a field's makes the site's keys hold its name."""
-        if family == "field":
-            (name,) = rest
-            assert isinstance(name, bytes)
-            return self.field(site, name)
+        """A site's node of family, made as the solve makes it: a field's makes the site's keys hold its name, and a
+        position's takes what the site's writes at any key put there."""
+        match family, rest:
+            case "field", (bytes(name),):
+                return self.field(site, name)
+            case "position", (int(position),):
+                return self.position(site, position)
+            case "unpositioned", ():
+                return self.unpositioned(site)
         return self.node((family, site) + rest)
 
     def lasts(self, node: int) -> bool:
@@ -2141,7 +2183,46 @@ class _Solver:
         return self.field(site, name)
 
     def elements(self, site: int) -> int:
+        """Every element a table can hold, at whichever key."""
         return self.node(("elem", site))
+
+    def unpositioned(self, site: int) -> int:
+        """What writes at number keys not known to be one position put in a table: every position can hold it."""
+        key = ("unpositioned", site)
+        fresh = key not in self.ids
+        node = self.node(key)
+        if fresh:
+            self.edge(node, self.elements(site))
+        return node
+
+    def position(self, site: int, position: int) -> int:
+        """What a table can hold at a position."""
+        key = ("position", site, position)
+        fresh = key not in self.ids
+        node = self.node(key)
+        if fresh:
+            self.edge(node, self.elements(site))
+            self.edge(self.unpositioned(site), node)
+        return node
+
+    def stored_elements(self, site: int, where: Optional[Positions]) -> int:
+        """Where writes at the positions where, or at any key when None, put elements in a table."""
+        if where is None:
+            return self.unpositioned(site)
+        if len(where.keys) == 1:
+            return self.position(site, where.keys[0])
+        key = ("positions stored", site, where)
+        fresh = key not in self.ids
+        node = self.node(key)
+        if fresh:
+            for position in where.keys:
+                self.edge(node, self.position(site, position))
+        return node
+
+    def elements_moved(self, site: int) -> None:
+        """A builtin moving a table's elements between positions, as del does: any position can hold any of them."""
+        if self.once(("elements moved", site)):
+            self.edge(self.elements(site), self.unpositioned(site))
 
     def strings(self, site: int) -> int:
         """What writes with a key that is a string, but not a constant one, put in a table."""
@@ -2964,7 +3045,7 @@ class _Solver:
 
     def tables_and_keys(self, owner: int, field_key: int, first: Callable[[frozenset[int]], None],
                         react: Callable[[frozenset[int], frozenset], None],
-                        project: Callable[[AbstractValue], AbstractValue]):
+                        project: Callable[[AbstractValue], Keyed]):
         """Calls react with each batch of sites whose tables owner gains together and the keys field_key gains, as
         project tells them apart, once for each pair, and first with each batch once it has a key. An access can
         reach hundreds of tables with as many keys, so what it keeps is what it has seen of each rather than a
@@ -2983,7 +3064,7 @@ class _Solver:
         named = False
         fixed = self.fixed_key(field_key)
         # every site has had these, which a site that came later had all of then
-        sent: set[AbstractValue] = set()
+        sent: set[Keyed] = set()
         # the names waiting for the solve to rest
         waiting: set[Str] = set()
 
@@ -3043,7 +3124,7 @@ class _Solver:
         def react(sites, keys):
             for k in keys:
                 self.read_sites(key, sites, k, result, mode)
-            if bounded and mode == ir.IndexMode.LUA and any(k != Primitive.NUMBER for k in keys) \
+            if bounded and mode == ir.IndexMode.LUA and not all(map(_numbered, keys)) \
                     and self.once(("unbounded keys", key, sites)):
                 self.chain_calls(b"__index", key, sites, field_key, result)
         self.tables_and_keys(owner, field_key, first, react, _layout_key)
@@ -3076,11 +3157,12 @@ class _Solver:
                 self.add(result, NIL_VALUE)
         self.watch(owner, strings)
 
-    def read_sites(self, key: tuple, sites: frozenset[int], k: AbstractValue, result: int, mode: ir.IndexMode):
+    def read_sites(self, key: tuple, sites: frozenset[int], k: Keyed, result: int, mode: ir.IndexMode):
         self.add(self.node(("normal access", key)), {Primitive.TRUE})
         k = _layout_key(k)
-        if k == Primitive.NUMBER and key in self.bounded:
-            self.bounded_read(key, sites, k, result, mode)
+        if _numbered(k) and key in self.bounded:
+            positions = self.bound_positions(key) if k == Primitive.NUMBER else None
+            self.bounded_read(key, sites, k if positions is None else positions, result, mode)
             return
         self.edge(self.batch_union(("site lookups", k, mode), sites, lambda site: self.site_lookup(site, k, mode)),
                   result)
@@ -3188,7 +3270,7 @@ class _Solver:
             self.invoke_each(bundle, self.node((ACCESS_HANDLERS[b"__newindex"], key)),
                              self.positions(("vals",) + bundle), bundle, _functions, METAMETHODS_MEGAMORPHIC)
 
-    def site_lookup(self, site: int, k: AbstractValue, mode: ir.IndexMode) -> int:
+    def site_lookup(self, site: int, k: Keyed, mode: ir.IndexMode) -> int:
         """What reading k from site's tables gives at any access but a bounded one, following __index tables."""
         node = self.node(("site lookup", site, k, mode))
         if not self.once(("site lookup", site, k, mode)):
@@ -3232,7 +3314,7 @@ class _Solver:
         if node != merged:
             self.merge([merged, node])
 
-    def chain_member(self, site: int, k: AbstractValue) -> int:
+    def chain_member(self, site: int, k: Keyed) -> int:
         """What a read of k going along a chain of __index tables finds at site's tables: what they hold but nil, and
         nil where the chain can end at them. It's the same whichever read's chain they are on, and a cart whose
         every table's __index can be every other has as many reads on each table's chain as it has tables."""
@@ -3242,7 +3324,7 @@ class _Solver:
             self.missing_ends(site, k, node)
         return node
 
-    def missing_ends(self, site: int, k: AbstractValue, node: int):
+    def missing_ends(self, site: int, k: Keyed, node: int):
         """Adds nil to node once site's tables can miss k and a read of them can stop there: when a table can be
         without a metatable, or have one whose __index is nil. An __index function gives what the access calls it
         for, and an __index table is read on along the chain."""
@@ -3280,7 +3362,7 @@ class _Solver:
                        lambda handlers: self.add(node, NIL_VALUE) if Primitive.NIL in handlers else None)
         return node
 
-    def merged_lookup(self, k: AbstractValue, mode: ir.IndexMode) -> int:
+    def merged_lookup(self, k: Keyed, mode: ir.IndexMode) -> int:
         """What reading k from the tables of every merged chain of __index tables (follow_chain) gives."""
         node = self.node(("merged lookup", k, mode))
         if self.once(("merged lookup", k, mode)):
@@ -3344,16 +3426,16 @@ class _Solver:
         self.watch(chain, tables)
         self.watch(self.handlers(site, name), handlers)
 
-    def site_slots(self, site: int, k: AbstractValue) -> int:
+    def site_slots(self, site: int, k: Keyed) -> int:
         """What reading k from site's tables finds in them, a missing element's nil included."""
         node = self.node(("site slots", site, k))
         if self.once(("site slots", site, k)):
             self.slots_read(node, site, k)
-            if k == Primitive.NUMBER:
+            if _numbered(k):
                 self.add(node, NIL_VALUE)
         return node
 
-    def slots_read(self, node: int, site: int, k: AbstractValue):
+    def slots_read(self, node: int, site: int, k: Keyed):
         """What reading k finds in site's tables themselves, but for a missing element's nil."""
         if site == GLOBALS:
             # the builtins are globals too, though nothing in the cart assigns them
@@ -3372,6 +3454,9 @@ class _Solver:
                     self.add(node, NIL_VALUE)
             case Primitive.NUMBER:
                 self.edge(self.elements(site), node)
+            case Positions(keys):
+                for position in keys:
+                    self.edge(self.position(site, position), node)
             case Primitive.STRING:
                 self.edge(self.node(("fields", site)), node)
                 self.edge(self.strings(site), node)
@@ -3380,7 +3465,19 @@ class _Solver:
                 self.edge(self.others(site), node)
                 self.add(node, NIL_VALUE)
 
-    def bounded_read(self, key: tuple, sites: frozenset[int], k: AbstractValue, result: int, mode: ir.IndexMode):
+    def bound_positions(self, key: tuple[object, ...]) -> Optional[Positions]:
+        """The positions an access's bound holds its key to, if the bound is constant and every key it visits is
+        one: a numeric for's variable over a few known integers, and sums and products of it with constants."""
+        bound = self.bounded.get(key)
+        if bound is None or key in self.lapsed or not bound.constant():
+            return None
+        low, high = bound.low.offset, bound.high.offset
+        if low > high or low < 0 or high > POSITION_KEYS:
+            return None
+        keys = range(high, low - 1, -bound.stride) if bound.from_high else range(low, high + 1, bound.stride)
+        return Positions(tuple(sorted(keys)))
+
+    def bounded_read(self, key: tuple, sites: frozenset[int], k: Keyed, result: int, mode: ir.IndexMode):
         """What a bounded read of an element from sites' tables gives at this access, following __index chains, into
         result. What the access's __index calls give comes in once any table it reads asks a function, and the
         functions along the chains of all of them are gathered for the access: an access reading many tables would
@@ -3391,7 +3488,7 @@ class _Solver:
         if mode != ir.IndexMode.LUA:
             return
         read_keys = self.node(("read keys", key))
-        self.add(read_keys, {k})
+        self.add(read_keys, {Primitive.NUMBER if isinstance(k, Positions) else k})
         functions = self.node(("bounded chain functions", key))
         asked = self.node(("bounded asking functions", key))
         if self.once(("bounded read", key)):
@@ -3417,7 +3514,7 @@ class _Solver:
             self.handled_tables(self.asking(bound, site), b"__index", node)
         return node
 
-    def bounded_lookup(self, bound: Range, site: int, k: AbstractValue, mode: ir.IndexMode) -> int:
+    def bounded_lookup(self, bound: Range, site: int, k: Keyed, mode: ir.IndexMode) -> int:
         """What a read of an element bound holds for finds from site's tables, following __index tables, but for
         what __index functions give. Every access of the same range shares it: told apart, each would follow the
         chains again, which become one cycle when every table's __index can be every other table."""
@@ -3506,9 +3603,9 @@ class _Solver:
                 self.chain_calls(b"__index", key, sites, field_key, result)
 
         def react(sites, keys):
-            if Primitive.NUMBER in keys:
-                self.edge(self.batch_union(("site lookups", Primitive.NUMBER, mode), sites,
-                                           lambda site: self.site_lookup(site, Primitive.NUMBER, mode)), result)
+            for k in filter(_numbered, keys):
+                self.edge(self.batch_union(("site lookups", k, mode), sites, partial(self.site_lookup, k=k, mode=mode)),
+                          result)
         self.tables_and_keys(owner, field_key, first, react, _layout_key)
         if mode == ir.IndexMode.LUA:
             self.watch(owner, lambda new: self.add(result, NIL_VALUE)
@@ -3634,7 +3731,7 @@ class _Solver:
             if GLOBALS in batch and copy.names:
                 self.record_write(key, frozenset(copy.names))
             if copy.numbered:
-                self.stored_numbers(key, batch, mode, self.node(("copied elements", key)))
+                self.stored_numbers(key, batch, mode, self.node(("copied elements", key)), None)
             for site in tuple(copy.sources):
                 self.copy_tables(key, copy, site, batch, mode)
         self.each_table(self.v(function, start.result), walked)
@@ -3676,7 +3773,7 @@ class _Solver:
             return
         copy.numbered = True
         for batch in tuple(copy.batches):
-            self.stored_numbers(key, batch, mode, elements)
+            self.stored_numbers(key, batch, mode, elements, None)
 
     def decide_names(self, copy: _Copy, mode: ir.IndexMode) -> Optional[Callable[[], None]]:
         """Which names a copy copies by name, decided once the solve has nothing else to do, from every name it has
@@ -3746,25 +3843,26 @@ class _Solver:
                                    partial(self.site_stored, k=Primitive.STRING, mode=mode))
         self.edge_without(values, stored, NIL_VALUE)
 
-    def store_sites(self, key: tuple, sites: frozenset[int], k: AbstractValue, value: int, mode: ir.IndexMode):
+    def store_sites(self, key: tuple, sites: frozenset[int], k: Keyed, value: int, mode: ir.IndexMode):
         if k == Primitive.NIL:
             return
         if GLOBALS in sites and (isinstance(k, Str) or k == Primitive.STRING):
             self.record_write(key, {k})
         self.add(self.node(("normal access", key)), {Primitive.TRUE})
+        if isinstance(k, Positions) or k == Primitive.NUMBER:
+            self.stored_numbers(key, sites, mode, value, k if isinstance(k, Positions) else self.bound_positions(key))
+            return
         if _layout_key(k) == OTHER_KEYS:
             self.add(self.batch_spread(("tables keys",), sites, self.table_keys), {k})
-        if k == Primitive.NUMBER:
-            self.stored_numbers(key, sites, mode, value)
-            return
         self.edge(value, self.batch_spread(("sites stored", _layout_key(k), mode), sites,
                                            lambda site: self.site_stored(site, _layout_key(k), mode)))
 
-    def stored_numbers(self, key: tuple, sites: frozenset[int], mode: ir.IndexMode, value: int):
-        """What a write with number keys at this access stores in sites' tables. Every access writing at their end
-        or not, as the same sizing (number_sizing), shares one node for each batch of tables it gains
-        (numbers_stored): once calls are merged (megamorphic), most of the cart's accesses reach most of its
-        tables."""
+    def stored_numbers(self, key: tuple, sites: frozenset[int], mode: ir.IndexMode, value: int,
+                       where: Optional[Positions]):
+        """What a write with number keys at this access stores in sites' tables, at the positions where or at any
+        key. Every access writing at their end or not, as the same sizing (number_sizing), shares one node for each
+        batch of tables it gains (numbers_stored): once calls are merged (megamorphic), most of the cart's accesses
+        reach most of its tables."""
         if self.number_writes.setdefault(key, value) != value:
             raise AssertionError(f"an access writing number keys stores more than one value: {key}")
         # the __newindex functions along the chains are the access's own call (chain_calls), as for any other key
@@ -3774,7 +3872,7 @@ class _Solver:
         sizing = self.number_sizing(key)
         if isinstance(sizing, Bound):
             self.bounded_stores[key].append((sites, ends, mode))
-        self.edge(value, self.numbers_stored(sites, ends, mode, sizing))
+        self.edge(value, self.numbers_stored(sites, ends, mode, sizing, where))
 
     def number_sizing(self, key: tuple) -> "Sizing | Bound":
         """How a write with number keys at the access of key changes the length of the tables it writes: one
@@ -3789,25 +3887,26 @@ class _Solver:
     def lapse_store(self, key: tuple):
         """A write whose bound lapsed may resize every table it reached."""
         for sites, ends, mode in self.bounded_stores.pop(key, ()):
-            self.edge(self.number_writes[key], self.numbers_stored(sites, ends, mode, Sizing.RESIZES))
+            self.edge(self.number_writes[key], self.numbers_stored(sites, ends, mode, Sizing.RESIZES, None))
 
     def numbers_stored(self, sites: frozenset[int], ends: NumberStore, mode: ir.IndexMode,
-                       sizing: "Sizing | Bound") -> int:
+                       sizing: "Sizing | Bound", where: Optional[Positions]) -> int:
         """What writes with number keys store in sites' tables, following __newindex tables, where ends tells
         whether they write at their end and sizing how they change their length (size_elements). Every access
         writing the same way joins the node, as each that does writes all of sites' tables."""
-        return self.batch_spread(("numbers stored", ends, mode, sizing), sites,
-                                 lambda site: self.number_stored(site, ends, mode, sizing))
+        return self.batch_spread(("numbers stored", ends, mode, sizing, where), sites,
+                                 lambda site: self.number_stored(site, ends, mode, sizing, where))
 
-    def number_stored(self, site: int, ends: NumberStore, mode: ir.IndexMode, sizing: "Sizing | Bound") -> int:
+    def number_stored(self, site: int, ends: NumberStore, mode: ir.IndexMode, sizing: "Sizing | Bound",
+                      where: Optional[Positions]) -> int:
         """What writes with number keys store in site's tables, as numbers_stored: anywhere but at their end, a nil
         leaves a hole."""
-        key = ("number stored", site, ends, mode, sizing)
+        key = ("number stored", site, ends, mode, sizing, where)
         fresh = key not in self.ids
         node = self.node(key)
         if not fresh:
             return node
-        self.edge(node, self.elements(site))
+        self.edge(node, self.stored_elements(site, where))
         self.add(self.table_keys(site), NUMBER)
         # one that may resize anywhere leaves them scattered already
         if ends == NumberStore.ANYWHERE and sizing != Sizing.RESIZES:
@@ -3815,20 +3914,21 @@ class _Solver:
         self.size_elements(site, ends, sizing)
         if mode == ir.IndexMode.LUA:
             self.each_batch(self.handlers(site, b"__newindex"), lambda handlers: self.edge(node, self.batch_spread(
-                ("numbers chained", ends, mode, sizing), handlers,
-                lambda handler: self.number_chained(handler, ends, mode, sizing))))
+                ("numbers chained", ends, mode, sizing, where), handlers,
+                lambda handler: self.number_chained(handler, ends, mode, sizing, where))))
         return node
 
-    def number_chained(self, site: int, ends: NumberStore, mode: ir.IndexMode, sizing: "Sizing | Bound") -> int:
+    def number_chained(self, site: int, ends: NumberStore, mode: ir.IndexMode, sizing: "Sizing | Bound",
+                       where: Optional[Positions]) -> int:
         """What writes with number keys store in site's tables as a table along the __newindex chain of those they
         write: it's scattered whichever, as #t+1 is past the end of t, not of the table its __newindex takes the
         write to."""
-        key = ("number chained", site, ends, mode, sizing)
+        key = ("number chained", site, ends, mode, sizing, where)
         fresh = key not in self.ids
         node = self.node(key)
         if fresh:
             self.add(self.scattered(site), {Primitive.TRUE})
-            self.edge(node, self.number_stored(site, ends, mode, sizing))
+            self.edge(node, self.number_stored(site, ends, mode, sizing, where))
         return node
 
     def size_elements(self, site: int, ends: NumberStore, sizing: "Sizing | Bound"):
@@ -4446,24 +4546,31 @@ class _Solver:
             case ir.Alias(result, value):
                 self.edge(self.v(function, value), self.v(function, result))
             case ir.Append(owner, value, position, _):
-                # add at a position past #t+1 leaves a hole
-                self.each_table(self.v(function, owner), lambda site, value=value, position=position: (
-                    self.edge(self.v(function, value), self.elements(site)), self.add(self.table_keys(site), NUMBER),
-                    self.add(self.resized(site), {Primitive.TRUE}),
-                    self.add(self.scattered(site), {Primitive.TRUE}) if position is not None else None))
+                values, inserted = self.v(function, value), position is not None
+
+                def appended(site: int) -> None:
+                    self.edge(values, self.unpositioned(site))
+                    self.add(self.table_keys(site), NUMBER)
+                    self.add(self.resized(site), {Primitive.TRUE})
+                    if not inserted:
+                        return
+                    # add at a position past #t+1 leaves a hole, and moves the elements from there on up one
+                    self.add(self.scattered(site), {Primitive.TRUE})
+                    self.elements_moved(site)
+                self.each_table(self.v(function, owner), appended)
             case ir.AppendResults(owner, start, bundle):
                 # a constructor's trailing call results too, from key start on: as many as the call gives, and so a
                 # known length only when that count is
                 def append(site, bundle=bundle, start=start):
                     self.add(self.table_keys(site), NUMBER)
                     if (function, bundle) not in self.bundles:
-                        self.edge(self.v(function, bundle), self.elements(site))
+                        self.edge(self.v(function, bundle), self.unpositioned(site))
                         self.add(self.node(("lengths", site)), {Length(start)})
                         return
                     def counted(count):
                         given = REST + 1 if count.value is None else min(count.value, REST + 1)
                         for j in range(given):
-                            self.edge(self.bundled(function, bundle, j), self.elements(site))
+                            self.edge(self.bundled(function, bundle, j), self.unpositioned(site))
                             self.holes_with_nil(self.bundled(function, bundle, j), site)
                         self.add(self.node(("lengths", site)), {Length(None if count.value is None else start - 1 + count.value)})
                         if count.value is None:
@@ -4969,7 +5076,7 @@ class _Solver:
             every_kind = self.bits(NUMBER | STRING if True in conversions else STRING)
             # an unknown length is any length, and the pieces are of no other kinds (ArrayFacts.within): what a
             # choice adds then changes no answer, so a cart splitting many texts by many separators stops early
-            open_kinds = self.bits_held(self.elements(site)) & every_kind != every_kind
+            open_kinds = self.bits_held(self.unpositioned(site)) & every_kind != every_kind
             open_lengths = not self.bits_held(lengths) & unknown_length
             if not open_kinds and not open_lengths:
                 return
@@ -4985,7 +5092,7 @@ class _Solver:
                         found.add(shape[1])
                 if Length(None) in found and self.bits(kinds) & every_kind == every_kind:
                     break
-            self.add(self.elements(site), frozenset(kinds))
+            self.add(self.unpositioned(site), frozenset(kinds))
             self.add(lengths, frozenset(found))
         for position, node in enumerate(args):
             self.watch(node, partial(react, position))
@@ -5182,14 +5289,14 @@ class _Solver:
                     table = Table(site)
                     self.constructed[site] = {b"n"}
                     for source in args:
-                        self.edge(source, self.elements(site))
+                        self.edge(source, self.unpositioned(site))
                     self.add(self.written_field(site, b"n"), NUMBER)
                     self.add(self.table_keys(site), NUMBER)
                     self.add(out[0], {table})
                     nil_after(1)
                 case "ls":
                     self.constructed.setdefault(site, set())
-                    self.add(self.elements(site), STRING)
+                    self.add(self.unpositioned(site), STRING)
                     self.add(self.table_keys(site), NUMBER)
                     self.add(out[0], {Table(site)} | NIL_VALUE)
                     nil_after(1)
@@ -5235,7 +5342,15 @@ class _Solver:
                     self.invoke_each(key, args[2], pressed, ("ignored",) + key)
                     gives(NIL_VALUE)
                 case "add":
-                    self.each_table(args[0], lambda s: (self.edge(args[1], self.elements(s)), self.add(self.table_keys(s), NUMBER)))
+                    positioned = arity.value is None or arity.value > 2
+
+                    def added(site: int) -> None:
+                        self.edge(args[1], self.unpositioned(site))
+                        self.add(self.table_keys(site), NUMBER)
+                        if positioned:
+                            # given a position too, it moves the elements from there on up one
+                            self.elements_moved(site)
+                    self.each_table(args[0], added)
                     self.edge(args[1], out[0])
                     nil_after(1)
                     gives(NIL_VALUE, 0, 0)
@@ -5243,6 +5358,8 @@ class _Solver:
                     searched = self.node(("searched",) + key)
                     self.edge(args[1], searched)
                     self.each_table(args[0], lambda s: self.edge(self.elements(s), searched))
+                    if name == "del":
+                        self.each_table(args[0], self.elements_moved)
                     self.compared(key, searched)
                     if name == "count":
                         # a table's count, or nothing for anything else
@@ -5260,6 +5377,7 @@ class _Solver:
                     gives(NIL_VALUE)
                 case "deli":
                     self.each_table(args[0], lambda s: self.edge(self.elements(s), out[0]))
+                    self.each_table(args[0], self.elements_moved)
                     gives(NIL_VALUE)
                 case "rnd":
                     def picks(new):
@@ -5565,7 +5683,8 @@ class _Solver:
                     self.add(self.written_field(site, name), held)
                 case int() if not isinstance(k, bool):
                     self.add(self.table_keys(site), NUMBER)
-                    self.add(self.elements(site), held)
+                    position = _position(Num(k))
+                    self.add(self.elements(site) if position is None else self.position(site, position), held)
                 case _:
                     self.add(self.table_keys(site), {constant(k)})
                     self.add(self.others(site), held)

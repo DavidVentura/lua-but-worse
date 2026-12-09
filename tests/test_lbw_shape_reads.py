@@ -197,10 +197,10 @@ def test_index_metamethods_keep_element_reads_by_name(tmp_path, run_cart):
     main = function_body(compile_source(EVALUATOR, source, test_hooks=True), "main")
     # pts[1] lies within the constructor's length, so the read finds its element and its x is typed
     assert re.search(r"(\w+) = RT_ELEMENT\([^;]*\);\n *int32_t \w+ = rt_number_at\(rt_values_of\(&TV, \1\), \d+\);", main)
-    # pts[2] may miss and take what __index gives, so x is typed only on a table and read by name otherwise
-    assert re.search(r"(\w+) = rt_\w+_element_or_get\([^;]*\);\n *rt_value \w+ = \(rt_is_table\(\1\) \? "
-                     r"RT_NUM_BITS\(rt_number_at\(rt_values_of\(&TV, \1\), \d+\)\) : rt_get\(\1, RT_CONST_STR\(\d+\)\)\);", main)
-    assert main.count("rt_get(") == 1
+    # pts[2] may miss and take what __index gives, which at position 2 is only the vec, so x is typed there too
+    assert re.search(r"(\w+) = rt_\w+_element_or_get\([^;]*\);\n *int32_t \w+ = rt_number_at\(rt_table_values\(&TV, \1\), "
+                     r"\d+\);", main)
+    assert "rt_get(" not in main
     # all() gives only elements, each a vec
     assert re.search(r"(\w+) = rt_all_next_\w+\([^;]*\);[\s\S]*int32_t \w+ = rt_number_at\(rt_values_of\(&TV, \1\), \d+\);", main)
     run = run_cart(source, tmp_path)
