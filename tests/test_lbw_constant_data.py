@@ -40,7 +40,7 @@ def test_constructors_of_mixed_constants_copy_their_values_from_data(tmp_path, r
     function mixed() local t = {1, "a", true, "b", nil} return #t .. t[2] .. t[4] .. tostr(t[3]) end
     function same() local t = {1, "a", true, "b", nil} return #t end
     function stored(x) local t = {1, "a", true, x} return #t end
-    function main() printh(mixed()) printh(same()) printh(stored(4)) return 0 end
+    function main() printh(mixed()) printh(same()) printh(stored(rnd(1))) return 0 end
     '''
     generated = compile_source(EVALUATOR, src, test_hooks=True)
     # the same constants are one array in the cart's data however many constructors copy them

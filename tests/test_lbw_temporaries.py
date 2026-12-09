@@ -148,7 +148,7 @@ def test_scalar_call_and_operator_results_do_not_use_owned_slots():
     function scalar(x) local y = abs(x) return y end
     kept = scalar
     function main()
-        local a = scalar(3)
+        local a = scalar(rnd(3))
         local b = band(a, 3)
         local c = #{}
         return a, b, c

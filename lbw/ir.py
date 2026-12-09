@@ -729,6 +729,35 @@ class _Block:
 ConstantValue = bytes | int | bool | None
 
 
+def folded_allocation(result: Value, source: Source, contents: Contents, sizes: LuaSizes, construction: Construction,
+                      held: tuple[Value, ...] = ()) -> "FoldedAllocate[Solved]":
+    """The allocation making a folded table with what it holds, laid out as the cart's own constructor of those
+    constants would be: a layout of its names, or slots for its elements, when it has few."""
+    keys = [key for key, _ in contents.hash]
+    names = tuple(key for key in keys if type(key) is bytes)
+    layout = not contents.array and 0 < len(keys) <= MAX_KEYS and len(names) == len(keys)
+    elements = 0 < len(contents.array) <= MAX_ELEMENTS and not contents.hash
+    slotted = len(keys) if layout else len(contents.array) if elements else 0
+    return FoldedAllocate(result, source, slotted, keys=names if layout else (),
+                          array=0 if layout else len(contents.array), hash=0 if layout else len(keys),
+                          construction=construction, sizes=sizes, held=held, contents=contents)
+
+
+def flat_contents(table: FoldedTable) -> Contents:
+    """What a folded table holding no table holds."""
+    def scalar(item: Folded) -> Scalar:
+        assert not isinstance(item, FoldedTable), "a nested table isn't folded"
+        return item
+    return Contents(tuple(map(scalar, table.array)), tuple((scalar(key), scalar(item)) for key, item in table.hash))
+
+
+def spread_allocation(allocate: "Allocate[Stage]", start: int, count: int) -> "Allocate[Stage]":
+    """A constructor whose trailing call gave count results, stored from key start on."""
+    # SETLIST grows Lua's array part to hold what the call gave
+    listed = start - 1 + count
+    return replace(allocate, array=listed, sizes=replace(allocate.sizes, array=max(allocate.sizes.array, listed)))
+
+
 class Lowerer:
     def __init__(self, res: Resolution, info: FunctionInfo, known_globals: dict[str, FunctionInfo],
                  is_builtin: Callable[[str], bool], folder: Folder, may_equal: bool):
@@ -737,6 +766,11 @@ class Lowerer:
         self.folder = folder
         # a folded call's results, each a constant or a folded table, which whatever takes its results takes
         self.spread: dict[Value, tuple[Value, ...]] = {}
+        # what the evaluator gives each builtin call whose arguments are constants, by its results, for the calls of
+        # cart functions folded here alone: the flow folds the builtin calls themselves (valueflow.fold_builtin)
+        self.evaluated: dict[Value, tuple[Folded, ...]] = {}
+        # the call and the position each value picked from a call's results is
+        self.picked: dict[Value, tuple[Value, int]] = {}
         # folded tables, made where their call was only if something other than another fold takes them
         self.folded_tables: dict[Value, tuple[FoldedTable, Source, int, int]] = {}
         # locals assigned a constant once and never again
@@ -839,6 +873,7 @@ class Lowerer:
             return self.constant()
         result = self.value()
         self.emit(Pick(result, args.tail, index - len(args.prefix)))
+        self.picked[result] = (args.tail, index - len(args.prefix))
         return result
 
     def expr(self, e: ast.Expr) -> Value:
@@ -901,10 +936,8 @@ class Lowerer:
                         if expanded and value in self.spread:
                             for offset, spread in enumerate(self.spread[value]):
                                 self.emit(StoreIndex(result, self.constant((position - 1 + offset) << 16), spread, IndexMode.RAW))
-                            # SETLIST grows Lua's array part to hold what the call gave
-                            listed = positional - 1 + len(self.spread[value])
-                            sizes = replace(allocate.sizes, array=max(allocate.sizes.array, listed))
-                            allocated_in.operations[allocated_at] = replace(allocate, array=listed, sizes=sizes)
+                            allocated_in.operations[allocated_at] = spread_allocation(allocate, position - 1,
+                                                                                      len(self.spread[value]))
                             continue
                         if expanded:
                             self.emit(AppendResults(result, position - 1, value))
@@ -1001,8 +1034,8 @@ class Lowerer:
         if start is not None:
             self.started(start, result)
             return result
-        if builtin is not None and self.fold(e, args, result, lambda inputs: self.folder.fold(builtin, inputs)):
-            return result
+        if builtin is not None:
+            self.evaluate_builtin(builtin, args, result)
         if global_name is not None and callee is not None and self.folder.folds_function(global_name) \
                 and self.fold(e, args, result, lambda inputs: self.folder.fold_function(global_name, inputs)):
             return result
@@ -1054,17 +1087,8 @@ class Lowerer:
         """Works the call out at compile time with `evaluate` if every argument is a constant, giving result as a
         bundle of its results; a table among the arguments is a folded call's own, which nothing else can have
         changed."""
-        if args.tail is not None:
-            return False
-        inputs: list[Folded] = []
-        for value in args.prefix:
-            if value in self.constants:
-                inputs.append(self.constants[value])
-            elif value in self.folded_tables:
-                inputs.append(self.folded_tables[value][0])
-            else:
-                return False
-        evaluation = evaluate(tuple(inputs))
+        inputs = self.folded_inputs(args)
+        evaluation = None if inputs is None else evaluate(inputs)
         if evaluation is None:
             return False
         # a table as a key would be a new one, which no lookup with the cart's own table finds
@@ -1080,6 +1104,33 @@ class Lowerer:
             self.emit(Call(made, Builtin(name), arguments, source))
         self.spread[result] = tuple(self.folded_value(self.source(e), item) for item in evaluation.results)
         return True
+
+    def folded_inputs(self, args: Arguments) -> Optional[tuple[Folded, ...]]:
+        """The arguments as the evaluator takes them, if each is a constant, a folded call's table or a result of a
+        builtin call the evaluator worked out."""
+        inputs: list[Folded] = []
+        for value in args.prefix:
+            if value in self.constants:
+                inputs.append(self.constants[value])
+            elif value in self.folded_tables:
+                inputs.append(self.folded_tables[value][0])
+            elif value in self.picked and self.picked[value][0] in self.evaluated:
+                call, index = self.picked[value]
+                results = self.evaluated[call]
+                inputs.append(results[index] if index < len(results) else None)
+            else:
+                return None
+        if args.tail is None:
+            return tuple(inputs)
+        if args.tail not in self.evaluated:
+            return None
+        return tuple(inputs) + self.evaluated[args.tail]
+
+    def evaluate_builtin(self, name: str, args: Arguments, result: Value) -> None:
+        inputs = self.folded_inputs(args)
+        evaluation = None if inputs is None else self.folder.fold(name, inputs)
+        if evaluation is not None:
+            self.evaluated[result] = evaluation.results
 
     def folded_value(self, source: Source, item: Folded) -> Value:
         """A value of what a folded call gave: a constant, or a table built here by a constructor of `source`."""
@@ -1172,17 +1223,9 @@ class Lowerer:
             assert not isinstance(key, FoldedTable), "a fold giving a table keyed by a table isn't taken"
             return key
 
-        array = tuple(piece(item) for item in table.array)
-        contents = Contents(array, tuple((scalar(key), piece(item)) for key, item in table.hash))
-        keys = [key for key, _ in contents.hash]
-        names = tuple(key for key in keys if type(key) is bytes)
-        layout = not table.array and 0 < len(keys) <= MAX_KEYS and len(names) == len(keys)
-        elements = 0 < len(table.array) <= MAX_ELEMENTS and not table.hash
-        slotted = len(keys) if layout else len(table.array) if elements else 0
-        operations.append(FoldedAllocate(result, source, slotted, keys=names if layout else (),
-                                         array=0 if layout else len(table.array), hash=0 if layout else len(keys),
-                                         construction=construction, sizes=table.sizes, held=tuple(held),
-                                         contents=contents))
+        contents = Contents(tuple(piece(item) for item in table.array),
+                            tuple((scalar(key), piece(item)) for key, item in table.hash))
+        operations.append(folded_allocation(result, source, contents, table.sizes, construction, tuple(held)))
         return operations
 
     def make_folded_tables(self) -> None:

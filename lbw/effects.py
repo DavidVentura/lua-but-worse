@@ -11,7 +11,7 @@ from .loops import domains
 from .types import FunctionAnalyses
 from .flow_facts import FunctionFacts, Reach, operation_key
 from .effect_flow import EffectFlow, EffectInputs, Running, solve_effects
-from .valueflow import GLOBALS, AbstractValue, Primitive, Str, Table, ValueFlow, kinds
+from .valueflow import GLOBALS, AbstractValue, Num, Primitive, Str, Table, ValueFlow, kinds
 
 
 if TYPE_CHECKING:
@@ -194,7 +194,7 @@ def write_key(value: AbstractValue) -> Key:
     told apart from each other."""
     if isinstance(value, Str):
         return value.value
-    if value == Primitive.NUMBER:
+    if value == Primitive.NUMBER or isinstance(value, Num):
         return KeyClass.NUMBERS
     if value == Primitive.STRING:
         return KeyClass.STRINGS

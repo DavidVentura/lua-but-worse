@@ -22,49 +22,49 @@ def field_reads(source: str, function: str = "f") -> int:
 def test_a_field_read_again_across_builtins_is_the_first_read():
     assert field_reads('''
     function f(p) printh(p.x * cos(0.1) + p.x * sin(0.1)) end
-    function main() f({x=1}) return 0 end
+    function main() f({x=rnd(1)}) return 0 end
     ''') == 1
 
 
 def test_a_field_read_after_a_write_is_what_was_written():
     assert field_reads('''
     function f(p) p.x = 3 printh(p.x) end
-    function main() f({x=1}) return 0 end
+    function main() f({x=rnd(1)}) return 0 end
     ''') == 0
 
 
 def test_a_constructor_field_is_what_the_constructor_gave():
-    assert field_reads('function main() local p = {x=1, y=2} printh(p.x + p.y) return 0 end', 'main') == 0
+    assert field_reads('function main() local p = {x=rnd(1), y=rnd(2)} printh(p.x + p.y) return 0 end', 'main') == 0
 
 
 def test_a_call_that_may_write_the_table_reads_it_again():
     assert field_reads('''
     function set(t) t.x = 9 end
     function f(p) local a = p.x set(p) printh(a + p.x) end
-    function main() f({x=1}) return 0 end
+    function main() f({x=rnd(1)}) return 0 end
     ''') == 2
 
 
 def test_a_call_building_only_its_own_tables_keeps_what_is_known():
     assert field_reads('''
-    function make() return {x=5} end
+    function make() return {x=rnd(5)} end
     function f(p) local a = p.x local m = make() printh(a + p.x + m.x) end
-    function main() f({x=1}) return 0 end
+    function main() f({x=rnd(1)}) return 0 end
     ''') == 2
 
 
 def test_tables_with_a_metatable_are_read_every_time():
     assert field_reads('''
     function f(p) printh(p.x + p.x) end
-    function main() f(setmetatable({}, {__index = {x = 1}})) return 0 end
+    function main() f(setmetatable({}, {__index = {x = rnd(1)}})) return 0 end
     ''') == 2
 
 
 def test_a_boxed_local_is_read_every_time():
     assert field_reads('''
     function main()
-        local p = {x = 1}
-        local swap = function() p = {x = 2} end
+        local p = {x = rnd(1)}
+        local swap = function() p = {x = rnd(2)} end
         local a = p.x
         swap()
         printh(a + p.x)
@@ -79,63 +79,63 @@ def test_a_value_known_on_only_one_path_is_read_again():
         if c then printh(p.x) end
         printh(p.x)
     end
-    function main() f({x=1}, true) f({x=2}, false) return 0 end
+    function main() f({x=rnd(1)}, true) f({x=rnd(2)}, false) return 0 end
     ''') == 2
 
 
 def test_a_value_that_may_be_nil_is_a_table_once_a_read_of_it_went_through():
     assert field_reads('''
     function f(p) printh(p.x + p.x) end
-    function main() f({x=1}) f(nil) return 0 end
+    function main() f({x=rnd(1)}) f(nil) return 0 end
     ''') == 1
 
 
 def test_a_string_is_read_every_time():
     assert field_reads('''
     function f(p) printh(p.x) printh(p.x) end
-    function main() f({x=1}) f("text") return 0 end
+    function main() f({x=rnd(1)}) f("text") return 0 end
     ''') == 2
 
 
 def test_a_write_through_a_global_holding_the_parameter_reads_it_again():
     assert field_reads('''
     function f(p) local a = p.x g.x = 2 printh(a + p.x) end
-    function main() g = {x=1} f(g) return 0 end
+    function main() g = {x=rnd(1)} f(g) return 0 end
     ''') == 2
 
 
 def test_a_write_to_a_table_built_elsewhere_keeps_what_is_known():
     assert field_reads('''
     function f(p) local a = p.x other.x = 2 printh(a + p.x) end
-    function main() other = {x=0} f({x=1}) return 0 end
+    function main() other = {x=rnd(0)} f({x=rnd(1)}) return 0 end
     ''') == 1
 
 
 def test_a_write_by_another_key_to_the_same_site_keeps_what_is_known():
     assert field_reads('''
     function f(p, q) local a = p.x q.y = 2 printh(a + p.x) end
-    function main() local t = {x=1, y=1} f(t, t) return 0 end
+    function main() local t = {x=rnd(1), y=rnd(1)} f(t, t) return 0 end
     ''') == 1
 
 
 def test_add_changes_only_number_keys():
     assert field_reads('''
     function f(p) local a, b = p.x, p[1] add(p, 5) printh(a + p.x + b + p[1]) end
-    function main() f({x=1}) return 0 end
+    function main() f({x=rnd(1)}) return 0 end
     ''') == 3
 
 
 def test_rawset_changes_the_key_it_names():
     assert field_reads('''
     function f(p, k) local a, b = p.x, p.y rawset(p, k, 5) printh(a + p.x + b + p.y) end
-    function main() f({x=1, y=2}, "x") f({x=1, y=2}, "z") return 0 end
+    function main() f({x=rnd(1), y=rnd(2)}, "x") f({x=rnd(1), y=rnd(2)}, "z") return 0 end
     ''') == 3
 
 
 def test_a_computed_key_changes_every_name_and_a_number_only_number_keys():
     assert field_reads('''
     function f(p, k, i) local a = p.x p[i] = 1 local b = p.x p[k] = 1 printh(a + b + p.x) end
-    function main() f({x=1}, "x", 2) f({x=1}, "z", 3) return 0 end
+    function main() f({x=rnd(1)}, "x", 2) f({x=rnd(1)}, "z", 3) return 0 end
     ''') == 2
 
 
@@ -143,36 +143,36 @@ def test_a_callee_writing_a_table_reached_through_a_field_of_one_built_here_read
     assert field_reads('''
     function h(t) t.child.x = 9 end
     function f(old) local a = old.x local t = {child = old} h(t) printh(a + old.x) end
-    function main() f({x=1}) return 0 end
+    function main() f({x=rnd(1)}) return 0 end
     ''') == 2
 
 
 def test_a_callee_writing_what_it_is_passed_is_told_apart_by_what_is_passed():
     assert field_reads('''
     function set(t) t.x = 9 end
-    function f(p) local a = p.x set({x=2}) printh(a + p.x) end
-    function main() f({x=1}) return 0 end
+    function f(p) local a = p.x set({x=rnd(2)}) printh(a + p.x) end
+    function main() f({x=rnd(1)}) return 0 end
     ''') == 1
 
 
 def test_a_recursive_call_writing_its_own_tables_keeps_what_is_known_of_the_callers():
     assert field_reads('''
-    function f(deeper) local t = {x = 1} if deeper then f(false) end printh(t.x) end
+    function f(deeper) local t = {x = rnd(1)} if deeper then f(false) end printh(t.x) end
     function main() f(true) return 0 end
     ''') == 0
 
 
 def test_a_recursive_call_writing_the_callers_table_through_a_global_reads_it_again():
     assert field_reads('''
-    function f(deeper) local t = {x = 1} if deeper then last = t f(false) else last.x = 99 end printh(t.x) end
-    function main() last = {x = 0} f(true) return 0 end
+    function f(deeper) local t = {x = rnd(1)} if deeper then last = t f(false) else last.x = 99 end printh(t.x) end
+    function main() last = {x = rnd(0)} f(true) return 0 end
     ''') == 1
 
 
 def test_a_closure_writing_a_captured_table_reads_it_again():
     assert field_reads('''
     function main()
-        local t = {x = 1}
+        local t = {x = rnd(1)}
         local set = function() t.x = 2 end
         local a = t.x
         set()
@@ -185,14 +185,14 @@ def test_a_closure_writing_a_captured_table_reads_it_again():
 def test_a_call_through_a_value_writes_what_its_callees_may():
     assert field_reads('''
     function f(p, q, set) local a = p.x set(q) local b = p.x set(p) printh(a + b + p.x) end
-    function main() f({x=1}, {x=2}, function(o) o.x = 5 end) return 0 end
+    function main() f({x=rnd(1)}, {x=rnd(2)}, function(o) o.x = 5 end) return 0 end
     ''') == 2
 
 
 def test_a_method_call_writes_what_its_methods_may():
     assert field_reads('''
     function f(p) local a = p.x p:move() printh(a + p.x) end
-    function main() f({x=1, move = function(self) self.x += 1 end}) return 0 end
+    function main() f({x=rnd(1), move = function(self) self.x += 1 end}) return 0 end
     ''') == 2
 
 
@@ -203,7 +203,7 @@ def test_local_reassigned_on_one_branch_does_not_forward_its_old_table():
         if c then p = q end
         printh(a + p.x)
     end
-    function main() f({x=1}, {x=2}, true) f({x=3}, {x=4}, false) return 0 end
+    function main() f({x=rnd(1)}, {x=rnd(2)}, true) f({x=rnd(3)}, {x=rnd(4)}, false) return 0 end
     ''') == 2
 
 

@@ -428,7 +428,7 @@ class CartGen:
         finally:
             if functions is not None:
                 functions.close()
-        flow = valueflow.solve(res, solved, self.is_builtin, self.direct, self.facts, entry_points,
+        flow = valueflow.solve(res, solved, self.is_builtin, self.direct, self.facts, builtin_folder, entry_points,
                                defined.get("_init"), host_calls, order)
         executables = {fid: executable(function, flow, self.facts) for fid, function in solved.items()}
         del solved
@@ -693,7 +693,8 @@ class CartGen:
                     self.chain_sites[sites] = None
                     return None
                 for handler in self.flow.site_handlers(site, "__index") | {meta}:
-                    if handler == valueflow.Primitive.NIL or handler in (valueflow.Primitive.NUMBER, valueflow.Primitive.STRING):
+                    if handler == valueflow.Primitive.NIL or handler in (valueflow.Primitive.NUMBER, valueflow.Primitive.STRING) \
+                            or isinstance(handler, valueflow.Num):
                         continue
                     if not isinstance(handler, valueflow.Table):
                         self.chain_sites[sites] = None

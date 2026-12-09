@@ -6,13 +6,21 @@ from lbw.compile import builtins_from
 from lbw.lattice import FUN, NIL, NUM, STR, TAB
 from lbw.parser import parse
 from lbw.resolve import resolve
-from lbw.valueflow import Primitive, Str, Table
+from lbw.valueflow import Num, Primitive, Str, Table
 from test_lbw_cases import ROOT
-from conftest import EVALUATOR
+from conftest import EVALUATOR, NO_FOLDING
 
 
 # the console's API, for the builtins carts call on it, as pico-8 has them (load, reload)
 CONSOLE = (ROOT.parent / "src" / "console_api.h", "CONSOLE_API", "p8_", "CONSOLE_DIRECT_API")
+
+# the number 1, which the flow holds as that constant
+ONE = Num(1 << 16)
+
+
+def numeric(values) -> bool:
+    """Whether values hold a number, a constant one or any."""
+    return Primitive.NUMBER in values or any(isinstance(value, Num) for value in values)
 
 
 def solving(tree, res, apis: tuple = ()):
@@ -84,7 +92,7 @@ def test_a_table_filled_after_an_empty_constructor_keeps_what_each_field_got():
       return 0
     end
     ''')
-    assert flow.variable(variable(infos, "read", "x")) == {Primitive.NUMBER}
+    assert flow.variable(variable(infos, "read", "x")) == {ONE}
     assert flow.variable(variable(infos, "read", "name")) == {Str(b"a")}
 
 
@@ -102,8 +110,8 @@ def test_a_field_set_only_after_the_table_escapes_reads_nil():
       return 0
     end
     ''')
-    assert flow.variable(variable(infos, "read", "x")) == {Primitive.NUMBER}
-    assert flow.variable(variable(infos, "read", "y")) == {Primitive.NUMBER, Primitive.NIL}
+    assert flow.variable(variable(infos, "read", "x")) == {ONE}
+    assert flow.variable(variable(infos, "read", "y")) == {Num(2 << 16), Primitive.NIL}
 
 
 def test_a_field_set_on_some_paths_reads_nil():
@@ -120,8 +128,8 @@ def test_a_field_set_on_some_paths_reads_nil():
       return 0
     end
     ''')
-    assert flow.variable(variable(infos, "read", "x")) == {Primitive.NUMBER}
-    assert flow.variable(variable(infos, "read", "y")) == {Primitive.NUMBER, Primitive.NIL}
+    assert flow.variable(variable(infos, "read", "x")) == {ONE}
+    assert flow.variable(variable(infos, "read", "y")) == {Num(2 << 16), Primitive.NIL}
 
 
 def test_a_field_read_before_it_is_set_reads_nil():
@@ -133,7 +141,7 @@ def test_a_field_read_before_it_is_set_reads_nil():
       return 0
     end
     ''')
-    assert flow.variable(variable(infos, "main", "y")) == {Primitive.NUMBER, Primitive.NIL}
+    assert flow.variable(variable(infos, "main", "y")) == {ONE, Primitive.NIL}
 
 
 def test_a_table_held_by_a_local_on_some_paths_escapes_where_they_meet():
@@ -176,7 +184,7 @@ def test_a_constructor_field_reads_without_nil():
       return 0
     end
     ''')
-    assert flow.variable(variable(infos, "main", "x")) == {Primitive.NUMBER}
+    assert flow.variable(variable(infos, "main", "x")) == {ONE}
 
 
 def test_a_constructor_field_after_an_and_or_reads_without_nil():
@@ -188,9 +196,9 @@ def test_a_constructor_field_after_an_and_or_reads_without_nil():
       return 0
     end
     ''')
-    assert flow.variable(variable(infos, "main", "pal")) == {Primitive.NUMBER, Primitive.FALSE}
-    assert flow.variable(variable(infos, "main", "rot")) == {Primitive.NUMBER, Primitive.TRUE}
-    assert flow.variable(variable(infos, "main", "x")) == {Primitive.NUMBER}
+    assert flow.variable(variable(infos, "main", "pal")) == {ONE, Primitive.FALSE}
+    assert flow.variable(variable(infos, "main", "rot")) == {Num(2 << 16), Primitive.TRUE}
+    assert flow.variable(variable(infos, "main", "x")) == {Num(3 << 16)}
 
 
 def test_methods_found_through_index_chains():
@@ -232,7 +240,7 @@ def test_each_result_of_a_call_is_told_apart():
       return 0
     end
     ''')
-    assert flow.variable(variable(infos, "main", "a")) == {Primitive.NUMBER}
+    assert flow.variable(variable(infos, "main", "a")) == {ONE}
     assert flow.variable(variable(infos, "main", "b")) == {Str(b"a")}
     assert flow.variable(variable(infos, "main", "c")) == {Primitive.NIL}
 
@@ -245,7 +253,7 @@ def test_varargs_reach_the_values_they_are_spread_into():
       return 0
     end
     ''')
-    assert flow.variable(variable(infos, "main", "a")) == {Primitive.NUMBER}
+    assert flow.variable(variable(infos, "main", "a")) == {ONE}
     assert flow.variable(variable(infos, "main", "b")) == {Str(b"s")}
 
 
@@ -258,9 +266,9 @@ def test_values_pass_between_a_coroutine_and_its_resumer():
       return 0
     end
     ''')
-    assert Primitive.NUMBER in flow.variable(variable(infos, "main", "got"))
+    assert numeric(flow.variable(variable(infos, "main", "got")))
     body = next(info for info in infos.values() if info.node is not None and info.node.name is None)
-    assert flow.parameter(body, 0) >= {Primitive.NUMBER}
+    assert flow.parameter(body, 0) >= {ONE}
     assert Str(b"again") in flow.variable(next(var for var in body.locals if var.name == "back"))
 
 
@@ -317,6 +325,19 @@ def test_split_of_a_constant_string_knows_its_pieces():
     assert kinds("m") == NUM | STR
     assert kinds("k") == STR
     assert kinds("c") == STR
+
+
+def test_split_of_more_pieces_than_are_folded_one_by_one_keeps_its_strings():
+    # past FOLDED_PIECES its numbers are any number, while its strings stay as few as the text has
+    text = ",".join(["a", "1", "b", "2"] * 20)
+    flow, infos = solved(f'''
+    function main()
+      local t = split("{text}")
+      local piece = t[flr(rnd(80))]
+      return 0
+    end
+    ''')
+    assert flow.variable(variable(infos, "main", "piece")) == {Str(b"a"), Str(b"b"), Primitive.NUMBER, Primitive.NIL}
 
 
 def test_split_of_an_unknown_string_can_give_either():
@@ -416,7 +437,7 @@ def test_unreachable_functions_and_false_branches_do_not_write_globals():
       return value
     end
     ''')
-    assert flow.global_("value") == {Primitive.NUMBER}
+    assert flow.global_("value") == {ONE}
 
 
 def test_calls_use_the_current_local_target():
@@ -430,7 +451,7 @@ def test_calls_use_the_current_local_target():
       local second=f()
     end
     ''')
-    assert flow.variable(variable(infos, "main", "first")) == {Primitive.NUMBER}
+    assert flow.variable(variable(infos, "main", "first")) == {ONE}
     assert flow.variable(variable(infos, "main", "second")) == {Str(b"x")}
 
 
@@ -442,7 +463,7 @@ def test_returns_are_matched_to_distinct_call_sites():
       local string=id("x")
     end
     ''')
-    assert flow.variable(variable(infos, "main", "number")) == {Primitive.NUMBER}
+    assert flow.variable(variable(infos, "main", "number")) == {ONE}
     assert flow.variable(variable(infos, "main", "string")) == {Str(b"x")}
 
 
@@ -455,7 +476,7 @@ def test_reassigned_local_tables_keep_their_sites():
       local string=t.x
     end
     ''')
-    assert flow.variable(variable(infos, "main", "number")) == {Primitive.NUMBER}
+    assert flow.variable(variable(infos, "main", "number")) == {ONE}
     assert flow.variable(variable(infos, "main", "string")) == {Str(b"x")}
 
 
@@ -478,7 +499,7 @@ def test_empty_return_activates_the_continuation():
       reached=1
     end
     ''')
-    assert flow.global_("reached") == {Primitive.NUMBER}
+    assert flow.global_("reached") == {ONE}
 
 
 def test_type_guard_restricts_values_used_by_builtin():
@@ -505,8 +526,20 @@ def test_context_projections_keep_call_results_separate():
     contexts = [context for context in flow.contexts if context.function == info.index]
     assert len(contexts) == 2
     assert {flow.context_result(context, 0) for context in contexts} == {
-        frozenset({Primitive.NUMBER}), frozenset({Str(b"x")})}
+        frozenset({ONE}), frozenset({Str(b"x")})}
     assert all(context.entry == valueflow.EntryMode.DIRECT for context in contexts)
+
+
+def test_a_concatenation_of_constants_stops_at_a_later_operand_holding_nothing():
+    flow, _ = solved('''
+    function main()
+      for i, v in ipairs({}) do
+        local s = "a"..missing.."b"..v
+        reached=1
+      end
+    end
+    ''')
+    assert flow.global_("reached") == frozenset()
 
 
 def test_nonreturning_metamethod_does_not_activate_continuation():
@@ -535,7 +568,7 @@ def test_coroutine_yields_and_resumes_are_scoped_to_the_coroutine():
     ''')
     one, = (value for value in flow.variable(variable(infos, "main", "one")) if isinstance(value, valueflow.Coroutine))
     two, = (value for value in flow.variable(variable(infos, "main", "two")) if isinstance(value, valueflow.Coroutine))
-    assert flow._get((("yielded", one.site), 0)) == {Primitive.NUMBER}
+    assert flow._get((("yielded", one.site), 0)) == {ONE}
     assert flow._get((("yielded", two.site), 0)) == {Str(b"x")}
     assert Str(b"y") not in flow._get((("resumed", one.site), 0))
     assert Primitive.NUMBER not in flow._get((("resumed", two.site), 0))
@@ -609,7 +642,7 @@ def test_constant_comparisons_and_not_disable_dead_edges():
     end
     ''')
     assert flow.global_("dead") == frozenset()
-    assert flow.global_("live") == {Primitive.NUMBER}
+    assert flow.global_("live") == {ONE}
 
 
 def test_invalid_table_write_does_not_continue():
@@ -636,7 +669,7 @@ def test_coresume_continues_after_an_error_ends_its_coroutine_and_a_yield_waits_
       reached=1
     end
     ''')
-    assert flow.global_("reached") == {Primitive.NUMBER}
+    assert flow.global_("reached") == {ONE}
     assert flow.global_("resumed") == frozenset()
 
 
@@ -712,9 +745,9 @@ def test_direct_entry_parameters_exclude_indirect_callers():
     fid = function(infos, "id").index
     direct = flow.body_contexts(fid, valueflow.Body.DIRECT)
     generic = flow.body_contexts(fid, valueflow.Body.GENERIC)
-    assert frozenset(value for context in direct for value in flow.context_parameter(context, 0)) == {Primitive.NUMBER}
+    assert frozenset(value for context in direct for value in flow.context_parameter(context, 0)) == {ONE}
     assert frozenset(value for context in generic for value in flow.context_parameter(context, 0)) == {
-        Primitive.NUMBER, Str(b"x")}
+        ONE, Str(b"x")}
 
 
 def test_context_bundle_exposes_each_variadic_position_and_padding():
@@ -725,7 +758,7 @@ def test_context_bundle_exposes_each_variadic_position_and_padding():
     fid = function(infos, "identity").index
     context, = flow.body_contexts(fid, valueflow.Body.DIRECT)
     bundle, = (value for owner, value in flow.bundles if owner == context)
-    assert flow.context_bundle(context, bundle, 0) == {Primitive.NUMBER}
+    assert flow.context_bundle(context, bundle, 0) == {ONE}
     assert flow.context_bundle(context, bundle, 1) == {Str(b"x")}
     assert flow.context_bundle(context, bundle, 2) == valueflow.NIL_VALUE
 
@@ -773,7 +806,7 @@ def test_global_guard_survives_pure_operations_and_respects_later_writes():
       probe()
     end
     ''')
-    assert flow.variable(variable(infos, "probe", "before")) == {Primitive.NUMBER}
+    assert flow.variable(variable(infos, "probe", "before")) == {ONE}
     assert Str(b"changed") in flow.variable(variable(infos, "probe", "after"))
 
 
@@ -810,7 +843,7 @@ def test_calls_that_reach_many_functions_follow_each_function_once():
     assert len(reached) == count
     for info in reached:
         assert len(flow.function_contexts[info.index]) == 1
-        assert flow.parameter(info, 0) == {Primitive.NUMBER, Str(b"x")}
+        assert flow.parameter(info, 0) == {ONE, Str(b"x")}
 
 
 def test_a_merged_call_of_a_table_calls_its_handler_without_nesting():
@@ -948,7 +981,7 @@ def test_collapsing_cycles_leaves_every_set_as_it_was(monkeypatch):
 def test_an_edge_without_nil_passes_values_on_without_decoding_them(monkeypatch):
     # the reads of a cart whose every table can hold every value pass very many values on through these edges, at
     # every step, and decoding them to take nil out and encoding the rest again cost as much as all of them
-    solver = valueflow._Solver(None, {}, {}, lambda name: False, {}, {}, set())
+    solver = valueflow._Solver(None, {}, {}, lambda name: False, {}, {}, set(), NO_FOLDING)
     source, target = solver.node(("source",)), solver.node(("target",))
     solver.edge_without(source, target, valueflow.NIL_VALUE)
     texts = {Str(b"w%d" % i) for i in range(100)}
@@ -1175,7 +1208,7 @@ def test_every_key_read_along_a_chain_finds_what_its_tables_hold_whether_or_not_
           return a,b,c
         end
         ''')
-        assert Primitive.NUMBER in flow.variable(variable(infos, "main", "a")), depth
+        assert numeric(flow.variable(variable(infos, "main", "a"))), depth
         assert Primitive.NIL in flow.variable(variable(infos, "main", "b")), depth
         assert {Primitive.STRING, Str(b"s")} & flow.variable(variable(infos, "main", "c")), depth
 
@@ -1213,7 +1246,7 @@ def test_the_handlers_of_every_metatable_a_site_can_have_answer_its_operators():
     ''')
     for name in "rq":
         held = flow.variable(variable(infos, "main", name))
-        assert Primitive.NUMBER in held and {Primitive.STRING, Str(b"s")} & held, held
+        assert numeric(held) and {Primitive.STRING, Str(b"s")} & held, held
 
 
 def test_a_number_key_write_stores_its_value_along_every_chain_of_newindex_tables_and_functions():
@@ -1269,7 +1302,7 @@ def test_an_access_calls_the_index_and_newindex_functions_of_every_table_it_reac
     end
     ''')
     x = flow.variable(variable(infos, "main", "x"))
-    assert Primitive.NUMBER in x and {Primitive.STRING, Str(b"s")} & x and Primitive.TRUE in x, x
+    assert numeric(x) and {Primitive.STRING, Str(b"s")} & x and Primitive.TRUE in x, x
     assert Primitive.FALSE in flow.variable(variable(infos, "main", "w"))
 
 

@@ -38,7 +38,7 @@ def test_numeric_builtin_symbols_are_reachable():
 def test_numeric_calls_use_primitive_signatures():
     generated = compile_source(EVALUATOR, """
     function scale(x, y) return sqrt(x * x + y * y) end
-    function main() local x = scale(3, 4) return x + sin(x) end
+    function main() local x = scale(rnd(3), 4) return x + sin(x) end
     """, test_hooks=True)
     assert re.search(r"static int32_t f\d+_scale_num\(int32_t a0, int32_t a1\)", generated)
     assert "fix32_sqrt(" in generated
@@ -53,7 +53,7 @@ def test_optional_arguments_and_escaping_functions_keep_generic_entries():
     kept = callback
     function main()
         local a = optional()
-        local b = callback(3)
+        local b = callback(rnd(3))
         return a + b + sin(tostr(b))
     end
     """, test_hooks=True)
@@ -93,10 +93,10 @@ def test_functions_only_called_by_name_make_no_closure(tmp_path, run_cart):
 
 def test_expanding_and_extra_arguments_use_tagged_numeric_entries():
     generated = compile_source(EVALUATOR, """
-    function pair() return 1, 2 end
+    function pair() return rnd(1), 2 end
     function main()
         local x = sin(pair())
-        local y = cos(1, pair())
+        local y = cos(rnd(1), pair())
         return x + y
     end
     """, test_hooks=True)
@@ -263,7 +263,7 @@ def test_varargs_forward_directly_to_normal_entries():
     generated = compile_source(EVALUATOR, """
     function collect(x, ...) local t = pack(...) return t end
     function forward(x, ...) return collect(x, ...) end
-    function main() return forward(1, 2, 3) end
+    function main() return forward(1, rnd(2), 3) end
     """, test_hooks=True)
     assert "rt_std_pack(varargs, nvarargs)" in generated
     assert re.search(r"f\d+_collect_value\(\w+, varargs, nvarargs\)", generated)
@@ -368,7 +368,7 @@ def test_tagged_numeric_calls_have_no_result_slots():
     generated = compile_source(EVALUATOR, """
     function probe(x) return sin(x) + cos(x) + abs(x) + min(x, nil) end
     kept = probe
-    function main() return probe("0.25") end
+    function main() return probe(tostr(rnd(1))) end
     """, test_hooks=True)
     assert "rt_std_sin(" in generated
     assert "rt_std_cos(" in generated

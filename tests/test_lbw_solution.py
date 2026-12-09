@@ -71,6 +71,19 @@ def test_facts_are_named_by_the_source_and_joined_over_contexts():
     assert from_json(to_json(found)) == found
 
 
+def test_a_constructors_keys_and_what_it_stores_are_named_by_its_site_and_key():
+    source = """
+    t={a=1,b="x"}
+    function f() printh(t.a) printh(t.b) end
+    """
+    found = dump(EVALUATOR, source, "constructor", [], Worklist.QUEUED)
+    named = {key.partition(" ")[2].partition(" ")[2]: values for key, values in found.sets["value"].items()
+             if "[" in key}
+    assert {name: values for name, values in named.items() if "key" not in name} == \
+        {"c4[b'a']": frozenset({"num:0x10000"}), "c4[b'b']": frozenset({"s:x"})}
+    assert named["c4.key[b'a']"] == frozenset({"s:a"})
+
+
 def solution(facts: dict[str, dict[str, frozenset[str] | str]]) -> Solution:
     sets: dict[str, dict[str, frozenset[str]]] = {family: {} for family in SET_FAMILIES}
     ones: dict[str, dict[str, str]] = {family: {} for family in ONE_FAMILIES}
@@ -95,8 +108,13 @@ def solution(facts: dict[str, dict[str, frozenset[str] | str]]) -> Solution:
     ({}, {"value": {"f1 generic v3": frozenset({"nil"})}}, (Direction.WIDER, Category.KINDS)),
     ({"reached": {"f1 generic": frozenset({"b0.0"})}}, {"reached": {"f1 generic": frozenset({"b0.0", "b1.0"})}},
      (Direction.WIDER, Category.REACHED)),
-    ({"found elements": {"f1 generic": frozenset({"v3"})}}, {"found elements": {"f1 generic": frozenset()}},
+    ({"found elements": {"f1 generic": frozenset({"v3"})}, "value": {"f1 generic v3": frozenset({"number"})}},
+     {"found elements": {"f1 generic": frozenset()}, "value": {"f1 generic v3": frozenset({"number"})}},
      (Direction.WIDER, Category.ELEMENTS)),
+    # a load a solve folds to a constant, or never reaches, leaves nothing to test
+    ({"found elements": {"f1 generic": frozenset({"v3"})}, "value": {"f1 generic v3": frozenset({"number"})}},
+     {"found elements": {"f1 generic": frozenset()}, "value": {"f1 generic v3": frozenset({"num:0x10000"})}},
+     (Direction.NARROWER, Category.VALUES)),
     ({"walk": {"f1 loop7": frozenset({"walk:ALL"})}}, {"walk": {"f1 loop7": frozenset({"walk:ALL", "walk:calling"})}},
      (Direction.WIDER, Category.ITERATORS)),
     ({}, {"keeps_sizes": {"sites": frozenset({"c5"})}}, (Direction.WIDER, Category.KEEPS_SIZES)),
@@ -118,6 +136,18 @@ def solution(facts: dict[str, dict[str, frozenset[str] | str]]) -> Solution:
     ({"native": {"f1": "NUMBER"}}, {}, (Direction.WIDER, Category.NATIVE_ENTRIES)),
     ({"native": {"f1": "VALUE"}}, {"native": {"f1": "NUMBER"}}, (Direction.NARROWER, Category.NATIVE_ENTRIES)),
     ({"found elements": {"f1 generic": frozenset({"v3"})}}, {}, (Direction.UNMATCHED, Category.UNMATCHED)),
+    # a write to a passed table is one to a table the caller holds, and anything covers every write
+    ({"table writes": {"f1": frozenset({"older c5 s:x"})}}, {"table writes": {"f1": frozenset({"passed p0 c5 s:x"})}},
+     (Direction.NARROWER, Category.READS_AND_WRITES)),
+    ({"table writes": {"f1": frozenset({"anything"})}}, {"table writes": {"f1": frozenset({"older c5 s:x"})}},
+     (Direction.NARROWER, Category.READS_AND_WRITES)),
+    ({"walk": {"f1 loop7": frozenset({"walk:calling"})}}, {"walk": {"f1 loop7": frozenset({"walk:NEXT"})}},
+     (Direction.NARROWER, Category.ITERATORS)),
+    # a function, or a site, the new solve never reaches has none of its facts
+    ({"native": {"f2": "NONE"}, "value": {"f1 generic v3": frozenset({"number"}), "f2 generic v1": frozenset({"nil"})}},
+     {"value": {"f1 generic v3": frozenset({"number"})}}, (Direction.UNMATCHED, Category.UNMATCHED)),
+    ({"dense": {"sites": frozenset({"c5"})}, "made": {"sites": frozenset({"c5"})}},
+     {"dense": {"sites": frozenset()}, "made": {"sites": frozenset()}}, (Direction.NARROWER, Category.CONSTRUCTED)),
     # a constant string is among any string, and a read of a name sees what writes put under any string
     ({"value": {"f1 generic v3": frozenset({"string"})}}, {"value": {"f1 generic v3": frozenset({"s:a", "s:b"})}},
      (Direction.NARROWER, Category.VALUES)),
@@ -128,6 +158,9 @@ def solution(facts: dict[str, dict[str, frozenset[str] | str]]) -> Solution:
      (Direction.MOVED, Category.KINDS)),
     ({"lookup": {"c5 string LUA": frozenset({"number", "nil"})}},
      {"lookup": {"c5 string LUA": frozenset({"number", "nil"}), "c5 s:x LUA": frozenset({"number"})}},
+     (Direction.MOVED, Category.KINDS)),
+    ({"lookup": {"c5 string LUA": frozenset({"number", "nil"}), "c5 s:x LUA": frozenset({"number"})}},
+     {"lookup": {"c5 string LUA": frozenset({"number"}), "c5 s:x LUA": frozenset({"number"})}},
      (Direction.NARROWER, Category.KINDS)),
     ({"lookup": {"c5 string LUA": frozenset({"number"})}},
      {"lookup": {"c5 string LUA": frozenset({"number"}), "c5 s:x LUA": frozenset({"number", "nil"})}},

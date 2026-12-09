@@ -31,13 +31,13 @@ def test_mutation_key_overlap_is_symmetric(left, right, expected):
 def test_resolved_indirect_calls_share_effects_and_preserve_narrowing(tmp_path, run_cart):
     source = '''
     function read(t) return t.x end
-    function probe(t, f)
-        shared=1
+    function probe(t, f, s)
+        shared=s
         local n=f(t)
         return shared+n
     end
     function _draw() shared="later" end
-    function main() printh(probe({x=2},read)) return 0 end
+    function main() printh(probe({x=2},read,flr(rnd(1))+1)) return 0 end
     '''
     tree = parse(source)
     cart = CartGen(tree, resolve(tree), builtins_from(EVALUATOR, []), [], 'mutation.lua', True)

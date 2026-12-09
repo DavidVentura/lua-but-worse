@@ -28,11 +28,15 @@ def executable(function: ir.Function[ir.Solved], flow: ValueFlow, facts: Mapping
               for block in function.blocks if reached.at(block, 0)]
     if not blocks:
         blocks = [ir.Block(function.blocks[0].index, (), ir.Unreachable())]
-    lowered, walking_calls, made = walked(function, blocks, flow)
+    blocks, calls, folded = _folded(function, blocks, flow)
+    lowered, walking_calls, walked_made = walked(function, blocks, flow)
+    # what walking made of what folding made runs where the operation folding replaced ran
+    made = {op: [new for made_op in ops for new in walked_made.get(id(made_op), (_kept(made_op),))]
+            for op, ops in folded.items()} | {op: ops for op, ops in walked_made.items() if op not in folded}
     lowered = without_unfinished_constructors(reverse_postorder(lowered))
     settled = settle(ir.Function(index=function.index, params=function.params, variadic=function.variadic,
                                  blocks=tuple(lowered), regions=function.regions, has_goto=function.has_goto,
-                                 expressions=function.expressions, calls=function.calls | walking_calls,
+                                 expressions=function.expressions, calls=calls | walking_calls,
                                  frame_storage=function.frame_storage, result_storage=function.result_storage),
                      flow, Body.GENERIC, facts).function
     return ExecutableCode(settled, _reach(function, flow, made))
@@ -89,6 +93,48 @@ def _pruned(block: ir.Block[ir.Stage], operations: tuple[ir.Operation[ir.Stage],
         elif len(set(targets)) == 1:
             end = ir.Jump(targets[0])
     return replace(block, operations=operations, end=end)
+
+
+def _folded(function: ir.Function[ir.Solved], blocks: list[ir.Block[ir.Solved]], flow: ValueFlow) \
+        -> tuple[list[ir.Block[ir.Solved]], dict[int, ir.Invocation], dict[int, list[ir.Operation[ir.Solved]]]]:
+    """The blocks with each builtin call the flow folded the same everywhere it ran made what it gave
+    (ValueFlow.folded_calls): its results picked are those values, passed on as arguments they are those
+    arguments, and appended to a constructor they are stored in it. Also gives the calls by source without those,
+    and by id what each operation it replaced became."""
+    folded = {result: call for (fid, result), call in flow.folded_calls.items() if fid == function.index}
+    if not folded:
+        return blocks, dict(function.calls), {}
+
+    def spread(arguments: ir.Arguments) -> ir.Arguments:
+        if arguments.tail is None or arguments.tail not in folded:
+            return arguments
+        return ir.Arguments(arguments.prefix + folded[arguments.tail].results)
+
+    made: dict[int, list[ir.Operation[ir.Solved]]] = {}
+    allocations = {op.result: op for block in blocks for op in block.operations if isinstance(op, ir.Allocate)}
+    for block in blocks:
+        for op in block.operations:
+            if isinstance(op, ir.Call) and op.result in folded:
+                made[id(op)] = list(folded[op.result].operations)
+            elif isinstance(op, ir.AppendResults) and op.bundle in folded:
+                made[id(op)] = list(folded[op.bundle].appended)
+                allocation = allocations[op.owner]
+                made[id(allocation)] = [ir.spread_allocation(allocation, op.start, len(folded[op.bundle].results))]
+            elif isinstance(op, ir.Pick) and op.bundle in folded:
+                results = folded[op.bundle].results
+                # a result folding made as the value picking it is there already
+                made[id(op)] = [] if op.index < len(results) and results[op.index] == op.result \
+                    else [ir.Alias(op.result, results[op.index])] if op.index < len(results) \
+                    else [ir.Constant(op.result, None)]
+            elif isinstance(op, (ir.Call, ir.Append)) and op.arguments is not None and op.arguments.tail in folded:
+                made[id(op)] = [replace(op, arguments=spread(op.arguments))]
+    rewritten = [ir.Block(block.index, tuple(new for op in block.operations for new in made.get(id(op), (op,))),
+                          ir.Return(spread(block.end.values), block.end.source)
+                          if isinstance(block.end, ir.Return) else block.end)
+                 for block in blocks]
+    calls = {source: ir.Invocation(call.result, call.target, spread(call.arguments))
+             for source, call in function.calls.items() if call.result not in folded}
+    return rewritten, calls, made
 
 
 def _kept(op: ir.Operation[ir.Solved]) -> ir.Operation[ir.Lowered]:

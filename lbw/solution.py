@@ -30,8 +30,8 @@ from .resolve import GlobalRef, Var
 from .results import ResultCount
 from .slots import Bound, Counting, Elements, Holds, Kept, SlotKind
 from .table_writes import Key, KeyClass, Summary
-from .valueflow import GLOBALS, OTHER_KEYS, REST, AbstractValue, Coroutine, Fn, Iterator, Length, Native, Primitive, Shuffled, \
-    Str, Table, ValueFlow, Walking, Worklist, WorklistOrder
+from .valueflow import GLOBALS, OTHER_KEYS, REST, AbstractValue, Coroutine, Fn, Iterator, Length, Native, Num, Primitive, \
+    Shuffled, Str, Table, ValueFlow, Walking, Worklist, WorklistOrder
 
 FORMAT = 1
 
@@ -125,6 +125,7 @@ FAMILIES: dict[str, Family] = {
     "scattered": Family(Order.MAY, Category.ELEMENTS),
     "keyed": Family(Order.MAY, Category.ELEMENTS),
     "dense": Family(Order.MUST, Category.ELEMENTS),
+    "made": Family(Order.MAY, Category.CONSTRUCTED),
     "keeps_sizes": Family(Order.MAY, Category.KEEPS_SIZES),
     "protected": Family(Order.MAY, Category.METATABLES),
     "metatabled": Family(Order.MUST, Category.METATABLES),
@@ -186,6 +187,11 @@ class _Names:
 
     def __init__(self, cart: CartGen, flow: ValueFlow):
         self.builtin_sites = {site: self.builtin_site(key) for site, key in flow.builtin_sites.items()}
+        # a call the solve folded makes its table as a constructor, named as the call's site still, which a solve
+        # that didn't fold it has
+        self.builtin_sites |= {op.source.expression: self.builtin_site(("call", fid, result))
+                               for (fid, result), call in flow.folded_calls.items()
+                               for op in call.operations if isinstance(op, ir.Allocate)}
         infos = [cart.res.main, *cart.res.functions.values()]
         self.variables: dict[int, Var] = {id(var): var for info in infos for var in [*info.params, *info.locals]}
 
@@ -222,6 +228,8 @@ class _Names:
                 return value.value
             case Str(text):
                 return _bytes(text)
+            case Num(bits):
+                return f"num:{bits:#x}"
             case Table(site):
                 return f"t:{self.site(site)}"
             case Fn(function):
@@ -317,13 +325,43 @@ def _bodies(flow: ValueFlow, fid: int) -> list[Body]:
     return [body for body in Body if flow.body_contexts(fid, body)]
 
 
+def _constructor_values(function: ir.Function[ir.Lowered], names: _Names) -> dict[ir.Value, str]:
+    """The keys a constructor stores under, and what it stores there, named by its site and key rather than by
+    their numbers."""
+    # a folded table's keys come in the order the evaluator's table kept them, which another solve of the same
+    # cart can have changed, numbering the same constants differently
+    sites = {op.result: op.source.expression for block in function.blocks for op in block.operations
+             if isinstance(op, ir.Allocate)}
+    constants = {op.result: op.value for block in function.blocks for op in block.operations
+                 if isinstance(op, ir.Constant)}
+    found: dict[ir.Value, str] = {}
+    named = set()
+    for block in function.blocks:
+        for op in block.operations:
+            if not isinstance(op, ir.StoreIndex) or op.slot is None or op.owner not in sites or op.key not in constants:
+                continue
+            key = repr(constants[op.key]).replace(" ", "\\x20")
+            site = names.site(sites[op.owner])
+            if (site, key) in named:
+                continue
+            named.add((site, key))
+            found[op.key] = f"{site}.key[{key}]"
+            found[op.value] = f"{site}[{key}]"
+    return found
+
+
 def _function_facts(facts: _Facts, names: _Names, cart: CartGen, flow: ValueFlow) -> None:
     infos = {info.index: info for info in [cart.res.main, *cart.res.functions.values()]}
+    # the values a folded call's constants and tables are made in are no value of the cart's code, which a solve
+    # that didn't fold the call has other values by the same numbers of
+    folded = {(fid, value) for (fid, _), call in flow.folded_calls.items() for value in call.fresh}
+    stored = {(function.index, value): name for function in cart.lowered_functions.values()
+              for value, name in _constructor_values(function, names).items()}
     for held in flow.bits:
         match held:
-            case ("v", int(fid), ir.Value(index) as value):
+            case ("v", int(fid), ir.Value(index) as value) if (fid, value) not in folded:
                 for body in _bodies(flow, fid):
-                    facts.may("value", f"f{fid} {body.value} v{index}",
+                    facts.may("value", f"f{fid} {body.value} {stored.get((fid, value), f'v{index}')}",
                               names.values(flow.body_value(fid, body, value)))
             case (("ret", int(fid)), int(position)):
                 facts.may("result", f"f{fid} r{position}", names.values(flow.result(fid, position)))
@@ -385,6 +423,8 @@ def _site_facts(facts: _Facts, names: _Names, cart: CartGen, flow: ValueFlow) ->
     joined: dict[str, list[int]] = {}
     for site in sites:
         joined.setdefault(names.site(site), []).append(site)
+    # a site no value holds is one the solve found no code making, whose facts of other families it has none of
+    facts.may("made", "sites", joined)
     for family, holds in (("resized", flow.resized), ("scattered", flow.scattered), ("keeps_sizes", flow.keeps_sizes),
                           ("protected", flow.protected), ("keyed", flow.keyed_sites.__contains__)):
         facts.may(family, "sites", (name for name, members in joined.items() if any(holds(site) for site in members)))
@@ -469,6 +509,12 @@ def solution(cart: CartGen, name: str) -> Solution:
     facts = _Facts()
     _function_facts(facts, names, cart, flow)
     _site_facts(facts, names, cart, flow)
+    # an unknown length is any length, so what other lengths a site's tables are built at tells nothing more
+    # (valueflow.ArrayFacts.within), and the solve stops looking for them once it has one
+    lengths = facts.sets["lengths"]
+    for site, held in lengths.items():
+        if "len:?" in held:
+            lengths[site] = frozenset({"len:?"})
     _pass_facts(facts, names, cart)
     return Solution(name, facts.sets, facts.ones, _places(cart, cart.lowered_functions.values()))
 
@@ -558,7 +604,7 @@ class Change:
 
 
 _KINDS = {"nil": NIL, "false": FALSE, "true": TRUE, "number": NUM, "string": STR}
-_KIND_PREFIXES = {"s:": STR, "t:": TAB, "f:": FUN, "n:": FUN, "i:": FUN, "co:": THREAD}
+_KIND_PREFIXES = {"s:": STR, "num:": NUM, "t:": TAB, "f:": FUN, "n:": FUN, "i:": FUN, "co:": THREAD}
 _KIND_NAMES = {NIL: "nil", FALSE: "false", TRUE: "true", NUM: "number", STR: "string", TAB: "table", FUN: "function",
                THREAD: "thread"}
 
@@ -615,6 +661,37 @@ PLACEMENT_RANKS = {"frame": 0, "arena": 1, "caller": 1, "heap": 2}
 Compared = Optional[tuple[Direction, Optional[Category], str]]
 
 
+def _within(name: str, names: frozenset[str]) -> bool:
+    """Whether names covers name without holding it: a constant within any of its kind, a cart's name within
+    unknown ones, a length within an unknown one, an effect on a table a function makes within the same effect on
+    any table, or a table write under a key within one under any key, or a constant key within any of its kind, a
+    write to a passed table within the same write to any table the caller holds, every write within anything, and a
+    loop stepping by a builtin within one calling its function at each step."""
+    if name.startswith("walk:") and "walk:calling" in names:
+        return True
+    if name.startswith("s:") and ("string" in names or "unknown" in names) \
+            or name.startswith("num:") and "number" in names or name.startswith("len:") and "len:?" in names:
+        return True
+    effect, fresh, _ = name.partition(" fresh ")
+    if fresh:
+        return f"{effect} unknown" in names
+    # older SITE KEY, passed pN SITE KEY (_table_writes)
+    words = {"older": 2, "passed": 3}.get(name.partition(" ")[0])
+    if words is None:
+        return False
+    parts = name.split(" ", words)
+    if len(parts) <= words:
+        return False
+    if "anything" in names:
+        return True
+    key = parts[words]
+    # a write to the table passed as a parameter is one to a table the caller holds, which older writes cover
+    writes = [" ".join(parts[:words])] + ([f"older {parts[2]}"] if parts[0] == "passed" else [])
+    return any(f"{written} {key}" in names and written != " ".join(parts[:words]) or f"{written} ANY" in names
+               or key.startswith("s:") and f"{written} STRINGS" in names
+               or key.startswith("n:") and f"{written} NUMBERS" in names for written in writes)
+
+
 def _compare_sets(order: Order, old: Optional[frozenset[str]], new: Optional[frozenset[str]]) -> Compared:
     """How a set fact changed, with the category it changed in where its family's isn't it, or None if it didn't."""
     if old == new:
@@ -623,9 +700,9 @@ def _compare_sets(order: Order, old: Optional[frozenset[str]], new: Optional[fro
         return Direction.UNMATCHED, Category.UNMATCHED, "only in the old" if new is None else "only in the new"
     before = old or frozenset()
     after = new or frozenset()
-    # a constant string is among a set holding any string
-    gained = frozenset(k for k in after - before if not (k.startswith("s:") and "string" in before))
-    lost = frozenset(k for k in before - after if not (k.startswith("s:") and "string" in after))
+    # a constant string is among a set holding any string, and a constant number among one holding any number
+    gained = frozenset(k for k in after - before if not _within(k, before))
+    lost = frozenset(k for k in before - after if not _within(k, after))
     if not gained and not lost:
         return Direction.MOVED, None, _set_detail(after - before, before - after)
     detail = _set_detail(gained, lost)
@@ -672,7 +749,7 @@ def _compare_ones(order: Order, old: Optional[str], new: Optional[str]) -> Compa
 
 def _seen_by_name(solution: Solution, family: str, key: str) -> Optional[frozenset[str]]:
     """What a read by a constant string sees of a field or lookup fact of key: what writes put under any string
-    besides the name's own field, and what a read of any string finds where there is no lookup of the name. A solve
+    besides the name's own field, and what a read of any string finds besides the lookup of the name. A solve
     can keep a name to itself or take it as any string, so it's this two solves are compared by."""
     facts = solution.sets
     if family == "field":
@@ -683,18 +760,79 @@ def _seen_by_name(solution: Solution, family: str, key: str) -> Optional[frozens
     if not looked_up.startswith("s:"):
         return facts["lookup"].get(key)
     found = facts["lookup"].get(key)
-    return found if found is not None else facts["lookup"].get(f"{site} string {mode}")
+    anything = facts["lookup"].get(f"{site} string {mode}")
+    if found is None or anything is None:
+        return found if found is not None else anything
+    # a read whose key the solve took as any string can be one by this name as well: which reads list the name
+    # among their keys besides any string is no fact of what a read of it finds
+    return found | anything
+
+
+def _value_place(key: str) -> Optional[str]:
+    """The place of the value a fact's key names, as "f<function> v<value>", if it names one."""
+    parts = key.split(" ")
+    if len(parts) < 2 or not parts[0].startswith("f") or not parts[-1].startswith("v"):
+        return None
+    return f"{parts[0]} {parts[-1]}"
+
+
+def _reached_functions(solution: Solution) -> frozenset[str]:
+    """The functions a solve reaches: those it has a value of."""
+    return frozenset(key.partition(" ")[0] for key in solution.sets["value"])
+
+
+def _must_or_unreached(family: str, solution: Solution, other: Solution, key: str) -> Optional[frozenset[str]]:
+    """A must fact, with what the other solve has in it taken as held where this one never reaches it: a site no
+    value of this one holds, a load or store whose table it has no value of. A load found within its table counts
+    as found as well where this one's value of it is one constant: it folds them, and no load is left to test."""
+    held = solution.sets[family].get(key)
+    if held is None:
+        return None
+    missing = other.sets[family].get(key, frozenset()) - held
+    values = solution.sets["value"]
+    made = solution.sets["made"].get("sites", frozenset())
+    match family:
+        case "dense" | "metatabled" | "pinned":
+            return held | {site for site in missing if site not in made}
+        case "kept elements":
+            return held | {store for store in missing if f"{key} {store.partition('[')[0]}" not in values}
+        case "found elements":
+            return held | {load for load in missing
+                           if f"{key} {load}" not in values
+                           or len(found := values[f"{key} {load}"]) == 1 and _constant(next(iter(found)))}
+    return held
+
+
+def _constant(name: str) -> bool:
+    return name.startswith(("num:", "s:")) or name in ("nil", "true", "false")
 
 
 def compare(old: Solution, new: Solution) -> list[Change]:
     """The facts that changed, a name's field or lookup judged by what reading the name sees (_seen_by_name), with
-    those that only moved between a name and any string as MOVED."""
+    those that only moved between a name and any string as MOVED, and those of a value only one side's code has
+    (a folded call's, say) as UNMATCHED."""
     changes = []
+    reached = [_reached_functions(old), _reached_functions(new)]
     for family, kind in FAMILIES.items():
         keys = (old.sets[family].keys() | new.sets[family].keys() if kind.holds_sets
                 else old.ones[family].keys() | new.ones[family].keys())
         for key in sorted(keys):
-            if kind.holds_sets:
+            function = key.partition(" ")[0]
+            # a function the new solve finds no way to reach has none of the facts the old one gave it
+            if function.startswith("f") and function[1:].isdigit() and function in reached[0] - reached[1]:
+                changes.append(Change(Direction.UNMATCHED, Category.UNMATCHED, family, key,
+                                      "a function only the old reaches"))
+                continue
+            place = _value_place(key)
+            if place is not None and (place in old.places) != (place in new.places):
+                changes.append(Change(Direction.UNMATCHED, Category.UNMATCHED, family, key,
+                                      "a value only the old has" if place in old.places else
+                                      "a value only the new has"))
+                continue
+            if kind.order == Order.MUST:
+                changed = _compare_sets(kind.order, _must_or_unreached(family, old, new, key),
+                                        _must_or_unreached(family, new, old, key))
+            elif kind.holds_sets:
                 changed = _compare_sets(kind.order, old.sets[family].get(key), new.sets[family].get(key))
             else:
                 changed = _compare_ones(kind.order, old.ones[family].get(key), new.ones[family].get(key))

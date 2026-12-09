@@ -36,7 +36,7 @@ def analyze_function(res, is_builtin, summaries, known, function, parameters=Non
             raise ValueError('standalone parameters require explicit abstract root values')
         root = ExplicitRoot(function.index, (), EntryMode.DIRECT, ResultCount(0))
         flow = solve_roots(res, {function.index: function}, is_builtin, summaries.direct, summaries.facts,
-                           (root,), frozenset())
+                           (root,), frozenset(), NO_FOLDING)
         summaries = replace(summaries, flow=flow)
     analyses = unlowered_analyses(res, {function.index: function}, summaries)
     return analyses.body(function.index)
@@ -67,7 +67,7 @@ def analysis_of_first(src: str, callers: Callers = Callers.REPRESENTATIVE) -> tu
     bodies = [(res.main, tree)] + [(info, info.node.body) for info in res.functions.values()]
     functions = ir.lower(res, bodies, known, is_builtin, NO_FOLDING)
     roots = (ExplicitRoot(res.main.index, (), EntryMode.DIRECT, ResultCount(0)),)
-    flow = solve_roots(res, functions, is_builtin, found.direct, found.facts, roots, frozenset())
+    flow = solve_roots(res, functions, is_builtin, found.direct, found.facts, roots, frozenset(), NO_FOLDING)
     summaries = replace(found, flow=flow)
     analysis = analyze_function(res, is_builtin, summaries, known, functions[func.index])
     return func, analysis, res
@@ -155,7 +155,7 @@ def test_and_or_keep_what_each_side_can_give():
         local pick = c and 1 or 2
         local maybe = c and 1
         local fallback = x or 0
-        local flag = c == 1
+        local flag = c == 7
         local unknown = c and x
     end""")
     assert t["pick"] == NUM

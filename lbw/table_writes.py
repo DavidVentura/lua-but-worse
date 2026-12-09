@@ -22,7 +22,7 @@ from .effect_facts import Effects, folded_keys
 from .effects import EffectSummaries
 from .resolve import GlobalRef
 from .effect_flow import Running
-from .valueflow import GLOBALS, Primitive, Str, Table, ValueFlow
+from .valueflow import GLOBALS, Num, Primitive, Str, Table, ValueFlow
 
 
 Keys = frozenset[Key]
@@ -61,7 +61,8 @@ def _merged(sites: Iterable[SiteKeys]) -> dict[int, Keys]:
             if held is None:
                 found[site] = keys
             elif held is not keys and not keys <= held:
-                found[site] = held | keys
+                # most writes' keys hold or are held by the others', which a new union would only copy
+                found[site] = keys if held <= keys else held | keys
     return found
 
 
@@ -158,7 +159,7 @@ class TableWrites:
         for held in self.flow.value(fid, key):
             if isinstance(held, Str):
                 found.add(held.value)
-            elif held == Primitive.NUMBER:
+            elif held == Primitive.NUMBER or isinstance(held, Num):
                 found.add(KeyClass.NUMBERS)
             elif held == Primitive.STRING:
                 found.add(KeyClass.STRINGS)

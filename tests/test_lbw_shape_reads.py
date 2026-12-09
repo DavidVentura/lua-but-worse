@@ -26,7 +26,7 @@ def test_read_of_a_constructed_table_uses_its_slot(tmp_path, run_cart):
     source = '''
     function vec(x,y) return {x=x,y=y} end
     function main()
-        local v=vec(1,2)
+        local v=vec(1+flr(rnd()),2+flr(rnd()))
         printh(v.x+v.y)
         return 0
     end
@@ -76,8 +76,8 @@ def test_nil_slot_still_asks_index(tmp_path, run_cart):
 def test_distinct_callers_use_each_known_shape_slot(tmp_path, run_cart):
     source = '''
     function pick(c)
-        if c then return {x=1} end
-        return {y=3,x=2}
+        if c then return {x=1+flr(rnd())} end
+        return {y=3,x=2+flr(rnd())}
     end
     function main()
         printh(pick(true).x)
@@ -187,7 +187,7 @@ def test_index_metamethods_keep_element_reads_by_name(tmp_path, run_cart):
     source = '''
     function vec(x,y) return {x=x,y=y} end
     function main()
-        local pts=setmetatable({vec(1,2)},{__index={9,{x=9}}})
+        local pts=setmetatable({vec(1+flr(rnd()),2)},{__index={9,{x=9}}})
         printh(pts[1].x)
         printh(pts[2].x)
         for p in all(pts) do printh(p.x) end
@@ -269,7 +269,7 @@ def test_table_index_metamethod_preserves_raw_shapes_and_widens_lua_reads(tmp_pa
     source = '''
     function vec(x,y) return {x=x,y=y} end
     function main()
-        local points={vec(1,2)}
+        local points={vec(1+flr(rnd()),2)}
         setmetatable(points,{__index={nil,{y=8,x=9,a=1,b=2,c=3}}})
         for p in all(points) do printh(p.x) end
         local first=rawget(points,1)
@@ -293,7 +293,7 @@ def test_table_index_metamethod_preserves_raw_shapes_and_widens_lua_reads(tmp_pa
 def test_a_table_that_may_be_nil_still_reads_its_slot(tmp_path, run_cart):
     source = '''
     function find(c)
-        if c then return {x=1,y=2} end
+        if c then return {x=1+flr(rnd()),y=2+flr(rnd())} end
     end
     function main()
         local v=find(true)
@@ -310,7 +310,7 @@ def test_a_table_that_may_be_nil_still_reads_its_slot(tmp_path, run_cart):
 def test_a_closure_reads_the_slots_of_a_captured_table(tmp_path, run_cart):
     source = '''
     function main()
-        local v={x=1,y=2}
+        local v={x=1+flr(rnd()),y=2+flr(rnd())}
         local sum=function() return v.x+v.y end
         printh(sum())
         return 0
@@ -329,8 +329,8 @@ def test_an_empty_constructor_filled_by_name_reads_its_slots(tmp_path, run_cart)
     source = '''
     function make()
         local p={}
-        p.x=1
-        p.y=2
+        p.x=1+flr(rnd())
+        p.y=2+flr(rnd())
         return p
     end
     function main()
@@ -385,8 +385,8 @@ def test_constructors_naming_the_same_keys_in_any_order_are_read_by_slot(tmp_pat
 
 def test_constructors_one_read_finds_together_share_a_layout_of_all_their_keys(tmp_path, run_cart):
     source = '''
-    function ship(x) return {x=x,y=0,hp=3} end
-    function rock(x) return {x=x,y=1,r=2} end
+    function ship(x) return {x=x,y=0,hp=3+flr(rnd())} end
+    function rock(x) return {x=x,y=1,r=2+flr(rnd())} end
     function main()
         for o in all({ship(1),rock(2)}) do printh(o.x+o.y) end
         local s,r=ship(5),rock(6)
@@ -410,7 +410,7 @@ def test_constructors_one_read_finds_together_share_a_layout_of_all_their_keys(t
 
 def test_constructors_one_access_reaches_share_a_layout_when_it_adds_few_keys(tmp_path, run_cart):
     source = '''
-    function point(x) return {x=x,y=0} end
+    function point(x) return {x=x,y=flr(rnd())} end
     function body(x) return {x=x,y=1,vx=0,vy=0,m=1} end
     function main()
         for o in all({point(1),body(2)}) do printh(o.x) end
@@ -427,7 +427,7 @@ def test_constructors_one_access_reaches_share_a_layout_when_it_adds_few_keys(tm
 
 def test_constructors_a_shared_layout_would_grow_by_many_keys_keep_their_own(tmp_path, run_cart):
     source = '''
-    function point(x) return {x=x,y=0} end
+    function point(x) return {x=x,y=flr(rnd())} end
     function body(x) return {x=x,y=1,vx=0,vy=0,m=1,ax=0,ay=0} end
     function main()
         for o in all({point(1),body(2)}) do printh(o.x) end

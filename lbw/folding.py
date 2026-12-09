@@ -22,12 +22,17 @@ class Folder:
     # the calls at the start of _init worked out, by the id of their call expression
     starts: dict[int, StartFold] = field(default_factory=dict)
 
-    def fold(self, name: str, args: tuple[Folded, ...]) -> Evaluation | None:
+    def folds(self, name: str) -> bool:
+        """Whether a call of the builtin gives what the evaluator does with the same constant arguments."""
         if name not in self.builtins:
+            return False
+        facts = self.builtins[name][1]
+        return facts.calls == Calls.NEVER and not (facts.external or facts.suspends or facts.writes or facts.array_writes)
+
+    def fold(self, name: str, args: tuple[Folded, ...]) -> Evaluation | None:
+        if not self.folds(name):
             return None
         symbol, facts = self.builtins[name]
-        if facts.calls != Calls.NEVER or facts.external or facts.suspends or facts.writes or facts.array_writes:
-            return None
         # of a table only its contents are the same in the evaluator: what keeps it, hands it back or prints it
         # sees another table
         if any(isinstance(arg, FoldedTable) for arg in args) and (not facts.reads or facts.retains == Retains.EVERYTHING):

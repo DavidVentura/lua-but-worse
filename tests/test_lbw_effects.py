@@ -138,13 +138,13 @@ def test_narrowing_survives_harmless_calls_and_unrelated_global_writes():
     _, cart, functions = summaries("""
     function report() printh("reported") end
     function change() other = "changed" end
-    function probe()
-        shared = 1
+    function probe(v)
+        shared = v
         report()
         local n = change() or shared
         return shared + 1
     end
-    function main() probe() end
+    function main() probe(rnd(1)) end
     """)
     info = functions["probe"]
     analysis = cart.analyses.body(info.index)
@@ -171,12 +171,12 @@ def test_table_mutations_preserve_scalar_binding_facts():
     _, cart, functions = summaries("""
     container = {}
     function mutate(t) t.x = "changed" end
-    function probe()
-        shared = 1
+    function probe(v)
+        shared = v
         mutate(container)
         return shared + 1
     end
-    function main() probe() end
+    function main() probe(rnd(1)) end
     """)
     info = functions["probe"]
     analysis = cart.analyses.body(info.index)

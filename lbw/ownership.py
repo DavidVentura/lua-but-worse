@@ -3,7 +3,7 @@ from typing import Container
 
 from .lattice import ANY, FUN, NONE, SCALAR, STR, only
 from .slots import Counts
-from .valueflow import AbstractValue, Fn, Native, Primitive, Str, Table, kind
+from .valueflow import AbstractValue, Fn, Native, Num, Primitive, Str, Table, kind
 
 
 class Lifetime(Enum):
@@ -36,7 +36,7 @@ def lifetime_of(values: frozenset[AbstractValue], captured_functions: frozenset[
 def immortal(value: AbstractValue, captured_functions: frozenset[int], pinned: Container[int]) -> bool:
     """Whether a value is never counted: a scalar, a constant string, a builtin, a function without upvalues or a
     pinned table."""
-    if isinstance(value, (Primitive, Str, Native)):
+    if isinstance(value, (Primitive, Num, Str, Native)):
         return value != Primitive.STRING
     if isinstance(value, Fn):
         return value.function not in captured_functions

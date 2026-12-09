@@ -19,8 +19,8 @@ function _inner()
 	__internal_debug_assert_eq(__internal_debug_str_used(), 2) -- "hi2" is a KNOWN str (next)
 	local c = "hi2"
 	__internal_debug_assert_eq(__internal_debug_str_used(), 2)
-	-- read, so that the constants are the cart's
-	__internal_debug_assert_eq(#a + #b + #c, 6)
+	-- kept, so that the constants are the cart's: read, they would be worked out at compile time
+	kept = {a, b, c}
 end
 
 -- the constants "hi" and "hi2" are counted, "2", of one byte, isn't
@@ -29,7 +29,8 @@ function main()
 	__internal_debug_assert_eq(__internal_debug_str_used(), 2)
 	-- this is testing that local variables get collected once they fall out of scope; two digits, as a string of one
 	-- byte comes with the string table and isn't counted
-	_inner_dyn(37)
+	-- not a constant, which would make the string one too
+	_inner_dyn(flr(rnd(0)) + 37)
 	__internal_debug_assert_eq(__internal_debug_str_used(), 2)
 	return 0
 end

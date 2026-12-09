@@ -21,7 +21,7 @@ from .construction import first_metatables
 from .lattice import NUM, STR, TAB, Body, Shapes
 from .resolve import Binding, LocalRef
 from .table_facts import Access, TableFacts
-from .valueflow import AbstractValue, Primitive, Str, Table, ValueFlow, kinds
+from .valueflow import AbstractValue, Num, Primitive, Str, Table, ValueFlow, kinds
 
 _CONSTANTS = {Primitive.NIL: None, Primitive.FALSE: False, Primitive.TRUE: True}
 _ORDERED = (ir.Operator.LESS, ir.Operator.LESS_EQUAL, ir.Operator.GREATER, ir.Operator.GREATER_EQUAL)
@@ -112,6 +112,8 @@ def _constant(values: frozenset[AbstractValue]) -> Union[ir.ConstantValue, froze
     value = next(iter(values))
     if isinstance(value, Str):
         return value.value
+    if isinstance(value, Num):
+        return value.bits
     if isinstance(value, Primitive) and value in _CONSTANTS:
         return _CONSTANTS[value]
     return values

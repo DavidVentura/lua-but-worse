@@ -12,15 +12,17 @@ Shared captures, globals and allocation-site heap values are joined across reach
 """
 from __future__ import annotations
 
+import itertools
 import random
 from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, field
 from enum import Enum, auto
-from functools import cache
+from functools import partial
 from typing import TYPE_CHECKING, Callable, Iterable, Optional, TypeVar, final
 
 from . import ir, p8scii
-from .fix32 import reads_as_number
+from .fix32 import ARITHMETIC as FIX32_ARITHMETIC, COMPARISON as FIX32_COMPARISON, Fix32, negate, reads_as_number
+from .evaluate import Evaluation, Folded, FoldedTable
 from .builtin_facts import NUMERIC, Builtin
 from .results import ResultCount, VARYING
 from .effect_flow import OwnCall
@@ -34,6 +36,7 @@ from .resolve import EnvRef, FunctionInfo, GlobalRef, LocalRef, Resolution, Upva
 from .lexer import GLYPH_GLOBALS, GLYPH_KEYS
 
 if TYPE_CHECKING:
+    from .folding import Folder
     from .types import _StartOrder
 
 
@@ -54,6 +57,14 @@ class Primitive(Enum):
 class Str:
     """One of the cart's constant strings, which as a key names one field."""
     value: bytes
+
+
+@dataclass(frozen=True)
+class Num:
+    """One number, by its fix32 bits. A set holds one of them at most: two numbers meeting, or one meeting
+    Primitive.NUMBER, are Primitive.NUMBER (_Solver.add_bits), a flat lattice over each number, so a loop counting
+    up settles once its variable holds two."""
+    bits: int
 
 
 @dataclass(frozen=True)
@@ -155,7 +166,7 @@ class ExplicitRoot:
             raise ValueError("root argument count does not match its values")
 
 
-AbstractValue = Primitive | Str | Table | Fn | Native | Iterator | Coroutine
+AbstractValue = Primitive | Num | Str | Table | Fn | Native | Iterator | Coroutine
 
 
 class EveryGlobal(Enum):
@@ -205,6 +216,10 @@ CYCLE_SEARCH_WORK = 32
 # function or a few, and many more is the cart's functions written into metatables by keys no constant names, which
 # each of the cart's accesses calling each of would multiply
 METAMETHODS_MEGAMORPHIC = 8
+# a folded table with more pieces than this is held as its shape, its length and the kinds of what it holds, rather
+# than a constant for each piece: lowering still builds it of its constants, which the fixpoint has no use for; a
+# call folding to more results than this keeps their count and kinds and stays a call
+FOLDED_PIECES = 64
 # the tables, functions and strings a call's key can name before the call runs in a context of its call site: as
 # its arguments gain values one at a time, each key it passes through on the way is a context of its own, and the
 # calls passing many are the ones a context per key would follow over and over
@@ -245,7 +260,14 @@ _KIND = {Primitive.NIL: NIL, Primitive.FALSE: FALSE, Primitive.TRUE: TRUE, Primi
 
 def _layout_key(k: AbstractValue):
     """How a table's layout tells apart key k: by itself if a constant string or any number or string."""
+    if isinstance(k, Num):
+        return Primitive.NUMBER
     return k if isinstance(k, Str) or k in (Primitive.NUMBER, Primitive.STRING) else OTHER_KEYS
+
+
+def _number_key(k: AbstractValue) -> AbstractValue:
+    """A key as a write tells it apart: every number is an element's."""
+    return Primitive.NUMBER if isinstance(k, Num) else k
 
 
 def _functions(value: AbstractValue) -> bool:
@@ -262,6 +284,8 @@ def kind(value: AbstractValue) -> int:
     match value:
         case Primitive():
             return _KIND[value]
+        case Num():
+            return NUM
         case Str():
             return STR
         case Table():
@@ -393,24 +417,9 @@ def primitives(t: int) -> frozenset:
     return frozenset(found)
 
 
-def _split_pieces(text: AbstractValue, separator: AbstractValue) -> Optional[list[bytes]]:
-    """The pieces split makes of a constant string, or None when what it splits or splits by isn't known."""
-    if not isinstance(text, Str):
-        return None
-    match separator:
-        case Str(b""):
-            return [bytes([c]) for c in text.value]
-        case Str(value):
-            return text.value.split(value[:1])
-        case Primitive.NUMBER | Primitive.STRING:
-            return None
-    # pico-8 splits at commas by anything that is neither text nor a number
-    return text.value.split(b",")
-
-
 def splits(text: AbstractValue) -> bool:
     """Whether split makes a table of text: pico-8 gives nothing for anything but text or a number."""
-    return text in (Primitive.NUMBER, Primitive.STRING) or isinstance(text, Str)
+    return text in (Primitive.NUMBER, Primitive.STRING) or isinstance(text, (Num, Str))
 
 
 def walks_characters(iterated: AbstractValue) -> bool:
@@ -477,48 +486,6 @@ def walk_of(callee: Optional[frozenset], callee_value: bool, function: frozenset
     return CALLING
 
 
-def split_lengths(texts: frozenset, separators: frozenset) -> frozenset:
-    """The lengths split(text, separator) can give; a table's length is unknown unless the text and separator are."""
-    found = set()
-    for text in texts:
-        if not splits(text):
-            continue
-        for separator in separators:
-            found.add(Length(_piece_count(text, separator)))
-    return frozenset(found)
-
-
-# like _piece_kinds, asked again for every text whenever a separator is new
-@cache
-def _piece_count(text: AbstractValue, separator: AbstractValue) -> Optional[int]:
-    pieces = _split_pieces(text, separator)
-    return len(pieces) if pieces is not None else None
-
-
-def split_elements(texts: frozenset, separators: frozenset, conversions: frozenset) -> frozenset:
-    """What the elements of split(text, separator, convert) can be."""
-    converts = {value != Primitive.FALSE for value in conversions}
-    found = set()
-    for text in texts:
-        if not splits(text):
-            continue
-        for separator in separators:
-            for convert in converts:
-                found |= _piece_kinds(text, separator, convert)
-    return frozenset(found)
-
-
-# the solver asks again each time what it splits gains a value, and a cart's data string can make thousands of pieces
-@cache
-def _piece_kinds(text: AbstractValue, separator: AbstractValue, convert: bool) -> frozenset:
-    """What the pieces split makes of text by separator can be, converted to numbers where they read as one if
-    convert."""
-    pieces = _split_pieces(text, separator)
-    if pieces is None:
-        return NUMBER | STRING if convert else STRING
-    return frozenset(Primitive.NUMBER if convert and reads_as_number(piece) else Primitive.STRING for piece in pieces)
-
-
 def raw_equality(left: frozenset, right: frozenset, single_sites: set[int]) -> frozenset:
     """What comparing a value of left with one of right without __eq can give: TRUE where some pair can be the same
     value, FALSE where some pair can differ. Values of different sources differ, but for a computed string being a
@@ -526,11 +493,16 @@ def raw_equality(left: frozenset, right: frozenset, single_sites: set[int]) -> f
     def strings(values: frozenset) -> bool:
         return any(isinstance(value, Str) for value in values)
 
+    def numbers(values: frozenset) -> bool:
+        return any(isinstance(value, Num) for value in values)
+
     def natives(values: frozenset) -> bool:
         return any(isinstance(value, Native) for value in values)
     outcomes = set()
     if left & right or Primitive.STRING in left and (Primitive.STRING in right or strings(right)) \
-            or Primitive.STRING in right and strings(left) or natives(left) and natives(right):
+            or Primitive.STRING in right and strings(left) or natives(left) and natives(right) \
+            or Primitive.NUMBER in left and (Primitive.NUMBER in right or numbers(right)) \
+            or Primitive.NUMBER in right and numbers(left):
         outcomes.add(Primitive.TRUE)
     if len(left) > 1 or len(right) > 1 or left != right or not _one_object(next(iter(left)), single_sites):
         outcomes.add(Primitive.FALSE)
@@ -540,8 +512,70 @@ def raw_equality(left: frozenset, right: frozenset, single_sites: set[int]) -> f
 def _one_object(value: AbstractValue, single_sites: set[int]) -> bool:
     """Whether everything the value stands for is one Lua value, which is then always equal to itself."""
     # a builtin stands for what behaves as it does: pairs gives a function stepping as next does, which isn't next
-    return value in (Primitive.NIL, Primitive.FALSE, Primitive.TRUE) or isinstance(value, Str) \
+    return value in (Primitive.NIL, Primitive.FALSE, Primitive.TRUE) or isinstance(value, (Num, Str)) \
         or isinstance(value, Table) and value.site in single_sites
+
+
+_CONSTANT_PRIMITIVES: dict[AbstractValue, Folded] = {Primitive.NIL: None, Primitive.FALSE: False, Primitive.TRUE: True}
+
+
+def _nested(table: FoldedTable) -> bool:
+    """Whether a table the evaluator gave holds another."""
+    return any(isinstance(item, FoldedTable) for item in table.array) \
+        or any(isinstance(item, FoldedTable) for pair in table.hash for item in pair)
+
+
+def one_constant(values: frozenset[AbstractValue]) -> Optional[AbstractValue]:
+    """The constant values holds if it holds one and nothing else."""
+    if len(values) != 1:
+        return None
+    (value,) = values
+    if isinstance(value, (Num, Str)) or value in _CONSTANT_PRIMITIVES:
+        return value
+    return None
+
+
+def folded(value: AbstractValue) -> Folded:
+    """A constant (one_constant) as the evaluator takes it."""
+    match value:
+        case Num(bits):
+            return bits
+        case Str(text):
+            return text
+    return _CONSTANT_PRIMITIVES[value]
+
+
+def folded_operator(operator: str, operands: tuple[AbstractValue, ...]) -> Optional[AbstractValue]:
+    """What an arithmetic or comparison operator gives constant operands, as pico-8 works it out, or None where that
+    isn't a constant the solve can name: a division by zero is left to the runtime, as lowering leaves it."""
+    if operator == "-" and len(operands) == 1:
+        (operand,) = operands
+        return Num(negate(Fix32(operand.bits)).bits) if isinstance(operand, Num) else None
+    if operator == "#":
+        (operand,) = operands
+        return Num(Fix32.wrapping(len(operand.value) << 16).bits) if isinstance(operand, Str) else None
+    left, right = operands
+    if isinstance(left, Num) and isinstance(right, Num):
+        if operator in FIX32_ARITHMETIC and not (operator in ("/", "%", "\\") and right.bits == 0):
+            return Num(FIX32_ARITHMETIC[operator](Fix32(left.bits), Fix32(right.bits)).bits)
+        if operator in FIX32_COMPARISON:
+            return Primitive.TRUE if FIX32_COMPARISON[operator](Fix32(left.bits), Fix32(right.bits)) else Primitive.FALSE
+        return None
+    if isinstance(left, Str) and isinstance(right, Str) and operator in ("<", "<=", ">", ">="):
+        order = {"<": left.value < right.value, "<=": left.value <= right.value, ">": left.value > right.value,
+                 ">=": left.value >= right.value}
+        return Primitive.TRUE if order[operator] else Primitive.FALSE
+    return None
+
+
+def piece_kind(value: AbstractValue) -> AbstractValue:
+    """The kind of a constant: any string or any number for one of those, itself for nil and the booleans."""
+    match value:
+        case Str():
+            return Primitive.STRING
+        case Num():
+            return Primitive.NUMBER
+    return value
 
 
 def constant(value: bytes | int | bool | None) -> AbstractValue:
@@ -550,7 +584,7 @@ def constant(value: bytes | int | bool | None) -> AbstractValue:
     if isinstance(value, bool):
         return Primitive.TRUE if value else Primitive.FALSE
     if isinstance(value, int):
-        return Primitive.NUMBER
+        return Num(value)
     return Str(value)
 
 
@@ -601,14 +635,23 @@ class ValueFlow:
     entered: dict[tuple[Context, ir.Value], frozenset[Context]] = field(default_factory=dict)
     # by the site of a context's table, its constructor's
     constructors: dict[int, int] = field(default_factory=dict)
+    # the builtin calls folded the same in every context that reached them, by function and result, as what each
+    # becomes (controlflow.executable)
+    folded_calls: dict[tuple[int, ir.Value], "FoldedCall"] = field(default_factory=dict)
 
     def __post_init__(self):
+        # sets joined over contexts or sites can hold several numbers, which together are any number
+        self.num_bits = sum(1 << index for index, value in enumerate(self.values) if isinstance(value, Num))
+        self.number_bit = next((1 << index for index, value in enumerate(self.values) if value == Primitive.NUMBER), 0)
         self.decoded: dict[tuple, frozenset] = {}
         # by bitset, what each large set decodes to: when every value reaches every table, most of what holds values
         # holds the same few large sets
         self.decoded_bits: dict[int, frozenset] = {}
         self.handler_sets: dict[tuple[frozenset[int], tuple[str, ...]], frozenset] = {}
         self.site_handler_sets: dict[tuple[int, str], frozenset] = {}
+        # each set of handlers once: most sites' metatables hold the same handlers, which a copy for each site and
+        # name would hold again
+        self.handler_values: dict[frozenset[AbstractValue], frozenset[AbstractValue]] = {}
         # several passes ask the per-function queries for every function, so they must not scan the whole cart
         by_function: dict[int, list[Context]] = defaultdict(list)
         for context in self.contexts:
@@ -632,6 +675,9 @@ class ValueFlow:
         return found
 
     def _decode(self, bits: int) -> frozenset:
+        numbers = bits & (self.num_bits | self.number_bit)
+        if numbers & (numbers - 1):
+            bits = bits & ~self.num_bits | self.number_bit
         if bits.bit_count() < DECODE_CACHED:
             return self._decode_bits(bits)
         found = self.decoded_bits.get(bits)
@@ -810,17 +856,17 @@ class ValueFlow:
         key = (sites, names)
         found = self.handler_sets.get(key)
         if found is None:
-            found = self.handler_sets[key] = frozenset().union(*(self.site_handlers(site, name)
-                                                                  for site in sites for name in names))
+            found = frozenset().union(*(self.site_handlers(site, name) for site in sites for name in names))
+            found = self.handler_sets[key] = self.handler_values.setdefault(found, found)
         return found
 
     def site_handlers(self, site: int, name: str) -> frozenset:
         key = (site, name)
         found = self.site_handler_sets.get(key)
         if found is None:
-            found = self.site_handler_sets[key] = frozenset().union(*(
-                self.field(meta.site, name.encode('latin1')) | self.string_writes(meta.site)
-                for meta in self.metatable(site) if isinstance(meta, Table)))
+            found = frozenset().union(*(self.field(meta.site, name.encode('latin1')) | self.string_writes(meta.site)
+                                        for meta in self.metatable(site) if isinstance(meta, Table)))
+            found = self.site_handler_sets[key] = self.handler_values.setdefault(found, found)
         return found
 
     def fixed_handlers(self, sites: Iterable[int], name: bytes) -> Optional[tuple[frozenset, bool]]:
@@ -1026,6 +1072,13 @@ class _TableCall:
     result: tuple[object, ...]
 
 
+class BuiltinCall(Enum):
+    """How the cart calls a builtin: by its name, a call the evaluator can work out (_Solver.fold_builtin), or
+    through a value, which could hold something else."""
+    BY_NAME = auto()
+    THROUGH_VALUE = auto()
+
+
 class Worklist(Enum):
     """The order the solve takes up the work it has queued. What it finds must not depend on that order, which tests
     check by solving under each of these and of Shuffled orders and comparing the solutions (solution.py)."""
@@ -1163,7 +1216,8 @@ class _GlobalsReach:
             if node is not None:
                 held |= self.solver.bits_held(node)
         before = seen.get(index, 0)
-        if before & ~held:
+        # a number gives way to any number, which no table is
+        if before & ~held & ~self.solver.num_bits:
             raise AssertionError(f"{keys} lost values the reach to the global table followed")
         seen[index] = held
         return held & ~before
@@ -1188,8 +1242,16 @@ class _GlobalsReach:
 class _Solver:
     def __init__(self, res: Resolution, functions: dict[int, ir.Function[ir.Solved]], infos: dict[int, FunctionInfo],
                  is_builtin: Callable[[str], bool], direct: dict, facts: dict[str, Builtin], initialized: set[str],
-                 order: WorklistOrder = Worklist.QUEUED):
-        self.res, self.is_builtin = res, is_builtin
+                 folder: Folder, order: WorklistOrder = Worklist.QUEUED):
+        self.res, self.is_builtin, self.folder = res, is_builtin, folder
+        # what is decided once the solve has nothing else to do (run), each deciding from the sets as they are then
+        # what it does, which runs once every one has decided
+        self.at_rest: list[Callable[[], Optional[Callable[[], None]]]] = []
+        # what the evaluator gave each builtin call it folded, and those that took the builtin's own model too
+        self.builtin_folds: dict[tuple[object, ...], Evaluation] = {}
+        self.generic_builtins: set[tuple[object, ...]] = set()
+        # what split gives each text by each separator, as kinds of its pieces and their count (split_shape)
+        self.split_shapes: dict[tuple[AbstractValue, AbstractValue, bool], tuple[frozenset[AbstractValue], Length]] = {}
         # by function, and by each context of one as well
         self.functions: dict[int | Context, ir.Function[ir.Solved]] = {index: function for index, function in functions.items()}
         self.infos: dict[int | Context, FunctionInfo] = {index: info for index, info in infos.items()}
@@ -1209,6 +1271,9 @@ class _Solver:
         self.next_cycle_search = 0
         self.index: dict[AbstractValue, int] = {}
         self.values: list[AbstractValue] = []
+        # the bits of the numbers met so far (Num), and of any number, which a set holding two numbers holds instead
+        self.num_bits = 0
+        self.number_bit = self.bits(NUMBER)
         self.decoded: dict[int, frozenset] = {}
         # most nodes have no watcher and pass their values to one node, and a cart makes very many nodes: None
         # until a node has any, and a lone target as itself rather than in a set
@@ -1267,6 +1332,13 @@ class _Solver:
         # constructor's last element, neither of which can leave a hole
         self.end_stores: set[tuple] = set()
         self.end_store_ops: dict[int, frozenset[int]] = {}
+        # by function, the results of its calls of builtins by name that it uses only as all the arguments after
+        # the first ones of another such call, which nothing else can change a table of in between; and by the
+        # key of such a call, the key of the call whose results it is passed
+        self.handed_results: dict[int, frozenset[ir.Value]] = {}
+        self.handed: dict[tuple[object, ...], tuple[object, ...]] = {}
+        # by the key of a builtin call, what makes each call it was passed a table of take the builtin's own model
+        self.handed_to: dict[tuple[object, ...], list[Callable[[], None]]] = defaultdict(list)
         # tables a builtin call makes are a site of their own, numbered below GLOBALS in the order the solve meets
         # them, as the cart's constructors are numbered above it in the source's
         self.builtin_sites: dict[tuple, int] = {}
@@ -1291,7 +1363,7 @@ class _Solver:
         self.constructors: dict[int, int] = {}
         self.first_context_site = max([GLOBALS, *(op.source.expression for lowered in self.functions.values()
                                                   for block in lowered.blocks for op in block.operations
-                                                  if isinstance(op, ir.Allocate))]) + 1
+                                                  if isinstance(op, (ir.Allocate, ir.Call)))]) + 1
         # by cocreate in the cart, the coroutines its contexts made of their own
         self.coroutine_sites: dict[tuple[int, ir.Value], set[int]] = {}
         # (FunctionInfo.index, Value) of the values that are several values at once
@@ -1415,6 +1487,8 @@ class _Solver:
             if index is None:
                 index = self.index[value] = len(self.values)
                 self.values.append(value)
+                if type(value) is Num:
+                    self.num_bits |= 1 << index
             result |= 1 << index
         return result
 
@@ -1460,6 +1534,8 @@ class _Solver:
         if self.representative[node] != node:
             node = self.find(node)
         new = bits & ~self.sets[node]
+        if new & (self.num_bits | self.number_bit):
+            new = self.numbered(node, new)
         if new:
             if new & self.guarded:
                 self.guard(node, new & self.guarded)
@@ -1468,6 +1544,20 @@ class _Solver:
             if not self.delta[node]:
                 self.pending.append(node)
             self.delta[node] |= new
+
+    def numbered(self, node: int, new: int) -> int:
+        """What of new a representative node gains, numbers met: a node holding one number holds Num, one holding two
+        or Num and Primitive.NUMBER holds Primitive.NUMBER, and passes that on in place of the Num it held. What took
+        the Num took a value the number covers, so every set only grows in the lattice."""
+        held = self.sets[node]
+        numbers = (held | new) & (self.num_bits | self.number_bit)
+        if not numbers & (numbers - 1):
+            return new
+        if held & self.number_bit:
+            return new & ~self.num_bits
+        self.sets[node] = held & ~self.num_bits
+        self.delta[node] &= ~self.num_bits
+        return new & ~self.num_bits | self.number_bit
 
     def edge_without(self, source: int, target: int, excluded: frozenset):
         if self.once(("without", source, target)):
@@ -1698,8 +1788,16 @@ class _Solver:
         return True
 
     def run(self):
-        while self.pending or self.reactions or self.count_pending or self.apart:
+        while self.pending or self.reactions or self.count_pending or self.apart or self.at_rest:
             if not (self.pending or self.reactions or self.count_pending):
+                if self.at_rest:
+                    # every decision from the same sets, before any of them is acted on
+                    decided = [decide() for decide in self.at_rest]
+                    self.at_rest = []
+                    for act in decided:
+                        if act is not None:
+                            act()
+                    continue
                 calls = self.next_apart()
                 if calls.still_apart():
                     for callee in calls.callees:
@@ -1738,11 +1836,14 @@ class _Solver:
                 # the cart's accesses
                 sets, delta, representative, pending = self.sets, self.delta, self.representative, self.pending
                 guarded = new & self.guarded
+                numbers = self.num_bits | self.number_bit
                 gained = 0
                 for target in targets:
                     if representative[target] != target:
                         target = self.find(target)
                     unseen = new & ~sets[target]
+                    if unseen & numbers:
+                        unseen = self.numbered(target, unseen)
                     if unseen:
                         if unseen & guarded:
                             self.guard(target, unseen & guarded)
@@ -1847,6 +1948,9 @@ class _Solver:
         for node in component:
             merged |= self.sets[node]
             passed.append(self.sets[node] & ~self.delta[node])
+        numbers = merged & (self.num_bits | self.number_bit)
+        if numbers & (numbers - 1):
+            merged = merged & ~self.num_bits | self.number_bit
         for node in component:
             self.representative[node] = head
         # the head keeps its own edges and watchers: joining a node to one that passes its values to many (join)
@@ -1940,8 +2044,13 @@ class _Solver:
         node = self.node(key)
         if fresh:
             self.edge(node, self.node(("fields", site)))
-            self.add(self.node(("keys", site)), {Str(name)})
         return node
+
+    def written_field(self, site: int, name: bytes) -> int:
+        """The field a write puts values under, which makes its name one of the table's keys."""
+        # a name only read is no key of the table: pairs never gives it, and a read of it finds nil
+        self.add(self.node(("keys", site)), {Str(name)})
+        return self.field(site, name)
 
     def elements(self, site: int) -> int:
         return self.node(("elem", site))
@@ -2487,17 +2596,22 @@ class _Solver:
         megamorphic of them."""
         # what callee holds that can't be called, the tables an __index holds say, doesn't make a call megamorphic
         reached: set[AbstractValue] = set()
+        merged = False
 
         def react(new):
+            nonlocal merged
             # merged, it calls what it reaches through the merged call, and what it reaches past that needn't be kept
-            if len(reached) > megamorphic:
+            if merged:
                 return
             accepted = [c for c in new if accept(c)]
             reached.update(map(self.syntactic_value, accepted))
             if len(reached) > megamorphic:
+                merged = True
+                # only whether it merged matters from here, and the watcher keeps the set for the rest of the solve
+                reached.clear()
                 self.megamorphic(key, callee, args, result, accept)
                 return
-            self.apart.append(_CallsApart(key, tuple(accepted), args, result, lambda: len(reached) <= megamorphic))
+            self.apart.append(_CallsApart(key, tuple(accepted), args, result, lambda: not merged))
         self.watch(callee, react)
 
     def megamorphic(self, key: tuple, callee: int, args: list[int], result: tuple,
@@ -2761,7 +2875,7 @@ class _Solver:
         def characters(keys):
             self.add(self.node(("normal access", key)), {Primitive.TRUE})
             # a string spelling a number is a position too
-            positions = [k for k in keys if k in (Primitive.NUMBER, Primitive.STRING)
+            positions = [k for k in keys if k in (Primitive.NUMBER, Primitive.STRING) or isinstance(k, Num)
                          or isinstance(k, Str) and reads_as_number(k.value)]
             if positions:
                 self.add(result, STRING)
@@ -3247,7 +3361,7 @@ class _Solver:
                 self.chain_calls(b"__newindex", key, sites, field_key, value)
         self.tables_and_keys(owner, field_key, first,
                              lambda sites, keys: [self.store_sites(key, sites, k, value, mode) for k in keys],
-                             lambda k: k)
+                             _number_key)
 
     def store_sites(self, key: tuple, sites: frozenset[int], k: AbstractValue, value: int, mode: ir.IndexMode):
         if k == Primitive.NIL:
@@ -3381,7 +3495,7 @@ class _Solver:
             return node
         match k:
             case Str(name):
-                self.edge(node, self.field(site, name))
+                self.edge(node, self.written_field(site, name))
             case Primitive.STRING:
                 self.edge(node, self.strings(site))
                 self.add(self.table_keys(site), STRING)
@@ -3504,7 +3618,7 @@ class _Solver:
             return
         match op.binding:
             case GlobalRef(name):
-                self.edge(value, self.field(GLOBALS, p8scii.encode(name)))
+                self.edge(value, self.written_field(GLOBALS, p8scii.encode(name)))
             case EnvRef(env, name):
                 self.write(("env", function, id(op)), self.var(env.var), self.constant_node(frozenset({Str(p8scii.encode(name))})),
                            value, ir.IndexMode.LUA)
@@ -3550,7 +3664,9 @@ class _Solver:
                 self.method_call(key, key, receivers, name, method, args, result)
             case ir.Builtin(name):
                 arity = ResultCount(len(op.arguments.prefix)) if op.arguments.tail is None else VARYING
-                self.builtin(name, args, result, key, arity)
+                if op.arguments.tail is not None and op.arguments.tail in self.handed_calls(function.function):
+                    self.handed[key] = ("call", function, op.arguments.tail)
+                self.builtin(name, args, result, key, arity, BuiltinCall.BY_NAME)
 
     def compute(self, function: int, op: ir.Compute[ir.Solved]):
         result = self.v(function, op.result)
@@ -3650,15 +3766,46 @@ class _Solver:
                     self.edge(self.batch_union(("tables handlers", name), sites,
                                                lambda site: self.handlers(site, name)), handlers)
             # # of a table is its length unless __len answers
-            if not gave and not equality and (operator == "#" or all(untabled)):
-                gave = True
-                self.add(result, gives)
+            if gave or equality or not (operator == "#" or all(untabled)):
+                return
+            # the operator's own operands, which its metamethod can be passed the other way round or twice
+            constants = self.constants_held(inputs if operator == ".." else
+                                            [self.v(function, value) for value in op.inputs])
+            if constants is not None and operator == "..":
+                self.concat_at_rest(function, op, inputs, result, step)
+                return
+            found = None if constants is None else folded_operator(operator, constants)
+            if found is not None:
+                self.add(result, {found})
+                return
+            gave = True
+            self.add(result, gives)
         for position, node in enumerate(inputs):
             self.watch(node, lambda new, position=position: operand(position, new))
         if operator in COMPARISON:
             self.watch(self.pos(bundle, 0), lambda _new: self.add(result, BOOLEAN))
         else:
             self.edge(self.pos(bundle, 0), result)
+
+    def concat_at_rest(self, function: int, op: ir.Compute[ir.Solved], inputs: list[int], result: int,
+                       step: int) -> None:
+        """A concatenation of two constants gives the text pico-8 makes of them, once the solve has nothing else to
+        do and they are still the same (fold_builtin): STRING takes the place of no text, which would stay once an
+        operand widened."""
+        if not self.once(("concat at rest", function, op.result, step)):
+            return
+        # it runs no metamethod, so what follows it runs on meanwhile; an earlier step of a chain gives only the next
+        # step's operand, and the chain still stops at a later step no value of whose operands it can take
+        if step == len(op.inputs) - 1:
+            self.add(self.node(("normal operation", function, op.result)), {Primitive.TRUE})
+
+        def decided() -> Optional[Callable[[], None]]:
+            constants = self.constants_held(inputs)
+            if constants is None:
+                return None
+            text = self.concatenated(*constants)
+            return lambda: self.add(result, STRING if text is None else {Str(text)})
+        self.at_rest.append(decided)
 
     def allocate(self, function: int, op: ir.Allocate[ir.Solved]) -> None:
         result, source = op.result, op.source
@@ -3677,12 +3824,19 @@ class _Solver:
         told apart by, of what every piece under such a key holds, rather than one for each piece."""
         # in the order the pieces come, as the order values are first met numbers them, whatever the hash seed
         stored: dict[AbstractValue, tuple[dict[AbstractValue, None], dict[ir.Value, None]]] = {}
+        # past FOLDED_PIECES its numbers are any number, keys and values: each would be a value of its own, where
+        # its strings are as few as the cart's own and each names a field
+        shaped = len(op.contents) > FOLDED_PIECES
         for key, piece in op.contents.entries():
-            values, held = stored.setdefault(constant(key), ({}, {}))
+            k = constant(key)
+            if shaped and isinstance(k, Num):
+                k = Primitive.NUMBER
+            values, held = stored.setdefault(k, ({}, {}))
             if isinstance(piece, ir.Held):
                 held[op.held[piece.index]] = None
-            else:
-                values[constant(piece)] = None
+                continue
+            given = constant(piece)
+            values[Primitive.NUMBER if shaped and isinstance(given, Num) else given] = None
         owner = self.v(function, op.result)
         for k, (values, held) in stored.items():
             access = ("folded store", function, op.result, k)
@@ -4379,26 +4533,74 @@ class _Solver:
             elif value != Primitive.NIL:
                 self.cart_names_unknown = True
 
-    def split_arguments(self, site: int, args: list[int]):
-        # what an argument gains is split with everything the others hold: what it held before was split with them
-        # already, and a split of every text each time any gains one is quadratic in a cart's data strings
-        pieces = self.bits(NUMBER | STRING)
+    def split_pieces(self, site: int, args: list[int]) -> None:
+        """The kinds and count of the pieces split gives of each choice of what its arguments hold, of a constant
+        text as the evaluator splits it: none of the pieces is taken as a value, so a cart splitting many texts
+        doesn't make as many values."""
+        lengths = self.node(("lengths", site))
+        unknown_length = self.bits({Length(None)})
 
-        def react(position: int, new: frozenset):
+        # what an argument gains is split with everything the others hold: what it held before was split with them
+        # already
+        def react(position: int, new: frozenset[AbstractValue]) -> None:
             held = [new if i == position else self.held(node) for i, node in enumerate(args)]
-            # a piece is a number or a string, which the elements may hold already
-            if self.bits_held(self.elements(site)) & pieces != pieces:
-                self.add(self.elements(site), split_elements(*held))
-            if position < 2:
-                self.add(self.node(("lengths", site)), split_lengths(held[0], held[1]))
+            conversions = {convert != Primitive.FALSE for convert in held[2]}
+            every_kind = self.bits(NUMBER | STRING if True in conversions else STRING)
+            # an unknown length is any length, and the pieces are of no other kinds (ArrayFacts.within): what a
+            # choice adds then changes no answer, so a cart splitting many texts by many separators stops early
+            open_kinds = self.bits_held(self.elements(site)) & every_kind != every_kind
+            open_lengths = not self.bits_held(lengths) & unknown_length
+            if not open_kinds and not open_lengths:
+                return
+            kinds: set[AbstractValue] = set()
+            found: set[Length] = set()
+            for text in held[0]:
+                if not splits(text):
+                    continue
+                for separator in held[1]:
+                    for converting in conversions:
+                        shape = self.split_shape(text, separator, converting)
+                        kinds |= shape[0]
+                        found.add(shape[1])
+                if Length(None) in found and self.bits(kinds) & every_kind == every_kind:
+                    break
+            self.add(self.elements(site), frozenset(kinds))
+            self.add(lengths, frozenset(found))
         for position, node in enumerate(args):
-            self.watch(node, lambda new, position=position: react(position, new))
+            self.watch(node, partial(react, position))
+
+    def split_shape(self, text: AbstractValue, separator: AbstractValue, converting: bool) \
+            -> tuple[frozenset[AbstractValue], Length]:
+        """The kinds of the pieces split gives of text by separator, converting those reading as numbers if
+        converting, and how many there are."""
+        # each choice comes again for every value another argument gains
+        found = self.split_shapes.get((text, separator, converting))
+        if found is not None:
+            return found
+        unknown = (NUMBER | STRING if converting else STRING), Length(None)
+        if text in (Primitive.NUMBER, Primitive.STRING) or separator in (Primitive.NUMBER, Primitive.STRING):
+            found = unknown
+        else:
+            # pico-8 splits at commas by anything that is neither text nor a number
+            by = folded(separator) if isinstance(separator, (Num, Str)) else None
+            evaluation = self.folder.fold("split", (folded(text), by, converting))
+            if evaluation is None or not isinstance(evaluation.results[0], FoldedTable):
+                found = unknown
+            else:
+                pieces = evaluation.results[0].array
+                found = frozenset(Primitive.STRING if isinstance(piece, bytes) else Primitive.NUMBER
+                                  for piece in pieces), Length(len(pieces))
+        self.split_shapes[text, separator, converting] = found
+        return found
 
     def key_value(self, value: AbstractValue) -> KeyValue:
         """A value as a context's key names it: a table, iterator or coroutine a context keyed by facts made as what
         made it, its constructor or the builtin call, once that context is KEY_DEPTH deep, so that a context can't
-        be keyed by what a context keyed by it made, and so on without end; anything else as itself."""
+        be keyed by what a context keyed by it made, and so on without end; a number as any number, as an argument
+        holding one now can hold any later; anything else as itself."""
         match value:
+            case Num():
+                return Primitive.NUMBER
             case Table(site) | Iterator(site) | Coroutine(site) if self.fact_sites.get(site, -1) >= KEY_DEPTH:
                 if site in self.builtin_names:
                     return BuiltinMade(type(value), self.builtin_names[site])
@@ -4442,7 +4644,8 @@ class _Solver:
                 self.fact_sites[found] = self.context_depth[maker]
         return found
 
-    def builtin(self, name: str, args: list[int], result: tuple, key: tuple, arity: ResultCount = VARYING):
+    def builtin(self, name: str, args: list[int], result: tuple, key: tuple, arity: ResultCount = VARYING,
+                called: BuiltinCall = BuiltinCall.THROUGH_VALUE):
         if self.facts[name].array_writes:
             self.each_table(args[0], lambda s: self.add(self.resized(s), {Primitive.TRUE}))
             # del and deli move the elements after the one they remove down, and leave no hole
@@ -4467,12 +4670,6 @@ class _Solver:
             # an entry taking words is only for builtins whose results don't vary (builtins_from)
             entry = next((entry for entry in entries if entry.fits(arity_found, types, [False] * len(types))), None)
             self.add_count(result, VARYING if entry is None else ResultCount(int(entry.entry.result.name != "NONE")))
-        # split's count follows what it splits, which its own case publishes
-        if name != "split":
-            self.watch(normal, publish_count)
-            self.watch_count(self.keys[args[0]][0], publish_count)
-            for argument in set(tracked_args):
-                self.watch(argument, publish_count)
         if name not in ("assert", "coresume", "yield"):
             self.add(normal, {Primitive.TRUE})
         # a call in the cart is a site of its own; a builtin the cart's values make run elsewhere (as __index, from
@@ -4486,228 +4683,468 @@ class _Solver:
         def nil_after(count):
             gives(NIL_VALUE, count)
 
-        # load() names the cart to start first, reload() the one to read from fourth
-        named = {"load": 0, "reload": 3}.get(name)
-        if named is not None:
-            self.watch(args[named], self.cart_named)
-        match name:
-            case "setmetatable":
-                self.each_table(args[0], lambda s: self.edge(args[1], self.metatable(s)))
-                self.edge(args[0], out[0])
-                nil_after(1)
-            case "getmetatable":
-                def unset(new):
-                    # a table given its metatable before anything could see it never has none
-                    if any(not isinstance(value, Table) or value.site not in self.metatabled for value in new):
-                        self.add(out[0], NIL_VALUE)
-                self.watch(args[0], unset)
-                self.each_table(args[0], lambda s: self.edge(self.shown(s), out[0]))
-                gives(NIL_VALUE, 1)
-            case "rawget":
-                self.read(key, args[0], args[1], out[0], ir.IndexMode.RAW)
-                nil_after(1)
-            case "rawset":
-                self.write(key, args[0], args[1], args[2], ir.IndexMode.RAW)
-                self.edge(args[0], out[0])
-                nil_after(1)
-            case "next" | "inext":
-                def tables(s):
-                    if name == "next":
-                        self.edge(self.table_keys(s), out[0])
-                        self.edge(self.entries(s), out[1])
-                    else:
-                        self.add(out[0], NUMBER)
-                        self.edge(self.elements(s), out[1])
-                self.each_table(args[0], tables)
-                gives(NIL_VALUE)
-            case "unpack":
-                # every element can be at any position: gathered first, a table's elements are one edge rather than
-                # one for each position
-                unpacked = self.node(("unpacked", result))
-                for j in range(REST + 1):
-                    self.edge(unpacked, out[j])
-                self.each_table(args[0], lambda s: self.edge(self.elements(s), unpacked))
-                gives(NIL_VALUE)
-            case "select":
-                for j in range(REST + 1):
-                    for source in args[1:]:
-                        self.edge(source, out[j])
-                gives(NUMBER | NIL_VALUE)
-            case "assert":
-                def asserted(values):
-                    if values - (NIL_VALUE | {Primitive.FALSE}):
-                        self.add(normal, {Primitive.TRUE})
-                self.watch(args[0], asserted)
-                for j in range(REST + 1):
-                    self.edge(args[j], out[j])
-            case "pack":
-                table = Table(site)
-                self.constructed[site] = {b"n"}
-                for source in args:
-                    self.edge(source, self.elements(site))
-                self.add(self.field(site, b"n"), NUMBER)
-                self.add(self.table_keys(site), NUMBER)
-                self.add(out[0], {table})
-                nil_after(1)
-            case "ls":
-                self.constructed.setdefault(site, set())
-                self.add(self.elements(site), STRING)
-                self.add(self.table_keys(site), NUMBER)
-                self.add(out[0], {Table(site)} | NIL_VALUE)
-                nil_after(1)
-            case "split":
-                self.constructed.setdefault(site, set())
-                self.dense_sites.add(site)
-                # each of its arguments gaining a value can change what the pieces are, so all three are watched
-                self.split_arguments(site, args[:3])
-                self.add(self.table_keys(site), NUMBER)
-
-                def split_result(texts):
-                    if any(splits(text) for text in texts):
-                        self.add(out[0], {Table(site)})
-                        self.add_count(result, ResultCount(1))
-                    if not all(splits(text) for text in texts):
-                        self.add(out[0], NIL_VALUE)
-                        self.add_count(result, ResultCount(0))
-                self.watch(args[0], split_result)
-                nil_after(1)
-            case "all":
-                self.edge(args[0], self.node(("iterated", site)))
-                self.add(out[0], {Iterator(site)})
-                nil_after(1)
-            case "pairs" | "ipairs":
-                self.add(out[0], {Native("next" if name == "pairs" else "inext")})
-                self.edge(args[0], out[1])
-                self.add(out[2], NIL_VALUE if name == "pairs" else NUMBER)
-                nil_after(3)
-            case "foreach":
-                each = self.positions(("each",) + key)
-                # a call is entered once it is known how many arguments it passes (_Solver.call_facts)
-                self.add_count(("each",) + key, ResultCount(1))
-                self.each_table(args[0], lambda s: (self.edge(self.elements(s), each[0]), self.stepped(s, key)))
-                def characters(new):
-                    if any(map(walks_characters, new)):
-                        self.add(each[0], STRING)
-                self.watch(args[0], characters)
-                gives(NIL_VALUE)
-                self.invoke_each(key, args[1], each, ("ignored",) + key)
-            case "menuitem":
-                pressed = self.values_bundle(("menuitem",) + key, [NUMBER])
-                self.invoke_each(key, args[2], pressed, ("ignored",) + key)
-                gives(NIL_VALUE)
-            case "add":
-                self.each_table(args[0], lambda s: (self.edge(args[1], self.elements(s)), self.add(self.table_keys(s), NUMBER)))
-                self.edge(args[1], out[0])
-                nil_after(1)
-                gives(NIL_VALUE, 0, 0)
-            case "del" | "count":
-                searched = self.node(("searched",) + key)
-                self.edge(args[1], searched)
-                self.each_table(args[0], lambda s: self.edge(self.elements(s), searched))
-                self.compared(key, searched)
-                if name == "count":
-                    self.add(out[0], NUMBER)
+        def generic() -> None:
+            # split's count follows what it splits, which its own case publishes, and a folded call's is as many as
+            # the evaluator gave (give_folded)
+            if name != "split":
+                self.watch(normal, publish_count)
+                self.watch_count(self.keys[args[0]][0], publish_count)
+                for argument in set(tracked_args):
+                    self.watch(argument, publish_count)
+            # load() names the cart to start first, reload() the one to read from fourth
+            named = {"load": 0, "reload": 3}.get(name)
+            if named is not None:
+                self.watch(args[named], self.cart_named)
+            match name:
+                case "setmetatable":
+                    self.each_table(args[0], lambda s: self.edge(args[1], self.metatable(s)))
+                    self.edge(args[0], out[0])
                     nil_after(1)
-                    return
-                self.edge(args[1], out[0])
-                gives(NIL_VALUE)
-            case "deli":
-                self.each_table(args[0], lambda s: self.edge(self.elements(s), out[0]))
-                gives(NIL_VALUE)
-            case "rnd":
-                def picks(new):
-                    for o in new:
-                        if isinstance(o, Table):
-                            self.edge(self.elements(o.site), out[0])
+                case "getmetatable":
+                    def unset(new):
+                        # a table given its metatable before anything could see it never has none
+                        if any(not isinstance(value, Table) or value.site not in self.metatabled for value in new):
                             self.add(out[0], NIL_VALUE)
+                    self.watch(args[0], unset)
+                    self.each_table(args[0], lambda s: self.edge(self.shown(s), out[0]))
+                    gives(NIL_VALUE, 1)
+                case "rawget":
+                    self.read(key, args[0], args[1], out[0], ir.IndexMode.RAW)
+                    nil_after(1)
+                case "rawset":
+                    self.write(key, args[0], args[1], args[2], ir.IndexMode.RAW)
+                    self.edge(args[0], out[0])
+                    nil_after(1)
+                case "next" | "inext":
+                    def tables(s):
+                        if name == "next":
+                            self.edge(self.table_keys(s), out[0])
+                            self.edge(self.entries(s), out[1])
                         else:
                             self.add(out[0], NUMBER)
-                self.watch(args[0], picks)
-                nil_after(1)
-            case "cocreate":
-                # its body starts in a context of its own for each coroutine, so beyond a few contexts of the maker,
-                # those after share one coroutine rather than multiplying the maker's contexts into the body's
-                made = site
-                if key[0] == "call":
-                    kept = self.coroutine_sites.setdefault((key[1].function, key[2]), set())
-                    if site not in kept and len(kept) >= COROUTINE_CONTEXTS:
-                        made = self.builtin_site(("cocreate", key[1].function, key[2]))
-                    else:
-                        kept.add(site)
-                self.edge(args[0], self.node(("body", made)))
-                self.add(out[0], {Coroutine(made)})
-                nil_after(1)
-            case "coresume":
-                resumed = self.shifted(key, args, 1)
-                # an error ending the coroutine comes back from coresume too, so the call always continues; the
-                # coroutine's yields continue only once it can suspend or finish
-                self.add(normal, {Primitive.TRUE})
-                suspended = self.node(("suspended or finished", result))
+                            self.edge(self.elements(s), out[1])
+                    self.each_table(args[0], tables)
+                    gives(NIL_VALUE)
+                case "unpack":
+                    # every element can be at any position: gathered first, a table's elements are one edge rather than
+                    # one for each position
+                    unpacked = self.node(("unpacked", result))
+                    for j in range(REST + 1):
+                        self.edge(unpacked, out[j])
+                    self.each_table(args[0], lambda s: self.edge(self.elements(s), unpacked))
+                    gives(NIL_VALUE)
+                case "select":
+                    for j in range(REST + 1):
+                        for source in args[1:]:
+                            self.edge(source, out[j])
+                    gives(NUMBER | NIL_VALUE)
+                case "assert":
+                    def asserted(values):
+                        if values - (NIL_VALUE | {Primitive.FALSE}):
+                            self.add(normal, {Primitive.TRUE})
+                    self.watch(args[0], asserted)
+                    for j in range(REST + 1):
+                        self.edge(args[j], out[j])
+                case "pack":
+                    table = Table(site)
+                    self.constructed[site] = {b"n"}
+                    for source in args:
+                        self.edge(source, self.elements(site))
+                    self.add(self.written_field(site, b"n"), NUMBER)
+                    self.add(self.table_keys(site), NUMBER)
+                    self.add(out[0], {table})
+                    nil_after(1)
+                case "ls":
+                    self.constructed.setdefault(site, set())
+                    self.add(self.elements(site), STRING)
+                    self.add(self.table_keys(site), NUMBER)
+                    self.add(out[0], {Table(site)} | NIL_VALUE)
+                    nil_after(1)
+                case "split":
+                    # what it gives for constants is the evaluator's (fold_builtin): this is what it gives for
+                    # anything else
+                    self.constructed.setdefault(site, set())
+                    self.dense_sites.add(site)
+                    self.add(self.table_keys(site), NUMBER)
+                    self.split_pieces(site, args[:3])
 
-                def coroutines(new):
-                    for c in new:
-                        if not isinstance(c, Coroutine):
-                            continue
-                        finished = ("finished", c.site, key)
-                        self.invoke_each(("start", c.site) + key, self.node(("body", c.site)), resumed, finished)
-                        self.edge(self.node(("normal", finished)), suspended)
-                        self.edge(self.node(("yield control", c.site)), suspended)
-                        self.watch(suspended, lambda _new, site=c.site:
-                                   self.add(self.node(("resume control", site)), {Primitive.TRUE}))
-                        for j in range(REST + 1):
-                            self.edge(resumed[j], self.pos(("resumed", c.site), j))
-                            self.edge(self.pos(("yielded", c.site), j), out[min(j + 1, REST)])
-                            if j < REST:
-                                self.edge(self.pos(finished, j), out[j + 1])
-                self.watch(args[0], coroutines)
-                self.add(out[0], BOOLEAN)
-                gives(STRING | NIL_VALUE, 1)
-            case "yield":
-                context = self.frame(key)
-                if context is not None:
-                    def yielding(coroutines):
-                        for coroutine in coroutines:
-                            if not isinstance(coroutine, Coroutine):
-                                continue
-                            self.add(self.node(("yield control", coroutine.site)), {Primitive.TRUE})
-                            self.edge(self.node(("resume control", coroutine.site)), normal)
-                            for j in range(REST + 1):
-                                self.edge(args[j], self.pos(("yielded", coroutine.site), j))
-                                self.edge(self.pos(("resumed", coroutine.site), j), out[j])
-                    self.watch(self.node(("coroutines", context)), yielding)
-                gives(NIL_VALUE)
-            case "trace":
-                # a message that isn't text comes back as it is, from the first argument or, after a coroutine, the
-                # second
-                self.add(out[0], STRING)
-                self.edge(args[0], out[0])
-                self.edge(args[1], out[0])
-                nil_after(1)
-            case "costatus" | "type" | "tostr" | "tostring" | "chr" | "sub":
-                self.add(out[0], STRING)
-                nil_after(1)
-                if name == "sub":
+                    def split_result(texts):
+                        if any(splits(text) for text in texts):
+                            self.add(out[0], {Table(site)})
+                            self.add_count(result, ResultCount(1))
+                        if not all(splits(text) for text in texts):
+                            self.add(out[0], NIL_VALUE)
+                            self.add_count(result, ResultCount(0))
+                    self.watch(args[0], split_result)
+                    nil_after(1)
+                case "all":
+                    self.edge(args[0], self.node(("iterated", site)))
+                    self.add(out[0], {Iterator(site)})
+                    nil_after(1)
+                case "pairs" | "ipairs":
+                    self.add(out[0], {Native("next" if name == "pairs" else "inext")})
+                    self.edge(args[0], out[1])
+                    self.add(out[2], NIL_VALUE if name == "pairs" else NUMBER)
+                    nil_after(3)
+                case "foreach":
+                    each = self.positions(("each",) + key)
+                    # a call is entered once it is known how many arguments it passes (_Solver.call_facts)
+                    self.add_count(("each",) + key, ResultCount(1))
+                    self.each_table(args[0], lambda s: (self.edge(self.elements(s), each[0]), self.stepped(s, key)))
+                    def characters(new):
+                        if any(map(walks_characters, new)):
+                            self.add(each[0], STRING)
+                    self.watch(args[0], characters)
+                    gives(NIL_VALUE)
+                    self.invoke_each(key, args[1], each, ("ignored",) + key)
+                case "menuitem":
+                    pressed = self.values_bundle(("menuitem",) + key, [NUMBER])
+                    self.invoke_each(key, args[2], pressed, ("ignored",) + key)
+                    gives(NIL_VALUE)
+                case "add":
+                    self.each_table(args[0], lambda s: (self.edge(args[1], self.elements(s)), self.add(self.table_keys(s), NUMBER)))
+                    self.edge(args[1], out[0])
+                    nil_after(1)
                     gives(NIL_VALUE, 0, 0)
-            case "tonum":
-                gives(NUMBER | NIL_VALUE, 0, 0)
-                nil_after(1)
-            case "ord":
-                gives(NUMBER | NIL_VALUE)
-            case "rawequal":
-                def compared(_new):
-                    if self.bits_held(args[0]) and self.bits_held(args[1]):
-                        self.add(out[0], raw_equality(self.held(args[0]), self.held(args[1]), self.single_sites))
-                self.watch(args[0], compared)
-                self.watch(args[1], compared)
-                nil_after(1)
-            case "rawlen":
-                self.add(out[0], NUMBER)
-                nil_after(1)
-            case _ if name in NUMERIC:
-                self.add(out[0], NUMBER)
-                nil_after(1)
-            case _:
-                self.console(name, out, arity)
+                case "del" | "count":
+                    searched = self.node(("searched",) + key)
+                    self.edge(args[1], searched)
+                    self.each_table(args[0], lambda s: self.edge(self.elements(s), searched))
+                    self.compared(key, searched)
+                    if name == "count":
+                        self.add(out[0], NUMBER)
+                        nil_after(1)
+                        return
+                    self.edge(args[1], out[0])
+                    gives(NIL_VALUE)
+                case "deli":
+                    self.each_table(args[0], lambda s: self.edge(self.elements(s), out[0]))
+                    gives(NIL_VALUE)
+                case "rnd":
+                    def picks(new):
+                        for o in new:
+                            if isinstance(o, Table):
+                                self.edge(self.elements(o.site), out[0])
+                                self.add(out[0], NIL_VALUE)
+                            else:
+                                self.add(out[0], NUMBER)
+                    self.watch(args[0], picks)
+                    nil_after(1)
+                case "cocreate":
+                    # its body starts in a context of its own for each coroutine, so beyond a few contexts of the maker,
+                    # those after share one coroutine rather than multiplying the maker's contexts into the body's
+                    made = site
+                    if key[0] == "call":
+                        kept = self.coroutine_sites.setdefault((key[1].function, key[2]), set())
+                        if site not in kept and len(kept) >= COROUTINE_CONTEXTS:
+                            made = self.builtin_site(("cocreate", key[1].function, key[2]))
+                        else:
+                            kept.add(site)
+                    self.edge(args[0], self.node(("body", made)))
+                    self.add(out[0], {Coroutine(made)})
+                    nil_after(1)
+                case "coresume":
+                    resumed = self.shifted(key, args, 1)
+                    # an error ending the coroutine comes back from coresume too, so the call always continues; the
+                    # coroutine's yields continue only once it can suspend or finish
+                    self.add(normal, {Primitive.TRUE})
+                    suspended = self.node(("suspended or finished", result))
+
+                    def coroutines(new):
+                        for c in new:
+                            if not isinstance(c, Coroutine):
+                                continue
+                            finished = ("finished", c.site, key)
+                            self.invoke_each(("start", c.site) + key, self.node(("body", c.site)), resumed, finished)
+                            self.edge(self.node(("normal", finished)), suspended)
+                            self.edge(self.node(("yield control", c.site)), suspended)
+                            self.watch(suspended, lambda _new, site=c.site:
+                                       self.add(self.node(("resume control", site)), {Primitive.TRUE}))
+                            for j in range(REST + 1):
+                                self.edge(resumed[j], self.pos(("resumed", c.site), j))
+                                self.edge(self.pos(("yielded", c.site), j), out[min(j + 1, REST)])
+                                if j < REST:
+                                    self.edge(self.pos(finished, j), out[j + 1])
+                    self.watch(args[0], coroutines)
+                    self.add(out[0], BOOLEAN)
+                    gives(STRING | NIL_VALUE, 1)
+                case "yield":
+                    context = self.frame(key)
+                    if context is not None:
+                        def yielding(coroutines):
+                            for coroutine in coroutines:
+                                if not isinstance(coroutine, Coroutine):
+                                    continue
+                                self.add(self.node(("yield control", coroutine.site)), {Primitive.TRUE})
+                                self.edge(self.node(("resume control", coroutine.site)), normal)
+                                for j in range(REST + 1):
+                                    self.edge(args[j], self.pos(("yielded", coroutine.site), j))
+                                    self.edge(self.pos(("resumed", coroutine.site), j), out[j])
+                        self.watch(self.node(("coroutines", context)), yielding)
+                    gives(NIL_VALUE)
+                case "trace":
+                    # a message that isn't text comes back as it is, from the first argument or, after a coroutine, the
+                    # second
+                    self.add(out[0], STRING)
+                    self.edge(args[0], out[0])
+                    self.edge(args[1], out[0])
+                    nil_after(1)
+                case "costatus" | "type" | "tostr" | "tostring" | "chr" | "sub":
+                    self.add(out[0], STRING)
+                    nil_after(1)
+                    if name == "sub":
+                        gives(NIL_VALUE, 0, 0)
+                case "tonum":
+                    gives(NUMBER | NIL_VALUE, 0, 0)
+                    nil_after(1)
+                case "ord":
+                    gives(NUMBER | NIL_VALUE)
+                case "rawequal":
+                    def compared(_new):
+                        if self.bits_held(args[0]) and self.bits_held(args[1]):
+                            self.add(out[0], raw_equality(self.held(args[0]), self.held(args[1]), self.single_sites))
+                    self.watch(args[0], compared)
+                    self.watch(args[1], compared)
+                    nil_after(1)
+                case "rawlen":
+                    self.add(out[0], NUMBER)
+                    nil_after(1)
+                case _ if name in NUMERIC:
+                    self.add(out[0], NUMBER)
+                    nil_after(1)
+                case _:
+                    self.console(name, out, arity)
+
+        if called != BuiltinCall.BY_NAME or not self.folder.folds(name):
+            generic()
+            return
+        modelled = False
+
+        def model() -> None:
+            nonlocal modelled
+            if not modelled:
+                modelled = True
+                self.generic_builtins.add(key)
+                generic()
+                for widen in self.handed_to[key]:
+                    widen()
+        if arity.value is not None:
+            if arity.value > REST:
+                model()
+                return
+            self.fold_builtin(name, args[:arity.value], key, result, site, model)
+            return
+        # the arguments end with a call's results, as many as it gives: taken once the solve has nothing else to
+        # do, so a count that later varies leaves no folds it was taken for behind (fold_builtin)
+        bundle = self.keys[args[0]][0]
+        taken: Optional[ResultCount] = None
+
+        def counted(count: ResultCount) -> None:
+            if taken is not None and count != taken:
+                model()
+            if taken is not None or modelled:
+                return
+            if count.value is None or count.value > REST:
+                model()
+                return
+            self.at_rest.append(lambda: None if taken is not None or modelled or self.counts[bundle] != count
+                                else lambda: take(count))
+
+        def take(count: ResultCount) -> None:
+            nonlocal taken
+            if taken is not None:
+                return
+            taken = count
+            assert count.value is not None
+            self.fold_builtin(name, args[:count.value], key, result, site, model)
+        self.watch_count(bundle, counted)
+
+    def handed_calls(self, function: int) -> frozenset[ir.Value]:
+        found = self.handed_results.get(function)
+        if found is not None:
+            return found
+        lowered = self.functions[function]
+        builtin_calls = {op.result for block in lowered.blocks for op in block.operations
+                         if isinstance(op, ir.Call) and isinstance(op.target, ir.Builtin)}
+        uses: Counter[ir.Value] = Counter()
+        tails: set[ir.Value] = set()
+        for block in lowered.blocks:
+            for item in [*block.operations, block.end]:
+                uses.update(ir.operands(item))
+                if isinstance(item, ir.Call) and isinstance(item.target, ir.Builtin) and item.arguments.tail is not None:
+                    tails.add(item.arguments.tail)
+        found = self.handed_results[function] = frozenset(value for value in tails & builtin_calls if uses[value] == 1)
+        return found
+
+    def handed_table(self, key: tuple[object, ...]) -> Optional[FoldedTable]:
+        """The table the call of key is passed as all of another builtin call's results, if that call gave the one
+        table everywhere it ran so far and never took its own model."""
+        handed = self.handed.get(key)
+        if handed is None or handed in self.generic_builtins or handed not in self.builtin_folds:
+            return None
+        results = self.builtin_folds[handed].results
+        if len(results) != 1 or not isinstance(results[0], FoldedTable):
+            return None
+        return results[0]
+
+    def folded_arguments(self, key: tuple[object, ...], nodes: list[int]) -> Optional[tuple[Folded, ...]]:
+        """The arguments of the call of key as the evaluator takes them, if each holds one constant, or is the
+        table of a call handed to it (handed_table)."""
+        found: list[Folded] = []
+        table = self.handed_table(key)
+        for node in nodes:
+            bits = self.bits_held(node)
+            if not bits or bits & (bits - 1):
+                return None
+            value = self.values[bits.bit_length() - 1]
+            if isinstance(value, Table) and table is not None and value.site == self.builtin_site(self.handed[key]):
+                found.append(table)
+                continue
+            if one_constant(frozenset({value})) is None:
+                return None
+            found.append(folded(value))
+        return tuple(found)
+
+    def constants_held(self, nodes: Iterable[int]) -> Optional[tuple[AbstractValue, ...]]:
+        """The constant each node holds, if each holds one and nothing else."""
+        found = []
+        for node in nodes:
+            bits = self.bits_held(node)
+            if not bits or bits & (bits - 1):
+                return None
+            value = one_constant(frozenset({self.values[bits.bit_length() - 1]}))
+            if value is None:
+                return None
+            found.append(value)
+        return tuple(found)
+
+    def fold_builtin(self, name: str, args: list[int], key: tuple[object, ...], result: tuple[object, ...], site: int,
+                     generic: Callable[[], None]) -> None:
+        """A builtin call whose arguments each hold one constant gives what the evaluator does with them, and once
+        one holds anything else what the builtin's own model gives. What the evaluator gave is taken only once the
+        solve has nothing else to do and the arguments still hold the same, as every decision taken then is taken
+        from the same sets whatever order the solve went in: taken as they came, the results of arguments that
+        widen later would stay beside the model's, their count joined with its."""
+        widened = False
+
+        def widen() -> None:
+            nonlocal widened
+            if widened:
+                return
+            widened = True
+            generic()
+        handed = self.handed.get(key)
+        if handed is not None:
+            self.handed_to[handed].append(widen)
+        evaluated = False
+
+        def single(_new: frozenset[AbstractValue]) -> None:
+            nonlocal evaluated
+            if widened or not all(self.bits_held(node) for node in args):
+                return
+            constants = self.folded_arguments(key, args)
+            if constants is None:
+                widen()
+                return
+            # an argument only comes to hold more, so these are the constants taken before
+            if evaluated:
+                return
+            evaluated = True
+            evaluation = self.folder.fold(name, constants)
+            if evaluation is None or any(isinstance(item, FoldedTable) and _nested(item)
+                                         for item in evaluation.results):
+                widen()
+                return
+            shaped = len(evaluation.results) > FOLDED_PIECES
+            if shaped and any(isinstance(item, FoldedTable) for item in evaluation.results):
+                widen()
+                return
+            found = evaluation
+
+            # a table handed to it is no constant either once the call handing it takes its own model
+            def decided() -> Optional[Callable[[], None]]:
+                if self.folded_arguments(key, args) != constants:
+                    return None
+                if shaped:
+                    return lambda: self.give_shaped(result, found)
+                return lambda: self.give_folded(key, result, site, found)
+            self.at_rest.append(decided)
+        for node in set(args):
+            self.watch(node, single)
+        if not args:
+            single(frozenset())
+
+    def give_folded(self, key: tuple[object, ...], result: tuple[object, ...], site: int, evaluation: Evaluation) -> None:
+        """What the evaluator gave a builtin call, a table it gave as a table of the call's own site."""
+        previous = self.builtin_folds.setdefault(key, evaluation)
+        assert previous == evaluation, f"{key} folded two ways"
+        out = self.positions(result)
+        # the evaluator gave what it returned: a builtin that can fail, as assert, didn't
+        self.add(self.node(("normal", result)), {Primitive.TRUE})
+        self.add_count(result, ResultCount(len(evaluation.results)))
+        for index, item in enumerate(evaluation.results):
+            self.add(out[min(index, REST)], {self.folded_value(site, item)})
+        for index in range(len(evaluation.results), REST + 1):
+            self.add(out[index], NIL_VALUE)
+
+    def give_shaped(self, result: tuple[object, ...], evaluation: Evaluation) -> None:
+        """What the evaluator gave a call of more results than FOLDED_PIECES, as their count and kinds: the call stays
+        one the cart makes, as a constant for each result would only be code."""
+        out = self.positions(result)
+        self.add(self.node(("normal", result)), {Primitive.TRUE})
+        self.add_count(result, ResultCount(len(evaluation.results)))
+        for index, item in enumerate(evaluation.results):
+            assert not isinstance(item, FoldedTable), "a call of that many results giving a table takes its model"
+            self.add(out[min(index, REST)], {piece_kind(constant(item))})
+        for index in range(len(evaluation.results), REST + 1):
+            self.add(out[index], NIL_VALUE)
+
+    def folded_value(self, site: int, item: Folded) -> AbstractValue:
+        """A constant, or a table as the constructor the call becomes (_folded_calls) builds it."""
+        if not isinstance(item, FoldedTable):
+            return constant(item)
+        contents = ir.flat_contents(item)
+        allocation = ir.folded_allocation(ir.Value(0), ir.Source(0, ()), contents, item.sizes, ir.Construction.CODE)
+        if allocation.hash:
+            self.keyed_sites.add(site)
+        if not allocation.keys and not allocation.hash and allocation.array:
+            self.dense_sites.add(site)
+            self.add(self.node(("lengths", site)), {Length(allocation.array)})
+        self.constructed.setdefault(site, set()).update(k for k, _ in item.hash if isinstance(k, bytes))
+        # past FOLDED_PIECES its numbers are any number, as folded_stores has them
+        shaped = len(item.array) + len(item.hash) > FOLDED_PIECES
+        for k, v in contents.entries():
+            assert not isinstance(v, ir.Held), "a nested table isn't folded"
+            given = constant(v)
+            held = {Primitive.NUMBER if shaped and isinstance(given, Num) else given}
+            match k:
+                case bytes(name):
+                    self.add(self.written_field(site, name), held)
+                case int() if not isinstance(k, bool):
+                    self.add(self.table_keys(site), NUMBER)
+                    self.add(self.elements(site), held)
+                case _:
+                    self.add(self.table_keys(site), {constant(k)})
+                    self.add(self.others(site), held)
+        return Table(site)
+
+    def concatenated(self, left: AbstractValue, right: AbstractValue) -> Optional[bytes]:
+        """What .. gives two constants, a number as pico-8 writes it: None for one that isn't text or a number."""
+        texts = []
+        for operand in (left, right):
+            match operand:
+                case Str(text):
+                    texts.append(text)
+                case Num(bits):
+                    written = self.folder.fold("tostr", (bits,))
+                    if written is None:
+                        return None
+                    (number,) = written.results
+                    assert isinstance(number, bytes), number
+                    texts.append(number)
+                case _:
+                    return None
+        return texts[0] + texts[1]
 
     def console(self, name: str, out: list[int], arity: ResultCount):
         """A builtin that only talks to the console: what its direct entries or facts say it gives, from the entries
@@ -4770,13 +5207,13 @@ def _start_order(res: Resolution, functions: dict[int, ir.Function[ir.Solved]], 
 
 
 def solve(res: Resolution, functions: dict[int, ir.Function[ir.Solved]], is_builtin: Callable[[str], bool],
-          direct: dict, facts: dict[str, Builtin], entry_points: Iterable[str], init: Optional[FunctionInfo] = None,
-          host_calls: Iterable[str] = (), order: WorklistOrder = Worklist.QUEUED) -> ValueFlow:
+          direct: dict, facts: dict[str, Builtin], folder: Folder, entry_points: Iterable[str],
+          init: Optional[FunctionInfo] = None, host_calls: Iterable[str] = (), order: WorklistOrder = Worklist.QUEUED) -> ValueFlow:
     """Every set in the cart; entry_points are the globals the engine calls, with no arguments, after the main
     chunk has run, and host_calls those the compiler's evaluator calls then with any number of scalars and
     strings."""
     infos = _infos(res)
-    solver = _Solver(res, functions, infos, is_builtin, direct, facts, set(res.assigned_globals), order)
+    solver = _Solver(res, functions, infos, is_builtin, direct, facts, set(res.assigned_globals), folder, order)
     built = Counter(op.source.expression for function in functions.values() for block in function.blocks
                     for op in block.operations if isinstance(op, ir.Allocate))
     solver.single_constructors = frozenset(op.source.expression for op in loop_free_allocations(functions[res.main.index])
@@ -4838,9 +5275,9 @@ def solve(res: Resolution, functions: dict[int, ir.Function[ir.Solved]], is_buil
 
 def solve_roots(res: Resolution, functions: dict[int, ir.Function[ir.Solved]], is_builtin: Callable[[str], bool],
                 direct: dict, facts: dict[str, Builtin], roots: tuple[ExplicitRoot, ...],
-                initialized: frozenset[str]) -> ValueFlow:
+                initialized: frozenset[str], folder: Folder) -> ValueFlow:
     infos = _infos(res)
-    solver = _Solver(res, functions, infos, is_builtin, direct, facts, set(initialized))
+    solver = _Solver(res, functions, infos, is_builtin, direct, facts, set(initialized), folder)
     for index, root in enumerate(roots):
         if root.function not in functions or root.function not in infos:
             raise ValueError("root function is not in the supplied program")
@@ -4887,8 +5324,142 @@ def _metatabled(solver: _Solver) -> frozenset[int]:
     return frozenset(construction(functions.values(), given).metatabled)
 
 
+@dataclass(frozen=True)
+class FoldedCall:
+    """What a builtin call the solve folded the same in every context that reached it becomes: the operations
+    making its results, and the value of each of them, and the stores of them a constructor whose trailing call it
+    is makes in place of appending its results; and of the values those make, those the solved code had none of."""
+    operations: tuple[ir.Operation[ir.Solved], ...]
+    results: tuple[ir.Value, ...]
+    appended: tuple[ir.Operation[ir.Solved], ...]
+    fresh: frozenset[ir.Value]
+
+
+UseOf = ir.Operation[ir.Solved] | ir.Terminator
+
+
+def _uses(function: ir.Function[ir.Solved]) -> dict[ir.Value, list[UseOf]]:
+    """The operations and block ends using each value of the function."""
+    found: dict[ir.Value, list[UseOf]] = defaultdict(list)
+    for block in function.blocks:
+        for item in (*block.operations, block.end):
+            for value in set(ir.operands(item)):
+                found[value].append(item)
+    return found
+
+
+def _bundle_uses(uses: list[UseOf], bundle: ir.Value) -> bool:
+    """Whether every use of a call's results picks one or passes them all on as the arguments of a call, an add or
+    a return, or as a constructor's last elements, the uses a folded call's results can take the place of."""
+    for use in uses:
+        if isinstance(use, (ir.Pick, ir.AppendResults)) and use.bundle == bundle:
+            continue
+        arguments = use.arguments if isinstance(use, (ir.Call, ir.Append)) \
+            else use.values if isinstance(use, ir.Return) else None
+        if arguments is None or arguments.tail != bundle or bundle in arguments.prefix:
+            return False
+    return True
+
+
+def _folded_calls(solver: _Solver) \
+        -> tuple[dict[tuple[int, ir.Value], FoldedCall], dict[tuple[object, ...], int], dict[int, int]]:
+    """The builtin calls folded the same in every context that reached them, as the operations each becomes, the
+    bits of the values those make, and the site of each table they make as the constructor of the call's own."""
+    by_call: dict[tuple[int, ir.Value], list[tuple[object, ...]]] = defaultdict(list)
+    for key in solver.builtin_folds:
+        context = key[1]
+        assert isinstance(context, Context)
+        if context not in solver.retired:
+            by_call[context.function, key[2]].append(key)
+    calls: dict[tuple[int, ir.Value], FoldedCall] = {}
+    bits: dict[tuple[object, ...], int] = {}
+    sites: dict[int, int] = {}
+    next_value: dict[int, int] = {}
+    # the uses of each value, by function, found once for every call folded in it
+    uses: dict[int, dict[ir.Value, list[UseOf]]] = {}
+    # a call some context took the builtin's own model for runs as the builtin in every context
+    generic = {(key[1].function, key[2]) for key in solver.generic_builtins}
+    for (fid, result), keys in sorted(by_call.items(), key=lambda item: (item[0][0], item[0][1].index)):
+        evaluation = solver.builtin_folds[keys[0]]
+        if (fid, result) in generic or any(solver.builtin_folds[key] != evaluation for key in keys):
+            continue
+        function = solver.functions[fid]
+        call = next(op for block in function.blocks for op in block.operations
+                    if isinstance(op, ir.Call) and op.result == result)
+        assert isinstance(call.target, ir.Builtin), "only a call of a builtin by its name folds"
+        if fid not in uses:
+            uses[fid] = _uses(function)
+        if not _bundle_uses(uses[fid][result], result):
+            continue
+        # a call given a table another call handed it folds only where that call folds as well
+        handing = {solver.handed[key] for key in keys if key in solver.handed}
+        if any((fid, handed[2]) not in calls for handed in handing if handed in solver.builtin_folds):
+            continue
+        if fid not in next_value:
+            next_value[fid] = 1 + max((value.index for block in function.blocks + function.unreachable
+                                       for value in [*(found for op in block.operations
+                                                       for found in ir.operands(op) + ir.results(op)),
+                                                     *ir.operands(block.end)]),
+                                      default=0)
+
+        made_fresh: list[ir.Value] = []
+
+        def fresh(index: Optional[int] = None) -> ir.Value:
+            if index is not None and not passed_on and len(picks[index]) == 1:
+                return picks[index][0]
+            value = ir.Value(next_value[fid])
+            next_value[fid] += 1
+            made_fresh.append(value)
+            return value
+        construction = ir.Construction.DATA if fid == solver.res.main.index and not call.source.repeated \
+            else ir.Construction.CODE
+        # a result picked once and used no other way is made as the value picking it, as lowering a constant
+        # there would make it
+        picks: dict[int, list[ir.Value]] = defaultdict(list)
+        for use in uses[fid][result]:
+            if isinstance(use, ir.Pick):
+                picks[use.index].append(use.result)
+        passed_on = any(not isinstance(use, ir.Pick) for use in uses[fid][result])
+        operations: list[ir.Operation[ir.Solved]] = []
+        # None for a table the call makes
+        values: dict[ir.Value, Optional[AbstractValue]] = {}
+        results: list[ir.Value] = []
+
+        def made(item: Folded, index: Optional[int] = None) -> ir.Value:
+            assert not isinstance(item, FoldedTable), "a nested table isn't folded"
+            value = fresh(index)
+            operations.append(ir.Constant(value, item))
+            values[value] = constant(item)
+            return value
+        for index, item in enumerate(evaluation.results):
+            if not isinstance(item, FoldedTable):
+                results.append(made(item, index))
+                continue
+            table = fresh(index)
+            operations.append(ir.folded_allocation(table, call.source, ir.flat_contents(item), item.sizes,
+                                                   construction))
+            for key in keys:
+                sites[solver.builtin_site(key)] = call.source.expression
+            values[table] = None
+            results.append(table)
+        appended = [ir.StoreIndex(op.owner, made((op.start + offset) << 16), value, ir.IndexMode.RAW)
+                    for block in function.blocks for op in block.operations
+                    if isinstance(op, ir.AppendResults) and op.bundle == result
+                    for offset, value in enumerate(results)]
+        calls[fid, result] = FoldedCall(tuple(operations), tuple(results), tuple(appended), frozenset(made_fresh))
+        for value, held in values.items():
+            # a table is each context's own site, the call's constructor once solved, as any constructor's
+            by_context = {key[1]: solver.bits((Table(solver.builtin_site(key)) if held is None else held,))
+                          for key in keys}
+            for context, encoded in by_context.items():
+                bits["v", context, value] = encoded
+                bits["v", fid, value] = bits.get(("v", fid, value), 0) | encoded
+    return calls, bits, sites
+
+
 def _finish(solver: _Solver) -> ValueFlow:
     solver.run()
+    folded_calls, folded_bits, folded_sites = _folded_calls(solver)
     fields: dict[int, list[bytes]] = defaultdict(list)
     for key in solver.ids:
         if key[0] == "field":
@@ -4914,7 +5485,7 @@ def _finish(solver: _Solver) -> ValueFlow:
                 found[table.site, name] = found.get((table.site, name), 0) | gave
                 matched ^= low
     lookups = {("lookup", site, Str(name), ir.IndexMode.LUA): gave for (site, name), gave in found.items()}
-    constructors = solver.constructors
+    constructors = solver.constructors | folded_sites
     retired = solver.retired
     # a retired context is in no fact: what it found, the context its call left it for found as well
     retired_nodes = {node for context in retired for node in solver.context_nodes[context]}
@@ -4932,13 +5503,16 @@ def _finish(solver: _Solver) -> ValueFlow:
         if key[1] in constructors:
             key = (key[0], constructors[key[1]]) + key[2:]
         bits[key] = bits.get(key, 0) | found_bits
+    bits.update(folded_bits)
+    constructed = {site: frozenset(names) for site, names in solver.constructed.items() if site not in constructors}
+    for site, constructor in folded_sites.items():
+        constructed[constructor] = constructed.get(constructor, frozenset()) | solver.constructed[site]
     # a set's bits stay as the solve left them: a context's site decodes to its constructor's, so the sets of
     # several contexts' sites decode to the one site
     values = [Table(constructors[value.site]) if isinstance(value, Table) and value.site in constructors else value
               for value in solver.values]
     flow = ValueFlow(bits, values, frozenset(solver.through_values),
-                     {site: frozenset(names) for site, names in solver.constructed.items() if site not in constructors},
-                     frozenset(solver.initialized),
+                     constructed, frozenset(solver.initialized),
                      frozenset(solver.invoked), CartNames(frozenset(solver.cart_names), solver.cart_names_unknown),
                      frozenset(key[1] for key in solver.done if key[0] == "function" and key[1] not in retired),
                      frozenset((key[1], key[2], key[3]) for key in solver.done
@@ -4949,7 +5523,8 @@ def _finish(solver: _Solver) -> ValueFlow:
                      frozenset(constructors.get(site, site) for site in solver.dense_sites),
                      frozenset(constructors.get(site, site) for site in solver.keyed_sites),
                      {site: tuple(part.function if isinstance(part, Context) else part for part in key)
-                      for key, site in solver.builtin_sites.items()}, *_own_calls(solver), dict(constructors))
+                      for key, site in solver.builtin_sites.items() if site not in folded_sites},
+                     *_own_calls(solver), dict(constructors), folded_calls)
     # the reactions close over the solver, so it would wait for a collection, which compile_cart pauses, to free all
     # it built: without them it goes as soon as it's done
     solver.watchers = solver.count_watchers = None
