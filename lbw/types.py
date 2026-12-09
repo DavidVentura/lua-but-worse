@@ -22,7 +22,7 @@ from .invocation import Invocations
 from .lattice import ANY, TypeSummaries, ANY_SHAPE, Body
 from .flow_facts import FunctionFacts, OperationKey, Reach, operation_key, project_body
 from .layout import MAX_KEYS
-from .valueflow import AbstractValue, EveryGlobal, Fn, GlobalReads, Iterator, Native
+from .valueflow import EveryGlobal, Fn, GlobalReads, Iterator, Native, Reached
 
 
 class FunctionAnalyses:
@@ -115,8 +115,8 @@ class _StartOrder:
     callees gave something else."""
 
     def __init__(self, functions: dict[int, ir.Function[ir.Solved]], summaries: TypeSummaries, tracked: frozenset[str],
-                 callees: dict[tuple[int, ir.Value], set[AbstractValue]],
-                 handled: dict[tuple[int, OperationKey], set[AbstractValue]]):
+                 callees: dict[tuple[int, ir.Value], Reached],
+                 handled: dict[tuple[int, OperationKey], Reached]):
         self.functions, self.summaries, self.tracked = functions, summaries, tracked
         self.callees, self.handled = callees, handled
         self.global_reads: Callable[[int, ir.Operation[ir.Solved]], GlobalReads]

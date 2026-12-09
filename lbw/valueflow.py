@@ -15,6 +15,7 @@ from __future__ import annotations
 import itertools
 import random
 from collections import Counter, defaultdict, deque
+from collections.abc import Iterator as Iterating, Set
 from dataclasses import dataclass, field
 from enum import Enum, auto
 from functools import partial
@@ -179,6 +180,22 @@ class Reach(Enum):
     runs."""
     CALLEES = "callees"
     HANDLED = "handled"
+
+
+@dataclass(eq=False)
+class Reached:
+    """What an operation can reach, in any context: what its contexts reach apart, and once any of them is merged
+    (megamorphic), all the merged call reaches. That part is one set every merged operation shares rather than a copy
+    of its own, as the merged call can reach most of a cart's functions and runs most of its dynamic calls."""
+    apart: set[AbstractValue] = field(default_factory=set)
+    merged: Set[AbstractValue] = frozenset()
+
+    def __iter__(self) -> Iterating[AbstractValue]:
+        yield from self.merged
+        yield from (value for value in self.apart if value not in self.merged)
+
+    def __len__(self) -> int:
+        return len(self.merged) + sum(1 for value in self.apart if value not in self.merged)
 
 
 class Flow(Enum):
@@ -1450,9 +1467,13 @@ class _Solver:
         # by access writing number keys, the value it writes (stored)
         self.number_writes: dict[tuple, int] = {}
         # (FunctionInfo.index, the call's result) -> what the call reached, in any context
-        self.callees: dict[tuple[int, ir.Value], set[AbstractValue]] = defaultdict(set)
+        self.callees: dict[tuple[int, ir.Value], Reached] = defaultdict(Reached)
         # (FunctionInfo.index, operation_key) -> the metamethods an operator or index ran, in any context
-        self.handled: dict[tuple[int, ir.Value | int], set[AbstractValue]] = defaultdict(set)
+        self.handled: dict[tuple[int, ir.Value | int], Reached] = defaultdict(Reached)
+        self.site_batches: dict[frozenset[int], frozenset[int]] = {}
+        self.global_names: dict[str, Str] = {}
+        # what the merged call reaches, which every merged operation's Reached shares
+        self.merged_reach: set[AbstractValue] = set()
         # the reads of globals taken to be initialized, which gain nil if the start order finds they aren't
         self.start_reads: dict[str, list[int]] = defaultdict(list)
         # the tables, keys and results of the __index calls of accesses, which the lookups of the tables' fields take
@@ -2514,7 +2535,7 @@ class _Solver:
             return
         record = self.reach_record(key)
         if record is not None:
-            self.recorded_reach(record).add(callee)
+            self.recorded_reach(record).apart.add(callee)
 
     @staticmethod
     def reach_record(key: tuple) -> Optional[tuple[Reach, int, ir.Value | int]]:
@@ -2531,7 +2552,7 @@ class _Solver:
                 return Reach.HANDLED, caller.function, operation
         return None
 
-    def recorded_reach(self, record: tuple[Reach, int, ir.Value | int]) -> set[AbstractValue]:
+    def recorded_reach(self, record: tuple[Reach, int, ir.Value | int]) -> Reached:
         reach, function, operation = record
         if reach == Reach.CALLEES:
             assert isinstance(operation, ir.Value)
@@ -2556,6 +2577,8 @@ class _Solver:
             callees.update(map(self.syntactic_value, new))
             if len(callees) > MEGAMORPHIC:
                 merged = True
+                # only whether it merged matters from here, and the watchers keep the set for the rest of the solve
+                callees.clear()
                 self.megamorphic(key, method, args, result, lambda value: True)
                 return
             self.apart.append(_CallsApart(key, tuple(new), given, result, lambda: not merged))
@@ -2633,14 +2656,15 @@ class _Solver:
             self.edge(self.pos(("merged result",), j), self.pos(result, j))
         callees = self.node(("merged callees",))
         self.watch(callee, lambda new: self.add(callees, [c for c in new if accept(c)]))
-        # what the merged call reaches is recorded once for each operation, however many contexts it runs in
+        # what the merged call reaches is recorded once, for every operation, however many contexts it runs in
         record = self.reach_record(key)
-        if record is not None and self.once(("merged reached", record)):
-            self.watch(self.node(("merged reached",)), lambda new: self.recorded_reach(record).update(new))
+        if record is not None:
+            self.recorded_reach(record).merged = self.merged_reach
         caller = self.frame(key)
         if caller is not None:
             self.link_frames(caller, MERGED, key)
         if self.once(("merged callees",)):
+            self.watch(self.node(("merged reached",)), self.merged_reach.update)
             self.watch(callees, lambda new: [self.invoke(MERGED, c, merged_args, ("merged result",)) for c in new])
 
     def compared(self, key: tuple, values: int):
@@ -2674,7 +2698,7 @@ class _Solver:
         def metatables(new):
             self.add(node, {value for value in new if not isinstance(value, Table)})
             # the metatables a site's tables gain come in the same batches for the many sites their values reach
-            metas = frozenset(meta.site for meta in new if isinstance(meta, Table))
+            metas = self.table_sites(new)
             if metas:
                 self.edge(self.batch_union(("metatables shown",), metas, self.shows), node)
         self.watch(self.metatable(site), metatables)
@@ -2777,7 +2801,8 @@ class _Solver:
                         found = indexed(fid, arguments.prefix[0], lambda: method, ir.IndexMode.LUA)
                     if isinstance(target, ir.Direct):
                         return found
-                    callees = self.callees.get((fid, result), set()) if not isinstance(target, ir.Builtin) else set()
+                    callees = Reached() if isinstance(target, ir.Builtin) \
+                        else self.callees.get((fid, result), Reached())
                     if all(isinstance(callee, Fn) for callee in callees) and not isinstance(target, ir.Builtin) \
                             or not passed(fid, op):
                         return found
@@ -2824,7 +2849,7 @@ class _Solver:
         sent: set[AbstractValue] = set()
 
         def tables(new):
-            found = frozenset(o.site for o in new if isinstance(o, Table))
+            found = self.table_sites(new)
             if not found:
                 return
             batches.append(found)
@@ -3147,7 +3172,7 @@ class _Solver:
         def handlers(new):
             if following.merged:
                 return
-            batch = frozenset(t.site for t in new if isinstance(t, Table))
+            batch = self.table_sites(new)
             # the metatables' tables are along the chain too, and when they're too many already the chain merges
             # before they're followed, rather than as the chain catches up with them
             if not batch or counted(batch):
@@ -3506,10 +3531,24 @@ class _Solver:
     def each_table(self, node: int, react: Callable[[int], None]):
         self.watch(node, lambda new: [react(t.site) for t in new if isinstance(t, Table)])
 
+    def global_name(self, name: str) -> Str:
+        """The key a global is read and written under, one object for each name: an operation that can run code keeps
+        one for every global the code it's in uses, and a function can use hundreds at each of its operations."""
+        key = self.global_names.get(name)
+        if key is None:
+            key = self.global_names[name] = Str(p8scii.encode(name))
+        return key
+
+    def table_sites(self, values: Iterable[AbstractValue]) -> frozenset[int]:
+        """The sites of the tables among values, as one object for each distinct batch: the same batches come to the
+        many watchers of the nodes the same values reach, which keep them."""
+        sites = frozenset(value.site for value in values if isinstance(value, Table))
+        return self.site_batches.setdefault(sites, sites)
+
     def each_batch(self, node: int, react: Callable[[frozenset[int]], None]):
         """Calls react with the sites of the tables node gains, as they come in together."""
         def tables(new: frozenset) -> None:
-            sites = frozenset(t.site for t in new if isinstance(t, Table))
+            sites = self.table_sites(new)
             if sites:
                 react(sites)
         self.watch(node, tables)
@@ -4217,7 +4256,7 @@ class _Solver:
             self.narrow(original, incoming[binding], allowed)
             narrowed.append((original, allowed.mask))
             if isinstance(binding, GlobalRef):
-                name = Str(p8scii.encode(binding.name))
+                name = self.global_name(binding.name)
                 for changed in writes:
                     self.watch(changed, lambda new, dest=incoming[binding], name=name:
                                self.edge(self.field(GLOBALS, name.value), dest)
@@ -4446,26 +4485,26 @@ class _Solver:
                     # nothing told the node after the last such operation apart from this one's, so it can be both
                     if source in self.unread_globals:
                         self.global_previous[source][1].append(writes)
-                        after[Str(p8scii.encode(binding.name))] = source
+                        after[self.global_name(binding.name)] = source
                         continue
                     target = self.node(("global after", *point, binding))
                     self.global_previous[target] = (source, [writes], binding)
                     self.unread_globals.add(target)
                     self.edge(source, target)
-                    after[Str(p8scii.encode(binding.name))] = target
+                    after[self.global_name(binding.name)] = target
                     bindings[binding] = target
                 if after:
                     # one watcher for every global here: a function can use hundreds, at each of its operations
                     self.watch(writes, lambda new, after=after: self.globals_written(new, after))
             if isinstance(op, ir.Load) and isinstance(op.binding, EnvRef) and op.binding.env in bindings:
                 self.read(("env", function, op.result), bindings[op.binding.env],
-                          self.constant_node(frozenset({Str(p8scii.encode(op.binding.name))})),
+                          self.constant_node(frozenset({self.global_name(op.binding.name)})),
                           self.v(function, op.result), ir.IndexMode.LUA)
                 suspend(self.node(("normal access", ("env", function, op.result))))
                 return
             if isinstance(op, ir.Store) and isinstance(op.binding, EnvRef) and op.binding.env in bindings:
                 self.write(("env", function, id(op)), bindings[op.binding.env],
-                           self.constant_node(frozenset({Str(p8scii.encode(op.binding.name))})),
+                           self.constant_node(frozenset({self.global_name(op.binding.name)})),
                            self.v(function, op.value), ir.IndexMode.LUA)
                 suspend(self.node(("normal access", ("env", function, id(op)))))
                 return
@@ -4480,7 +4519,7 @@ class _Solver:
                     self.edge(bindings[op.binding], self.var(op.binding.var))
                 elif isinstance(op.binding, GlobalRef):
                     self.store(function, op)
-                    self.add(self.node(("global writes", function)), {Str(p8scii.encode(op.binding.name))})
+                    self.add(self.node(("global writes", function)), {self.global_name(op.binding.name)})
                 continue
             if not isinstance(op, ir.Phi):
                 self.operation(function, op)
@@ -5191,8 +5230,8 @@ def _infos(res: Resolution) -> dict[int, FunctionInfo]:
 
 
 def _start_order(res: Resolution, functions: dict[int, ir.Function[ir.Solved]], facts: dict[str, Builtin],
-                 callees: dict[tuple[int, ir.Value], set[AbstractValue]],
-                 handled: dict[tuple[int, ir.Value | int], set[AbstractValue]]) -> "_StartOrder":
+                 callees: dict[tuple[int, ir.Value], Reached],
+                 handled: dict[tuple[int, ir.Value | int], Reached]) -> "_StartOrder":
     """The globals that hold what they were assigned by the time anything but the main chunk reads them, asked once
     the solve settles each round."""
     from .types import _StartOrder
@@ -5308,7 +5347,7 @@ def _metatabled(solver: _Solver) -> frozenset[int]:
                 return frozenset({callee})
             case ir.Builtin():
                 return None
-        reached = solver.callees.get((fid, call.result), set())
+        reached = solver.callees.get((fid, call.result), Reached())
         if not reached or not all(isinstance(callee, Fn) for callee in reached):
             return None
         return frozenset(callee.function for callee in reached)
