@@ -2519,7 +2519,7 @@ class FunctionEmitter:
     def append(self, op: ir.Append[ir.Lowered]) -> None:
         # add() picks its form by how many arguments it really gets, which a trailing call decides
         count = self.argument_count(op.arguments) if op.arguments is not None else ResultCount(2 + (op.position is not None))
-        if count.value is None:
+        if count.value is None or op.arguments is not None and op.arguments.tail in self.expanded:
             assert op.arguments is not None, "only a trailing call leaves how many arguments add gets unknown"
             self.prepare_tail(op.arguments)
             array = self.arguments_array(op.arguments)
@@ -2860,11 +2860,8 @@ class FunctionEmitter:
             self.joined_number(op, wanted)
             return
         if wanted is None:
-            consumer = bundle.consumer
-            if isinstance(consumer, ir.Return) and not consumer.values.prefix and self.native_entry is None:
-                # a tail call writes straight into our caller's result slots
-                self.call_into(op, "out", "nout")
-                self.tail_calls.add(op.result)
+            if self.returns_straight(bundle.consumer):
+                self.tail_call(op)
                 return
             optional = self.optional_result(op)
             if optional is not None:
@@ -2883,6 +2880,14 @@ class FunctionEmitter:
             if native is not None:
                 self.bundle_items[op.result] = [native] if wanted >= 1 or native.owned is not None else []
                 return
+        if wanted > 1 and self.takes_results_packed(bundle.consumer):
+            # results in fixed slots would each be copied into the consumer's array and released after, C that
+            # grows with their count; expanded, they move into the array, which the consumer releases at once
+            if self.returns_straight(bundle.consumer):
+                self.tail_call(op)
+                return
+            self.expand(op.result, lambda out, nout: self.call_into(op, out, nout))
+            return
         if wanted == 0:
             self.call_into(op, "NULL", "0")
             return
@@ -2895,6 +2900,28 @@ class FunctionEmitter:
         self.nslots += wanted
         self.call_into(op, f"&{self.slot_ref(base)}", str(wanted))
         self.bundle_items[op.result] = [Emitted(Repr.VALUE, self.slot_ref(base + i), owned=base + i) for i in range(wanted)]
+
+    def returns_straight(self, consumer: Optional[Node]) -> bool:
+        """Whether a consumer returns a call's results, and nothing before them, from this function's generic entry."""
+        return isinstance(consumer, ir.Return) and not consumer.values.prefix and self.native_entry is None
+
+    def tail_call(self, op: ir.Call[ir.Lowered]) -> None:
+        # a tail call writes straight into our caller's result slots
+        self.call_into(op, "out", "nout")
+        self.tail_calls.add(op.result)
+
+    def takes_results_packed(self, consumer: Optional[Node]) -> bool:
+        """Whether a consumer of a call's results takes them all as one array of arguments, which an expansion
+        can be: a call's or add()'s trailing arguments, a constructor's list, or what a function returns. A native
+        entry of this function returns only the first value, read where it is."""
+        match consumer:
+            case None:
+                return False
+            case ir.Return():
+                return self.native_entry is None
+            case ir.Call() | ir.Append() | ir.AppendResults():
+                return True
+        raise AssertionError(f"a call's results consumed by {consumer!r}")
 
     def dispatched_call(self, op: ir.Call[ir.Lowered] | ir.Compute[ir.Lowered], dispatch: "Dispatch",
                         wanted: int) -> list[Emitted]:
@@ -3317,13 +3344,18 @@ class FunctionEmitter:
                 elif input_types[i] != NUM:
                     assert storage is None, "planned storage call has an unproven numeric argument"
                     return None
+        expanded = tail is not None and tail in self.expanded
+        if expanded and entry.words is not None:
+            # words read one by one would be C for each result; the generic entry takes the expansion as it is
+            assert storage is None, "planned storage call has an entry taking words"
+            return None
         args = [storage or "NULL"] if entry.storage else []
         if entry.captures:
             assert isinstance(target, ir.Direct), "only a cart function's entry takes captures"
             args.append(closure if closure is not None else
                         f"rt_closure_get(G[{self.cart.global_index(self.cart.function_globals[target.function])}])")
-        if entry.layout == ArgumentLayout.PACKED or (count.value is None and not forward_varargs):
-            if tail is not None and count.value is None and tail not in self.expanded:
+        if entry.layout == ArgumentLayout.PACKED or expanded or (count.value is None and not forward_varargs):
+            if tail is not None and count.value is None and not expanded:
                 if isinstance(tail_source, ir.Variadic):
                     self.prepare_tail(arguments)
             array, size = self.arguments_array(arguments), self.arguments_count(arguments)
@@ -3331,7 +3363,8 @@ class FunctionEmitter:
                 args += [array, size]
             else:
                 for i, t in enumerate(entry.params):
-                    value = f"rt_arg({array}, {size}, {i})"
+                    value = f"rt_arg({array}, {size}, {i})" if count.value is None or i < known \
+                        else self.missing_argument(entry, i)
                     arg = self.new_label("a")
                     self.declare(CType.NUMBER if t == NUM else CType.VALUE, arg, value + (".num.bits" if t == NUM else ""))
                     args.append(arg)
@@ -3343,12 +3376,7 @@ class FunctionEmitter:
             if tail is not None and not forward_varargs:
                 values += [self.value_of(item) for item in self.items(tail)]
             for i, t in enumerate(entry.params):
-                if i < len(values):
-                    value = values[i]
-                elif t == NUM and i >= len(entry.params) - len(entry.defaults):
-                    value = self.cart_number(entry.defaults[i - len(entry.params) + len(entry.defaults)])
-                else:
-                    value = "RT_NIL_V"
+                value = values[i] if i < len(values) else self.missing_argument(entry, i)
                 arg = self.new_label("a")
                 if t == NUM and i < len(arguments.prefix) and self.values[arguments.prefix[i]].repr == Repr.NUMBER:
                     self.declare(CType.NUMBER, arg, self.values[arguments.prefix[i]].c)
@@ -3371,6 +3399,12 @@ class FunctionEmitter:
         result = self.native_result(entry.result, call, op.result)
         self.finish_tail(op, arguments)
         return result
+
+    def missing_argument(self, entry: "NativeEntry", index: int) -> str:
+        """What a native entry is given for a parameter its call passes nothing for: its default, else nil."""
+        if entry.params[index] == NUM and index >= len(entry.params) - len(entry.defaults):
+            return self.cart_number(entry.defaults[index - len(entry.params) + len(entry.defaults)])
+        return "RT_NIL_V"
 
     def words(self, arguments: ir.Arguments, first: int, default: int) -> list[str]:
         """The array and count of the arguments from `first` on as fix32 words, as rt_num_value reads each: a
