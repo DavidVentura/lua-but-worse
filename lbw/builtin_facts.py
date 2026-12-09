@@ -50,6 +50,18 @@ class Builtin:
     numeric: Optional[Numeric]
     # some arguments make it raise an error, rather than give back
     fails: bool
+    # what a call passing 0, 1, ... arguments gives, where it isn't `results`, which a call passing more gives
+    fewer: tuple[ResultCount, ...] = ()
+
+    def results_for(self, arity: ResultCount, fewest: int) -> ResultCount:
+        """How many results a call passing `arity` arguments gives, which passes at least `fewest` where `arity`
+        varies."""
+        if arity.value is None:
+            found = self.results
+            for count in self.fewer[fewest:]:
+                found = found.join(count)
+            return found
+        return self.fewer[arity.value] if arity.value < len(self.fewer) else self.results
 
 
 def _math(arity: int, fix32: Optional[str]) -> Builtin:
@@ -73,9 +85,10 @@ BUILTINS = {
     "tonum": Builtin(results=VARYING, type=NUM | NIL, retains=Retains.NOTHING, reads=False, writes=False,
                      array_writes=False, allocates=False, external=False, suspends=False, calls=Calls.NEVER,
                      numeric=None, fails=False),
+    # type() gives nothing, where type(nil) is "nil"
     "type": Builtin(results=ResultCount(1), type=STR, retains=Retains.NOTHING, reads=False, writes=False,
                     array_writes=False, allocates=False, external=False, suspends=False, calls=Calls.NEVER,
-                    numeric=None, fails=False),
+                    numeric=None, fails=False, fewer=(ResultCount(0),)),
     # rawequal and getmetatable fail for an argument the call doesn't pass, as Lua's do
     "rawequal": Builtin(results=ResultCount(1), type=BOOL, retains=Retains.NOTHING, reads=False, writes=False,
                         array_writes=False, allocates=False, external=False, suspends=False, calls=Calls.NEVER,
@@ -102,7 +115,7 @@ BUILTINS = {
                                              suspends=False, calls=Calls.NEVER, numeric=None, fails=False),
 
     # an __eq handler count calls is handed the elements and the value searched for, and can keep them
-    "count": Builtin(results=ResultCount(1), type=NUM, retains=Retains.EVERYTHING, reads=True, writes=False,
+    "count": Builtin(results=VARYING, type=NUM | NIL, retains=Retains.EVERYTHING, reads=True, writes=False,
                      array_writes=False, allocates=False, external=False, suspends=False, calls=Calls.EQUALITY,
                      numeric=None, fails=True),
     "rawlen": Builtin(results=ResultCount(1), type=NUM, retains=Retains.NOTHING, reads=True, writes=False,

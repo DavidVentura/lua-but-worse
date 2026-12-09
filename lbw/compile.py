@@ -40,7 +40,8 @@ def builtins_from(evaluator: Evaluator, apis: list[tuple[Path, str, str, str]]) 
                 raise ValueError(f"{header}: {direct_macro} names {name}, which isn't a builtin")
             # which entry a call takes decides how many results it gives only where they vary, and that choice is
             # made before the constants a words entry reads are known
-            if functions[name].facts.results == VARYING and any(call.entry.words is not None for call in calls):
+            varies = functions[name].facts.results_for(VARYING, 0) == VARYING
+            if varies and any(call.entry.words is not None for call in calls):
                 raise ValueError(f"{header}: {name} gives a varying number of results, so no entry of it takes words")
             direct[name] = calls
     return Builtins(functions, direct, evaluator)

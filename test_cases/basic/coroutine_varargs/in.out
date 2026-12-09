@@ -37,7 +37,7 @@ t 10 u 11
 relay 2: 11 x
 end 12: true 10 a b c d e f g h i j
 2: true 2
-3: true 2 [nil]
+2: true 2
 n 3
 2: true 7
 n 1

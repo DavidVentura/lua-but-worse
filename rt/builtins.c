@@ -245,14 +245,53 @@ rt_value rt_std_tonum(rt_value v) {
     return RT_NIL_V;
 }
 
+// tonum's format flags: 0x1 reads text as hex digits, without 0x, and 0x2 as the bits of an integer; with either,
+// text always reads as a number
+#define TONUM_HEX 0x1
+#define TONUM_BITS 0x2
+// 0x4 gives 0 for text that isn't a number, where without it tonum gives nothing
+#define TONUM_ZERO 0x4
+
+// Text read as tonum(text, flags) reads it with TONUM_HEX or TONUM_BITS. As hex, every character is a digit, those
+// that aren't hex digits 0. As an integer's bits, the decimal digits after an optional minus, up to anything else.
+static int32_t tonum_text_bits(const uint8_t* text, uint16_t len, uint8_t flags) {
+    uint32_t v = 0;
+    if (flags & TONUM_HEX) {
+        for (uint16_t i = 0; i < len; i++) {
+            uint8_t c = text[i];
+            uint32_t d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10
+                       : c >= 'A' && c <= 'F' ? c - 'A' + 10 : 0;
+            v = v * 16 + d;
+        }
+        return (int32_t)((flags & TONUM_BITS) ? v : v << 16);
+    }
+    uint16_t i = 0;
+    bool neg = len > 0 && text[0] == '-';
+    for (i = neg; i < len && text[i] >= '0' && text[i] <= '9'; i++) v = v * 10 + (text[i] - '0');
+    return (int32_t)(neg ? 0u - v : v);
+}
+
 void rt_bi_tonum(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
-    rt_value n = rt_std_tonum(rt_arg(args, nargs, 0));
-    // pico-8 returns no value for strings that aren't numbers
+    rt_value v = rt_arg(args, nargs, 0);
+    uint8_t flags = (uint8_t)rt_arg_int(args, nargs, 1);
+    if (rt_is_str(v) && (flags & (TONUM_HEX | TONUM_BITS))) {
+        rt_value n = RT_NUM_BITS(tonum_text_bits(rt_str_data(v), rt_str_len(v), flags));
+        rt_return(out, nout, &n, 1);
+        return;
+    }
+    rt_value n = rt_std_tonum(v);
+    if (n.tag == RT_NIL && rt_is_str(v) && (flags & TONUM_ZERO)) n = RT_INT(0);
+    // pico-8 returns no value for what isn't a number
     rt_return(out, nout, &n, n.tag != RT_NIL);
 }
 
 void rt_bi_type(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
-    ret1(out, nout, rt_type_name(rt_arg(args, nargs, 0)));
+    // type() gives nothing, where type(nil) is "nil"
+    if (nargs == 0) {
+        rt_return(out, nout, NULL, 0);
+        return;
+    }
+    ret1(out, nout, rt_type_name(args[0]));
 }
 
 // pico-8's message is the one given, a number as its text, without a prefix of its own
@@ -273,18 +312,17 @@ void rt_bi_assert(rt_value* out, uint8_t nout, const rt_value* args, uint16_t na
 // ---- tables ----
 
 rt_value rt_std_add(rt_value t, rt_value v) {
-    // pico-8 quietly ignores add() on nil, and gives nothing back, which is nil where one value is wanted
-    if (t.tag == RT_NIL) return RT_NIL_V;
-    t = arg_table(&t, 1, 0, "add");
+    // pico-8 quietly ignores add() on anything but a table, and gives nothing back, which is nil where one value is
+    // wanted
+    if (!rt_is_table(t)) return RT_NIL_V;
     rt_rawset(t, RT_INT(rt_rawlen(t) + 1), v);
     return v;
 }
 
 rt_value rt_std_insert(rt_value t, rt_value v, rt_value position) {
-    if (t.tag == RT_NIL) return RT_NIL_V;
+    if (!rt_is_table(t)) return RT_NIL_V;
     // a nil position is no position
     if (position.tag == RT_NIL) return rt_std_add(t, v);
-    t = arg_table(&t, 1, 0, "add");
     uint16_t len = rt_rawlen(t);
     int16_t at = rt_num_value(position, __ZERO).i;
     if (at < 1 || at > len + 1) rt_raise("position out of bounds");
@@ -305,7 +343,7 @@ rt_value rt_std_add_args(const rt_value* args, uint16_t nargs) {
 void rt_bi_add(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
     rt_value added = rt_std_add_args(args, nargs);
     // pico-8 gives nothing back when there's no table or no value to add
-    if (nargs < 2 || args[0].tag == RT_NIL) rt_return(out, nout, NULL, 0);
+    if (nargs < 2 || !rt_is_table(args[0])) rt_return(out, nout, NULL, 0);
     else ret1(out, nout, added);
 }
 
@@ -313,11 +351,11 @@ void rt_bi_add(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs
 void rt_bi_del(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
     rt_value t = rt_arg(args, nargs, 0);
     rt_value v = rt_arg(args, nargs, 1);
-    if (t.tag == RT_NIL) {
+    // like add, nothing on anything but a table
+    if (!rt_is_table(t)) {
         rt_return(out, nout, NULL, 0);
         return;
     }
-    t = arg_table(args, nargs, 0, "del");
     uint16_t len = rt_rawlen(t);
     for (uint16_t i = 1; i <= len; i++) {
         rt_value e = get(t, i);
@@ -334,12 +372,12 @@ void rt_bi_del(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs
 }
 
 void rt_bi_deli(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
-    // like add and del, nothing on nil, passed or not
-    if (rt_arg(args, nargs, 0).tag == RT_NIL) {
+    rt_value t = rt_arg(args, nargs, 0);
+    // like add and del, nothing on anything but a table
+    if (!rt_is_table(t)) {
         rt_return(out, nout, NULL, 0);
         return;
     }
-    rt_value t = arg_table(args, nargs, 0, "deli");
     uint16_t len = rt_rawlen(t);
     // a nil position is 0, which removes nothing
     int16_t at = rt_arg_int_or(args, nargs, 1, len);
@@ -353,7 +391,12 @@ void rt_bi_deli(rt_value* out, uint8_t nout, const rt_value* args, uint16_t narg
 }
 
 void rt_bi_count(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
-    rt_value t = arg_table(args, nargs, 0, "count");
+    rt_value t = rt_arg(args, nargs, 0);
+    // like add and del, nothing on anything but a table
+    if (!rt_is_table(t)) {
+        rt_return(out, nout, NULL, 0);
+        return;
+    }
     uint16_t len = rt_rawlen(t);
     if (nargs < 2) {
         ret1(out, nout, RT_INT(len));
@@ -538,10 +581,19 @@ void rt_bi_ipairs(rt_value* out, uint8_t nout, const rt_value* args, uint16_t na
     rt_return(out, nout, results, 3);
 }
 
+// unpack's first and last as Lua reads them: nil is the default, and anything but a number or its text an error
+static int16_t unpack_bound(rt_value v, int16_t absent) {
+    if (v.tag == RT_NIL) return absent;
+    if (v.tag == RT_NUM) return v.num.i;
+    fix32_t n;
+    if (rt_is_str(v) && rt_parse_number(rt_str_data(v), rt_str_len(v), &n)) return n.i;
+    rt_raise("bad argument #0 to 'unpack' (number expected, got %s)", rt_typename(v));
+}
+
 void rt_bi_unpack(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
     rt_value t = arg_table(args, nargs, 0, "unpack");
-    int16_t first = rt_arg_opt_int(args, nargs, 1, 1);
-    int16_t last = rt_arg_opt_int(args, nargs, 2, rt_rawlen(t));
+    int16_t first = unpack_bound(rt_arg(args, nargs, 1), 1);
+    int16_t last = unpack_bound(rt_arg(args, nargs, 2), rt_rawlen(t));
     if (last < first) {
         rt_return(out, nout, NULL, 0);
         return;

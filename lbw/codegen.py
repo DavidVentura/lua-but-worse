@@ -97,10 +97,19 @@ def api_functions(header: Path, macro: str) -> dict[str, Builtin]:
             raise ParseError(f"{header}: {macro} entries are X(name, results, kinds, effects)")
         name_arg, results_arg, kinds_arg, effects_arg = entry.arguments
         name = identifier(name_arg)
-        results = VARYING if results_arg == Identifier("VARIES") else ResultCount(natural(results_arg))
+        fewer: tuple[ResultCount, ...] = ()
+        if results_arg == Identifier("VARIES"):
+            results = VARYING
+        elif isinstance(results_arg, Invocation) and results_arg.name == "BY_COUNT":
+            if not results_arg.arguments:
+                raise ParseError(f"{header}: {name}'s BY_COUNT lists no counts")
+            *fewer_counts, last = (ResultCount(natural(count)) for count in results_arg.arguments)
+            fewer, results = tuple(fewer_counts), last
+        else:
+            results = ResultCount(natural(results_arg))
         kinds = flags(kinds_arg)
         if kinds == ("NONE",):
-            if results != ResultCount(0):
+            if results != ResultCount(0) or any(count != ResultCount(0) for count in fewer):
                 raise ParseError(f"{header}: {name} gives values of no kind")
             t = NONE
         elif any(kind not in API_KINDS for kind in kinds):
@@ -121,8 +130,9 @@ def api_functions(header: Path, macro: str) -> dict[str, Builtin]:
         # the header's contract for every engine function: it talks to the console, and never writes the contents of
         # a table it is passed; the header says nothing of what arguments it refuses
         found[name] = Builtin(
-            # a value past those a call gives is nil, so a count that varies can mean nil
-            results=results, type=t | NIL if results == VARYING else t,
+            # a value past those a call gives is nil, so a count that varies with the arguments' values can mean
+            # nil; one that varies with how many a call passes is known wherever that is (Builtin.results_for)
+            results=results, fewer=fewer, type=t | NIL if results == VARYING else t,
             retains=Retains.EVERYTHING if "RETAINS" in effects else Retains.NOTHING,
             reads="READS" in effects, writes=False, array_writes=False, allocates="ALLOCATES" in effects, external=True,
             suspends="SUSPENDS" in effects, calls=Calls.ALWAYS if "CALLS" in effects else Calls.NEVER, numeric=None,

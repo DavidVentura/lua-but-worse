@@ -3174,6 +3174,19 @@ static void co_run(rt_co* co) {
     held_array_release(&arguments.base);
 }
 
+// How many of a resume's values coresume gives: pico-8's coresume hands them back through a table, unpacked to the
+// border Lua 5.2's # finds in a table built of them, which drops trailing nils and can drop more before them.
+static uint16_t resumed_border(const rt_value* values, uint16_t count) {
+    if (values[count - 1].tag != RT_NIL) return count;
+    uint16_t i = 0, j = count;
+    while (j - i > 1) {
+        uint16_t m = (i + j) / 2;
+        if (values[m - 1].tag == RT_NIL) j = m;
+        else i = m;
+    }
+    return i;
+}
+
 // what coresume gives back once the coroutine suspended or its body returned
 static void co_returned(rt_co* co, rt_value* out, uint8_t nout) {
     rt_value results[RT_EXPAND_INLINE + 1];
@@ -3189,7 +3202,7 @@ static void co_returned(rt_co* co, rt_value* out, uint8_t nout) {
         for (uint16_t i = 0; i < co->ntransfer; i++) values[i + 1] = co->transfer[i];
         count = co->ntransfer + 1;
         values[0] = RT_TRUE_V;
-        rt_return(out, nout, values, count);
+        rt_return(out, nout, values, resumed_border(values, count));
         rt_scratch_free(values, results);
         co_set_transfer(co, NULL, 0);
         return;
@@ -3197,7 +3210,7 @@ static void co_returned(rt_co* co, rt_value* out, uint8_t nout) {
     co->status = CO_DEAD;
     values = rt_expand_results(results, 1, &count);
     values[0] = RT_TRUE_V;
-    rt_return(out, nout, values, count);
+    rt_return(out, nout, values, resumed_border(values, count));
     rt_expand_end(values, results, 1, count);
 }
 
@@ -3611,9 +3624,9 @@ static void add_nil(rt_value t) {
 }
 
 // add(t, v) is raw in pico-8, so no __newindex takes it. A nil v adds nothing, as nothing is at that key to clear, and
-// a nil t is quietly ignored, as rt_std_add does; growing the array is left to it.
+// anything but a table is quietly ignored, as rt_std_add does; growing the array is left to it.
 void rt_append_boxed(rt_value t, rt_value value) {
-    if (t.tag == RT_NIL) return;
+    if (!rt_is_table(t)) return;
     if (value.tag == RT_NIL) {
         add_nil(t);
         return;
@@ -3622,7 +3635,7 @@ void rt_append_boxed(rt_value t, rt_value value) {
 }
 
 void rt_append_boxed_owned(rt_value t, rt_value owned) {
-    if (t.tag == RT_NIL) {
+    if (!rt_is_table(t)) {
         rt_decref(owned);
         return;
     }
@@ -3636,12 +3649,12 @@ void rt_append_boxed_owned(rt_value t, rt_value owned) {
 }
 
 void rt_append_number(rt_value t, int32_t bits) {
-    if (t.tag == RT_NIL) return;
+    if (!rt_is_table(t)) return;
     if (!add_element(typed_table(t, RT_SLOT_NUMBER), RT_SLOT_NUMBER, RT_NUM_BITS(bits), VALUE_LENT)) (void)rt_std_add(t, RT_NUM_BITS(bits));
 }
 
 void rt_append_handle(rt_value t, rt_slot_kind kind, rt_value value) {
-    if (t.tag == RT_NIL) return;
+    if (!rt_is_table(t)) return;
     if (value.tag == RT_NIL) {
         add_nil(t);
         return;
@@ -3650,7 +3663,7 @@ void rt_append_handle(rt_value t, rt_slot_kind kind, rt_value value) {
 }
 
 void rt_append_handle_owned(rt_value t, rt_slot_kind kind, rt_value owned) {
-    if (t.tag == RT_NIL) {
+    if (!rt_is_table(t)) {
         rt_decref(owned);
         return;
     }
@@ -3664,7 +3677,7 @@ void rt_append_handle_owned(rt_value t, rt_slot_kind kind, rt_value owned) {
 }
 
 void rt_append_truth(rt_value t, rt_value value) {
-    if (t.tag == RT_NIL) return;
+    if (!rt_is_table(t)) return;
     if (value.tag == RT_NIL) {
         add_nil(t);
         return;

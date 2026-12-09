@@ -99,9 +99,24 @@ def test_console_api_facts_are_the_headers(tmp_path):
     assert (changed.retains, changed.calls) == (Retains.EVERYTHING, Calls.ALWAYS)
 
 
+def test_results_can_depend_on_how_many_arguments_a_call_passes(tmp_path):
+    path = tmp_path / 'api.h'
+    path.write_text('#define API(X) X(foo, BY_COUNT(0, 2, 1), NUMBER, NONE) X(bar, BY_COUNT(1), NUMBER, NONE)\n')
+    found = api_functions(path, 'API')
+    counts = [found['foo'].results_for(ResultCount(n), n) for n in range(4)]
+    assert counts == [ResultCount(0), ResultCount(2), ResultCount(1), ResultCount(1)]
+    # a call whose count is unknown can give any of those for as many as it passes at least
+    assert found['foo'].results_for(VARYING, 0) == VARYING
+    assert found['foo'].results_for(VARYING, 2) == ResultCount(1)
+    assert found['foo'].type == NUM
+    assert found['bar'].results_for(VARYING, 0) == ResultCount(1)
+    assert found['bar'].type == NUM
+
+
 @pytest.mark.parametrize('entry', ['foo', 'foo, 1', 'foo, 1, NONE', 'foo, 0, THING', 'foo, 1, NUMBER|',
                                    'foo, 0, NONE', 'foo, 1, NUMBER, THING', 'foo, 1, NUMBER, CALLS|CALLS',
-                                   'foo, 1, NUMBER, NONE, NONE'])
+                                   'foo, 1, NUMBER, NONE, NONE', 'foo, BY_COUNT(), NUMBER, NONE',
+                                   'foo, BY_COUNT(1, 0), NONE, NONE'])
 def test_api_functions_must_say_what_they_give(tmp_path, entry):
     path = tmp_path / 'api.h'
     path.write_text(f'#define API(X) X({entry})\n')

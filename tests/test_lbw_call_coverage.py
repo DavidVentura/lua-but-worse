@@ -186,8 +186,8 @@ def test_ordinary_error_parity(tmp_path, name, args, run_cart):
         directory.mkdir()
         call = name if mode == 'direct' else 'via'
         run = run_cart(f'via={name} function main() {call}({args}) end', directory)
-        # rnd reads what isn't a number as 0, as pico-8 does
-        if name == 'rnd':
+        # rnd reads what isn't a number as 0, and add quietly gives nothing for what isn't a table, as pico-8 does
+        if (name, args) != ('add', '{}, 1, {}'):
             assert run.returncode == 0, run.stdout + run.stderr
         else:
             assert run.returncode != 0

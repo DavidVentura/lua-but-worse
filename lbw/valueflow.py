@@ -2287,7 +2287,7 @@ class _Solver:
                     # makes keys longer still, without end once a value it calls can be itself (foreach as an __eq
                     # foreach compares with); such calls are one call of it in the context that started them
                     key = ("native", name, self.frame(key))
-                self.builtin(name, args, result, key)
+                self.builtin(name, args, result, key, VARYING, 0)
             case Iterator(site):
                 self.add_count(result, VARYING)
                 self.add(self.node(("normal", result)), {Primitive.TRUE})
@@ -3716,7 +3716,7 @@ class _Solver:
                 arity = ResultCount(len(op.arguments.prefix)) if op.arguments.tail is None else VARYING
                 if op.arguments.tail is not None and op.arguments.tail in self.handed_calls(function.function):
                     self.handed[key] = ("call", function, op.arguments.tail)
-                self.builtin(name, args, result, key, arity, BuiltinCall.BY_NAME)
+                self.builtin(name, args, result, key, arity, len(op.arguments.prefix), BuiltinCall.BY_NAME)
 
     def compute(self, function: int, op: ir.Compute[ir.Solved]):
         result = self.v(function, op.result)
@@ -4177,7 +4177,8 @@ class _Solver:
                        if isinstance(op, ir.IterationStep)}
         for call in lowered.calls.values():
             if isinstance(call.target, ir.Builtin) and (function, call.result) not in self.bundles:
-                count = self.facts[call.target.name].results
+                arity = ResultCount(len(call.arguments.prefix)) if call.arguments.tail is None else VARYING
+                count = self.facts[call.target.name].results_for(arity, len(call.arguments.prefix))
                 if count != VARYING:
                     self.watch(self.v(function, call.result),
                                lambda _new, result=call.result, known=count:
@@ -4704,8 +4705,9 @@ class _Solver:
                 self.fact_sites[found] = self.context_depth[maker]
         return found
 
-    def builtin(self, name: str, args: list[int], result: tuple, key: tuple, arity: ResultCount = VARYING,
+    def builtin(self, name: str, args: list[int], result: tuple, key: tuple, arity: ResultCount, fewest: int,
                 called: BuiltinCall = BuiltinCall.THROUGH_VALUE):
+        """A call of builtin `name`, passing `arity` arguments, at least `fewest` of them where that varies."""
         if self.facts[name].array_writes:
             self.each_table(args[0], lambda s: self.add(self.resized(s), {Primitive.TRUE}))
             # del and deli move the elements after the one they remove down, and leave no hole
@@ -4713,7 +4715,7 @@ class _Solver:
                 self.each_table(args[0], lambda s: self.add(self.scattered(s), {Primitive.TRUE}))
         out = self.positions(result)
         normal = self.node(("normal", result))
-        builtin_count = self.facts[name].results
+        builtin_count = self.facts[name].results_for(arity, fewest)
         entries = self.direct.get(name, ())
         needed = max((len(entry.entry.params) for entry in entries), default=0)
         tracked_args = [args[min(index, REST)] for index in range(needed)]
@@ -4724,7 +4726,14 @@ class _Solver:
                 self.add_count(result, builtin_count)
                 return
             arity_found = self.counts.get(self.keys[args[0]][0])
-            if arity_found is None or any(not self.bits_held(node) for node in tracked_args):
+            if arity_found is None:
+                return
+            # what the call passes can settle a count that varies with it
+            settled = self.facts[name].results_for(arity_found, fewest)
+            if settled != VARYING:
+                self.add_count(result, settled)
+                return
+            if any(not self.bits_held(node) for node in tracked_args):
                 return
             types = [kinds(self.held(node)) for node in tracked_args]
             # an entry taking words is only for builtins whose results don't vary (builtins_from)
@@ -4744,9 +4753,9 @@ class _Solver:
             gives(NIL_VALUE, count)
 
         def generic() -> None:
-            # split's count follows what it splits, which its own case publishes, and a folded call's is as many as
-            # the evaluator gave (give_folded)
-            if name != "split":
+            # split's and count's follow what they're given, which their own cases publish, and a folded call's is as
+            # many as the evaluator gave (give_folded)
+            if name not in ("split", "count"):
                 self.watch(normal, publish_count)
                 self.watch_count(self.keys[args[0]][0], publish_count)
                 for argument in set(tracked_args):
@@ -4872,7 +4881,15 @@ class _Solver:
                     self.each_table(args[0], lambda s: self.edge(self.elements(s), searched))
                     self.compared(key, searched)
                     if name == "count":
-                        self.add(out[0], NUMBER)
+                        # a table's count, or nothing for anything else
+                        def counted(held):
+                            if any(isinstance(value, Table) for value in held):
+                                self.add(out[0], NUMBER)
+                                self.add_count(result, ResultCount(1))
+                            if any(not isinstance(value, Table) for value in held):
+                                self.add(out[0], NIL_VALUE)
+                                self.add_count(result, ResultCount(0))
+                        self.watch(args[0], counted)
                         nil_after(1)
                         return
                     self.edge(args[1], out[0])
@@ -4950,9 +4967,11 @@ class _Solver:
                     self.edge(args[1], out[0])
                     nil_after(1)
                 case "costatus" | "type" | "tostr" | "tostring" | "chr" | "sub":
-                    self.add(out[0], STRING)
+                    # type() gives nothing
+                    if builtin_count != ResultCount(0):
+                        self.add(out[0], STRING)
                     nil_after(1)
-                    if name == "sub":
+                    if name == "sub" or builtin_count != ResultCount(1):
                         gives(NIL_VALUE, 0, 0)
                 case "tonum":
                     gives(NUMBER | NIL_VALUE, 0, 0)
@@ -4973,7 +4992,7 @@ class _Solver:
                     self.add(out[0], NUMBER)
                     nil_after(1)
                 case _:
-                    self.console(name, out, arity)
+                    self.console(name, out, arity, fewest)
 
         if called != BuiltinCall.BY_NAME or not self.folder.folds(name):
             generic()
@@ -5206,9 +5225,9 @@ class _Solver:
                     return None
         return texts[0] + texts[1]
 
-    def console(self, name: str, out: list[int], arity: ResultCount):
+    def console(self, name: str, out: list[int], arity: ResultCount, fewest: int):
         """A builtin that only talks to the console: what its direct entries or facts say it gives, from the entries
-        a call passing arity arguments can reach when that's known; a call no entry takes goes through the builtin's
+        a call passing arity arguments, at least fewest of them, can reach when that's known; a call no entry takes goes through the builtin's
         generic entry, which its facts describe."""
         # a call takes the first entry, in order of preference, that fits it (DirectCall.fits); one that needs
         # number arguments may be passed over for a later one, or for the generic entry, but one that takes
@@ -5227,7 +5246,7 @@ class _Solver:
         builtin = self.facts[name]
         if not settled:
             t |= builtin.type
-            count = builtin.results
+            count = builtin.results_for(arity, fewest)
         values = primitives(t & CONSOLE_KINDS) | NIL_VALUE if t & ~CONSOLE_KINDS else primitives(t)
         if count.value is None:
             for node in out:
@@ -5235,8 +5254,8 @@ class _Solver:
             return
         # an entry gives only the first of the results a builtin with a fixed count gives; its facts say the rest
         later = primitives(builtin.type & CONSOLE_KINDS)
-        if settled and builtin.results != VARYING:
-            count = builtin.results
+        if settled and builtin.results_for(arity, fewest) != VARYING:
+            count = builtin.results_for(arity, fewest)
         for j, node in enumerate(out):
             self.add(node, NIL_VALUE if j >= count.value else values if j == 0 else later)
 

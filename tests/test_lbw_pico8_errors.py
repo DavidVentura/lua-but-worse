@@ -15,6 +15,8 @@ import pytest
     ("local t = {5} add(t, 1, 3)", "position out of bounds"),
     ('local t = {5} add(t, 1, "x")', "position out of bounds"),
     ("local t = true return select(t, 1)", "bad argument #1 to 'select' (number expected, got boolean)"),
+    ('local s = "x" return unpack({1}, s)', "bad argument #0 to 'unpack' (number expected, got string)"),
+    ("local t = true return unpack({1}, 1, t)", "bad argument #0 to 'unpack' (number expected, got boolean)"),
     ('local t = setmetatable({}, {__concat = function() return "x" end}) local n = nil return t .. "a" .. n',
      "attempt to concatenate a nil value"),
 ])
