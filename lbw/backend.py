@@ -16,7 +16,7 @@ from .resolve import Binding, BindingKey, FunctionInfo, GlobalRef, LocalRef, Upv
 from .builtin_facts import NUMERIC, rnd_picks
 from .results import ResultCount
 from .frame_tables import whole_call
-from .ownership import Lifetime, Ownership, classify, lifetime_of
+from .ownership import Lifetimes, Ownership, ownerships
 from .fix32 import reads_as_number
 from .flow_facts import operation_key
 from .presize import Growth
@@ -24,7 +24,6 @@ from .table_writes import METATABLE_KEYS, Keys, OperationEffect
 from .calls import Invocation, known_passed, passed
 from .controlflow import specialised
 from .construction import first_metatables
-from .valueflow import kind as value_kind
 from .walks import WalkStep, walk_steps
 from .definitions import definitions
 from .idioms import DataRun, idioms
@@ -358,13 +357,6 @@ class FunctionEmitter:
         self.walks = walk_steps(self.function, self.flow, self.cart.borrowed_loops)
         self.order = [block.index for block in self.function.blocks]
         self.definitions = definitions(self.function)
-        self.ownership: dict[ir.Value, Ownership] = {}
-        flow = self.cart.flow
-        for value in self.definitions.at:
-            types = self.flow.get(value)
-            candidates = frozenset(v for v in flow.value(self.function.index, value) if value_kind(v) & types)
-            lifetime = lifetime_of(candidates, self.cart.captured_functions, self.cart.framed, self.cart.pinned)
-            self.ownership[value] = classify(types, lifetime)
         # the statement each operation belongs to, counted from its block's start; its end shares the last one
         self.segments: dict[int, list[int]] = {}
         for block in self.function.blocks:
@@ -380,6 +372,8 @@ class FunctionEmitter:
         self.bundles = result_bundles(self.function, self.uses)
         self.locals = bindings(self.function, self.flow, self.info, self.definitions, self.idioms, self.walks.keys(),
                                self.info.index in self.cart.coroutine_bodies, self.resumable)
+        self.owners = ownerships(self.function, self.flow, self.cart.flow, self.definitions, self.locals.kinds.keys(),
+                                 Lifetimes(self.cart.captured_functions, self.cart.framed, self.cart.pinned))
         self.liveness()
 
     def liveness(self) -> None:
@@ -602,12 +596,12 @@ class FunctionEmitter:
                validity: Validity = Validity.ALWAYS, source: Optional[ValueSource] = None,
                pinned: bool = False) -> None:
         c = operand.code
-        if repr == Repr.VALUE and self.ownership[value] == Ownership.SCALAR:
+        if repr == Repr.VALUE and self.owners.values[value] == Ownership.SCALAR:
             repr = Repr.SCALAR
         snapshot = not pinned and validity != Validity.ALWAYS and self.needs_snapshot(value, validity, source)
         if snapshot and repr == Repr.VALUE:
             slot = self.slot()
-            self.fill_copy(self.slot_ref(slot), c, self.ownership[value])
+            self.fill_copy(self.slot_ref(slot), c, self.owners.values[value])
             self.values[value] = Emitted(repr, self.slot_ref(slot), owned=slot)
             return
         if snapshot or isinstance(operand, CExpression):
@@ -639,7 +633,7 @@ class FunctionEmitter:
         self.emit(f"{helper}(&{target}, {borrowed});")
 
     def define_owned(self, value: ir.Value, call: str) -> None:
-        if self.ownership[value] == Ownership.SCALAR:
+        if self.owners.values[value] == Ownership.SCALAR:
             name = self.new_label("v", value)
             self.declare(CType.VALUE, name, call)
             self.values[value] = Emitted(Repr.SCALAR, name)
@@ -649,7 +643,7 @@ class FunctionEmitter:
         self.values[value] = Emitted(Repr.VALUE, self.slot_ref(slot), owned=slot)
 
     def result_slot(self, value: ir.Value) -> str:
-        if self.ownership[value] == Ownership.SCALAR:
+        if self.owners.values[value] == Ownership.SCALAR:
             name = self.new_label("v", value)
             self.declare(CType.VALUE, name, "RT_NIL_V")
             self.values[value] = Emitted(Repr.SCALAR, name)
@@ -687,7 +681,7 @@ class FunctionEmitter:
         e = self.values.get(value)
         if e is None or e.owned is None:
             return
-        self.emit(self.release_c(self.slot_ref(e.owned), self.ownership[value]))
+        self.emit(self.release_c(self.slot_ref(e.owned), self.owners.values[value]))
         # a slot another pass through a loop writes again stays this value's, and one still live on another path
         # through the function can't be handed out again here
         if e.owned not in self.permanent and self.block_local(value):
@@ -751,19 +745,11 @@ class FunctionEmitter:
             return
         kind, name = bound
         if kind == BindingKind.SLOT:
-            self.emit(self.release_c(name, self.binding_ownership(binding)))
+            self.emit(self.release_c(name, self.owners.of_binding(binding)))
         elif kind == BindingKind.BOX:
             self.emit(f"if ({name}) {{ rt_box_decref({name}); {name} = NULL; }}")
         elif kind == BindingKind.BUILDER:
             self.emit(f"rt_builder_clear(&{name});")
-
-    def binding_ownership(self, binding: Live) -> Ownership:
-        if not isinstance(binding, LocalRef):
-            return classify(ANY, Lifetime.MAY_BE_COUNTED)
-        t = self.flow.var_types.get(id(binding.var), ANY)
-        flow = self.cart.flow
-        candidates = frozenset(v for v in flow.variable(binding.var) if value_kind(v) & t)
-        return classify(t, lifetime_of(candidates, self.cart.captured_functions, self.cart.framed, self.cart.pinned))
 
     def block_liveness(self, block: ir.Block[ir.Lowered], uses_at: Sequence[AbstractSet[Live]]) -> Iterator[tuple[set[Live], set[Live]]]:
         """What is live after each operation, and before it, in order."""
@@ -846,7 +832,7 @@ class FunctionEmitter:
                 self.emit(f"rt_release(&{self.slot_ref(item.owned)});")
         e = self.values.get(value)
         if e is not None and e.owned is not None:
-            self.emit(self.release_c(self.slot_ref(e.owned), self.ownership[value]))
+            self.emit(self.release_c(self.slot_ref(e.owned), self.owners.values[value]))
 
     @staticmethod
     def sort_key(item: Live) -> tuple[int, int | BindingKey]:
@@ -1319,9 +1305,9 @@ class FunctionEmitter:
             self.give_up(taken)
             return
         if empty:
-            self.fill_copy(target, self.value_c(value), self.ownership[value])
+            self.fill_copy(target, self.value_c(value), self.owners.values[value])
             return
-        ownership = self.ownership[value]
+        ownership = self.owners.values[value]
         helper = "rt_move" if ownership in (Ownership.SCALAR, Ownership.IMMORTAL_REFERENCE) else \
             "rt_store_ref" if ownership == Ownership.COUNTED_REFERENCE else "rt_store"
         self.emit(f"{helper}(&{target}, {self.value_c(value)});")
@@ -1633,7 +1619,7 @@ class FunctionEmitter:
         first = self.nslots
         self.nslots += len(outputs)
         for j, i in enumerate(outputs):
-            assert self.ownership[run.tables[i].result] != Ownership.SCALAR
+            assert self.owners.values[run.tables[i].result] != Ownership.SCALAR
             self.expect_empty(self.slot_ref(first + j))
             self.values[run.tables[i].result] = Emitted(Repr.VALUE, self.slot_ref(first + j), owned=first + j)
         outputs_c = f"&{self.slot_ref(first)}" if outputs else "NULL"
@@ -1649,7 +1635,7 @@ class FunctionEmitter:
 
     def ownership_of(self, value: Member) -> Ownership:
         if isinstance(value, ir.Value):
-            return self.ownership[value]
+            return self.owners.values[value]
         return Ownership.IMMORTAL_REFERENCE if isinstance(value.value, bytes) else Ownership.SCALAR
 
     def build(self, allocate: ir.Allocate[ir.Lowered], values: Sequence[Member]) -> None:
@@ -1775,7 +1761,7 @@ class FunctionEmitter:
         site = allocate.source.expression
         return frozenset(i for i, value in enumerate(values)
                          if isinstance(value, ir.Value)
-                         and self.ownership[value] not in (Ownership.SCALAR, Ownership.IMMORTAL_REFERENCE)
+                         and self.owners.values[value] not in (Ownership.SCALAR, Ownership.IMMORTAL_REFERENCE)
                          and whole_call(self.definitions.operation, self.locals.kind, value)
                          and self.cart.lendable(site, allocate.keys[i]))
 
@@ -2036,7 +2022,7 @@ class FunctionEmitter:
         if taken is None:
             self.store_metatable(op, self.value_c(owner))
             slot = self.slot()
-            self.fill_copy(self.slot_ref(slot), self.value_c(owner), self.ownership[owner])
+            self.fill_copy(self.slot_ref(slot), self.value_c(owner), self.owners.values[owner])
             self.values[result] = Emitted(Repr.VALUE, self.slot_ref(slot), owned=slot)
             return
         self.store_metatable(op, taken.c)
@@ -2161,7 +2147,7 @@ class FunctionEmitter:
                     continue
                 value = self.value_c(capture.value)
                 self.emit(f"{c}->up[{i}].v = {value};")
-                ownership = self.ownership[capture.value]
+                ownership = self.owners.values[capture.value]
                 if ownership not in (Ownership.SCALAR, Ownership.IMMORTAL_REFERENCE):
                     helper = "rt_incref_obj" if ownership == Ownership.COUNTED_REFERENCE else "rt_incref"
                     self.emit(f"{helper}({c}->up[{i}].v);")
@@ -2291,7 +2277,7 @@ class FunctionEmitter:
                          pinned=item.pinned)
         if claims:
             item.owned = None
-        if picked.repr == Repr.VALUE and self.ownership[result] == Ownership.SCALAR:
+        if picked.repr == Repr.VALUE and self.owners.values[result] == Ownership.SCALAR:
             picked.repr = Repr.SCALAR
         if picked.owned is None:
             self.define(result, picked.repr, CReference(picked.c), picked.validity, picked.source, picked.pinned)
@@ -3069,7 +3055,7 @@ class FunctionEmitter:
         if op.kind == ir.IteratorKind.ALL:
             table = self.slot()
             self.permanent.add(table)
-            self.fill_copy(self.slot_ref(table), self.value_c(op.table), self.ownership[op.table])
+            self.fill_copy(self.slot_ref(table), self.value_c(op.table), self.owners.values[op.table])
             self.emit(f"rt_all_check({self.slot_ref(table)});")
             walked = self.walked(op.table)
             if walked == Walked.TABLES:
@@ -3089,7 +3075,7 @@ class FunctionEmitter:
         elif op.result in self.walks:
             table = self.slot()
             self.permanent.add(table)
-            self.fill_copy(self.slot_ref(table), self.value_c(op.table), self.ownership[op.table])
+            self.fill_copy(self.slot_ref(table), self.value_c(op.table), self.owners.values[op.table])
             self.emit(f"{WALK_CHECKS[op.kind]}({self.slot_ref(table)});")
             self.reserve(op.result, self.walk_length(self.slot_ref(table)))
             cursor = self.new_label("cursor", persistent=True)

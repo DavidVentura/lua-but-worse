@@ -1,9 +1,18 @@
+from dataclasses import dataclass
 from enum import Enum, auto
-from typing import Container
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Container, Iterable, Mapping
 
+from . import ir
+from .definitions import Definitions
+from .flow_facts import FunctionFacts
 from .lattice import ANY, FUN, NONE, SCALAR, STR, only
+from .resolve import LocalRef
 from .slots import Counts
-from .valueflow import AbstractValue, Fn, Native, Num, Primitive, Str, Table, kind
+from .valueflow import AbstractValue, Fn, Native, Num, Primitive, Str, Table, ValueFlow, kind
+
+if TYPE_CHECKING:
+    from .bindings import Live
 
 
 class Lifetime(Enum):
@@ -77,3 +86,38 @@ def counts(values: frozenset[AbstractValue], captured_functions: frozenset[int],
             case Ownership.MAYBE_COUNTED:
                 result |= Counts.COUNTED | Counts.UNCOUNTED
     return result
+
+
+@dataclass(frozen=True)
+class Lifetimes:
+    """What decides whether a value of the cart counts references beyond the value itself (lifetime_of)."""
+    captured_functions: frozenset[int]
+    framed: Container[int]
+    pinned: Container[int]
+
+
+@dataclass(frozen=True)
+class Ownerships:
+    # by value a function's reachable operations give, how a reference to it is owned
+    values: Mapping[ir.Value, Ownership]
+    # by local of the function, how a reference it holds is owned
+    locals: Mapping[LocalRef, Ownership]
+
+    def of_binding(self, binding: "Live") -> Ownership:
+        if not isinstance(binding, LocalRef):
+            return classify(ANY, Lifetime.MAY_BE_COUNTED)
+        return self.locals[binding]
+
+
+def ownerships(function: ir.Function[ir.Lowered], facts: FunctionFacts, flow: ValueFlow, defined: Definitions,
+               locals: Iterable[LocalRef | ir.Cell], lifetimes: Lifetimes) -> Ownerships:
+    """How each value and local of a function owns its references: by its types, and the lifetime of every
+    candidate of the solve it can hold that has one of those types."""
+    def owned(types: int, candidates: Iterable[AbstractValue]) -> Ownership:
+        found = frozenset(v for v in candidates if kind(v) & types)
+        return classify(types, lifetime_of(found, lifetimes.captured_functions, lifetimes.framed, lifetimes.pinned))
+
+    values = {value: owned(facts.get(value), flow.value(function.index, value)) for value in defined.at}
+    held = {binding: owned(facts.var_types.get(id(binding.var), ANY), flow.variable(binding.var))
+            for binding in locals if isinstance(binding, LocalRef)}
+    return Ownerships(MappingProxyType(values), MappingProxyType(held))
