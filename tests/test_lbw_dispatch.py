@@ -104,6 +104,24 @@ def test_a_builtin_held_in_a_value_is_called_through_its_entry(tmp_path, run_car
 
 
 @MODES
+def test_a_builtin_held_in_a_value_is_passed_varargs_of_any_count(tmp_path, run_cart, kind_checks):
+    source = '''
+    function show(...)
+        local p=printh
+        p(...)
+    end
+    function main()
+        show("a")
+        show("b", "c")
+        return 0
+    end
+    '''
+    show = function_body(compile_source(EVALUATOR, source, test_hooks=True), "show")
+    assert "rt_call(" not in show
+    check(source, tmp_path, run_cart, kind_checks, ['a', 'b'])
+
+
+@MODES
 def test_a_captured_method_replacing_itself_while_it_runs_keeps_its_captures(tmp_path, run_cart, kind_checks):
     source = '''
     function make(tag)

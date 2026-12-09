@@ -3072,6 +3072,7 @@ class FunctionEmitter:
         if item is not None:
             return item
         arguments = known_passed(op)
+        self.prepare_tail(arguments)
         args, n = self.arguments_array(arguments), self.arguments_count(arguments)
         symbol = self.cart.builtin_symbol(target)
         if wanted == 0:
