@@ -156,11 +156,15 @@ class DiskCache:
                  compile: Callable[[Evaluator], CompiledCart]) -> CompiledCart:
         path = self.directory / entry_key(self.identity, inputs)
         try:
-            data = path.read_bytes()
+            file = open(path, "rb")
         except FileNotFoundError:
             return self.compiled_anew(path, evaluator(), compile)
-        # its time is when it was last used, which eviction goes by
-        os.utime(path)
+        # read and marked through the one open file, as another build may evict or replace the entry by its name
+        # between the two
+        with file:
+            data = file.read()
+            # its time is when it was last used, which eviction goes by
+            os.utime(file.fileno())
         return given(decoded(data))
 
     def compiled_anew(self, path: Path, evaluator: Evaluator,
