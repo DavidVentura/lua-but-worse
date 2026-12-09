@@ -141,7 +141,7 @@ def unlowered_analyses(res, functions, summaries):
     return FunctionAnalyses(res, functions, summaries, reach)
 
 
-def emitted_functions(source, kind_checks=KindChecks.TRUSTED):
+def emitted_functions(source, kind_checks=KindChecks.TRUSTED, test_hooks=True):
     """Each FunctionEmitter compiling source makes, once it has generated its function: what a pass of the emitter
     is given is then its function, flow facts and cart, as compiling made them."""
     from lbw.backend import FunctionEmitter
@@ -155,13 +155,17 @@ def emitted_functions(source, kind_checks=KindChecks.TRUSTED):
 
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(FunctionEmitter, "generate", recording)
-        compile_source(EVALUATOR, source, test_hooks=True, kind_checks=kind_checks)
-    return found
+        compile_source(EVALUATOR, source, test_hooks=test_hooks, kind_checks=kind_checks)
+    # a cart whose code is folded is first compiled for the evaluator to run, so the last cart is the one compiled
+    return [emitter for emitter in found if emitter.cart is found[-1].cart]
 
 
-def emitted_function(source, name, kind_checks=KindChecks.TRUSTED):
-    """The one body of the function of this name compiling source emits."""
-    found = [emitter for emitter in emitted_functions(source, kind_checks)
-             if emitter.info.node is not None and emitter.info.node.name == name]
+def emitted_function(source, name, kind_checks=KindChecks.TRUSTED, test_hooks=True, body=None):
+    """The one body of the function of this name compiling source emits, the main chunk's for None; of a function
+    with two (Body), the one asked for."""
+    found = [emitter for emitter in emitted_functions(source, kind_checks, test_hooks)
+             if (emitter.info is emitter.cart.res.main if name is None
+                 else emitter.info.node is not None and emitter.info.node.name == name)
+             and (body is None or emitter.body == body)]
     assert len(found) == 1, f"{len(found)} bodies of {name}"
     return found[0]

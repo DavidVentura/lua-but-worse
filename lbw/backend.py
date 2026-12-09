@@ -4,7 +4,7 @@
 from collections import Counter
 from dataclasses import dataclass
 from enum import Enum, auto
-from typing import TYPE_CHECKING, Callable, Iterable, Iterator, Mapping, Optional, Sequence, TypeGuard
+from typing import TYPE_CHECKING, Callable, Iterable, Iterator, Optional, Sequence, TypeGuard
 
 from . import ast, ir
 from .c import Declaration as CDeclaration, KindChecks, Locals as CLocals, Type as CType, argument_or_nil, arguments_from, \
@@ -26,6 +26,8 @@ from .controlflow import specialised
 from .construction import first_metatables
 from .valueflow import kind as value_kind
 from .walks import WalkStep, walk_steps
+from .definitions import definitions
+from .idioms import DataRun, end_inputs, idioms, operation_inputs
 from .slots import Bound, Counting, Handle, Holds, Kept, Layout, Placement, Repr as SlotRepr, SlotKind, joined, written_as
 from . import access
 from .fieldcode import CRead, ElementKey, Form, Guard, Reach
@@ -192,16 +194,6 @@ class Taken:
     item: Live
 
 
-@dataclass(frozen=True)
-class DataRun:
-    """Folded tables built once (ir.Construction.DATA), one after another, built from the cart's data where the first
-    of them is."""
-    # each after the tables it holds
-    tables: tuple[ir.FoldedAllocate[ir.Lowered], ...]
-    # the tables they hold that the run doesn't make: tables built before it
-    inputs: tuple[ir.Value, ...]
-
-
 @dataclass
 class Bundle:
     picks: int = 0                      # how many leading results are picked
@@ -213,10 +205,6 @@ def _present(values: Sequence[Optional[Member]]) -> list[Member]:
     present = [value for value in values if value is not None]
     assert len(present) == len(values), "a constructor's value missing where it is built"
     return present
-
-
-def _built_from_data(op: ir.Operation[ir.Lowered]) -> TypeGuard[ir.FoldedAllocate[ir.Lowered]]:
-    return isinstance(op, ir.FoldedAllocate) and op.construction == ir.Construction.DATA
 
 
 def constant_emitted(value: ir.ConstantValue, const_str: Callable[[bytes], int]) -> Emitted:
@@ -313,13 +301,13 @@ class FunctionEmitter:
     def block_local(self, value: ir.Value) -> bool:
         if value not in self.definitions:
             return False
-        block = self.definitions[value][0]
+        block = self.definitions[value].position.block
         return all(b == block for b, _ in self.storage_uses.get(value, []))
 
     def value_local(self, value: ir.Value) -> bool:
         if value not in self.definitions:
             return False
-        block, position, _ = self.definitions[value]
+        block, position = self.definitions[value].position
         uses = self.storage_uses.get(value, ())
         if any(b != block for b, _ in uses):
             return False
@@ -380,14 +368,10 @@ class FunctionEmitter:
         self.blocks = {block.index: block for block in self.function.blocks}
         self.walks = walk_steps(self.function, self.flow, self.cart.borrowed_loops)
         self.order = [block.index for block in self.function.blocks]
-        self.definitions: dict[ir.Value, tuple[int, int, ir.Operation[ir.Lowered]]] = {}
-        for block in self.function.blocks:
-            for i, op in enumerate(block.operations):
-                for value in ir.results(op):
-                    self.definitions[value] = (block.index, i, op)
+        self.definitions = definitions(self.function)
         self.ownership: dict[ir.Value, Ownership] = {}
         flow = self.cart.flow
-        for value in self.definitions:
+        for value in self.definitions.at:
             types = self.flow.get(value)
             candidates = frozenset(v for v in flow.value(self.function.index, value) if value_kind(v) & types)
             lifetime = lifetime_of(candidates, self.cart.captured_functions, self.cart.framed, self.cart.pinned)
@@ -401,20 +385,8 @@ class FunctionEmitter:
                     segment += 1
                 marks.append(segment)
             self.segments[block.index] = marks + [segment]
-        self.constructors = self.find_constructors()
-        # operations whose work another one does, which write no code of their own
-        self.folded: set[int] = set()
-        self.joined_numbers: dict[int, tuple[ir.Value, ...]] = {}
-        for block in self.function.blocks:
-            for op in block.operations:
-                if isinstance(op, ir.Store) and isinstance(op.binding, GlobalRef) \
-                        and op.binding.name in self.cart.unread_globals:
-                    assert isinstance(self.definitions[op.value][2], ir.Closure), "an unread global is only defined"
-                    # a definition nothing reads: its closure then has no use either, so neither is made
-                    self.folded.add(id(op))
-        self.find_data_runs()
-        self.find_appends()
-        self.find_joined_numbers()
+        self.idioms = idioms(self.function, self.flow, self.info, self.definitions, self.walks.keys(),
+                             self.cart.unread_globals)
         self.uses = self.find_uses()
         self.storage_uses: dict[ir.Value, set[tuple[int, int]]] = self.find_storage_uses()
         self.bundles = self.find_bundles()
@@ -433,96 +405,6 @@ class FunctionEmitter:
                     self.colors[var] = f"{prefix}{color}"
         self.uses_at = self.block_uses()
         self.liveness()
-
-    def find_constructors(self) -> dict[int, tuple[ir.Value, int]]:
-        found = {}
-        self.constructor_ends: dict[ir.Value, tuple[int, int]] = {}
-        # a field value with and/or adds blocks, so a constructor's stores can span them
-        pending: dict[ir.Value, int] = {}
-        for block in self.function.blocks:
-            for i, op in enumerate(block.operations):
-                if isinstance(op, ir.Allocate) and not isinstance(op, ir.FoldedAllocate) and (op.keys or op.positional):
-                    pending[op.result] = len(op.keys) or op.fields
-                elif isinstance(op, ir.StoreIndex) and op.slot is not None:
-                    found[id(op)] = (op.owner, op.slot)
-                    if op.slot == pending[op.owner] - 1:
-                        del pending[op.owner]
-                        self.constructor_ends[op.owner] = (block.index, i)
-        assert not pending, "a constructor's stores never finish"
-        return found
-
-    def operation_inputs(self, op: ir.Operation[ir.Lowered]) -> list[ir.Value]:
-        if id(op) in self.folded:
-            return []
-        if id(op) in self.data_runs:
-            return list(self.data_runs[id(op)].inputs)
-        match op:
-            case ir.FoldedAllocate(held=held):
-                return list(held)
-            case ir.Load() | ir.Constant() | ir.Variadic() | ir.Line() | ir.Allocate():
-                return []
-            case ir.Store(_, value):
-                if id(op) in self.appends:
-                    return [self.chr_bytes.get(part, part) for part in self.appends[id(op)]]
-                return [value]
-            case ir.LoadIndex(_, owner, key, _):
-                return [owner, key]
-            case ir.StoreIndex(owner, key, value, _):
-                if id(op) in self.constructors:
-                    return [key, value]
-                return [owner, key, value]
-            case ir.Compute(_, _, operands):
-                return list(operands)
-            case ir.ReadMemory(_, address, _):
-                return [address]
-            case ir.Phi():
-                return []
-            case ir.Alias(_, value):
-                return [value]
-            case ir.Append(owner, value, position, arguments):
-                inputs = [owner, value] + ([position] if position is not None else [])
-                return inputs + [v for v in (arguments.values() if arguments is not None else ()) if v not in inputs]
-            case ir.AppendResults(owner, _, bundle):
-                return [owner, bundle]
-            case ir.Random(_, owner):
-                return [owner]
-            case ir.SetMetatable(_, owner, metatable):
-                return [owner, metatable]
-            case ir.Pick(_, bundle, _):
-                return [bundle]
-            case ir.Closure(_, captures, _):
-                return [c.value for c in captures if isinstance(c, ir.CaptureValue)]
-            case ir.Retain(values):
-                return list(values)
-            case ir.Call(_, target, arguments, _):
-                if id(op) in self.joined_numbers:
-                    return list(self.joined_numbers[id(op)])
-                inputs = list(arguments.values())
-                if isinstance(target, ir.Indirect):
-                    inputs.insert(0, target.value)
-                return inputs
-            case ir.IteratorState(_, _, table, called):
-                return [table] if called is None else [called, table]
-            case ir.IteratorControl(_, _, state):
-                return [state]
-            case ir.IteratorNext(_, kind, state, control, _, _):
-                # a loop over the table itself keeps its own place in it rather than reading the control value
-                return [state] if kind == ir.IteratorKind.ALL or state in self.walks else [state, control]
-            case ir.NumericState(_, start, stop, step):
-                return [start, stop, step]
-            case ir.NumericNext(state, _, _):
-                return [state]
-            case ir.CallsSelf(_, function):
-                return [function]
-        raise AssertionError(op)
-
-    def end_inputs(self, end: ir.Terminator) -> list[ir.Value]:
-        match end:
-            case ir.Branch(value, _, _, _):
-                return [value]
-            case ir.Return(values, _):
-                return list(values.values())
-        return []
 
     def find_borrows(self) -> dict[Live, tuple[Live, ...]]:
         borrows: dict[Live, tuple[Live, ...]] = {}
@@ -559,7 +441,7 @@ class FunctionEmitter:
             t = self.flow.var_types.get(id(var), ANY)
             if var.boxed:
                 self.kinds[binding] = "box"
-            elif any(id(op) in self.appends for op in stored.get(binding, ())):
+            elif any(operation_key(op) in self.idioms.appends for op in stored.get(binding, ())):
                 self.kinds[binding] = "builder"
             elif t == NUM:
                 self.kinds[binding] = "num"
@@ -577,10 +459,10 @@ class FunctionEmitter:
         # a loop variable lends what the iterator gave until its next step overwrites it
         if binding.var.reassigned or len(stores) != 1:
             return False
-        source = self.definitions_of(stores[0].value)
+        source = self.definitions.operation(stores[0].value)
         if not isinstance(source, ir.Pick):
             return False
-        step = self.definitions_of(source.bundle)
+        step = self.definitions.operation(source.bundle)
         if isinstance(step, ir.IteratorNext) or isinstance(step, ir.Call) and step.source.expression in self.loop_steps:
             self.borrows[binding] = (stores[0].value,)
             return True
@@ -589,17 +471,8 @@ class FunctionEmitter:
     def is_loop_step(self, op: ir.Call[ir.Lowered]) -> bool:
         # the call a generic for makes reads its control variable from the loop's cell
         control = op.arguments.prefix[1] if len(op.arguments.prefix) == 2 else None
-        source = self.definitions_of(control) if control is not None else None
+        source = self.definitions.operation(control) if control is not None else None
         return isinstance(source, ir.Load) and isinstance(source.binding, ir.Cell)
-
-    def definitions_of(self, value: ir.Value) -> Optional[ir.Operation[ir.Lowered]]:
-        found = self.definitions.get(value)
-        return found[2] if found is not None else None
-
-    def allocation(self, table: ir.Value) -> ir.Allocate[ir.Lowered]:
-        found = self.definitions_of(table)
-        assert isinstance(found, ir.Allocate), "a table built here is an Allocate's"
-        return found
 
     def find_bundles(self) -> dict[ir.Value, Bundle]:
         bundles: dict[ir.Value, Bundle] = {}
@@ -634,157 +507,31 @@ class FunctionEmitter:
                 return [arguments]
         return []
 
-    def find_data_runs(self) -> None:
-        """Each run of ir.Construction.DATA tables, by the id of its first FoldedAllocate, which builds them all: the
-        others are folded into it."""
-        self.data_runs: dict[int, DataRun] = {}
-        for block in self.function.blocks:
-            start = 0
-            while start < len(block.operations):
-                if not _built_from_data(block.operations[start]):
-                    start += 1
-                    continue
-                end = start
-                while end + 1 < len(block.operations) and _built_from_data(block.operations[end + 1]):
-                    end += 1
-                tables = [op for op in block.operations[start:end + 1] if isinstance(op, ir.FoldedAllocate)]
-                made = {table.result for table in tables}
-                inputs = list(dict.fromkeys(value for table in tables for value in table.held if value not in made))
-                for value in inputs:
-                    defined_in, defined_at, _ = self.definitions[value]
-                    assert defined_in != block.index or defined_at < start, "a folded table holds what comes after it"
-                self.data_runs[id(tables[0])] = DataRun(tuple(tables), tuple(inputs))
-                self.folded |= {id(table) for table in tables[1:]}
-                start = end + 1
-
-    def find_appends(self) -> None:
-        """`s = s .. parts` on a string local appends the parts to the local's bytes at the store, so building a string
-        a piece at a time doesn't make a string of every prefix; a chr only such a part uses appends its byte."""
-        self.appends: dict[int, tuple[ir.Value, ...]] = {}
-        self.chr_bytes: dict[ir.Value, ir.Value] = {}
-        counts: dict[ir.Value, int] = {}
-        for block in self.function.blocks:
-            used = [v for op in block.operations for v in self.operation_inputs(op)]
-            used += [v for op in block.operations if isinstance(op, ir.Phi) for _, v in op.incoming]
-            for value in used + self.end_inputs(block.end):
-                counts[value] = counts.get(value, 0) + 1
-        for block in self.function.blocks:
-            for position, store in enumerate(block.operations):
-                if not isinstance(store, ir.Store) or not self.builds_string(store.binding):
-                    continue
-                found = self.definitions.get(store.value)
-                if found is None or counts.get(store.value) != 1:
-                    continue
-                at, joined, compute = found
-                if at != block.index or not isinstance(compute, ir.Compute) or compute.operator != ir.Operator.CONCATENATE:
-                    continue
-                if self.flow.operation_facts[operation_key(compute)].invokes:
-                    continue
-                head = self.definitions.get(compute.inputs[0])
-                if head is None or head[0] != block.index or counts.get(compute.inputs[0]) != 1:
-                    continue
-                if not isinstance(head[2], ir.Load) or head[2].binding != store.binding:
-                    continue
-                # the append happens at the store, so the local must hold what the head read until then
-                between = block.operations[head[1] + 1:position]
-                if any(isinstance(op, ir.Store) and op.binding == store.binding for op in between):
-                    continue
-                parts = self.append_parts(compute.inputs[1:], block.index, counts)
-                self.appends[id(store)] = parts
-                self.folded.add(id(compute))
-                for part in parts:
-                    self.find_chr_byte(part, counts)
-
-    def find_joined_numbers(self) -> None:
-        """tonum(a .. b) reads the number from the parts' bytes at the call, so the string they join into, which
-        nothing else sees, is never made."""
-        counts: dict[ir.Value, int] = {}
-        for block in self.function.blocks:
-            used = [v for op in block.operations for v in self.operation_inputs(op)]
-            used += [v for op in block.operations if isinstance(op, ir.Phi) for _, v in op.incoming]
-            for value in used + self.end_inputs(block.end):
-                counts[value] = counts.get(value, 0) + 1
-        for block in self.function.blocks:
-            for position, call in enumerate(block.operations):
-                if not isinstance(call, ir.Call) or call.target != ir.Builtin("tonum"):
-                    continue
-                if call.arguments.tail is not None or len(call.arguments.prefix) != 1:
-                    continue
-                joined = call.arguments.prefix[0]
-                found = self.definitions.get(joined)
-                if found is None or counts.get(joined) != 1:
-                    continue
-                at, index, compute = found
-                if at != block.index or not isinstance(compute, ir.Compute) or compute.operator != ir.Operator.CONCATENATE:
-                    continue
-                if self.flow.operation_facts[operation_key(compute)].invokes:
-                    continue
-                # the parts are read at the call, so nothing between may change what they hold
-                if not all(isinstance(op, (ir.Line, ir.Constant)) for op in block.operations[index + 1:position]):
-                    continue
-                self.joined_numbers[id(call)] = compute.inputs
-                self.folded.add(id(compute))
-
-    def append_parts(self, inputs: tuple[ir.Value, ...], block: int, counts: Mapping[ir.Value, int]) -> tuple[ir.Value, ...]:
-        # `s ..= a .. b` is `s = s .. (a .. b)`: joining strings and numbers is associative, so the inner join's
-        # parts are appended in its place
-        parts = []
-        for value in inputs:
-            found = self.definitions.get(value)
-            inner = found[2] if found is not None and found[0] == block else None
-            if not isinstance(inner, ir.Compute) or inner.operator != ir.Operator.CONCATENATE or counts.get(value) != 1 \
-                    or self.flow.operation_facts[operation_key(inner)].invokes:
-                parts.append(value)
-                continue
-            self.folded.add(id(inner))
-            parts += self.append_parts(inner.inputs, block, counts)
-        return tuple(parts)
-
-    def find_chr_byte(self, part: ir.Value, counts: Mapping[ir.Value, int]) -> None:
-        pick = self.definitions_of(part)
-        if not isinstance(pick, ir.Pick) or pick.index != 0 or counts.get(part) != 1:
-            return
-        call = self.definitions_of(pick.bundle)
-        if not isinstance(call, ir.Call) or call.target != ir.Builtin("chr") or counts.get(pick.bundle) != 1:
-            return
-        # the code is either its one argument or the one result of a call in the tail
-        if self.flow.argument_count(call.arguments) != ResultCount(1) or self.flow.arguments(call.arguments, 1) != [NUM]:
-            return
-        self.chr_bytes[part] = call.arguments.values()[0]
-        self.folded |= {id(pick), id(call)}
-
-    def builds_string(self, binding: Binding | ir.Cell) -> bool:
-        if not self.is_local_binding(binding) or not isinstance(binding, LocalRef):
-            return False
-        if binding.var.boxed or binding in self.function.params:
-            return False
-        return self.flow.var_types.get(id(binding.var), ANY) == STR
-
     def find_uses(self) -> dict[ir.Value, list[tuple[int, int]]]:
         uses: dict[ir.Value, list[tuple[int, int]]] = {}
         for block in self.function.blocks:
             for i, op in enumerate(block.operations):
                 where = (block.index, i)
-                if id(op) in self.folded:
+                if operation_key(op) in self.idioms.folded:
                     continue
-                if isinstance(op, ir.StoreIndex) and id(op) in self.constructors:
-                    where = self.constructor_ends[self.constructors[id(op)][0]]
+                if isinstance(op, ir.StoreIndex) and operation_key(op) in self.idioms.constructors:
+                    where = self.idioms.constructor_ends[self.idioms.constructors[operation_key(op)].owner]
                     # the table only exists once its last store builds it: a table nothing reads after that dies
                     # there, not at its Allocate
                     if where == (block.index, i):
                         uses.setdefault(op.owner, []).append(where)
-                for value in self.operation_inputs(op):
+                for value in operation_inputs(op, self.idioms, self.walks.keys()):
                     uses.setdefault(value, []).append(where)
                 if isinstance(op, ir.Phi):
                     for predecessor, value in op.incoming:
                         if predecessor in self.blocks:
                             uses.setdefault(value, []).append((predecessor, len(self.blocks[predecessor].operations)))
-            for value in self.end_inputs(block.end):
+            for value in end_inputs(block.end):
                 uses.setdefault(value, []).append((block.index, len(block.operations)))
         # a read whose result nothing uses writes no code, so what it reads isn't used there either: a statement's
         # call is picked from by picks nothing reads, which would keep its result alive past the call
         reads = [(block.index, i, op) for block in self.function.blocks for i, op in enumerate(block.operations)
-                 if isinstance(op, UNUSED_SKIPPED) and id(op) not in self.folded]
+                 if isinstance(op, UNUSED_SKIPPED) and operation_key(op) not in self.idioms.folded]
         dropped: set[tuple[int, int]] = set()
         changed = True
         while changed:
@@ -793,7 +540,7 @@ class FunctionEmitter:
                 if op.result in uses or (b, i) in dropped:
                     continue
                 dropped.add((b, i))
-                for value in self.operation_inputs(op):
+                for value in operation_inputs(op, self.idioms, self.walks.keys()):
                     uses[value].remove((b, i))
                     if not uses[value]:
                         del uses[value]
@@ -841,7 +588,7 @@ class FunctionEmitter:
                 return {binding}
             case ir.Store(binding, _, False) if self.kinds.get(binding) == "box":
                 return {binding}
-            case ir.Store(binding, _, _) if id(op) in self.appends:
+            case ir.Store(binding, _, _) if operation_key(op) in self.idioms.appends:
                 return {binding}
             case ir.Closure(_, captures, _):
                 return {c.binding for c in captures if isinstance(c, ir.CaptureCell) and self.is_local_binding(c.binding)}
@@ -880,7 +627,7 @@ class FunctionEmitter:
             return True
         match op:
             case ir.StoreIndex() | ir.Append() | ir.AppendResults() | ir.SetMetatable():
-                return id(op) not in self.constructors
+                return operation_key(op) not in self.idioms.constructors
             case ir.Store(binding, _):
                 # storing over a local's reference can free the table it held, and everything read from it
                 return self.kinds.get(binding, "slot") not in ("num", "scalar")
@@ -895,7 +642,7 @@ class FunctionEmitter:
         can change or free its source."""
         if validity == Validity.ALWAYS:
             return None
-        block_index, position, _ = self.definitions[value]
+        block_index, position = self.definitions[value].position
         uses = self.storage_uses.get(value, ())
         if any(b != block_index for b, _ in uses):
             return Disturbance.UNKNOWN
@@ -1145,7 +892,7 @@ class FunctionEmitter:
             if borrowed is None:
                 return None
             source = borrowed[0]
-            if isinstance(source, ir.Value) and isinstance(self.definitions_of(holder), (ir.Alias, ir.Pick)) \
+            if isinstance(source, ir.Value) and isinstance(self.definitions.operation(holder), (ir.Alias, ir.Pick)) \
                     and source not in self.bundles and self.values[source].c == e.c:
                 holder, e = source, self.values[source]
                 continue
@@ -1545,12 +1292,13 @@ class FunctionEmitter:
         # reads and allocations nothing uses have no effect worth keeping
         if isinstance(op, UNUSED_SKIPPED) and op.result not in self.uses:
             return
-        if id(op) in self.data_runs:
-            self.build_data_run(self.data_runs[id(op)])
+        op_key = operation_key(op)
+        if op_key in self.idioms.data_runs:
+            self.build_data_run(self.idioms.data_runs[op_key])
             return
-        if id(op) in self.folded:
+        if op_key in self.idioms.folded:
             return
-        if isinstance(op, ir.Store) and id(op) in self.appends:
+        if isinstance(op, ir.Store) and op_key in self.idioms.appends:
             self.append_string(op)
             return
         match op:
@@ -1579,15 +1327,15 @@ class FunctionEmitter:
             case ir.LoadIndex(result, owner, key, mode):
                 self.load_index(result, owner, key, mode)
             case ir.StoreIndex(owner, key, value, mode):
-                if id(op) in self.constructors:
-                    target, k = self.constructors[id(op)]
+                if op_key in self.idioms.constructors:
+                    target, k = self.idioms.constructors[op_key].owner, self.idioms.constructors[op_key].slot
                     pending = self.pending_constructors[target]
                     if pending[k] is None:
                         self.unfilled[target] -= 1
                     pending[k] = value
                     if not self.unfilled[target]:
                         self.construct(target)
-                elif mode == ir.IndexMode.RAW and isinstance(self.definitions_of(owner), ir.Allocate):
+                elif mode == ir.IndexMode.RAW and isinstance(self.definitions.operation(owner), ir.Allocate):
                     self.emit(f"rt_rawset({self.value_c(owner)}, {self.value_c(key)}, {self.value_c(value)});")
                 elif mode == ir.IndexMode.RAW:
                     # rawset itself: it checks its arguments like the builtin, and hands back the table
@@ -1695,9 +1443,9 @@ class FunctionEmitter:
         if op.binding not in self.live_here:
             return
         _, name = self.binding_c(op.binding)
-        for part in self.appends[id(op)]:
-            if part in self.chr_bytes:
-                self.emit(f"rt_builder_byte(&{name}, (uint8_t)({self.code_c(self.chr_bytes[part])} >> 16));")
+        for part in self.idioms.appends[operation_key(op)]:
+            if part in self.idioms.chr_bytes:
+                self.emit(f"rt_builder_byte(&{name}, (uint8_t)({self.code_c(self.idioms.chr_bytes[part])} >> 16));")
             else:
                 self.emit(f"rt_builder_append(&{name}, {self.value_c(part)});")
 
@@ -2087,7 +1835,7 @@ class FunctionEmitter:
                 assert table.source.expression not in self.cart.pinned, "a pinned table nothing reads after its run"
 
     def construct(self, result: ir.Value) -> None:
-        self.build(self.allocation(result), _present(self.pending_constructors.pop(result)))
+        self.build(self.definitions.allocation(result), _present(self.pending_constructors.pop(result)))
 
     def ownership_of(self, value: Member) -> Ownership:
         if isinstance(value, ir.Value):
@@ -2200,7 +1948,7 @@ class FunctionEmitter:
 
     def pin(self, table: ir.Value) -> None:
         """Moves a table just built to its pinned handle, when its site is pinned (pinning.py)."""
-        handle = self.cart.pinned.get(self.allocation(table).source.expression)
+        handle = self.cart.pinned.get(self.definitions.allocation(table).source.expression)
         if handle is not None:
             self.emit(f"rt_pin_table(&{self.values[table].c}, {handle});")
 
@@ -2218,7 +1966,7 @@ class FunctionEmitter:
         return frozenset(i for i, value in enumerate(values)
                          if isinstance(value, ir.Value)
                          and self.ownership[value] not in (Ownership.SCALAR, Ownership.IMMORTAL_REFERENCE)
-                         and whole_call(self.definitions_of, self.kinds.get, value)
+                         and whole_call(self.definitions.operation, self.kinds.get, value)
                          and self.cart.lendable(site, allocate.keys[i]))
 
     def given_values(self, values: Sequence[Member], counted: list[int]) -> dict[int, Taken]:
@@ -2546,7 +2294,7 @@ class FunctionEmitter:
             self.give_up(taken)
 
     def append_results(self, owner: ir.Value, start: int, bundle: ir.Value) -> None:
-        if isinstance(self.definitions_of(bundle), ir.Variadic) and self.flow.count(bundle).value is None:
+        if isinstance(self.definitions.operation(bundle), ir.Variadic) and self.flow.count(bundle).value is None:
             self.expand(bundle, None)
         if bundle in self.expanded:
             array, count, _ = self.expanded[bundle]
@@ -2554,7 +2302,7 @@ class FunctionEmitter:
             self.end_expansion(bundle)
             return
         items = self.items(bundle)
-        if items and self.cart.keeps_sizes(self.allocation(owner).source.expression):
+        if items and self.cart.keeps_sizes(self.definitions.allocation(owner).source.expression):
             self.emit(f"rt_table_listed({self.value_c(owner)}, {start + len(items) - 1});")
         for i, item in enumerate(items):
             self.emit(f"rt_rawset({self.value_c(owner)}, RT_INT({start + i}), {self.value_of(item)});")
@@ -2682,7 +2430,7 @@ class FunctionEmitter:
         if bundle not in self.bundles:
             # a builtin lowered to its own operation gives exactly its one value
             return [self.values[bundle]]
-        if isinstance(self.definitions_of(bundle), ir.Variadic):
+        if isinstance(self.definitions.operation(bundle), ir.Variadic):
             count = self.flow.count(bundle).value
             assert count is not None, "varargs of unknown count are read through their expansion"
             return [self.vararg(index) for index in range(count)]
@@ -2703,7 +2451,7 @@ class FunctionEmitter:
         return Emitted(Repr.VALUE, argument_or_nil(len(self.info.params) + index))
 
     def pick(self, result: ir.Value, bundle: ir.Value, index: int) -> None:
-        source = self.definitions_of(bundle)
+        source = self.definitions.operation(bundle)
         if bundle not in self.bundles:
             e = self.values[bundle]
             if index == 0:
@@ -2727,7 +2475,7 @@ class FunctionEmitter:
         item = items[index]
         # the only pick of a result, next to the call, takes its reference; any other reads it from the call
         claims = self.pick_counts.get((bundle, index)) == 1 and self.bundles[bundle].consumer is None \
-            and self.definitions[bundle][0] == self.definitions[result][0]
+            and self.definitions[bundle].position.block == self.definitions[result].position.block
         picked = Emitted(item.repr, item.c, owned=item.owned if claims else None,
                          validity=item.validity if item.owned is None else Validity.ALWAYS, source=item.source,
                          pinned=item.pinned)
@@ -2807,7 +2555,7 @@ class FunctionEmitter:
         fixed = self.bundles[bundle].fixed
         array, count, inline = self.expansion(fixed, f"{fixed} + RT_EXPAND_INLINE")
         self.declare_expansion(CType.COUNT, count)
-        source = self.definitions_of(bundle)
+        source = self.definitions.operation(bundle)
         if isinstance(source, ir.Variadic):
             values, size = self.varargs()
             self.declare_expansion(CType.VALUES, array, f"rt_expand_values({inline}, {fixed}, {values}, {size}, &{count})")
@@ -2826,7 +2574,7 @@ class FunctionEmitter:
 
     def prepare_tail(self, arguments: ir.Arguments) -> None:
         tail = arguments.tail
-        if tail is not None and isinstance(self.definitions_of(tail), ir.Variadic) and tail not in self.expanded:
+        if tail is not None and isinstance(self.definitions.operation(tail), ir.Variadic) and tail not in self.expanded:
             self.expand(tail, None)
 
     def finish_tail(self, op: Node, arguments: ir.Arguments) -> None:
@@ -2843,7 +2591,7 @@ class FunctionEmitter:
             self.resumable_tail_call(op)
             self.tail_calls.add(op.result)
             return
-        if id(op) in self.joined_numbers:
+        if operation_key(op) in self.idioms.joined_numbers:
             self.joined_number(op, wanted)
             return
         if wanted is None:
@@ -3081,7 +2829,7 @@ class FunctionEmitter:
 
     def joined_number(self, op: ir.Call[ir.Lowered], wanted: Optional[int]) -> None:
         from .codegen import ReturnKind
-        parts = self.joined_numbers[id(op)]
+        parts = self.idioms.joined_numbers[operation_key(op)]
         array = self.new_label("cat")
         self.array(array, str(len(parts)), tuple(self.value_c(v) for v in parts))
         item = self.native_result(ReturnKind.SCALAR, f"rt_tonum_joined({array}, {len(parts)})", op.result)
@@ -3316,7 +3064,7 @@ class FunctionEmitter:
             case _:
                 return None
         tail = arguments.tail
-        tail_source = self.definitions_of(tail) if tail is not None else None
+        tail_source = self.definitions.operation(tail) if tail is not None else None
         forward_varargs = entry.vararg and isinstance(tail_source, ir.Variadic) and len(arguments.prefix) == len(entry.params)
         count = ResultCount(0) if tail is None else ResultCount(1) if tail in self.value_tails else self.flow.count(tail)
         input_types = self.flow.arguments(arguments, max(len(entry.params), len(arguments.prefix)))
@@ -3492,7 +3240,7 @@ class FunctionEmitter:
         for block in self.function.blocks:
             for op in block.operations:
                 if isinstance(op, ir.Store) and self.kinds.get(op.binding) == "element":
-                    source = self.definitions_of(op.value)
+                    source = self.definitions.operation(op.value)
                     if isinstance(source, ir.Pick) and source.bundle == step.result:
                         return True
         return False
@@ -3671,7 +3419,7 @@ class FunctionEmitter:
         tail = values.tail
         if tail is not None and tail in self.tail_calls:
             return set()
-        if tail is not None and isinstance(self.definitions_of(tail), ir.Variadic) and tail not in self.expanded:
+        if tail is not None and isinstance(self.definitions.operation(tail), ir.Variadic) and tail not in self.expanded:
             self.prepare_tail(values)
         array, count = self.arguments_array(values), self.arguments_count(values)
         if array == "NULL":
@@ -3690,7 +3438,7 @@ class FunctionEmitter:
         if values.tail in self.expanded:
             array, count, fixed = self.expanded[values.tail]
             return Emitted(Repr.VALUE, f"rt_arg({array}, {count}, 0)")
-        if isinstance(self.definitions_of(values.tail), ir.Variadic):
+        if isinstance(self.definitions.operation(values.tail), ir.Variadic):
             return self.vararg(0)
         items = self.items(values.tail)
         return items[0] if items else Emitted(Repr.SCALAR, "RT_NIL_V")
