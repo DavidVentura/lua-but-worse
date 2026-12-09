@@ -376,6 +376,16 @@ class Evaluator:
         metatable = self.evaluate("rt_bi_getmetatable", (_Value * 1)(table), 1)
         if metatable is None or any(m.tag != _Tag.NIL for m in metatable):
             raise _Unreadable("a metatable")
+        # next() can't walk past an element at position 32768, whose key -32768 it looks up in the hash part, as no
+        # key reaches that position; nor could a folded table stand for it
+        last_key = _Value()
+        last_key.tag, last_key.bits = _Tag.NUM, 32767 << 16
+        past = self.evaluate("rt_bi_inext", (_Value * 2)(table, last_key), 2)
+        assert past is not None, "inext of a table the runtime gave failed"
+        for value in past:
+            self.lib.lbw_drop(value)
+        if len(past) > 1:
+            raise _Unreadable("an element at position 32768, which no key reaches")
         entries = []
         key = _Value()
         try:

@@ -1,0 +1,23 @@
+32768 # -32768 ipairs -32768 -32768 1 pairs -32768 invalid key to 'next' all 32767 foreach 32767
+get a [nil] a
+next -32768 a invalid key to 'next'
+count -32768 0
+unpack 0 100
+deli   # -32768 a
+del  # -32768 a
+set b # -32768 ipairs -32768 -32768 0 pairs -32768 ok all -32768 foreach -32768
+add # -32767 ipairs -32767 -32767 1 pairs -32768 invalid key to 'next' all -32768 foreach -32768 q [nil]
+insert false # -32768 a a
+32767 # 32767 ipairs 32767 32767 0 pairs 32767 ok
+add z # -32768 ipairs -32768 -32768 1 pairs -32768 invalid key to 'next' all 32767 foreach 32767 [nil]
+loop 0
+deli  # -32768
+keyed # 32767 ipairs 32767 32767 0 pairs -32768 ok 5
+keyed add # -32768 ipairs -32768 -32768 0 pairs -32768 ok all -32768 foreach -32768 5
+plus # 32767 ipairs 32767 32767 0 pairs -32768 ok c
+40000 # -25536 ipairs -25536 -25536 1 pairs -32768 invalid key to 'next' all -25537 foreach -25537 a a
+added # -32768 ipairs -32768 -32768 1 pairs -32768 invalid key to 'next' all 32767 foreach 32767 [nil]
+added # -32767 ipairs -32767 -32767 1 pairs -32768 invalid key to 'next' all -32768 foreach -32768 -1
+ipairs reads 1
+unpack 32767 32767
+listed # -32768 ipairs -32768 -32768 1 pairs -32768 invalid key to 'next' all 32767 foreach 32767 [nil]

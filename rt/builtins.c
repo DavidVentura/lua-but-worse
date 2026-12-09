@@ -315,7 +315,7 @@ rt_value rt_std_add(rt_value t, rt_value v) {
     // pico-8 quietly ignores add() on anything but a table, and gives nothing back, which is nil where one value is
     // wanted
     if (!rt_is_table(t)) return RT_NIL_V;
-    rt_rawset(t, RT_INT(rt_rawlen(t) + 1), v);
+    rt_rawseti(t, rt_rawlen(t) + 1u, v);
     return v;
 }
 
@@ -323,12 +323,13 @@ rt_value rt_std_insert(rt_value t, rt_value v, rt_value position) {
     if (!rt_is_table(t)) return RT_NIL_V;
     // a nil position is no position
     if (position.tag == RT_NIL) return rt_std_add(t, v);
-    uint16_t len = rt_rawlen(t);
+    // # as the number it is, negative from 32768 on, which leaves no position in bounds
+    int16_t len = (int16_t)rt_rawlen(t);
     int16_t at = rt_num_value(position, __ZERO).i;
     if (at < 1 || at > len + 1) rt_raise("position out of bounds");
     for (int16_t i = len; i >= at; i--) {
         rt_value moved = get(t, i);
-        rt_rawset(t, RT_INT(i + 1), moved);
+        rt_rawseti(t, (uint32_t)i + 1u, moved);
         rt_decref(moved);
     }
     rt_rawset(t, RT_INT(at), v);
@@ -356,9 +357,10 @@ void rt_bi_del(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs
         rt_return(out, nout, NULL, 0);
         return;
     }
-    uint16_t len = rt_rawlen(t);
-    for (uint16_t i = 1; i <= len; i++) {
-        rt_value e = get(t, i);
+    // # as the number it is, negative from 32768 on, when there is nothing to search
+    int16_t len = (int16_t)rt_rawlen(t);
+    for (int32_t i = 1; i <= len; i++) {
+        rt_value e = get(t, (int16_t)i);
         bool found = rt_is_table(e) && rt_is_table(v) ? owned_table_equals(e, v) : rt_eq(e, v);
         if (!found) {
             rt_decref(e);
@@ -378,7 +380,8 @@ void rt_bi_deli(rt_value* out, uint8_t nout, const rt_value* args, uint16_t narg
         rt_return(out, nout, NULL, 0);
         return;
     }
-    uint16_t len = rt_rawlen(t);
+    // # as the number it is, negative from 32768 on, which leaves no position to remove
+    int16_t len = (int16_t)rt_rawlen(t);
     // a nil position is 0, which removes nothing
     int16_t at = rt_arg_int_or(args, nargs, 1, len);
     if (at < 1 || at > len) {
@@ -397,14 +400,15 @@ void rt_bi_count(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nar
         rt_return(out, nout, NULL, 0);
         return;
     }
-    uint16_t len = rt_rawlen(t);
+    // # as the number it is, negative from 32768 on, when there is nothing to count
+    int16_t len = (int16_t)rt_rawlen(t);
     if (nargs < 2) {
         ret1(out, nout, RT_INT(len));
         return;
     }
     int16_t n = 0;
-    for (uint16_t i = 1; i <= len; i++) {
-        rt_value e = get(t, i);
+    for (int32_t i = 1; i <= len; i++) {
+        rt_value e = get(t, (int16_t)i);
         n += rt_is_table(e) && rt_is_table(args[1]) ? owned_table_equals(e, args[1]) : rt_eq(e, args[1]);
         rt_decref(e);
     }
@@ -553,9 +557,11 @@ void rt_bi_pairs(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nar
 void rt_bi_inext(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
     // read raw, as pico-8's is, without __index
     rt_value t = arg_table(args, nargs, 0, "inext");
-    int16_t i = rt_arg_opt_int(args, nargs, 1, 0) + 1;
-    rt_value kv[2] = {RT_INT(i), RT_NIL_V};
-    rt_rawget(&kv[1], t, kv[0]);
+    // the position after the key, in C's integers, so 32767 is followed by 32768, which has no key and is given as
+    // -32768
+    int32_t pos = rt_arg_opt_int(args, nargs, 1, 0) + 1;
+    rt_value kv[2] = {RT_INT(pos), RT_NIL_V};
+    rt_rawgeti(&kv[1], t, pos);
     // past the end it's one nil, as pico-8 gives, not nothing
     if (kv[1].tag == RT_NIL) {
         ret1(out, nout, RT_NIL_V);
@@ -593,7 +599,7 @@ static int16_t unpack_bound(rt_value v, int16_t absent) {
 void rt_bi_unpack(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
     rt_value t = arg_table(args, nargs, 0, "unpack");
     int16_t first = unpack_bound(rt_arg(args, nargs, 1), 1);
-    int16_t last = unpack_bound(rt_arg(args, nargs, 2), rt_rawlen(t));
+    int16_t last = unpack_bound(rt_arg(args, nargs, 2), (int16_t)rt_rawlen(t));
     if (last < first) {
         rt_return(out, nout, NULL, 0);
         return;
@@ -812,7 +818,7 @@ void rt_bi_ord(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs
 static void split_piece(rt_value t, uint16_t n, const uint8_t* data, uint16_t len, bool convert) {
     fix32_t num;
     rt_value part = convert && rt_parse_number(data, len, &num) ? RT_NUM_V(num) : rt_str_new(data, len);
-    rt_rawset(t, RT_INT(n), part);
+    rt_rawseti(t, n, part);
     rt_decref(part);
 }
 
@@ -838,14 +844,14 @@ void rt_bi_split(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nar
     bool chunked = sep.tag == RT_NUM || (rt_is_str(sep) && rt_str_len(sep) == 0);
     if (chunked) {
         uint16_t size = sep.tag == RT_NUM && sep.num.i > 0 ? sep.num.i : 1;
-        for (uint16_t at = 0; at < len; at += size) split_piece(t, ++n, data + at, len - at < size ? len - at : size, convert);
+        for (uint32_t at = 0; at < len; at += size) split_piece(t, ++n, data + at, len - at < size ? len - at : size, convert);
         rt_release(&s);
         ret1_owned(out, nout, t);
         return;
     }
     uint8_t sep_char = rt_is_str(sep) ? rt_str_data(sep)[0] : ',';
     uint16_t start = 0;
-    for (uint16_t at = 0; at <= len; at++) {
+    for (uint32_t at = 0; at <= len; at++) {
         if (at < len && data[at] != sep_char) continue;
         split_piece(t, ++n, data + start, at - start, convert);
         start = at + 1;

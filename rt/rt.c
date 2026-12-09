@@ -1899,6 +1899,8 @@ static void array_absorb_from_hash(rt_table* t) {
         rt_value next_key = RT_INT(t->parts.arr_len + 1);
         rt_entry* e = hash_find(t, next_key);
         if (e == NULL || e->value.tag == RT_NIL) return;
+        // key 32768 wraps to -32768, a key of the hash part's own rather than the position after 32767
+        if (t->parts.arr_len >= 32767) return;
         array_reserve(t, t->parts.arr_len + 1);
         rt_table_parts* parts = &t->parts;
         element_init(t, parts->arr_len++, e->value);
@@ -2064,11 +2066,41 @@ static bool lua_holds(rt_table* t, rt_value key) {
     return hash_find(t, key) != NULL;
 }
 
-// whether t[k] isn't nil, for a border search: a key past 32767 is no integer to pico-8's numbers
+// The size of Lua's array part. A table that doesn't keep Lua's sizes was proven to have no holes, so its array part
+// grew by doubling, to 32768 once it held more than 16384; it grows no further, as positions past 32767 are keys
+// that wrap around, none of which rehashing counts for the array part.
+static uint32_t lua_array_end(const rt_table* t) {
+    if (lua_kept(t)) return t->lua_array;
+    return t->parts.arr_len > 16384 ? 32768 : t->parts.arr_len;
+}
+
+// t at a position past 32767, as Lua's luaH_getint reads it: Lua's array part has slots there no key reaches, and
+// past those Lua looks the position up in its hash part as the number it wraps to. Out of line, as only a table that
+// long comes here.
+static __attribute__((noinline)) rt_value position_past_keys(rt_table* t, int32_t pos) {
+    const rt_table_parts* parts = &t->parts;
+    if (pos <= parts->arr_len) return element_load(t, (uint16_t)(pos - 1));
+    uint32_t array = lua_array_end(t);
+    if ((uint32_t)pos <= array) return RT_NIL_V;
+    rt_value key = RT_INT(pos);
+    uint16_t k = array_key(key);
+    // Lua's hash part never holds a key its array part does
+    if (k && k <= array) return RT_NIL_V;
+    return rawget_borrowed(t, key);
+}
+
+// t at a position, as the C side of pico-8 (#, ipairs) reads tables: up to 32767 a position is its key
+static inline __attribute__((always_inline)) rt_value position_get(rt_table* t, int32_t pos) {
+    if (pos <= 32767) return rawget_borrowed(t, RT_INT(pos));
+    return position_past_keys(t, pos);
+}
+
+// whether t[k] isn't nil, for a border search
 static bool lua_present(rt_table* t, uint32_t k) {
     const rt_table_parts* parts = &t->parts;
     if (k <= parts->arr_len) return element_load(t, k - 1).tag != RT_NIL;
-    if (!hash_cap(t) || k > 32767) return false;
+    if (k > 32767) return position_past_keys(t, (int32_t)k).tag != RT_NIL;
+    if (!hash_cap(t)) return false;
     const rt_entry* e = hash_find(t, RT_INT(k));
     return e != NULL && e->value.tag != RT_NIL;
 }
@@ -2087,12 +2119,17 @@ static uint16_t lua_border(rt_value tv, rt_table* t) {
         return (uint16_t)i;
     }
     if (counts_of(tv)->lua_free == RT_LUA_NO_NODES) return (uint16_t)j;
-    // unbound_search, which ends below 65536 as no key reaches 32768
+    // unbound_search, whose positions past 32768 are keys that wrap around, so it can find one at every doubling
     i = j;
     j++;
     while (lua_present(t, j)) {
         i = j;
         j *= 2;
+        if (j > INT32_MAX) {
+            i = 1;
+            while (lua_present(t, i)) i++;
+            return (uint16_t)(i - 1);
+        }
     }
     while (j - i > 1) {
         uint32_t m = (i + j) / 2;
@@ -2186,8 +2223,8 @@ rt_value rt_all_next_borrowed(rt_value t, int32_t* cursor) {
     int16_t i = (int16_t)*cursor;
     rt_value next = rawget_borrowed(table, RT_INT(i));
     if (next.tag == RT_NIL) {
-        // pico-8 skips nils up to #t as it is at this step
-        uint16_t len = table_length(t, table);
+        // pico-8 skips nils up to #t as it is at this step, a number, so negative from 32768 on
+        int16_t len = (int16_t)table_length(t, table);
         while (next.tag == RT_NIL && i <= len) {
             i++;
             next = rawget_borrowed(table, RT_INT(i));
@@ -2227,7 +2264,7 @@ rt_value rt_all_next(rt_value t, int32_t* cursor, rt_value* last) {
     table = tab(t);
     rt_value next = rawget_borrowed(table, RT_INT(i));
     if (next.tag == RT_NIL) {
-        uint16_t len = table_length(t, table);
+        int16_t len = (int16_t)table_length(t, table);
         while (next.tag == RT_NIL && i <= len) {
             i++;
             next = rawget_borrowed(table, RT_INT(i));
@@ -2304,6 +2341,73 @@ void rt_rawset(rt_value tv, rt_value key, rt_value value) {
     raw_store(tv, t, key, value);
 }
 
+// Lua's array part at a position past 32767, which no key reaches: the array part grows to it, its slots between
+// taking the integer keys Lua's array part holds there, which the hash part kept
+static void array_position_store(rt_table* t, uint16_t pos, rt_value value) {
+    if (pos <= t->parts.arr_len) {
+        if (value.tag != RT_NIL) {
+            element_store(t, pos - 1u, value);
+            return;
+        }
+        element_clear(t, pos - 1u);
+        if (pos == t->parts.arr_len) array_shrink(t);
+        return;
+    }
+    // Lua's array part takes no node for a nil, and there is nothing at the position to clear
+    if (value.tag == RT_NIL) return;
+    array_reserve(t, pos);
+    rt_table_parts* parts = &t->parts;
+    while (parts->arr_len + 1u < pos) {
+        rt_entry* e = parts->arr_len < 32767 ? hash_find(t, RT_INT(parts->arr_len + 1)) : NULL;
+        if (e != NULL && e->value.tag != RT_NIL) {
+            element_init(t, parts->arr_len++, e->value);
+            rt_decref(e->key);
+            rt_decref(e->value);
+            e->key.tag = RT_DEAD;
+            e->value = RT_NIL_V;
+            continue;
+        }
+        switch (rt_kind_repr(t->elements)) {
+            case RT_REPR_BOXED: ((rt_value*)parts->arr)[parts->arr_len] = RT_NIL_V; break;
+            case RT_REPR_WORD: rt_error("a nil inside an array kept for numbers");
+            case RT_REPR_BYTE: ((uint8_t*)parts->arr)[parts->arr_len] = 0; break;
+            case RT_REPR_HANDLE: ((uint16_t*)parts->arr)[parts->arr_len] = 0; break;
+        }
+        parts->arr_len++;
+    }
+    element_init(t, parts->arr_len++, value);
+}
+
+// A table rt_rawseti stores at a position past 32767 keeps Lua's sizes from then on, which alone tell where its
+// positions past there are: its array part's as lua_array_end gives it, and a hash part of the fewest nodes that hold
+// the rest of its keys, as Lua's last rehash would have left it.
+static void keep_sizes_past_keys(rt_value tv, rt_table* t) {
+    uint32_t array = lua_array_end(t);
+    t->lua_array = (uint16_t)array;
+    uint32_t used = lua_used(t);
+    uint32_t nodes = 1;
+    while (nodes < used) nodes *= 2;
+    counts_of(tv)->lua_free = used ? (uint16_t)(nodes - used) : RT_LUA_NO_NODES;
+}
+
+void rt_rawseti_past_keys(rt_value tv, uint32_t pos, rt_value value) {
+    rt_table* t = tab(tv);
+    if (!lua_kept(t)) {
+        if (pos != t->parts.arr_len + 1u) rt_error("a position past the end of a table the compiler proved has no holes");
+        keep_sizes_past_keys(tv, t);
+    }
+    if (pos > t->lua_array) {
+        // past Lua's array part, Lua looks the position up as the number it wraps to
+        rt_rawset(tv, RT_INT(pos), value);
+        return;
+    }
+    array_position_store(t, (uint16_t)pos, value);
+}
+
+void rt_rawgeti(rt_value* out, rt_value tv, int32_t pos) {
+    rt_store(out, position_get(tab(tv), pos));
+}
+
 uint16_t rt_rawlen(rt_value tv) {
     return table_length(tv, tab(tv));
 }
@@ -2326,12 +2430,20 @@ static inline __attribute__((always_inline)) uint32_t next_position(rt_table* t,
     rt_raise("invalid key to 'next'");
 }
 
+// The element at position 32768 was given as key -32768, which next() finds as a key of the hash part's or not at all,
+// as pico-8's does. Out of line, as only a walk of a table that long comes here.
+static __attribute__((noinline)) uint32_t after_position_32768(rt_table* t, const rt_table_parts* parts,
+                                                               const rt_layout* layout) {
+    return next_position(t, parts, layout, RT_INT(32768));
+}
+
 // the first entry at or after *pos, borrowed, leaving *pos just past it; false when there is none
 static inline __attribute__((always_inline)) bool entry_from(rt_table* t, const rt_table_parts* parts,
                                                              const rt_layout* layout, uint32_t* pos, rt_value* key,
                                                              rt_value* value) {
     uint16_t nfields = layout ? layout->n : 0;
     uint32_t at = *pos;
+    if (__builtin_expect(at == 32768, 0) && parts->arr_len >= 32768) at = after_position_32768(t, parts, layout);
     for (; at < parts->arr_len; at++) {
         rt_value v = element_load(t, at);
         if (v.tag == RT_NIL) continue;
@@ -2456,38 +2568,40 @@ rt_value rt_pairs_next_borrowed(rt_value tv, int32_t* cursor, rt_value* value) {
     return k;
 }
 
-// inext's own index arithmetic, in 16 bits
-static rt_value ipairs_element(rt_value tv, int32_t* cursor, int16_t* key) {
+// inext's step, which reads the position after the key the cursor holds as an integer of C's, so the key 32767 is
+// followed by position 32768, which has no key of its own and is given as -32768, and that by -32767
+static inline __attribute__((always_inline)) rt_value ipairs_element(rt_value tv, int32_t* cursor, int32_t* pos) {
     if (tv.tag == RT_NIL) return RT_NIL_V;
-    *key = (int16_t)(*cursor + 1);
-    return rawget_borrowed(tab(tv), RT_INT(*key));
+    *pos = *cursor + 1;
+    return position_get(tab(tv), *pos);
 }
 
 rt_value rt_ipairs_next(rt_value tv, int32_t* cursor, rt_value* value) {
-    int16_t key;
-    rt_value v = ipairs_element(tv, cursor, &key);
+    int32_t pos;
+    rt_value v = ipairs_element(tv, cursor, &pos);
     if (v.tag == RT_NIL) {
         rt_release(value);
         return RT_NIL_V;
     }
-    *cursor = key;
+    *cursor = (int16_t)pos;
     rt_store(value, v);
-    return RT_INT(key);
+    return RT_INT(pos);
 }
 
 rt_value rt_ipairs_next_borrowed(rt_value tv, int32_t* cursor, rt_value* value) {
-    int16_t key;
-    rt_value v = ipairs_element(tv, cursor, &key);
+    int32_t pos;
+    rt_value v = ipairs_element(tv, cursor, &pos);
     if (value != NULL) *value = v;
     if (v.tag == RT_NIL) return RT_NIL_V;
-    *cursor = key;
-    return RT_INT(key);
+    *cursor = (int16_t)pos;
+    return RT_INT(pos);
 }
 
 void rt_table_setlist(rt_value tv, uint16_t first, const rt_value* values, uint16_t n) {
     if (n) rt_table_listed(tv, first + n - 1);
+    // SETLIST stores by position, as add does
     for (uint16_t i = 0; i < n; i++) {
-        rt_rawset(tv, RT_INT(first + i), values[i]);
+        rt_rawseti(tv, (uint32_t)first + i, values[i]);
     }
 }
 
@@ -3612,10 +3726,10 @@ void rt_set_element_truth(rt_value obj, int32_t key, rt_value value) {
 }
 
 // add(t, v) writes at #t + 1, the end of the array part in a table without holes; one that keeps Lua's sizes finds
-// its border as # does
+// its border as # does, and position 32768 is rt_rawseti_past_keys', after which the table keeps them
 static inline __attribute__((always_inline)) bool add_element(rt_table* t, rt_slot_kind kind, rt_value value,
                                                               value_hand hand) {
-    return !lua_kept(t) && append_element(t, kind, value, hand);
+    return !lua_kept(t) && t->parts.arr_len < 32767 && append_element(t, kind, value, hand);
 }
 
 // add(t, nil) adds nothing, but for the key it writes, which takes a node in Lua as any write does
@@ -3720,7 +3834,7 @@ static inline __attribute__((always_inline)) rt_value all_next_borrowed_of(rt_va
     int16_t i = (int16_t)*cursor;
     rt_value next = all_element(table, i, kind, counting);
     if (next.tag == RT_NIL) {
-        uint16_t len = table_length(t, table);
+        int16_t len = (int16_t)table_length(t, table);
         while (next.tag == RT_NIL && i <= len) {
             i++;
             next = all_element(table, i, kind, counting);
@@ -3746,7 +3860,7 @@ static inline __attribute__((always_inline)) rt_value all_next_of(rt_value t, in
     table = read_table(t, kind, counting);
     rt_value next = all_element(table, i, kind, counting);
     if (next.tag == RT_NIL) {
-        uint16_t len = table_length(t, table);
+        int16_t len = (int16_t)table_length(t, table);
         while (next.tag == RT_NIL && i <= len) {
             i++;
             next = all_element(table, i, kind, counting);
@@ -3828,7 +3942,7 @@ rt_value rt_all_next_handle(rt_value t, int32_t* cursor, rt_value* last, rt_slot
 
 static inline __attribute__((always_inline)) void handles_from(const rt_table* t, rt_slot_kind kind,
                                                                int16_t first, int16_t last, rt_value* out) {
-    for (int16_t i = first; i <= last; i++) out[i - first] = handle_element(t, kind, i - 1);
+    for (int32_t i = first; i <= last; i++) out[i - first] = handle_element(t, kind, i - 1);
 }
 
 bool rt_array_values(rt_value tv, int16_t first, int16_t last, rt_value* out) {
@@ -3841,14 +3955,14 @@ bool rt_array_values(rt_value tv, int16_t first, int16_t last, rt_value* out) {
             memcpy(out, &((const rt_value*)parts->arr)[first - 1], (last - first + 1) * sizeof(rt_value));
             break;
         case RT_SLOT_NUMBER:
-            for (int16_t i = first; i <= last; i++) out[i - first] = RT_NUM_BITS(((const int32_t*)parts->arr)[i - 1]);
+            for (int32_t i = first; i <= last; i++) out[i - first] = RT_NUM_BITS(((const int32_t*)parts->arr)[i - 1]);
             break;
         case RT_SLOT_STRING: handles_from(t, RT_SLOT_STRING, first, last, out); break;
         case RT_SLOT_TABLE: handles_from(t, RT_SLOT_TABLE, first, last, out); break;
         case RT_SLOT_COUNTED_TABLE: handles_from(t, RT_SLOT_COUNTED_TABLE, first, last, out); break;
         case RT_SLOT_FUNCTION: handles_from(t, RT_SLOT_FUNCTION, first, last, out); break;
         case RT_SLOT_TRUTH:
-            for (int16_t i = first; i <= last; i++) out[i - first] = element_load(t, i - 1);
+            for (int32_t i = first; i <= last; i++) out[i - first] = element_load(t, i - 1);
             break;
         case RT_SLOT_MAYBE_NUMBER: rt_error("an array part kept as slot kind %u", (unsigned)t->elements);
     }

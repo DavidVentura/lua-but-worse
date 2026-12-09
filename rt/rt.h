@@ -598,6 +598,17 @@ bool rt_array_values(rt_value t, int16_t first, int16_t last, rt_value* out);
 void rt_array_remove(rt_value t, uint16_t at);
 void rt_rawget(rt_value* out, rt_value t, rt_value key);
 void rt_rawset(rt_value t, rt_value key, rt_value value);
+// t at an integer position, as the C side of pico-8 (split, add, ipairs) reaches it rather than by a number key:
+// position 32768 has no key, and past it a position is the key it wraps to (luaH_getint and luaH_setint)
+void rt_rawgeti(rt_value* out, rt_value t, int32_t pos);
+void rt_rawseti_past_keys(rt_value t, uint32_t pos, rt_value value);
+static inline void rt_rawseti(rt_value t, uint32_t pos, rt_value value) {
+    if (pos <= 32767) {
+        rt_rawset(t, RT_INT(pos), value);
+        return;
+    }
+    rt_rawseti_past_keys(t, pos, value);
+}
 // The global _ENV of a cart that names it, a table whose metatable reaches the cart's globals by name: those are its
 // own fields, so rawget and rawset of it go through that metatable, and its raw parts stay empty.
 void rt_register_env(rt_value env);

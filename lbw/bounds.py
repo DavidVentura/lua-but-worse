@@ -39,10 +39,15 @@ class Range:
     high_of_length: bool
     stride: int
     from_high: bool
+    # its keys are positions, as ipairs gives them, which past 32767 wrap around (position 32768 is key -32768, which
+    # reads no element), so it holds only within a length known to end before that
+    positions: bool
 
     def within(self, length: Optional[int]) -> bool:
         """Whether every key in the range is in 1..length; None for a length that isn't known, which only a range
         holding at every length passes: one starting at a constant of at least 1 and ending at most at the length."""
+        if self.positions and (length is None or length > 32767):
+            return False
         if length is None:
             return not self.low_of_length and self.low >= 1 and self.high_of_length and self.high <= 0
         low = self.low + (length if self.low_of_length else 0)
@@ -64,6 +69,7 @@ class Bound:
     high: Edge
     stride: int = 1
     from_high: bool = False
+    positions: bool = False
 
     def within(self, length: Optional[int]) -> bool:
         """Whether every key in the range is in 1..length; None for a length that isn't known, which only a bound
@@ -72,7 +78,7 @@ class Bound:
 
     def range(self) -> "Range":
         return Range(self.low.offset, self.low.of is not None, self.high.offset, self.high.of is not None,
-                     self.stride, self.from_high)
+                     self.stride, self.from_high, self.positions)
 
     def constant(self) -> bool:
         return self.low.of is None and self.high.of is None
@@ -84,7 +90,7 @@ class Bound:
         """The keys plus anything from low to high; adding a single integer keeps the stride."""
         stride = self.stride if low == high else 1
         return Bound(Edge(self.low.offset + low, self.low.of), Edge(self.high.offset + high, self.high.of), stride,
-                     self.from_high and stride > 1)
+                     self.from_high and stride > 1, self.positions)
 
 
 def _signed(bits: object) -> Optional[int]:
@@ -178,7 +184,7 @@ def access_bounds(function: ir.Function[ir.Stage]) -> Bounds:
                 # ipairs stops at the first missing element, so at most at #t, the end of a table with no holes,
                 # which is all a read the bound holds for can find its element in
                 table = local(domain.source) if domain.source is not None else None
-                return Bound(Edge(1), Edge(0, table)) if table is not None else None
+                return Bound(Edge(1), Edge(0, table), positions=True) if table is not None else None
         # pairs gives any key, and all() gives none
         return None
 
@@ -220,7 +226,7 @@ def access_bounds(function: ir.Function[ir.Stage]) -> Bounds:
         if value in walked:
             condition, table = walked[value]
             needs[value] = frozenset({condition})
-            return Bound(Edge(1), Edge(0, table))
+            return Bound(Edge(1), Edge(0, table), positions=True)
         return range_of(value)
 
     def compute(value: ir.Value) -> Optional[Bound]:
@@ -243,7 +249,7 @@ def access_bounds(function: ir.Function[ir.Stage]) -> Bounds:
                     if joined_low is None or joined_high is None:
                         return None
                     low, high = joined_low, joined_high
-                return Bound(low, high)
+                return Bound(low, high, positions=any(r.positions for r in ranges))
             case ir.Compute(_, ir.Operator.LENGTH, (table,)) if (measured := local(table)) is not None:
                 return Bound(Edge(0, measured), Edge(0, measured))
             case ir.Compute(_, ir.Operator.ADD, (a, b)):

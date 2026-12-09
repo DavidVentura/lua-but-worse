@@ -38,6 +38,11 @@ T = "t"
     (Bound(Edge(0), Edge(-1, T), 2, from_high=True), 4, True),
     # a loop that doesn't run reads nothing
     (Bound(Edge(1), Edge(-1, T)), 0, True),
+    # for i,v in ipairs(t): t[i], whose key at position 32768 is -32768, so only a length known short of it holds
+    (Bound(Edge(1), Edge(0, T), positions=True), 100, True),
+    (Bound(Edge(1), Edge(0, T), positions=True), 32767, True),
+    (Bound(Edge(1), Edge(0, T), positions=True), 32768, False),
+    (Bound(Edge(1), Edge(0, T), positions=True), None, False),
 ])
 def test_a_bound_holds_when_every_key_it_reaches_is_in_the_table(bound, length, expected):
     assert bound.within(length) == expected
