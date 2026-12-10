@@ -412,10 +412,22 @@ def _lattice_kind(value: object) -> int:
     return 0
 
 
+# the lattice kind of the values of each type but Primitive, whose members each have their own (_KIND)
+_TYPE_KIND: dict[type, int] = {Num: NUM, Str: STR, Table: TAB, Fn: FUN, Native: FUN, Iterator: FUN, Coroutine: THREAD}
+
+
 def kinds(values: Iterable[AbstractValue]) -> int:
+    """The lattice kinds of values, found by their types: the sets the solve gives can hold thousands of values of a
+    few types, which held escaped values every read of a global gives."""
+    held = values if isinstance(values, (frozenset, set)) else frozenset(values)
     result = 0
-    for value in values:
-        result |= kind(value)
+    for found in set(map(type, held)):
+        if found is Primitive:
+            for primitive, primitive_kind in _KIND.items():
+                if primitive in held:
+                    result |= primitive_kind
+            continue
+        result |= _TYPE_KIND[found]
     return result
 
 

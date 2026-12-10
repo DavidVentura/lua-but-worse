@@ -1807,3 +1807,16 @@ def test_reference_counting_frees_the_solver_once_its_facts_are_taken():
         if enabled:
             gc.enable()
     assert flow.invoked
+
+
+def test_kinds_of_a_set_are_those_of_its_values_by_type():
+    values = [Primitive.NIL, Primitive.TRUE, Primitive.STRING, ONE, Str(b"x"), Table(3), valueflow.Fn(1),
+              valueflow.Native("add"), valueflow.Iterator(2), valueflow.Coroutine(4)]
+    for count in range(len(values) + 1):
+        chosen = values[:count]
+        expected = 0
+        for value in chosen:
+            expected |= valueflow.kind(value)
+        assert valueflow.kinds(chosen) == expected
+        assert valueflow.kinds(frozenset(chosen)) == expected
+        assert valueflow.kinds(iter(chosen)) == expected
