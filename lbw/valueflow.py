@@ -1432,9 +1432,9 @@ class _ChainFollowers:
     """What follows a site's chain of __index or __newindex tables: for each key read or written along it, what
     takes each batch of the tables the site's metatables hold under the name and what takes the chain's merge, the
     batches they have taken, and the constructors along the chain until it merges."""
-    followers: list[tuple[Callable[[frozenset[int]], None], Callable[[], None]]]
+    followers: list[tuple[Callable[[Batch], None], Callable[[], None]]]
     constructors: set[int] = field(default_factory=set)
-    seen: list[frozenset[int]] = field(default_factory=list)
+    seen: list[Batch] = field(default_factory=list)
     merged: bool = False
 
 
@@ -4318,7 +4318,7 @@ class _Solver:
                 self.edge(self.site_slots(c, k), node), self.site_lookup(c, k, mode)))
         return node
 
-    def follow_chain(self, site: int, name: bytes, follow: Callable[[frozenset[int]], None],
+    def follow_chain(self, site: int, name: bytes, follow: Callable[[Batch], None],
                      merged: Callable[[], None]):
         """Calls follow with each batch of tables site's metatables hold under name, which a read or write of a key
         goes on to, or once there are more than MEGAMORPHIC tables along site's chain of name tables, merges the
@@ -4337,7 +4337,7 @@ class _Solver:
             # through the worklist rather than now, as watch does: following a batch reads along each of its tables'
             # chains in turn, which catch up the same way, and would otherwise nest as deep as the longest chain
             for batch in reversed(following.seen):
-                def catch_up(_new: frozenset[AbstractValue], batch: frozenset[int] = batch) -> None:
+                def catch_up(_new: frozenset[AbstractValue], batch: Batch = batch) -> None:
                     follow(batch)
                 self.reactions.append((catch_up, self.bits({Primitive.TRUE})))
             return
@@ -4359,20 +4359,20 @@ class _Solver:
             if not following.merged:
                 counted(t.site for t in new if isinstance(t, Table))
 
-        def handlers(new):
+        def handlers(batch: Batch) -> None:
             if following.merged:
                 return
-            batch = self.table_sites(new)
             # the metatables' tables are along the chain too, and when they're too many already the chain merges
             # before they're followed, rather than as the chain catches up with them
-            if not batch or counted(batch):
+            if counted(self.bits_table_sites(self.escaped_values(self.escaped_tables_bit))
+                       if isinstance(batch, EscapedTables) else batch):
                 return
             # a key joining while these are followed catches up with them from seen, and isn't among those followed
             following.seen.append(batch)
             for go_on, _ in tuple(following.followers):
                 go_on(batch)
         self.watch(chain, tables)
-        self.watch(self.handlers(site, name), handlers)
+        self.each_batch(self.handlers(site, name), handlers)
 
     def site_slots(self, site: int, k: Keyed) -> int:
         """What reading k from site's tables finds in them, a missing element's nil included."""

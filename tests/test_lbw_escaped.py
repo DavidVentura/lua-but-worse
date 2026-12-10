@@ -300,3 +300,9 @@ def test_chains_through_every_escaped_table_are_the_same_in_any_order_the_solve_
         assert compare(queued, other) == [], order
         assert to_json(other) == to_json(queued), order
 
+
+
+def test_chains_of_metatables_take_every_escaped_table_as_one_batch(monkeypatch):
+    _, _, solver = solved_with_solver(monkeypatch, MISSING)
+    assert not any(getattr(react, "__qualname__", "").startswith("_Solver.follow_chain.")
+                   for react, _, _ in solver.top_watchers.values())
