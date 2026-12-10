@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum, auto
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Container, Iterable, Mapping
@@ -101,6 +101,28 @@ class Lifetimes:
     framed: Container[int]
     pinned: Container[int]
     made_texts: Container[bytes]
+    # what owned and counts found, by what they were asked of: a cart's functions and slots ask them of the same sets
+    # over and over, every escaped value of a kind in each set that can hold them
+    found_owned: dict[tuple[int, frozenset[AbstractValue]], Ownership] = field(default_factory=dict, compare=False,
+                                                                                repr=False)
+    found_counts: dict[frozenset[AbstractValue], Counts] = field(default_factory=dict, compare=False, repr=False)
+
+    def owned(self, types: int, candidates: frozenset[AbstractValue]) -> Ownership:
+        """How a reference with these types to one of candidates is owned."""
+        found = self.found_owned.get((types, candidates))
+        if found is None:
+            held = frozenset(v for v in candidates if kind(v) & types)
+            found = self.found_owned[types, candidates] = classify(types, lifetime_of(
+                held, self.captured_functions, self.framed, self.pinned, self.made_texts))
+        return found
+
+    def counts(self, values: frozenset[AbstractValue]) -> Counts:
+        """counts of values."""
+        found = self.found_counts.get(values)
+        if found is None:
+            found = self.found_counts[values] = counts(values, self.captured_functions, self.framed, self.pinned,
+                                                       self.made_texts)
+        return found
 
 
 @dataclass(frozen=True)
@@ -120,13 +142,8 @@ def ownerships(function: ir.Function[ir.Lowered], facts: FunctionFacts, flow: Va
                defined: Definitions, locals: Iterable[LocalRef | ir.Cell], lifetimes: Lifetimes) -> Ownerships:
     """How each value and local of a function owns its references: by its types, and the lifetime of every
     candidate of the solve it can hold that has one of those types."""
-    def owned(types: int, candidates: Iterable[AbstractValue]) -> Ownership:
-        found = frozenset(v for v in candidates if kind(v) & types)
-        return classify(types, lifetime_of(found, lifetimes.captured_functions, lifetimes.framed, lifetimes.pinned,
-                                             lifetimes.made_texts))
-
-    values = {value: owned(facts.get(value), flow.body_value(function.index, body, value))
+    values = {value: lifetimes.owned(facts.get(value), flow.body_value(function.index, body, value))
               for value in defined.at}
-    held = {binding: owned(facts.var_types.get(id(binding.var), ANY), flow.variable(binding.var))
+    held = {binding: lifetimes.owned(facts.var_types.get(id(binding.var), ANY), flow.variable(binding.var))
             for binding in locals if isinstance(binding, LocalRef)}
     return Ownerships(MappingProxyType(values), MappingProxyType(held))

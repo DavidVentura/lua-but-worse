@@ -44,7 +44,7 @@ from .backend import FunctionEmitter
 from .layout import CHAR_STRS, layout
 from .access import Fixed, Metatables, Tables, merged_keys, read as planned_read
 from .fieldcode import FieldCode, HeldTables
-from .ownership import counts
+from .ownership import Lifetimes
 from .frame_tables import (FrameTable, calling_into_arena, frame_table, lendable, own_frame_sites,
                            written_after_building)
 from .slots import Counts, Elements, Held, Kept, Layout, SlotKind, arrangements, element_kind, stored
@@ -853,10 +853,7 @@ class CartGen:
 
     def held(self, values: frozenset[valueflow.AbstractValue]) -> Held:
         """What a slot or an array part holding these values holds, its counting as the values' ownership says."""
-        # a table's site can build some in a frame's storage, but those never reach a table's slot or element but
-        # in a frame holder, whose slots keep them boxed (codegen.frame_built)
-        return Held(valueflow.kinds(values), counts(values, self.captured_functions, frozenset(), self.pinned,
-                                                           self.flow.made_texts))
+        return Held(valueflow.kinds(values), self.slot_lifetimes.counts(values))
 
     def slot_tables(self, sites: frozenset[int], key: bytes) -> HeldTables:
         values = frozenset().union(*(self.flow.field(site, key) | self.flow.string_writes(site) for site in sites))
@@ -910,6 +907,10 @@ class CartGen:
                                         and self.init_runs_once else [])
         pinned = pinned_sites(self.lowered_functions, once, self.flow, framed)
         self.pinned = {site: handle for handle, site in enumerate(pinned)}
+        self.lifetimes = Lifetimes(self.captured_functions, framed, self.pinned, self.flow.made_texts)
+        # a table's site can build some in a frame's storage, but those never reach a table's slot or element but
+        # in a frame holder, whose slots keep them boxed (codegen.frame_built)
+        self.slot_lifetimes = Lifetimes(self.captured_functions, frozenset(), self.pinned, self.flow.made_texts)
         plans: dict[int, list[ir.Function[ir.Lowered]]] = {}
         for info, function, _ in emitted:
             plans.setdefault(info.index, []).append(function)

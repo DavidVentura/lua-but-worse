@@ -8,7 +8,7 @@ from . import ir
 from .c import KindChecks, Locals as CLocals, Type as CType, argument_or_nil, arguments_from
 from .lattice import BOOL, FALSE, FALSY, NIL, NONE, NUM, STR, TAB, TRUE, Body, constant_type, only
 from .resolve import Binding, FunctionInfo, GlobalRef, LocalRef, UpvalueRef
-from .ownership import Lifetimes, Ownership, ownerships
+from .ownership import Ownership, ownerships
 from .fix32 import reads_as_number
 from .calls import passed
 from .controlflow import specialised
@@ -315,9 +315,7 @@ class Renderer:
         self.locals = bindings(self.function, self.flow, self.info, self.definitions, self.idioms, self.walks.keys(),
                                self.info.index in self.cart.coroutine_bodies, self.resumable)
         self.owners = ownerships(self.function, self.flow, self.cart.flow, self.body, self.definitions,
-                                 self.locals.kinds.keys(),
-                                 Lifetimes(self.cart.captured_functions, self.cart.framed, self.cart.pinned,
-                                           self.cart.flow.made_texts))
+                                 self.locals.kinds.keys(), self.cart.lifetimes)
         self.resumable_tails = resumable_tail_calls(self.function, self.uses, self.flow, self.cart.resumable) \
             if self.resumable else frozenset()
         self.call_plans = call_plans(self.function, self.flow, self.bundles, self.idioms, self.resumable_tails,

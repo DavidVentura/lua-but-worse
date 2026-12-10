@@ -35,3 +35,18 @@ def test_values_own_their_references_by_what_they_can_be():
     t, = [b for b in found.locals if b.var.name == "t"]
     assert found.of_binding(t) == Ownership.COUNTED_REFERENCE
     assert found.of_binding(ir.Cell(0)) == Ownership.MAYBE_COUNTED
+
+
+def test_how_a_set_is_owned_is_found_once_for_the_cart_and_the_same_as_value_by_value():
+    from lbw.lattice import ANY, NUM, STR
+    from lbw.ownership import classify, counts, lifetime_of
+    from lbw.valueflow import Num, Primitive, Str, kind
+    lifetimes = Lifetimes(frozenset(), frozenset(), {}, frozenset())
+    values = frozenset({Primitive.NIL, Num(1 << 16), Str(b"x"), Primitive.STRING})
+    for types in (NUM, STR, NUM | STR, ANY):
+        expected = classify(types, lifetime_of(frozenset(v for v in values if kind(v) & types),
+                                               frozenset(), frozenset(), {}, frozenset()))
+        assert lifetimes.owned(types, values) == expected
+        assert lifetimes.owned(types, frozenset(values)) is lifetimes.found_owned[types, values]
+    assert lifetimes.counts(values) == counts(values, frozenset(), frozenset(), {}, frozenset())
+    assert values in lifetimes.found_counts
