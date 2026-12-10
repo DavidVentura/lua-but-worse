@@ -33,7 +33,9 @@ from .table_writes import Key, KeyClass, Summary
 from .valueflow import GLOBALS, OTHER_KEYS, REST, AbstractValue, Coroutine, Fn, Iterator, Length, Native, Num, \
     Positions, Primitive, Shuffled, SiteSet, Str, Table, ValueFlow, Walking, Worklist, WorklistOrder
 
-FORMAT = 1
+FORMAT = 2
+# the families each format before FORMAT has no facts of, as they came later
+LATER_FAMILIES = {1: frozenset({"escaped", "escaped values", "escapes"})}
 
 
 class Order(Enum):
@@ -70,6 +72,9 @@ class Category(Enum):
     COROUTINES = "coroutines"
     READS_AND_WRITES = "reads and writes"
     NATIVE_ENTRIES = "native entries"
+    # what escaped and what held the escaped values of a kind rather than each (valueflow.Escaped): no fact of how
+    # wide a set is, as the escaped values stand for themselves, but what to look at for why a set is as wide
+    ESCAPED = "escaped"
     # a must fact, placement or slot found on one side only, which neither side's order compares
     UNMATCHED = "unmatched"
 
@@ -138,6 +143,11 @@ FAMILIES: dict[str, Family] = {
     # the cart's
     "initialized": Family(Order.MUST, Category.INITIALIZED),
     "cart names": Family(Order.MAY, Category.VALUES),
+    # by lattice kind, its escaped values; the writes they escape by, by function and line; and by fact, the kinds
+    # whose escaped values its node held as one bit
+    "escaped values": Family(Order.MAY, Category.ESCAPED),
+    "escapes": Family(Order.MAY, Category.ESCAPED),
+    "escaped": Family(Order.MAY, Category.ESCAPED),
 }
 
 SET_FAMILIES = [family for family, kind in FAMILIES.items() if kind.holds_sets]
@@ -400,6 +410,37 @@ def _function_facts(facts: _Facts, names: _Names, cart: CartGen, flow: ValueFlow
     facts.may("cart names", "cart", [*map(_bytes, flow.cart_names.names), *(["unknown"] if flow.cart_names.unknown else [])])
 
 
+def _escape_facts(facts: _Facts, names: _Names, flow: ValueFlow) -> None:
+    escapes = flow.escapes
+    for escaping in escapes.values:
+        facts.may("escaped values", _KIND_NAMES[escaping], names.values(flow.escaped(escaping)))
+    facts.may("escapes", "G", (f"f{function} line {line}" for function, line in escapes.sources))
+    for (family, key), kinds in escapes.held.items():
+        match family, key:
+            case "function_values", (int(function), ir.Value() as value):
+                name = f"value f{function} {_value_index(value)}"
+            case "function_results", (int(function), int(position)):
+                name = f"result f{function} r{position}"
+            case "bundle_positions", (int(function), ir.Value() as value, int(position)):
+                name = f"bundle f{function} {_value_index(value)} #{position}"
+            case "parameters", (int(function), int(index)):
+                name = f"parameter f{function} p{index}"
+            case "variables", int(variable):
+                name = f"variable {names.variable(variable)}"
+            case "fields", (int(site), bytes(field_name)):
+                name = f"field {names.site(site)} {_bytes(field_name)}"
+            case "lookups", (int(site), looked, ir.IndexMode() as mode):
+                if isinstance(looked, Positions):
+                    continue
+                shown = "other" if looked == OTHER_KEYS else names.value(looked)
+                name = f"lookup {names.site(site)} {shown} {mode.name}"
+            case "site_sets", (SiteSet() as site_family, int(site)):
+                name = f"{site_family.value} {names.site(site)}"
+            case _:
+                raise AssertionError((family, key))
+        facts.may("escaped", name, (kind_name for bit, kind_name in _KIND_NAMES.items() if kinds & bit))
+
+
 def _count(count: ResultCount) -> str:
     return "varying" if count.value is None else str(count.value)
 
@@ -528,6 +569,7 @@ def solution(cart: CartGen, name: str) -> Solution:
         if "len:?" in held:
             lengths[site] = frozenset({"len:?"})
     _pass_facts(facts, names, cart)
+    _escape_facts(facts, names, flow)
     return Solution(name, facts.sets, facts.ones, _places(cart, cart.lowered_functions.values()))
 
 
@@ -579,12 +621,15 @@ def _name(held: object, what: str) -> str:
 
 def from_json(text: str) -> Solution:
     top = _strings(json.loads(text), "the dump")
-    if top.get("format") != FORMAT:
-        raise DumpError(f"the dump is format {top.get('format')!r}, not {FORMAT}")
+    version = top.get("format")
+    if not isinstance(version, int) or version != FORMAT and version not in LATER_FAMILIES:
+        raise DumpError(f"the dump is format {version!r}, not {FORMAT}")
     cart = top.get("cart")
     if not isinstance(cart, str):
         raise DumpError("the dump names no cart")
     families = _strings(top.get("facts"), "the facts")
+    for family in LATER_FAMILIES.get(version, frozenset()):
+        families.setdefault(family, {})
     if families.keys() != FAMILIES.keys():
         raise DumpError(f"the dump has families {sorted(families.keys() - FAMILIES.keys())} besides and lacks "
                         f"{sorted(FAMILIES.keys() - families.keys())}")
@@ -828,6 +873,8 @@ def compare(old: Solution, new: Solution) -> list[Change]:
     changes = []
     reached = [_reached_functions(old), _reached_functions(new)]
     for family, kind in FAMILIES.items():
+        if kind.category == Category.ESCAPED:
+            continue
         keys = (old.sets[family].keys() | new.sets[family].keys() if kind.holds_sets
                 else old.ones[family].keys() | new.ones[family].keys())
         for key in sorted(keys):
@@ -871,8 +918,24 @@ def _where(places: Mapping[str, str], key: str) -> str:
     return f" ({'; '.join(found)})" if found else ""
 
 
+def escape_summary(solution: Solution) -> str:
+    """How many values of each kind escaped, by how many writes, and how many facts held them as one bit."""
+    values = solution.sets["escaped values"]
+    if not values:
+        return "nothing escaped"
+    held: dict[str, int] = {}
+    for kinds in solution.sets["escaped"].values():
+        for kind_name in kinds:
+            held[kind_name] = held.get(kind_name, 0) + 1
+    return (", ".join(f"{len(names)} {kind_name}" for kind_name, names in sorted(values.items()))
+            + f" escaped by {len(solution.sets['escapes'].get('G', ()))} writes; held as one bit by "
+            + ", ".join(f"{count} {kind_name}" for kind_name, count in sorted(held.items())))
+
+
 def report(old: Solution, new: Solution, changes: list[Change], show: Callable[[str], None]) -> None:
     show(f"{new.cart}:")
+    show(f"  escaped: {escape_summary(new)}" + ("" if escape_summary(old) == escape_summary(new)
+                                                 else f" (old: {escape_summary(old)})"))
     for direction in Direction:
         among = [change for change in changes if change.direction == direction]
         counts: dict[Category, int] = {}
@@ -885,6 +948,34 @@ def report(old: Solution, new: Solution, changes: list[Change], show: Callable[[
             if change.direction == direction:
                 show(f"  {direction.value} [{change.category.value}] {change.family} {change.key}"
                      f"{_where(new.places | old.places, change.key)}: {change.detail}")
+
+
+class Detail(Enum):
+    COUNTS = "counts"
+    FACTS = "facts"
+
+
+def escape_report(found: Solution, detail: Detail, show: Callable[[str], None]) -> None:
+    """What escaped in a dump, the writes it escaped by, and the facts holding the escaped values of a kind as one
+    bit: how many of each family, or with Detail.FACTS each with its place."""
+    show(f"{found.cart}: {escape_summary(found)}")
+    for kind_name, names in sorted(found.sets["escaped values"].items()):
+        show(f"  {kind_name}: {len(names)}: {' '.join(sorted(names))}")
+    for write in sorted(found.sets["escapes"].get("G", frozenset())):
+        function = write.partition(" ")[0]
+        show(f"  escapes by the write at {write.partition(' ')[2]} in {function} ({found.places.get(function, '?')})")
+    families: dict[str, int] = {}
+    for key in found.sets["escaped"]:
+        family = key.partition(" ")[0]
+        families[family] = families.get(family, 0) + 1
+    if families:
+        show("  held as one bit: " + ", ".join(f"{family} {count}" for family, count in sorted(families.items())))
+    if detail == Detail.COUNTS:
+        return
+    for key, kinds in sorted(found.sets["escaped"].items()):
+        named = key.partition(" ")[2]
+        line = found.places.get(" ".join(named.split(" ")[:2]))
+        show(f"  {key}{_where(found.places, named)}{'' if line is None else f' {line}'}: {','.join(sorted(kinds))}")
 
 
 def widened(changes: Iterable[Change]) -> bool:
@@ -925,7 +1016,14 @@ def main(arguments: Optional[list[str]] = None) -> int:
     comparing = commands.add_parser("compare", help="list the facts that got wider or narrower")
     comparing.add_argument("old", type=Path)
     comparing.add_argument("new", type=Path)
+    escaping = commands.add_parser("escaped", help="list what escaped, why, and what held it as one bit")
+    escaping.add_argument("dumps", type=Path, nargs="+")
+    escaping.add_argument("--list", action="store_true", help="each fact holding escaped values as one bit")
     args = p.parse_args(arguments)
+    if args.command == "escaped":
+        for path in args.dumps:
+            escape_report(from_json(path.read_text()), Detail.FACTS if args.list else Detail.COUNTS, print)
+        return 0
     if args.command == "dump":
         apis = []
         for spec in args.api:

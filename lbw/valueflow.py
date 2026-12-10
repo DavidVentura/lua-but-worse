@@ -32,7 +32,7 @@ from .results import ResultCount, VARYING
 from .effect_facts import Key as WriteKey, KeyClass
 from .effect_flow import EffectFlow, EffectGraph, OwnCall
 from .forwarding import FieldForwarding, ForwardedRead, Forwarding
-from .lattice import ARITHMETIC, BITWISE, BOOL, COMPARISON, FALSE, FUN, METAMETHODS, NIL, NONE, \
+from .lattice import ANY, ARITHMETIC, BITWISE, BOOL, COMPARISON, FALSE, FUN, METAMETHODS, NIL, NONE, \
     NUM, STR, TAB, THREAD, TRUE, Body, Contents, FunctionRecord, Parameters, Shapes, TypeSummaries, operator_metamethods
 from .bounds import Bound, Condition, Range, access_bounds
 from .absence import Absence, Observed, MISSING_ALL
@@ -132,6 +132,17 @@ class Iterator:
 class Coroutine:
     """The coroutines one cocreate call makes."""
     site: int
+
+
+@final
+@dataclass(frozen=True)
+class Escaped:
+    """Every escaped value of one lattice kind (TAB, FUN, STR or THREAD), held as one bit: the values of that kind the
+    cart stores into the global table under a key the solve can't name, which any read of a global by any name can
+    give. A node passed them by edges that let all of the kind through holds all of them, now and as more escape, so
+    it holds this instead of each of them, and only the node they escape into (_Solver.top_root) holds each by
+    itself. Never in a published set: bits_held gives each escaped value in its place."""
+    kind: int
 
 
 class EntryMode(Enum):
@@ -235,6 +246,12 @@ NIL_VALUE = frozenset({Primitive.NIL})
 NUMBER = frozenset({Primitive.NUMBER})
 BOOLEAN = frozenset({Primitive.FALSE, Primitive.TRUE})
 STRING = frozenset({Primitive.STRING})
+# the lattice kinds whose values can escape (Escaped), and the node they escape into: what writes store into the
+# global table under a computed string key, which every read of a global takes
+ESCAPING_KINDS = (TAB, FUN, STR, THREAD)
+ESCAPED_INTO = ("strings", GLOBALS)
+# the kind of each type of value of those kinds, but for Primitive.STRING
+_ESCAPING = {Table: TAB, Fn: FUN, Native: FUN, Iterator: FUN, Str: STR, Coroutine: THREAD}
 # calls whose callee can be more functions than this are merged with each other (_Solver.megamorphic)
 MEGAMORPHIC = 64
 # how many times a node gains values between two searches for cycles, for each edge the last one went over
@@ -364,6 +381,24 @@ def kind(value: AbstractValue) -> int:
         case Coroutine():
             return THREAD
     raise AssertionError(value)
+
+
+def _lattice_kind(value: object) -> int:
+    """kind of a value that has one, and 0 for the values sets hold beside them (lengths, walks)."""
+    match value:
+        case Primitive():
+            return _KIND[value]
+        case Num():
+            return NUM
+        case Str():
+            return STR
+        case Table():
+            return TAB
+        case Fn() | Native() | Iterator():
+            return FUN
+        case Coroutine():
+            return THREAD
+    return 0
 
 
 def kinds(values: Iterable[AbstractValue]) -> int:
@@ -740,6 +775,17 @@ class SolvedSets:
     call_counts: dict[tuple[Context, ir.Value], ResultCount] = field(default_factory=dict)
 
 
+@dataclass(frozen=True)
+class Escapes:
+    """What escaped (Escaped), for finding what holds the escaped values of a kind rather than each, and why."""
+    # by lattice kind, the bits of its escaped values
+    values: Mapping[int, int] = field(default_factory=dict)
+    # the writes storing into the global table under a computed string key, by function and source line
+    sources: frozenset[tuple[int, int]] = frozenset()
+    # by published family (SolvedSets' field) and key, the kinds whose escaped values its node held as their bit
+    held: Mapping[tuple[str, object], int] = field(default_factory=dict)
+
+
 @dataclass
 class ValueFlow:
     """The solved sets, by what holds them."""
@@ -785,6 +831,7 @@ class ValueFlow:
     effect_flow: EffectFlow = field(default_factory=lambda: EffectFlow([], {}))
     # by function and read, each read the solve found takes an earlier access's value (forwarding.py)
     forwarded: Mapping[int, Mapping[ir.Value, ForwardedRead]] = field(default_factory=dict)
+    escapes: Escapes = field(default_factory=Escapes)
 
     def __post_init__(self):
         # sites whose tables nothing can find without a metatable
@@ -1113,6 +1160,10 @@ class ValueFlow:
         handler = next(iter(fixed[0]))
         return handler.function if isinstance(handler, Fn) else None
 
+    def escaped(self, escaping: int) -> frozenset[AbstractValue]:
+        """The escaped values of a lattice kind (Escaped)."""
+        return self._decode(self.escapes.values[escaping])
+
     def global_(self, name: str) -> frozenset:
         return self.field(GLOBALS, p8scii.encode(name))
 
@@ -1131,6 +1182,15 @@ class _Without:
     step, and the reads of what a cart's every table can hold pass on very many."""
     target: int
     excluded: int
+
+
+@final
+@dataclass(frozen=True)
+class _Kinds:
+    """A watcher passing on what its node gains of some lattice kinds, as bits: a test of a value's type, or what a call
+    can call of what its callee holds. The escaped values of those kinds go on as the one bit standing for them."""
+    target: int
+    kinds: int
 
 
 @final
@@ -1355,7 +1415,7 @@ class Shuffled:
 WorklistOrder = Worklist | Shuffled
 
 
-_Watcher = Callable[[frozenset[AbstractValue]], None] | _Without | _Within | _Admit | _Relabel | _Bits
+_Watcher = Callable[[frozenset[AbstractValue]], None] | _Without | _Kinds | _Within | _Admit | _Relabel | _Bits
 _Reaction = tuple[_Watcher, int]
 _CountReaction = tuple[Callable[[ResultCount], None], ResultCount]
 _Queued = TypeVar("_Queued")
@@ -1537,6 +1597,32 @@ class _Solver:
         # by the bits of some tables, their sites (table_sites) and their constructors, as a watcher asked for them
         self.bits_sites: dict[int, frozenset[int]] = {}
         self.bits_constructors: dict[int, frozenset[int]] = {}
+        # by kind that can escape, the bits of its values met so far
+        self.kind_bits: dict[int, int] = {kind: 0 for kind in ESCAPING_KINDS}
+        # by lattice kind, the bits of its values met so far; and by kinds, theirs together, until a value is met
+        self.lattice_bits: dict[int, int] = {}
+        self.lattice_masks: dict[int, int] = {}
+        # the node values escape into once made, the bit of each kind's escaped values (Escaped) once one has, all
+        # those bits, and by them the kinds' bits together
+        self.top_root: Optional[int] = None
+        self.top_bit: dict[int, int] = {}
+        self.top_bits = 0
+        self.top_masks: dict[int, int] = {}
+        # by the bits of some kinds, their escaped values, until the root gains more
+        self.escaped_cache: dict[int, int] = {}
+        # the watchers told the escaped values of some kinds as they come, with the bits of those kinds and the node
+        # they watch: watching a node holding them, each is told them as the root gains them rather than the node
+        # passing each on (by id, as a watcher can be a closure or hold one)
+        self.top_watchers: dict[int, tuple[_Watcher, int, int]] = {}
+        # those watchers by the bits they follow, which are told together
+        self.top_groups: dict[int, dict[int, _Watcher]] = {}
+        # by the bits an edge leaves out, their kinds
+        self.excluded_kinds: dict[int, int] = {}
+        # what the root gained that they weren't told yet: they are told once nothing else is pending, so that the
+        # many of them are told the values escaping in a few large batches rather than as each comes
+        self.top_pending = 0
+        # the keys of the accesses writing into the global table under a computed string key, where values escape
+        self.escaping_writes: set[tuple[object, ...]] = set()
         self.number_bit = self.bits(NUMBER)
         self.decoded: dict[int, frozenset] = {}
         # most nodes have no watcher and pass their values to one node, and a cart makes very many nodes: None
@@ -1778,6 +1864,8 @@ class _Solver:
             owner = _node_context(key)
             if owner is not None:
                 self.context_nodes[owner].append(index)
+            if key == ESCAPED_INTO:
+                self.top_root = index
             if type(key[0]) is str and key[0] in CLONED_NODES and (key[1] in self.clone_parent
                                                                    or key[1] in self.site_clones):
                 self.link_clone(key, index)
@@ -1796,10 +1884,71 @@ class _Solver:
                     self.table_bits |= 1 << index
                 elif value is Primitive.NIL:
                     self.nil_bit = 1 << index
+                lattice = _lattice_kind(value)
+                if lattice:
+                    self.lattice_bits[lattice] = self.lattice_bits.get(lattice, 0) | 1 << index
+                    self.lattice_masks.clear()
+                escaping = STR if value is Primitive.STRING else _ESCAPING.get(type(value))
+                if escaping is not None:
+                    self.kind_bits[escaping] |= 1 << index
+                    self.top_masks.clear()
             result |= 1 << index
         return result
 
+    def raise_tops(self, new: int) -> int:
+        """The bits of the kinds the root gains its first escaped values of in new (Escaped)."""
+        raised = 0
+        for escaping in ESCAPING_KINDS:
+            if escaping in self.top_bit or not new & self.kind_bits[escaping]:
+                continue
+            escaped = Escaped(escaping)
+            index = self.index[escaped] = len(self.values)  # type: ignore[index]
+            self.values.append(escaped)  # type: ignore[arg-type]
+            self.top_bit[escaping] = 1 << index
+            self.top_bits |= 1 << index
+            self.top_masks.clear()
+            raised |= 1 << index
+        return raised
+
+    def lattice_mask(self, kinds: int) -> int:
+        """The bits of the values met so far of the lattice kinds kinds holds."""
+        mask = self.lattice_masks.get(kinds)
+        if mask is None:
+            mask = 0
+            for lattice, bits in self.lattice_bits.items():
+                if kinds & lattice:
+                    mask |= bits
+            self.lattice_masks[kinds] = mask
+        return mask
+
+    def kinds_mask(self, tops: int) -> int:
+        """The bits of the values met so far of the kinds whose escaped values tops holds."""
+        mask = self.top_masks.get(tops)
+        if mask is None:
+            mask = 0
+            for escaping, bit in self.top_bit.items():
+                if tops & bit:
+                    mask |= self.kind_bits[escaping]
+            self.top_masks[tops] = mask
+        return mask
+
+    def escaped_values(self, tops: int) -> int:
+        """The escaped values of the kinds whose bits tops holds, as the root has them now."""
+        found = self.escaped_cache.get(tops)
+        if found is None:
+            assert self.top_root is not None
+            found = self.escaped_cache[tops] = self.sets[self.top_root] & self.kinds_mask(tops)
+        return found
+
+    def full(self, bits: int) -> int:
+        """bits with the escaped values in place of the bits standing for them."""
+        tops = bits & self.top_bits
+        if not tops:
+            return bits
+        return bits & ~self.top_bits | self.escaped_values(tops)
+
     def decode(self, bits: int) -> frozenset:
+        assert not bits & self.top_bits, "decoding the bit of escaped values rather than the values"
         # the same large sets are decoded over and over, for each watcher a node with many values gains
         if bits.bit_count() >= DECODE_CACHED:
             found = self.decoded.get(bits)
@@ -1827,12 +1976,12 @@ class _Solver:
     def bits_held(self, node: int) -> int:
         if self.representative[node] != node:
             node = self.find(node)
-        return self.sets[node]
+        return self.full(self.sets[node])
 
     def held(self, node: int) -> frozenset:
         if self.representative[node] != node:
             node = self.find(node)
-        return self.decode(self.sets[node])
+        return self.decode(self.full(self.sets[node]))
 
     def add(self, node: int, values: Iterable[AbstractValue]):
         self.add_bits(node, self.bits(values))
@@ -1843,6 +1992,13 @@ class _Solver:
         new = bits & ~self.sets[node]
         if new & (self.num_bits | self.number_bit):
             new = self.numbered(node, new)
+        if new and (self.top_bits or node == self.top_root):
+            new = self.past_escaped(node, new)
+            if not new:
+                # escaped values passed to a node holding their bit are work all the same, which the search for
+                # cycles is paced by: a cycle they go around is merged as soon as it would be were they passed on
+                self.propagated += 1
+                return
         if new:
             if new & self.guarded:
                 self.guard(node, new & self.guarded)
@@ -1851,6 +2007,25 @@ class _Solver:
             if not self.delta[node]:
                 self.pending.append(node)
             self.delta[node] |= new
+
+    def past_escaped(self, node: int, new: int) -> int:
+        """What of new a representative node gains, values escaping: the root takes the bit of a kind with its first
+        escaped value of it, and a node holding the bit of a kind doesn't take its escaped values one by one."""
+        if node == self.top_root:
+            self.escaped_cache.clear()
+            return new | self.raise_tops(new)
+        held = self.sets[node]
+        tops = (held | new) & self.top_bits
+        if not tops:
+            return new
+        raised = tops & ~held
+        if raised:
+            # the escaped values it had of those kinds are the bit's now: edges made from it later pass the bit alone,
+            # and what it hasn't passed on yet goes on as the bit, its watchers told them by the root
+            implied = self.escaped_values(raised)
+            self.sets[node] = held ^ (held & implied)
+            self.delta[node] ^= self.delta[node] & implied
+        return new ^ (new & self.escaped_values(tops))
 
     def numbered(self, node: int, new: int) -> int:
         """What of new a representative node gains, numbers met: a node holding one number holds Num, one holding two
@@ -1908,7 +2083,15 @@ class _Solver:
         # through the worklist rather than now: reactions add watchers of their own, and long chains of them would
         # otherwise nest as deep as the cart's longest path of values
         if self.sets[node]:
-            self.reactions.append((react, self.sets[node]))
+            self.queue_reaction(react, self.sets[node] & ~self.top_bits if node == self.top_root else self.sets[node],
+                                node)
+
+    def queue_reaction(self, react: _Watcher, bits: int, node: int) -> None:
+        """Tells react through the worklist bits node gained, the escaped values in place of their bits."""
+        if bits & self.top_bits:
+            bits = self.past_tops(react, bits, node)
+        if bits:
+            self.reactions.append((react, bits))
 
     def admit(self, admitted: _Admitted, bits: int) -> int:
         if admitted.retired:
@@ -2110,10 +2293,13 @@ class _Solver:
         """Runs what is pending until nothing is, and tells whether there was anything."""
         effects = self.effect_graph.graph
         ran = False
-        while (self.pending or self.reactions or self.count_pending or self.apart or self.at_rest or self.growing
-               or self.absence.busy() or effects.busy()):
+        while (self.pending or self.reactions or self.count_pending or self.top_pending or self.apart or self.at_rest
+               or self.growing or self.absence.busy() or effects.busy()):
             ran = True
             if not (self.pending or self.reactions or self.count_pending):
+                if self.top_pending:
+                    self.tell_escaped()
+                    continue
                 # what code can find missing follows the paths and calls the solve found, and the nil it adds is
                 # there before anything is decided from what reads give, as which context a call's key enters
                 if self.absence.busy():
@@ -2148,18 +2334,7 @@ class _Solver:
                 continue
             if self.reactions:
                 react, values = self.next_reaction()
-                if type(react) is _Without:
-                    self.add_bits(react.target, values & ~react.excluded)
-                elif type(react) is _Within:
-                    self.add_bits(react.target, values & self.bits_held(react.other))
-                elif type(react) is _Admit:
-                    self.add_bits(react.target, self.admit(react.admitted, values))
-                elif type(react) is _Relabel:
-                    self.add_bits(react.target, self.relabel(react.relabelled, values))
-                elif type(react) is _Bits:
-                    react.react(values)
-                else:
-                    react(self.decode(values))
+                self.react(react, values)
                 continue
             if self.propagated >= self.next_cycle_search:
                 edges = self.collapse_cycles()
@@ -2178,11 +2353,26 @@ class _Solver:
                 sets, delta, representative, pending = self.sets, self.delta, self.representative, self.pending
                 guarded = new & self.guarded
                 numbers = self.num_bits | self.number_bit
+                root, top_bits, escaped_cache = self.top_root, self.top_bits, self.escaped_cache
                 gained = 0
                 for target in targets:
                     if representative[target] != target:
                         target = self.find(target)
                     unseen = new & ~sets[target]
+                    if unseen and top_bits:
+                        tops = (sets[target] | unseen) & top_bits
+                        if target == root or tops & ~sets[target]:
+                            self.add_bits(target, unseen)
+                            continue
+                        if tops:
+                            escaped = escaped_cache.get(tops)
+                            # what is cleared is taken out rather than all else kept: the complement of the
+                            # escaped values is as wide as all of them
+                            unseen ^= unseen & (self.escaped_values(tops) if escaped is None else escaped)
+                            if not unseen:
+                                # as add_bits, for the search for cycles
+                                gained += 1
+                                continue
                     if unseen & numbers:
                         unseen = self.numbered(target, unseen)
                     if unseen:
@@ -2194,11 +2384,23 @@ class _Solver:
                             pending.append(target)
                         delta[target] |= unseen
                 self.propagated += gained
-            if self.watchers[node] is not None:
+            if node == self.top_root:
+                self.top_pending |= new & ~self.top_bits
+                new &= ~self.top_bits
+            elif new & self.top_bits and self.watchers[node] is not None:
+                for react in self.watchers_in_order(self.watchers[node]):
+                    told = self.past_tops(react, new, node)
+                    if told:
+                        self.react(react, told)
+                continue
+            if new and self.watchers[node] is not None:
                 values = None
                 for react in self.watchers_in_order(self.watchers[node]):
                     if type(react) is _Without:
                         self.add_bits(react.target, new & ~react.excluded)
+                        continue
+                    if type(react) is _Kinds:
+                        self.add_bits(react.target, new & self.lattice_mask(react.kinds))
                         continue
                     if type(react) is _Within:
                         self.add_bits(react.target, new & self.bits_held(react.other))
@@ -2216,6 +2418,69 @@ class _Solver:
                         values = self.decode(new)
                     react(values)
         return ran
+
+    def react(self, react: _Watcher, bits: int) -> None:
+        """Tells react bits its node gained, holding no bit of escaped values."""
+        if type(react) is _Without:
+            self.add_bits(react.target, bits & ~react.excluded)
+        elif type(react) is _Kinds:
+            self.add_bits(react.target, bits & self.lattice_mask(react.kinds))
+        elif type(react) is _Within:
+            self.add_bits(react.target, bits & self.bits_held(react.other))
+        elif type(react) is _Admit:
+            self.add_bits(react.target, self.admit(react.admitted, bits))
+        elif type(react) is _Relabel:
+            self.add_bits(react.target, self.relabel(react.relabelled, bits))
+        elif type(react) is _Bits:
+            react.react(bits)
+        else:
+            react(self.decode(bits))
+
+    def past_tops(self, react: _Watcher, bits: int, node: int) -> int:
+        """What to tell react of bits node gained, some of them the bits of escaped values of some kinds, node being
+        other than the root. An edge leaving out values of none of those kinds passes the bits on as they are; any
+        other watcher is told the kinds' escaped values the root has passed on so far, and from then on those the
+        root gains while node keeps its watchers."""
+        tops = bits & self.top_bits
+        if type(react) is _Without or type(react) is _Kinds:
+            passing = 0
+            if isinstance(react, _Without):
+                excluded = self.excluded_kinds.get(react.excluded)
+                if excluded is None:
+                    excluded = self.excluded_kinds[react.excluded] = kinds(self.decode(react.excluded))
+            else:
+                excluded = ~react.kinds
+            for escaping, bit in self.top_bit.items():
+                if tops & bit and not escaping & excluded:
+                    passing |= bit
+            if passing:
+                self.add_bits(react.target, passing)
+            tops &= ~passing
+        bits &= ~self.top_bits
+        if tops:
+            key = id(react)
+            told = self.top_watchers.get(key, (react, 0, node))[1]
+            if tops & ~told:
+                if told:
+                    del self.top_groups[told][key]
+                self.top_groups.setdefault(told | tops, {})[key] = react
+            self.top_watchers[key] = (react, told | tops, node)
+            assert self.top_root is not None
+            root = self.top_root
+            bits |= self.sets[root] & ~self.delta[root] & ~self.top_pending & self.kinds_mask(tops & ~told)
+        return bits
+
+    def tell_escaped(self) -> None:
+        """Tells the watchers of escaped values what the root gained since they were last told, those following the
+        same kinds together."""
+        new, self.top_pending = self.top_pending, 0
+        groups = [(tops, list(reacts.values())) for tops, reacts in self.top_groups.items() if reacts]
+        for tops, reacts in groups:
+            escaped = new & self.kinds_mask(tops)
+            if not escaped:
+                continue
+            for react in self.watchers_in_order(reacts):
+                self.react(react, escaped)
 
     def collapse_cycles(self) -> int:
         """Merges each strongly connected component of the edges between representatives into one of its nodes
@@ -2298,6 +2563,16 @@ class _Solver:
             merged = merged & ~self.num_bits | self.number_bit
         for node in component:
             self.representative[node] = head
+        # the root merged with others is their head, which holds each escaped value and passes the bits on
+        if self.top_root in members:
+            delivered = passed[component.index(self.top_root)] & ~self.top_pending
+            self.top_root = head
+            merged |= self.raise_tops(merged)
+            self.escaped_cache.clear()
+            # the watchers of escaped values were told what the root had passed on: the rest comes from the others
+            self.top_pending = merged & ~delivered & ~self.top_bits
+        # what a watcher of the root is told holds no bit of escaped values, the root holding each of them itself
+        told = ~self.top_bits if head == self.top_root else -1
         # the head keeps its own edges and watchers: joining a node to one that passes its values to many (join)
         # costs what the node has, rather than going over all the head's
         found = self.edges[head]
@@ -2310,8 +2585,9 @@ class _Solver:
         if missed:
             for target in tuple(targets):
                 self.add_bits(target, missed)
-            for react in watchers:
-                self.reactions.append((react, missed))
+            if missed & told:
+                for react in watchers:
+                    self.queue_reaction(react, missed & told, head)
         for node, before in zip(component[1:], passed[1:]):
             missed = merged & ~before
             for target in _targets(self.edges[node], self.find):
@@ -2322,8 +2598,8 @@ class _Solver:
                     self.add_bits(target, missed)
             for react in self.watchers[node] or ():
                 watchers.append(react)
-                if missed:
-                    self.reactions.append((react, missed))
+                if missed & told:
+                    self.queue_reaction(react, missed & told, head)
             self.delta[node] = 0
             self.sets[node] = 0
             self.edges[node] = None
@@ -2636,7 +2912,7 @@ class _Solver:
                     return context, result
         return None
 
-    def write_point(self, key):
+    def write_point(self, key: object) -> Optional[tuple[Context, int, int]]:
         if type(key) is tuple:
             for i, item in enumerate(key[:-1]):
                 if isinstance(item, Context):
@@ -2700,7 +2976,7 @@ class _Solver:
         handlers = self.node(("call handlers", key))
         self.edge(self.handlers(callee.site, b"__call"), handlers)
         if self.once(("call handlers", key)):
-            self.invoke_each(key, handlers, prepended, result, _callable, METAMETHODS_MEGAMORPHIC)
+            self.invoke_each(key, handlers, prepended, result, FUN | TAB, METAMETHODS_MEGAMORPHIC)
 
     def invoke(self, key: tuple, callee: AbstractValue, args: list[int], result: tuple, through_value: bool = True):
         if isinstance(callee, Table):
@@ -2941,6 +3217,12 @@ class _Solver:
             if self.representative[node] != node or node in self.merged_heads:
                 continue
             self.edges[node] = None
+            # what its watchers followed of the escaped values goes with them
+            for react in self.watchers[node] or ():
+                followed = self.top_watchers.get(id(react))
+                if followed is not None and self.find(followed[2]) == node:
+                    del self.top_watchers[id(react)]
+                    del self.top_groups[followed[1]][id(react)]
             self.watchers[node] = None
             self.sets[node] = 0
             self.delta[node] = 0
@@ -3096,7 +3378,7 @@ class _Solver:
                 merged = True
                 # only whether it merged matters from here, and the watchers keep the set for the rest of the solve
                 callees.clear()
-                self.megamorphic(key, method, args, result, lambda value: True)
+                self.megamorphic(key, method, args, result, ANY)
                 return
             self.keep_apart(_CallsApart(key, tuple(new), given, result, lambda: not merged))
         self.watch(self.node(("index results", access)), lambda new: call(new, args))
@@ -3131,9 +3413,9 @@ class _Solver:
         return loaded is not None and other is not None and loaded[1] == other[1]
 
     def invoke_each(self, key: tuple, callee: int, args: list[int], result: tuple,
-                    accept: Callable[[AbstractValue], bool] = lambda value: True, megamorphic: int = MEGAMORPHIC):
-        """Calls each value callee holds that accept takes, merged with the other megamorphic calls past
-        megamorphic of them."""
+                    accept: int = ANY, megamorphic: int = MEGAMORPHIC):
+        """Calls each value callee holds of the lattice kinds accept holds, merged with the other megamorphic calls
+        past megamorphic of them."""
         # what callee holds that can't be called, the tables an __index holds say, doesn't make a call megamorphic
         reached: set[AbstractValue] = set()
         merged = False
@@ -3143,8 +3425,14 @@ class _Solver:
             # merged, it calls what it reaches through the merged call, and what it reaches past that needn't be kept
             if merged:
                 return
-            accepted = [c for c in new if accept(c)]
-            reached.update(map(self.syntactic_value, accepted))
+            accepted = []
+            for c in new:
+                if kind(c) & accept:
+                    accepted.append(c)
+                    reached.add(self.syntactic_value(c))
+                    # past megamorphic the call is merged whatever else it holds
+                    if len(reached) > megamorphic:
+                        break
             if len(reached) > megamorphic:
                 merged = True
                 # only whether it merged matters from here, and the watcher keeps the set for the rest of the solve
@@ -3155,7 +3443,7 @@ class _Solver:
         self.watch(callee, react)
 
     def megamorphic(self, key: tuple, callee: int, args: list[int], result: tuple,
-                    accept: Callable[[AbstractValue], bool]):
+                    accept: int):
         """A call that can reach more functions than MEGAMORPHIC is merged with every other such call of the cart:
         they pass their arguments to, and take their results from, one call of each function any of them reaches,
         in a context of its own. They are still the cart's own values, only merged. Followed apart, each pair of call
@@ -3172,7 +3460,7 @@ class _Solver:
             self.edge(args[j], merged_args[j])
             self.edge(self.pos(("merged result",), j), self.pos(result, j))
         callees = self.node(("merged callees",))
-        self.watch(callee, lambda new: self.add(callees, [c for c in new if accept(c)]))
+        self.watch(callee, _Kinds(callees, accept))
         # what the merged call reaches is recorded once, for every operation, however many contexts it runs in
         record = self.reach_record(key)
         if record is not None:
@@ -3196,7 +3484,7 @@ class _Solver:
         # every table's __eq gets the same arguments, so one call of each handler, whichever tables it serves
         handlers = self.node(("eq handlers",) + key)
         self.each_table(values, lambda site: self.edge(self.handlers(site, b"__eq"), handlers))
-        self.invoke_each(("eq",) + key, handlers, args, ("eq result",) + key, _callable,
+        self.invoke_each(("eq",) + key, handlers, args, ("eq result",) + key, FUN | TAB,
                          METAMETHODS_MEGAMORPHIC)
 
     def stepped(self, site: int, key: tuple):
@@ -3650,7 +3938,7 @@ class _Solver:
         self.values_bundle(bundle, [called, keys])
         if self.once(("index call", key)):
             self.invoke_each(bundle, self.node((ACCESS_HANDLERS[b"__index"], key)),
-                             self.positions(("vals",) + bundle), bundle, _functions, METAMETHODS_MEGAMORPHIC)
+                             self.positions(("vals",) + bundle), bundle, FUN, METAMETHODS_MEGAMORPHIC)
             self.edge(self.pos(bundle, 0), results)
         # what reading each key gives from the tables, gathered for the type summaries, includes it (_finish)
         self.index_summaries.append((tables, keys, results))
@@ -3667,7 +3955,7 @@ class _Solver:
         self.values_bundle(bundle, [called, keys, values])
         if self.once(("newindex call", key)):
             self.invoke_each(bundle, self.node((ACCESS_HANDLERS[b"__newindex"], key)),
-                             self.positions(("vals",) + bundle), bundle, _functions, METAMETHODS_MEGAMORPHIC)
+                             self.positions(("vals",) + bundle), bundle, FUN, METAMETHODS_MEGAMORPHIC)
 
     def site_lookup(self, site: int, k: Keyed, mode: ir.IndexMode) -> int:
         """What reading k from site's tables gives at any access but a bounded one, following __index tables."""
@@ -4234,6 +4522,8 @@ class _Solver:
             for k in new:
                 layout = _layout_key(k)
                 if k == Primitive.STRING:
+                    if GLOBALS in batch:
+                        self.escaping_writes.add(key)
                     self.copy_strings(site, batch, mode, self.strings(site))
                 elif layout == OTHER_KEYS:
                     self.add(self.batch_spread(("tables keys",), batch, self.table_keys), {k})
@@ -4253,6 +4543,8 @@ class _Solver:
             return
         if GLOBALS in sites and (isinstance(k, Str) or k == Primitive.STRING):
             self.record_write(key, {k})
+            if k == Primitive.STRING:
+                self.escaping_writes.add(key)
         self.add(self.node(("normal access", key)), {Primitive.TRUE})
         if isinstance(k, Positions) or k == Primitive.NUMBER:
             self.stored_numbers(key, sites, mode, value, k if isinstance(k, Positions) else self.bound_positions(key))
@@ -4677,7 +4969,7 @@ class _Solver:
         handlers = self.node(("operator handlers",) + bundle)
         if isinstance(function, Context):
             self.edge(handlers, self.node(("operator", function.function, op.result)))
-        self.invoke_each(bundle, handlers, args, bundle, _callable, METAMETHODS_MEGAMORPHIC)
+        self.invoke_each(bundle, handlers, args, bundle, FUN | TAB, METAMETHODS_MEGAMORPHIC)
 
         # once every operand has a value, each value an operand gains is all there is to look at: an operand of
         # hundreds of values gains them a few at a time, and taking all of them each time is quadratic
@@ -4925,7 +5217,7 @@ class _Solver:
             if not self.once(key):
                 return
             triple = ("triple",) + key
-            self.invoke_each(key, handlers, self.values_bundle(key, [tables_node]), triple, _callable,
+            self.invoke_each(key, handlers, self.values_bundle(key, [tables_node]), triple, FUN | TAB,
                              METAMETHODS_MEGAMORPHIC)
             step = self.values_bundle(("step",) + key, [self.pos(triple, 1), self.v(function, control)])
             custom_bundle = ("custom step",) + key
@@ -5230,7 +5522,7 @@ class _Solver:
     def narrow(self, source: int, dest: int, narrowing: Narrowing):
         """dest gets what source holds that narrowing lets through."""
         if not narrowing.tests:
-            self.watch(source, lambda new: self.add(dest, {value for value in new if kind(value) & narrowing.mask}))
+            self.watch(source, _Kinds(dest, narrowing.mask))
             return
         watched: set[int] = set()
 
@@ -6489,9 +6781,18 @@ def _folded_calls(solver: _Solver) \
     return calls, bits, sites
 
 
-def _published(solver: _Solver, constructors: Mapping[int, int], retired: Set[Context]) -> SolvedSets:
-    """What the passes after the solve read of its nodes, a site by its constructor's site."""
+def _escaped_kinds(solver: _Solver, node: int) -> int:
+    """The kinds whose escaped values node holds as their bit."""
+    tops = solver.sets[solver.find(node)] & solver.top_bits
+    return sum(escaping for escaping, bit in solver.top_bit.items() if tops & bit)
+
+
+def _published(solver: _Solver, constructors: Mapping[int, int], retired: Set[Context],
+               held_escaped: dict[tuple[str, object], int]) -> SolvedSets:
+    """What the passes after the solve read of its nodes, a site by its constructor's site, and into held_escaped,
+    those holding the bit of escaped values (Escapes.held)."""
     sets = SolvedSets()
+    escaping = bool(solver.top_bits)
     site_sets = {family.value: family for family in SiteSet}
     # a retired context is in no fact: what it found, the context its call left it for found as well
     retired_nodes = {node for context in retired for node in solver.context_nodes[context]}
@@ -6509,12 +6810,20 @@ def _published(solver: _Solver, constructors: Mapping[int, int], retired: Set[Co
                 sets.bundle_positions[head[1], head[2], key[1]] = held
             else:
                 sets.context_results[head[1], key[1]] = held
+            if escaping and (tops := _escaped_kinds(solver, index)):
+                fact: tuple[str, object] = ("bundle_positions", (head[1].function, head[2], key[1])) \
+                    if head[0] == "b" else ("function_results", (head[1].function, key[1]))
+                held_escaped[fact] = held_escaped.get(fact, 0) | tops
             continue
         if head not in _PUBLISHED or index in retired_nodes:
             continue
         held = solver.bits_held(index)
         if not held:
             continue
+        if escaping and (tops := _escaped_kinds(solver, index)):
+            named = _published_key(key, constructors)
+            if named is not None:
+                held_escaped[named] = held_escaped.get(named, 0) | tops
         match head:
             # a function's values are joined from its contexts' (_finish), as only some are joined as the solve runs
             case "v":
@@ -6551,6 +6860,50 @@ def _published(solver: _Solver, constructors: Mapping[int, int], retired: Set[Co
     return sets
 
 
+_SITE_FAMILIES = frozenset(family.value for family in SiteSet)
+
+
+def _published_key(key: tuple[object, ...], constructors: Mapping[int, int]) -> Optional[tuple[str, object]]:
+    """The published fact a node of a family _PUBLISHED names is part of, as Escapes.held names it."""
+    match key:
+        case ("v", Context() as context, value):
+            return "function_values", (context.function, value)
+        case ("field", int(site), name):
+            return "fields", (constructors.get(site, site), name)
+        case ("lookup", int(site), k, mode):
+            return "lookups", (constructors.get(site, site), k, mode)
+        case ("param", Context() as context, index):
+            return "parameters", (context.function, index)
+        case ("var", variable):
+            return "variables", variable
+        case (str(family), int(site)) if family in _SITE_FAMILIES:
+            return "site_sets", (SiteSet(family), constructors.get(site, site))
+    return None
+
+
+def _escape_sources(solver: _Solver) -> frozenset[tuple[int, int]]:
+    """Escapes.sources: each escaping write's function and the source line of its operation."""
+    found = set()
+    for key in solver.escaping_writes:
+        point = solver.write_point(key)
+        if point is None:
+            continue
+        context, block, offset = point
+        function = solver.functions[context.function]
+        line = 0
+        for index, at in enumerate(function.blocks):
+            for position, op in enumerate(at.operations):
+                if index == block and position == offset:
+                    break
+                if isinstance(op, ir.Line):
+                    line = op.number
+            else:
+                continue
+            break
+        found.add((context.function, line))
+    return frozenset(found)
+
+
 def _finish(solver: _Solver) -> ValueFlow:
     solver.run()
     folded_calls, folded_values, folded_sites = _folded_calls(solver)
@@ -6580,7 +6933,10 @@ def _finish(solver: _Solver) -> ValueFlow:
                 matched ^= low
     constructors = solver.constructors | folded_sites
     retired = solver.retired
-    sets = _published(solver, constructors, retired)
+    held_escaped: dict[tuple[str, object], int] = {}
+    sets = _published(solver, constructors, retired, held_escaped)
+    escapes = Escapes({escaping: solver.escaped_values(bit) for escaping, bit in solver.top_bit.items()},
+                      _escape_sources(solver), held_escaped)
     for (site, name), gave in found.items():
         key = (constructors.get(site, site), Str(name), ir.IndexMode.LUA)
         sets.lookups[key] = sets.lookups.get(key, 0) | gave
@@ -6611,7 +6967,7 @@ def _finish(solver: _Solver) -> ValueFlow:
                      {site: tuple(part.function if isinstance(part, Context) else part for part in key)
                       for key, site in solver.builtin_sites.items() if site not in folded_sites},
                      *_own_calls(solver), dict(constructors), folded_calls, _made_texts(solver, folded_calls),
-                     effect_flow, solver.field_forwarding.forwarded())
+                     effect_flow, solver.field_forwarding.forwarded(), escapes)
     # the reactions close over the solver, so it would wait for a collection, which compile_cart pauses, to free all
     # it built: without them it goes as soon as it's done
     solver.release()
