@@ -1867,6 +1867,10 @@ class _Solver:
         # by site and metamethod name, what waits for the site's metatables to hold something under it (when_handled),
         # or None once they can
         self.handled_waiting: dict[tuple[int, bytes], Optional[list[Callable[[], None]]]] = {}
+        # the writes into every escaped table under a constant string key, by key and mode (escaped_stored), and the
+        # escaped tables whose chain of __newindex tables merged, which each of them writes as it would one table
+        self.escaped_stores: list[tuple[Str, ir.IndexMode, int]] = []
+        self.escaped_merged_writes: list[int] = []
         # by access writing number keys, the value it writes (stored)
         self.number_writes: dict[tuple, int] = {}
         # (FunctionInfo.index, the call's result) -> what the call reached, in any context
@@ -4805,6 +4809,9 @@ class _Solver:
         if isinstance(k, Positions) or k == Primitive.NUMBER:
             self.stored_numbers(key, sites, mode, value, k if isinstance(k, Positions) else self.bound_positions(key))
             return
+        if isinstance(k, Str):
+            self.edge(value, self.sites_stored(k, mode, sites))
+            return
         if _layout_key(k) == OTHER_KEYS:
             self.add(self.batch_spread(("tables keys",), sites, self.table_keys), {k})
         stored = self.batch_spread(("sites stored", _layout_key(k), mode), sites,
@@ -4926,10 +4933,49 @@ class _Solver:
         # into each table along the chain itself, as site_lookup reads them
         if not self.chain_merged(site, b"__newindex"):
             self.edge(node, self.slot_written(site, k))
-        self.follow_chain(site, b"__newindex", lambda handlers: self.edge(node, self.batch_spread(
-            ("sites stored", k, mode), handlers, lambda handler: self.site_stored(handler, k, mode))),
+        self.follow_chain(site, b"__newindex", lambda handlers: self.edge(node, self.sites_stored(k, mode, handlers)),
                           lambda: self.join(node, self.merged_stored(k), Flow.OUT))
         return node
+
+    def sites_stored(self, k: AbstractValue, mode: ir.IndexMode, sites: Batch) -> int:
+        """What writes with k other than a number store in sites' tables, made once for the batch."""
+        if isinstance(sites, EscapedTables) and isinstance(k, Str):
+            return self.escaped_stored(k, mode)
+        return self.batch_spread(("sites stored", k, mode), sites, lambda site: self.site_stored(site, k, mode))
+
+    def escaped_stored(self, k: Str, mode: ir.IndexMode) -> int:
+        """What writes with the constant string k store in every escaped table, following __newindex tables: each
+        holds it under k, and it goes on to the tables the metatables of any of them hold under __newindex. That is
+        the same for every escaped table, so it is done once for all of them rather than for each, but for those
+        whose chain merged (follow_chain), which each write as one table of the merged chains would."""
+        key = ("escaped stored", k, mode)
+        fresh = key not in self.ids
+        node = self.node(key)
+        if not fresh:
+            return node
+        self.edge(node, self.batch_spread(("escaped written", k), EscapedTables.ALL,
+                                          lambda site: self.written_field(site, k.value)))
+        if mode != ir.IndexMode.LUA:
+            return node
+        self.each_batch(self.escaped_handlers(b"__newindex"), lambda handlers: self.edge(
+            node, self.sites_stored(k, mode, handlers)))
+        self.escaped_stores.append((k, mode, node))
+        for site in self.escaped_merged_writes:
+            self.edge(node, self.site_stored(site, k, mode))
+        if self.once(("escaped chains followed", b"__newindex")):
+            def follow(batch: frozenset[int]) -> None:
+                for site in sorted(batch):
+                    self.follow_chain(site, b"__newindex", lambda _handlers: None,
+                                      lambda site=site: self.escaped_chain_merged(site))
+            self.each_escaped(follow)
+        return node
+
+    def escaped_chain_merged(self, site: int) -> None:
+        """The chain of __newindex tables of the escaped site merged: every write into every escaped table under a
+        constant string writes site's tables as one of the merged chains' (site_stored)."""
+        self.escaped_merged_writes.append(site)
+        for k, mode, node in self.escaped_stores:
+            self.edge(node, self.site_stored(site, k, mode))
 
     def merged_stored(self, k: AbstractValue) -> int:
         """What writes with k other than a number store in the tables of every merged chain of __newindex tables."""

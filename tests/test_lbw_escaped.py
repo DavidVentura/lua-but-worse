@@ -268,17 +268,20 @@ end
 
 
 def per_table(monkeypatch):
-    """Has the solve follow the chains through every escaped table for each of them."""
+    """Has the solve follow the chains and the writes through every escaped table for each of them."""
     def when_escaped_miss(self, key, shared, each):
         if self.once(("escaped miss", key)):
             each()
     monkeypatch.setattr(valueflow._Solver, "when_escaped_miss", when_escaped_miss)
+    monkeypatch.setattr(valueflow._Solver, "sites_stored", lambda self, k, mode, sites: self.batch_spread(
+        ("sites stored", k, mode), sites, lambda site: self.site_stored(site, k, mode)))
 
 
-def test_chains_through_every_escaped_table_are_followed_once_for_all_of_them(monkeypatch):
+def test_chains_and_writes_through_every_escaped_table_are_followed_once_for_all_of_them(monkeypatch):
     flow, _, solver = solved_with_solver(monkeypatch, MISSING)
     assert solver.bits_held(solver.escaped_misses())
     assert ("escaped keyed chain", b"__index", Str(b"q")) in solver.ids
+    assert ("escaped stored", Str(b"z"), ir.IndexMode.LUA) in solver.ids
     # b's __index table gives its q, and mt's __index function is asked it and gives a number
     assert {Str(b"s"), Primitive.NUMBER} <= flow.global_("got")
     assert Str(b"q") in flow.global_("asked")

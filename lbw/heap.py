@@ -18,7 +18,8 @@ CHAIN_NODES = frozenset({"chain", "chains", "keyed chain", "keyed chains", "merg
                          "escaped handled chain", "escaped handled"})
 # what a write stores on its way into the tables it writes, each of which looks at what it gains for itself
 STORE_NODES = frozenset({"site stored", "sites stored", "slot written", "merged stored", "number stored",
-                         "numbers stored", "number chained", "numbers chained", "tables keys"})
+                         "numbers stored", "number chained", "numbers chained", "tables keys", "escaped stored",
+                         "escaped written"})
 CALL_BUNDLES = frozenset({"b", "va", "ret", "args", "call args", "context args", "invoke args", "vals", "shift",
                           "prepend", "receiver", "merged args", "merged result", "each"})
 
