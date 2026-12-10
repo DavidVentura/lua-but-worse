@@ -23,7 +23,7 @@ from .lattice import Body
 from .layout import MAX_KEYS
 from .resolve import Binding, LocalRef
 from .flow_facts import Reach
-from .valueflow import REST, Context, Table, ValueFlow
+from .valueflow import REST, Context, ValueFlow
 
 Region = tuple[int, ...]
 # by builtin whose results can be what it was handed, the first argument position they can be and the one past the
@@ -1052,13 +1052,12 @@ class StorageAnalysis:
 
     def context_constructors(self, contexts: frozenset[Context], value: ir.Value) -> frozenset[int]:
         """The constructors of the tables the solve finds value can be in these contexts."""
-        return frozenset(each.site for context in contexts for each in self.flow.context_value(context, value)
-                         if isinstance(each, Table))
+        return frozenset().union(*(self.flow.table_sites(self.flow.context_value(context, value))
+                                   for context in contexts))
 
     def constructors(self, function: int, value: ir.Value) -> set[int]:
         """The constructors of the tables the solve finds value can be."""
-        return {each.site for body in Body for each in self.flow.body_value(function, body, value)
-                if isinstance(each, Table)}
+        return set().union(*(self.flow.table_sites(self.flow.body_value(function, body, value)) for body in Body))
 
     def function_id(self, ident: int) -> FunctionStorage:
         return self.summaries[ident]

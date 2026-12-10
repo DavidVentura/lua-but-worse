@@ -148,6 +148,9 @@ class _StartOrder:
         self.callers: dict[int, set[int]] = defaultdict(set)
         self.local_reads: dict[int, frozenset[str]] = {}
         self.previous: dict[int, _Summary] = {}
+        # the cart's functions among the part merged operations reach, which they share (Reached), by the set and its
+        # size: it only grows, and is most of what a cart's operations reach once calls are merged
+        self.merged_functions: dict[tuple[int, int], list[int]] = {}
         self.changed: set[int] = set()
         self.cache: dict[int, _Summary] = {}
         # by a step's callees none of which is in the caller's cycle, their join from cache while it holds
@@ -204,18 +207,28 @@ class _StartOrder:
 
     def called(self, fid: int, op: ir.Operation[ir.Solved]) -> list[int]:
         if isinstance(op, (ir.Compute, ir.LoadIndex, ir.StoreIndex)):
-            return [handler.function for handler in self.handled.get((fid, operation_key(op)), ())
-                    if isinstance(handler, Fn)]
+            return self.reached_functions(self.handled.get((fid, operation_key(op))))
         if isinstance(op, ir.IterationStep):
-            return [callee.function for callee in self.callees.get((fid, op.result), ()) if isinstance(callee, Fn)]
+            return self.reached_functions(self.callees.get((fid, op.result)))
         if not isinstance(op, ir.Call):
             return []
         if isinstance(op.target, ir.Direct):
             return [op.target.function]
         if isinstance(op.target, (ir.Indirect, ir.Method)):
             # a call the solve never reached runs nothing before a read that finds a global nil
-            return [callee.function for callee in self.callees.get((fid, op.result), ()) if isinstance(callee, Fn)]
+            return self.reached_functions(self.callees.get((fid, op.result)))
         return []
+
+    def reached_functions(self, reached: Optional[Reached]) -> list[int]:
+        """The cart's functions among what reached holds, in its order."""
+        if reached is None:
+            return []
+        merged = reached.merged
+        key = (id(merged), len(merged))
+        shared = self.merged_functions.get(key)
+        if shared is None:
+            shared = self.merged_functions[key] = [value.function for value in merged if isinstance(value, Fn)]
+        return shared + [value.function for value in reached.apart if value not in merged and isinstance(value, Fn)]
 
     def step(self, fid: int, op: ir.Operation[ir.Solved], through: frozenset[str]) -> _Step:
         reads = self.tracked | through if self.runs_unknown(fid, op) else through

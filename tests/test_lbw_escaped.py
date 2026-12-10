@@ -306,3 +306,15 @@ def test_chains_of_metatables_take_every_escaped_table_as_one_batch(monkeypatch)
     _, _, solver = solved_with_solver(monkeypatch, MISSING)
     assert not any(getattr(react, "__qualname__", "").startswith("_Solver.follow_chain.")
                    for react, _, _ in solver.top_watchers.values())
+
+
+def test_what_the_solve_gives_a_large_set_is_found_once_for_the_set():
+    flow, _ = solved(MISSING)
+    values = frozenset().union(*(flow.global_(name) for name in ("a", "b", "mt", "got", "z")),
+                               (Num(i << 16) for i in range(valueflow.DECODE_CACHED)))
+    found = flow.contents(values)
+    assert found == valueflow._contents(values)
+    assert flow.contents(frozenset(list(values))) is found
+    called = flow.called(values)
+    assert called == valueflow._called(values) and called.other
+    assert flow.called(frozenset(list(values))) is called

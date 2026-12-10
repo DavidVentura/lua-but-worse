@@ -3,7 +3,7 @@ from typing import TYPE_CHECKING, Iterable, Mapping, Optional
 
 from . import ir
 from .lattice import TAB
-from .valueflow import Fn, Iterator, Native, Table, ValueFlow
+from .valueflow import ValueFlow
 
 if TYPE_CHECKING:
     from .flow_facts import FunctionFacts
@@ -53,9 +53,8 @@ def resolve(function: int, call: Invocation[ir.Stage], flow: ValueFlow, facts: "
             values = flow.method(function, result)
         case _:
             raise AssertionError(call)
-    return Callees(frozenset(v.function for v in values if isinstance(v, Fn)),
-                   frozenset(v.name for v in values if isinstance(v, Native)),
-                   not values or any(isinstance(v, (Table, Iterator)) for v in values))
+    called = flow.called(values)
+    return Callees(frozenset(called.functions), frozenset(called.natives), not values or called.other)
 
 
 @dataclass(frozen=True)

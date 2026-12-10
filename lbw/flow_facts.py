@@ -1,3 +1,4 @@
+import operator
 from dataclasses import dataclass
 from functools import reduce
 from types import MappingProxyType
@@ -9,7 +10,7 @@ from .function_index import FunctionIndex, OperationKey as OperationKey, operati
 from .lattice import NIL, NONE, NUM, SCALAR, Body, Contents, Shapes, NO_SHAPES, TypeSummaries, constant_type, only
 from .results import ResultCount
 from .resolve import Binding, LocalRef, Resolution
-from .valueflow import REST, AccessChain, Context, Table, kinds
+from .valueflow import REST, AccessChain, Context, Table
 from .invocation import Invocations
 
 if TYPE_CHECKING:
@@ -157,10 +158,10 @@ def project_body(index: FunctionIndex, summaries: TypeSummaries, body: Body, rea
     operations = tuple(op for op, _, _ in keyed)
     definitions = {value: op for op, _, made in keyed for value in made}
     held = {value: flow.body_value(function.index, body, value) for value in definitions}
-    values = {value: kinds(sources) for value, sources in held.items()}
-    shapes = {value: Shapes(frozenset(v.site for v in sources if isinstance(v, Table)))
-              for value, sources in held.items()}
-    initial = {binding: kinds(frozenset(v for context in contexts for v in flow.context_parameter(context, index)))
+    values = {value: flow.kinds(sources) for value, sources in held.items()}
+    shapes = {value: Shapes(flow.table_sites(sources)) for value, sources in held.items()}
+    initial = {binding: reduce(operator.or_, (flow.kinds(flow.context_parameter(context, index))
+                                              for context in contexts))
                for index, binding in enumerate(function.params)} if contexts else {}
     var_types = {id(binding.var): types for binding, types in initial.items()}
     boxed = frozenset(id(binding.var) for binding in function.params if binding.var.boxed) | frozenset(
@@ -173,7 +174,7 @@ def project_body(index: FunctionIndex, summaries: TypeSummaries, body: Body, rea
         var = op.binding.var
         types = values.get(value, NONE)
         if var.boxed:
-            types |= kinds(flow.variable(var))
+            types |= flow.kinds(flow.variable(var))
         var_types[id(var)] = var_types.get(id(var), NONE) | types
     counts = {}
     bundles = {}
@@ -185,10 +186,8 @@ def project_body(index: FunctionIndex, summaries: TypeSummaries, body: Body, rea
         count = reduce(ResultCount.join, observed) if observed else None
         counts[op.result] = count
         if count is not None:
-            bundles[op.result] = tuple(Contents(kinds(sources),
-                                                Shapes(frozenset(v.site for v in sources if isinstance(v, Table))))
-                                       for sources in (flow.body_bundle(function.index, body, op.result, position)
-                                                       for position in range(REST + 1)))
+            bundles[op.result] = tuple(flow.contents(flow.body_bundle(function.index, body, op.result, position))
+                                       for position in range(REST + 1))
     invocations = Invocations(summaries, lambda value: values.get(value, NONE),
                               lambda value: shapes.get(value, NO_SHAPES), definitions)
     facts = {}

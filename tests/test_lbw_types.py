@@ -505,11 +505,11 @@ def test_a_start_order_kept_across_rounds_sums_up_a_cycle_again_once_calls_enter
     hook = next(op for block in functions[res.main.index].blocks for op in block.operations
                 if isinstance(op, ir.Call) and isinstance(op.target, ir.Indirect))
     b = next(info.index for info in res.functions.values() if info.node is not None and info.node.name == "b")
-    callees, handled = defaultdict(set), defaultdict(set)
+    callees, handled = defaultdict(valueflow.Reached), defaultdict(valueflow.Reached)
     kept = valueflow._start_order(res, functions, facts, frozenset(), callees, handled)
     assert "y" in kept.initialized(res.main.index, None, lambda fid, op: frozenset())
     # entered at a, b found a still being followed and so assigns nothing; entered at b, it assigns y through a
-    callees[res.main.index, hook.result].add(Fn(b))
+    callees[res.main.index, hook.result].apart.add(Fn(b))
     again = kept.initialized(res.main.index, None, lambda fid, op: frozenset())
     fresh = valueflow._start_order(res, functions, facts, frozenset(), callees, handled)
     assert again == fresh.initialized(res.main.index, None, lambda fid, op: frozenset())

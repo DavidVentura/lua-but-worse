@@ -135,8 +135,7 @@ class TableWrites:
         """The allocation sites of the tables the value can be."""
         found = self.held.get((fid, value))
         if found is None:
-            found = self.held[fid, value] = frozenset(
-                held.site for held in self.flow.value(fid, value) if isinstance(held, Table))
+            found = self.held[fid, value] = self.flow.table_sites(self.flow.value(fid, value))
         return found
 
     def keys(self, fid: int, key: ir.Value) -> Keys:

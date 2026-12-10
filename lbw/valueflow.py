@@ -14,13 +14,14 @@ from __future__ import annotations
 
 import heapq
 import itertools
+import operator
 import random
 import zlib
 from collections import Counter, defaultdict, deque
 from collections.abc import Iterator as Iterating, Set
 from dataclasses import dataclass, field
 from enum import Enum, auto
-from functools import partial
+from functools import partial, reduce
 from typing import TYPE_CHECKING, Callable, Iterable, Mapping, Optional, TypeVar, final
 
 from . import ir, p8scii
@@ -871,6 +872,9 @@ class ValueFlow:
         # each set of handlers once: most sites' metatables hold the same handlers, which a copy for each site and
         # name would hold again
         self.handler_values: dict[frozenset[AbstractValue], frozenset[AbstractValue]] = {}
+        self.set_contents: dict[frozenset[AbstractValue], Contents] = {}
+        self.set_called: dict[frozenset[AbstractValue], Called] = {}
+        self.chains: dict[int, AccessChain] = {}
         # several passes ask the per-function queries for every function, so they must not scan the whole cart
         by_function: dict[int, list[Context]] = defaultdict(list)
         for context in self.contexts:
@@ -911,6 +915,39 @@ class ValueFlow:
             values.append(self.values[low.bit_length() - 1])
             bits ^= low
         return frozenset(values)
+
+    def contents(self, values: frozenset[AbstractValue]) -> Contents:
+        """The kinds of values, a set the flow gave, and the sites of the tables among them. When every value can
+        reach every table, most of what holds values holds one of a few large sets, decoded once each (_decode),
+        whose contents are found once each rather than for every value holding them."""
+        if len(values) < DECODE_CACHED:
+            return _contents(values)
+        found = self.set_contents.get(values)
+        if found is None:
+            found = self.set_contents[values] = _contents(values)
+        return found
+
+    def table_sites(self, values: frozenset[AbstractValue]) -> frozenset[int]:
+        """The sites of the tables among values, a set the flow gave, found once for each large set as contents is."""
+        if len(values) < DECODE_CACHED:
+            return frozenset(value.site for value in values if isinstance(value, Table))
+        return self.contents(values).shapes.sites
+
+    def kinds(self, values: frozenset[AbstractValue]) -> int:
+        """The kinds of values, a set the flow gave, found once for each large set as contents is."""
+        if len(values) < DECODE_CACHED:
+            return kinds(values)
+        return self.contents(values).types
+
+    def called(self, values: frozenset[AbstractValue]) -> "Called":
+        """The cart's functions and the builtins among values, a set the flow gave, found once for each large set as
+        contents is."""
+        if len(values) < DECODE_CACHED:
+            return _called(values)
+        found = self.set_called.get(values)
+        if found is None:
+            found = self.set_called[values] = _called(values)
+        return found
 
     def value(self, function: int, value: ir.Value) -> frozenset:
         return self._held("value", self.sets.function_values, (function, value))
@@ -1102,9 +1139,13 @@ class ValueFlow:
             bits |= published.get((name, access[0], context, access[1]), 0)
         if not bits:
             return NO_CHAIN
-        handlers = self._decode(bits)
-        return AccessChain(any(map(_functions, handlers)),
-                           frozenset(handler.site for handler in handlers if isinstance(handler, Table)))
+        # the handlers of most accesses are the same few sets, when every table can be another's metatable
+        found = self.chains.get(bits)
+        if found is None:
+            handlers = self._decode(bits)
+            found = self.chains[bits] = AccessChain(any(map(_functions, handlers)), frozenset(
+                handler.site for handler in handlers if isinstance(handler, Table)))
+        return found
 
     def chain_cycles(self, chain: AccessChain) -> bool:
         """Whether a read's chain of __index tables can come back round, which fails the read once it has gone
@@ -5317,7 +5358,8 @@ class _Solver:
         gave = False
         equality = operator in ("==", "~=", "!=")
 
-        def operand(position: int, new: frozenset):
+        # as bits: an operand of every escaped value holds hundreds of them, of which only the tables count here
+        def operand(position: int, new: int):
             nonlocal ready, gave
             if equality and all(self.bits_held(node) for node in inputs):
                 outcomes = raw_equality(self.held(inputs[0]), self.held(inputs[1]), self.single_sites)
@@ -5327,12 +5369,12 @@ class _Solver:
                 groups = {position: new}
             elif all(self.bits_held(node) for node in inputs):
                 ready = True
-                groups = {i: self.held(node) for i, node in enumerate(inputs)}
+                groups = {i: self.bits_held(node) for i, node in enumerate(inputs)}
             else:
                 return
             for i, group in groups.items():
-                untabled[i] = untabled[i] or any(not isinstance(value, Table) for value in group)
-                sites = frozenset(value.site for value in group if isinstance(value, Table))
+                untabled[i] = untabled[i] or bool(group & ~self.table_bits)
+                sites = self.bits_table_sites(group)
                 if sites:
                     self.edge(self.batch_union(("tables handlers", name), sites,
                                                lambda site: self.handlers(site, name)), handlers)
@@ -5352,7 +5394,7 @@ class _Solver:
             gave = True
             self.add(result, gives)
         for position, node in enumerate(inputs):
-            self.watch(node, lambda new, position=position: operand(position, new))
+            self.watch(node, _Bits(lambda new, position=position: operand(position, new)))
         if operator in COMPARISON:
             self.watch(self.pos(bundle, 0), lambda _new: self.add(result, BOOLEAN))
         else:
@@ -7342,6 +7384,9 @@ def _own_calls(solver: _Solver) -> tuple[dict[tuple[Context, ir.Value], OwnCall]
     shared_contexts: dict[frozenset[Context], frozenset[Context]] = {}
     merged: dict[frozenset[int], frozenset[Context]] = {}
     calls: dict[tuple[Context, ir.Value], OwnCall] = {}
+    # by the bits of what calls hold as callees, the functions and builtins among them: once calls are merged, most of
+    # them hold the same few sets of every escaped function
+    callees: dict[int, tuple[frozenset[int], tuple[str, ...]]] = {}
     for key, call in solver.own_calls.items():
         if call.builtin is not None:
             calls[key] = OwnCall(call.arguments, frozenset(), (call.builtin,))
@@ -7350,10 +7395,13 @@ def _own_calls(solver: _Solver) -> tuple[dict[tuple[Context, ir.Value], OwnCall]
             calls[key] = OwnCall(call.arguments, None, ())
             continue
         # following the call made the node
-        called = solver.held(solver.ids[call.callees])
-        reached = frozenset(found.function for found in called if isinstance(found, Fn))
-        calls[key] = OwnCall(call.arguments, shared_functions.setdefault(reached, reached),
-                             tuple(sorted(found.name for found in called if isinstance(found, Native))))
+        bits = solver.bits_held(solver.ids[call.callees])
+        found = callees.get(bits)
+        if found is None:
+            called = _called(solver.decode(bits))
+            reached = frozenset(called.functions)
+            found = callees[bits] = (shared_functions.setdefault(reached, reached), tuple(sorted(called.natives)))
+        calls[key] = OwnCall(call.arguments, found[0], found[1])
     entered: dict[tuple[Context, ir.Value], set[Context]] = {}
     for caller, result, callee in solver.links:
         functions = calls[caller, result].functions
@@ -7378,6 +7426,29 @@ def _own_calls(solver: _Solver) -> tuple[dict[tuple[Context, ir.Value], OwnCall]
 
 def _contents(values: frozenset) -> Contents:
     return Contents(kinds(values), Shapes(frozenset(v.site for v in values if isinstance(v, Table))))
+
+
+@dataclass(frozen=True)
+class Called:
+    """What calling a set of values calls: the cart's functions among them, the builtins, and whether any is a table
+    or an iterator, which runs code of its own."""
+    functions: tuple[int, ...]
+    natives: tuple[str, ...]
+    other: bool
+
+
+def _called(values: Iterable[AbstractValue]) -> Called:
+    functions: list[int] = []
+    natives: list[str] = []
+    other = False
+    for value in values:
+        if isinstance(value, Fn):
+            functions.append(value.function)
+        elif isinstance(value, Native):
+            natives.append(value.name)
+        elif isinstance(value, (Table, Iterator)):
+            other = True
+    return Called(tuple(functions), tuple(natives), other)
 
 
 def slot_contents(flow: ValueFlow, shape_keys: dict[int, tuple[bytes, ...]]) -> dict[int, tuple[frozenset, ...]]:
@@ -7405,27 +7476,30 @@ def type_summaries(flow: ValueFlow, res: Resolution, functions: dict[int, ir.Fun
     fields: dict[str, int] = {}
     any_field = NONE
     for site, field_name in flow.sets.fields:
-        values = flow.field(site, field_name)
         # what reading it gives, __index included, which a read of a field this table lacks asks
-        read = values | flow.string_writes(site) | (NIL_VALUE if flow.absent(site, field_name) else frozenset()) \
-            | flow.lookup(site, Str(field_name), ir.IndexMode.LUA)
+        read = flow.kinds(flow.field(site, field_name)) | flow.kinds(flow.string_writes(site)) \
+            | (NIL if flow.absent(site, field_name) else NONE) \
+            | flow.kinds(flow.lookup(site, Str(field_name), ir.IndexMode.LUA))
         text = field_name.decode("latin1")
-        fields[text] = fields.get(text, NIL) | kinds(read)
+        fields[text] = fields.get(text, NIL) | read
     for site in sites:
-        any_field |= kinds(flow.string_writes(site))
+        any_field |= flow.kinds(flow.string_writes(site))
     metatables = {m.site for family, site in flow.sets.site_sets if family is SiteSet.METATABLES
                   for m in flow.metatable(site) if isinstance(m, Table)}
-    metamethods = defined_metamethods(metatables, lambda site, name: bool(kinds(flow.field(site, name)) & (FUN | TAB)),
-                                      lambda site: bool(kinds(flow.string_writes(site)) & (FUN | TAB)))
-    index_functions = any(kinds(flow.field(m, b"__index") | flow.string_writes(m)) & FUN for m in metatables)
+    metamethods = defined_metamethods(
+        metatables, lambda site, name: bool(flow.kinds(flow.field(site, name)) & (FUN | TAB)),
+        lambda site: bool(flow.kinds(flow.string_writes(site)) & (FUN | TAB)))
+    index_functions = any((flow.kinds(flow.field(m, b"__index")) | flow.kinds(flow.string_writes(m))) & FUN
+                          for m in metatables)
 
     def parameters(function: int, body: Body) -> Optional[Parameters]:
         contexts = flow.body_contexts(function, body)
         if not contexts:
             return None
-        values = [frozenset(value for context in contexts for value in flow.context_parameter(context, index))
-                  for index in range(len(infos[function].params))]
-        return Parameters(tuple(kinds(value) for value in values), tuple(_contents(value).shapes for value in values))
+        found = [[flow.context_parameter(context, index) for context in contexts]
+                 for index in range(len(infos[function].params))]
+        return Parameters(tuple(reduce(operator.or_, map(flow.kinds, sets)) for sets in found),
+                          tuple(Shapes(frozenset().union(*map(flow.table_sites, sets))) for sets in found))
 
     def call_count(function: int, call: ir.Invocation) -> Optional[ResultCount]:
         counts = [count for context in flow.body_contexts(function, Body.GENERIC)
@@ -7447,9 +7521,9 @@ def type_summaries(flow: ValueFlow, res: Resolution, functions: dict[int, ir.Fun
                        if (count := call_count(fid, call)) is not None) if fid in functions else ()
         records[fid] = FunctionRecord(
             direct=parameters(fid, Body.DIRECT), generic=parameters(fid, Body.GENERIC),
-            indirect=fid in flow.through_values, result=_contents(flow.result(fid, 0)),
+            indirect=fid in flow.through_values, result=flow.contents(flow.result(fid, 0)),
             result_count=flow.return_count(fid, Body.GENERIC), counts=counts)
     return TypeSummaries(
         functions=records, globals=globals_, fields=fields, any_field=any_field, metamethods=metamethods,
         shape_keys=constructor_keys(functions), direct=dict(direct), facts=facts,
-        elements={site: _contents(flow.elements(site)) for site in sites}, index_functions=index_functions, flow=flow)
+        elements={site: flow.contents(flow.elements(site)) for site in sites}, index_functions=index_functions, flow=flow)
