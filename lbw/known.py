@@ -17,7 +17,7 @@ from typing import Optional, TypeGuard, Union
 
 from . import ir
 from .builtin_facts import Builtin, Calls
-from .construction import first_metatables
+from .absence import first_metatables
 from .lattice import NUM, STR, TAB, Body
 from .resolve import Binding, LocalRef
 from .valueflow import AbstractValue, Num, Primitive, Str, Table, ValueFlow, kinds

@@ -116,6 +116,78 @@ def test_a_field_set_only_after_the_table_escapes_reads_nil():
     assert flow.variable(variable(infos, "read", "y")) == {Num(2 << 16), Primitive.NIL}
 
 
+def test_a_field_a_function_stores_in_the_table_it_is_passed_reads_without_nil():
+    flow, infos = solved('''
+    objects={}
+    function init(o) o.x=1 o.y=2 end
+    function main()
+      local o={}
+      init(o)
+      add(objects,o)
+      for each in all(objects) do
+        local x,y=each.x,each.y
+      end
+      return 0
+    end
+    ''')
+    assert flow.variable(variable(infos, "main", "x")) == {ONE}
+    assert flow.variable(variable(infos, "main", "y")) == {Num(2 << 16)}
+
+
+def test_a_field_read_before_its_store_reads_nil_where_the_read_is():
+    flow, infos = solved('''
+    objects={}
+    function init(o) seen=o.y o.x=1 o.y=2 end
+    function main()
+      local o={}
+      local early=o.x
+      o.x=1
+      local late=o.x
+      init(o)
+      add(objects,o)
+      return 0
+    end
+    ''')
+    assert flow.variable(variable(infos, "main", "early")) == {ONE, Primitive.NIL}
+    # the read after the store takes what the store wrote
+    assert flow.variable(variable(infos, "main", "late")) == {ONE}
+    assert flow.global_("seen") == {Num(2 << 16), Primitive.NIL}
+
+
+def test_a_field_read_after_its_store_while_nothing_else_sees_the_table_reads_without_nil():
+    flow, infos = solved('''
+    objects={}
+    function main()
+      local o={}
+      o.x=1
+      local x=o.x
+      o.y=2
+      add(objects,o)
+      for each in all(objects) do
+        local y=each.y
+      end
+      return 0
+    end
+    ''')
+    assert flow.variable(variable(infos, "main", "x")) == {ONE}
+    assert flow.variable(variable(infos, "main", "y")) == {Num(2 << 16)}
+
+
+def test_a_field_a_table_called_through_its_call_never_stores_reads_nil():
+    flow, infos = solved('''
+    proto={}
+    class=setmetatable({}, {__call=function(self, ob)
+      return setmetatable(ob, {__index=proto})
+    end})
+    function main()
+      local e=class({x=1})
+      local missing=e.missing
+      return 0
+    end
+    ''')
+    assert flow.variable(variable(infos, "main", "missing")) == {Primitive.NIL}
+
+
 def test_a_field_set_on_some_paths_reads_nil():
     flow, infos = solved('''
     function read(o)

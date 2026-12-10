@@ -562,8 +562,7 @@ class FieldForwarding:
         from . import valueflow
         self.vf = valueflow
         self.solver, self.mode = solver, forwarding
-        # by function, the edges any of its contexts took, and the fields known over them
-        self.edges: dict[int, set[tuple[int, int]]] = {}
+        # by function, the fields known over the edges any of its contexts took
         self.analyses: dict[int, _Fields] = {}
         # by function and read, the read, and its forward as last found, while that holds
         self.loads: dict[tuple[int, ir.Value], ir.LoadIndex[ir.Solved]] = {}
@@ -574,19 +573,13 @@ class FieldForwarding:
         self.reads: dict[tuple[int, ir.Value], list[tuple["Context", int, int]]] = {}
         self.contexts: dict[int, list["Context"]] = {}
         # by function, the operations the solve ran in any of its contexts
-        self.ran: dict[int, dict[int, ir.Operation[ir.Solved]]] = {}
+        self.ran = solver.ran
 
     def running(self, context: "Context") -> None:
         self.contexts.setdefault(context.function, []).append(context)
 
-    def operation(self, context: "Context", op: ir.Operation[ir.Solved]) -> None:
-        self.ran.setdefault(context.function, {})[id(op)] = op
-
     def edge_taken(self, function: int, source: int, target: int) -> None:
-        taken = self.edges.setdefault(function, set())
-        if (source, target) in taken:
-            return
-        taken.add((source, target))
+        """A context of function took the edge from source to target, the first to."""
         analysis = self.analyses.get(function)
         if analysis is not None:
             analysis.take(source, target)
@@ -596,7 +589,7 @@ class FieldForwarding:
         analysis = self.analyses.get(function)
         if analysis is None:
             analysis = self.analyses[function] = _Fields(self.solver.functions[function])
-            for source, target in self.edges.get(function, ()):
+            for source, target in self.solver.taken.get(function, ()):
                 analysis.take(source, target)
         return analysis.forward(op)
 

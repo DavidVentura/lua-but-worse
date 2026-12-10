@@ -12,7 +12,7 @@ from .ownership import Lifetimes, Ownership, ownerships
 from .fix32 import reads_as_number
 from .calls import passed
 from .controlflow import specialised
-from .construction import first_metatables
+from .absence import first_metatables
 from .walks import AllWalk, WalkStep, iterator_plans, walk_steps
 from .definitions import Position, definitions
 from .idioms import idioms

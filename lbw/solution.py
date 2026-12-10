@@ -436,9 +436,15 @@ def _site_facts(facts: _Facts, names: _Names, cart: CartGen, flow: ValueFlow) ->
         facts.may(family, "sites", (name for name, members in joined.items() if any(holds(site) for site in members)))
     for family, surely in (("dense", flow.dense_sites), ("metatabled", flow.metatabled), ("pinned", cart.pinned)):
         facts.must(family, "sites", (name for name, members in joined.items() if all(site in surely for site in members)))
+    # the names of each site's fields no read can find missing
+    fields: dict[int, list[bytes]] = {}
+    for key in flow.bits:
+        if key[0] == "field":
+            fields.setdefault(key[1], []).append(key[2])
     constructed: dict[str, list[frozenset[bytes]]] = {}
-    for site, fields in flow.constructed.items():
-        constructed.setdefault(names.site(site), []).append(fields)
+    for site in flow.absence:
+        present = frozenset(name for name in fields.get(site, ()) if not flow.absent(site, name))
+        constructed.setdefault(names.site(site), []).append(present)
     for site_name, each in constructed.items():
         facts.must("constructed", site_name, map(_bytes, frozenset.intersection(*each)))
     for site, keys in cart.type_summaries.shape_keys.items():
@@ -801,6 +807,8 @@ def _must_or_unreached(family: str, solution: Solution, other: Solution, key: st
     match family:
         case "dense" | "metatabled" | "pinned":
             return held | {site for site in missing if site not in made}
+        case "constructed" if key not in made:
+            return held | missing
         case "kept elements":
             return held | {store for store in missing if f"{key} {store.partition('[')[0]}" not in values}
         case "found elements":

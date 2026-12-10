@@ -35,7 +35,7 @@ from .forwarding import FieldForwarding, ForwardedRead, Forwarding
 from .lattice import ARITHMETIC, BITWISE, BOOL, COMPARISON, FALSE, FUN, METAMETHODS, NIL, NONE, \
     NUM, STR, TAB, THREAD, TRUE, Body, Contents, FunctionRecord, Parameters, Shapes, TypeSummaries, operator_metamethods
 from .bounds import Bound, Condition, Range, access_bounds
-from .construction import construction, metatable_givers
+from .absence import Absence, Observed, MISSING_ALL
 from .demand import relevance
 from .heap import node_lasts
 from .resolve import EnvRef, FunctionInfo, GlobalRef, LocalRef, Resolution, UpvalueRef, Var
@@ -704,9 +704,8 @@ class ValueFlow:
     # FunctionInfo.index of the functions some call reaches through a value: by an indirect or method call, as a
     # metamethod, from a builtin that calls back, or from the engine
     through_values: frozenset[int]
-    # site -> the constant string fields its tables have once anything but the code building them can see them,
-    # which reading never finds absent
-    constructed: dict[int, frozenset[bytes]]
+    # by site, what code can find missing of its tables (absence.py); a site not here can miss anything
+    absence: Mapping[int, Observed]
     # the globals assigned before anything but the main chunk reads them
     initialized: frozenset[str]
     # FunctionInfo.index of the functions some call reaches, the main chunk aside
@@ -718,8 +717,6 @@ class ValueFlow:
     points: frozenset[tuple[Context, int, int]]
     counts: dict[tuple, ResultCount]
     bundles: frozenset[tuple[Context, ir.Value]]
-    # sites whose tables have a metatable from when anything but the code building them can see them
-    metatabled: frozenset[int] = frozenset()
     # sites whose tables are built at a known length with no holes, unless an element can be nil
     dense_sites: frozenset[int] = frozenset()
     # constructors with keys other than positional ones and constant strings, which can give a table holes as it's
@@ -746,6 +743,8 @@ class ValueFlow:
     forwarded: Mapping[int, Mapping[ir.Value, ForwardedRead]] = field(default_factory=dict)
 
     def __post_init__(self):
+        # sites whose tables nothing can find without a metatable
+        self.metatabled = frozenset(site for site, observed in self.absence.items() if not observed.unmetatabled)
         # sets joined over contexts or sites can hold several numbers, which together are any number
         self.num_bits = sum(1 << index for index, value in enumerate(self.values) if isinstance(value, Num))
         self.number_bit = next((1 << index for index, value in enumerate(self.values) if value == Primitive.NUMBER), 0)
@@ -1022,6 +1021,10 @@ class ValueFlow:
             found = self.site_handler_sets[key] = self.handler_values.setdefault(found, found)
         return found
 
+    def absent(self, site: int, name: bytes) -> bool:
+        """Whether a read can find name missing in site's tables."""
+        return self.absence.get(site, MISSING_ALL).absent(name)
+
     def fixed_handlers(self, sites: Iterable[int], name: bytes) -> Optional[tuple[frozenset, bool]]:
         """What the metatables of these sites' tables hold under name, when nothing can take it away: each of those
         metatables holds something there from when it is built, which nothing replaces with nil or by a key the
@@ -1035,7 +1038,7 @@ class ValueFlow:
             for meta in metatables:
                 if meta == Primitive.NIL:
                     continue
-                if not isinstance(meta, Table) or name not in self.constructed.get(meta.site, ()) \
+                if not isinstance(meta, Table) or self.absent(meta.site, name) \
                         or self.string_writes(meta.site):
                     return None
                 found |= self.field(meta.site, name)
@@ -1478,12 +1481,6 @@ class _Solver:
         self.invoked: set[int] = set()
         self.cart_names: set[bytes] = set()
         self.cart_names_unknown = False
-        # constant string fields each constructor's tables have once anything but the code building them can see
-        # them (construction.py), which reading never finds absent
-        constructed = construction(functions.values())
-        self.constructed: dict[int, set[bytes]] = {GLOBALS: set()} | constructed.fields
-        # sites whose tables have a metatable from when anything but the code building them can see them
-        self.metatabled: set[int] = constructed.metatabled
         # sites that build one table at most: a constructor of the main chunk, which runs once, that no path there
         # comes back to, so a table of one is the same table wherever it's found
         self.single_sites: set[int] = set()
@@ -1661,6 +1658,15 @@ class _Solver:
         self.index_summaries: list[tuple[int, int, int]] = []
         # by function, its context of the merged call, which every call entering it shares
         self.merged_contexts: dict[int, Context] = {}
+        # by function, the operations the solve ran in any of its contexts by id, and the edges they took
+        self.ran: dict[int, dict[int, ir.Operation[ir.Solved]]] = {}
+        self.taken: dict[int, set[tuple[int, int]]] = {}
+        # by function, the calls that can call a table: its __call gets the table first, so what such a call passes
+        # is one parameter further along in the handler's code than in the call
+        self.calls_of_tables: dict[int, set[ir.Value]] = {}
+        # what code can find missing of each site's tables (absence.py): the cart's globals until it assigns them
+        self.absence = Absence(self, functions)
+        self.absence.made_with(GLOBALS, ())
         self.effect_graph = EffectGraph(
             self, GLOBALS, lambda value: self.constructors.get(value.site, value.site) if isinstance(value, Table) else None,
             write_key, lambda value: bool(kind(value) & NUM),
@@ -1861,9 +1867,7 @@ class _Solver:
         self.clone_parent[found] = site
         self.site_clones.setdefault(site, []).append(found)
         self.fact_sites[found] = self.fact_sites[site]
-        if site in self.constructed:
-            self.constructed[found] = set(self.constructed[site])
-        for sites in (self.metatabled, self.single_sites, self.dense_sites, self.keyed_sites):
+        for sites in (self.single_sites, self.dense_sites, self.keyed_sites):
             if site in sites:
                 sites.add(found)
         return found
@@ -2008,8 +2012,13 @@ class _Solver:
     def run_to_rest(self) -> None:
         effects = self.effect_graph.graph
         while (self.pending or self.reactions or self.count_pending or self.apart or self.at_rest or self.growing
-               or effects.busy()):
+               or self.absence.busy() or effects.busy()):
             if not (self.pending or self.reactions or self.count_pending):
+                # what code can find missing follows the paths and calls the solve found, and the nil it adds is
+                # there before anything is decided from what reads give, as which context a call's key enters
+                if self.absence.busy():
+                    self.absence.run()
+                    continue
                 # the calls enter their contexts before anything else is decided: a decision that ranks what the
                 # solve has, as which names a copy takes by name, would otherwise rank it before the calls of a
                 # context bring it there
@@ -2522,6 +2531,14 @@ class _Solver:
                 self.watch(self.handlers(site, b"__call"), react)
             calls.append(_TableCall(key, args, result))
             return
+        record = self.reach_record(key)
+        if record is not None and record[0] == Reach.CALLEES:
+            _, function, call = record
+            assert isinstance(call, ir.Value)
+            calls = self.calls_of_tables.setdefault(function, set())
+            if call not in calls:
+                calls.add(call)
+                self.absence.call_changed(function, call)
         # a table with __call is called with itself first, including through another table's __call
         prepended = self.prepended(key + ("__call",), frozenset({callee}), args)
         handlers = self.node(("call handlers", key))
@@ -2842,8 +2859,14 @@ class _Solver:
             self.add(self.node(("merged reached",)), {callee})
             return
         record = self.reach_record(key)
-        if record is not None:
-            self.recorded_reach(record).apart.add(callee)
+        if record is None:
+            return
+        reached = self.recorded_reach(record)
+        if callee not in reached.apart:
+            reached.apart.add(callee)
+            if record[0] == Reach.CALLEES:
+                assert isinstance(record[2], ir.Value)
+                self.absence.call_changed(record[1], record[2])
 
     @staticmethod
     def reach_record(key: tuple) -> Optional[tuple[Reach, int, ir.Value | int]]:
@@ -2999,6 +3022,9 @@ class _Solver:
         record = self.reach_record(key)
         if record is not None:
             self.recorded_reach(record).merged = self.merged_reach
+            if record[0] == Reach.CALLEES:
+                assert isinstance(record[2], ir.Value)
+                self.absence.call_changed(record[1], record[2])
         caller = self.frame(key)
         if caller is not None:
             self.link_frames(caller, MERGED, key)
@@ -3028,11 +3054,12 @@ class _Solver:
         self.compared(("step",) + key, elements)
 
     def shown(self, site: int) -> int:
-        """What getmetatable gives for site's tables once they have a metatable or nil: a metatable holding
-        __metatable gives that instead of itself."""
+        """What getmetatable gives for site's tables: nil where one can have no metatable yet, or was given nil, and a
+        metatable holding __metatable gives that instead of itself."""
         node = self.node(("shown", site))
         if not self.once(("shown", site)):
             return node
+        self.edge(self.absence.unmetatabled(site), node)
 
         def metatables(new):
             self.add(node, {value for value in new if not isinstance(value, Table)})
@@ -3053,10 +3080,9 @@ class _Solver:
         self.edge_without(protection, node, NIL_VALUE)
         self.edge_without(strings, node, NIL_VALUE)
         itself = {Table(meta)}
-        if b"__metatable" not in self.constructed.get(meta, ()):
-            self.add(node, itself)
-            return node
-        # a constructor's field is there until a write takes it away, by its name or by a key the flow can't name
+        # a field is there from when it's stored until a write takes it away, by its name or by a key the flow can't
+        # name
+        self.watch(self.absence.absent(meta, b"__metatable"), lambda _new: self.add(node, itself))
         self.watch(protection, lambda new: self.add(node, itself) if Primitive.NIL in new else None)
         self.watch(strings, lambda new: self.add(node, itself))
         return node
@@ -3518,9 +3544,7 @@ class _Solver:
         node = self.node(("chain end", site))
         if not self.once(("chain end", site)):
             return node
-        if site not in self.metatabled:
-            self.add(node, NIL_VALUE)
-            return node
+        self.edge(self.absence.unmetatabled(site), node)
 
         def metatables(found):
             for meta in found:
@@ -3626,9 +3650,8 @@ class _Solver:
                 self.edge(self.field(site, name), node)
                 self.edge(self.strings(site), node)
                 # a builtin is in its global from the start, so the global is nil only where the cart puts nil
-                builtin = site == GLOBALS and self.is_builtin(name.decode("latin1"))
-                if name not in self.constructed.get(site, ()) and not builtin:
-                    self.add(node, NIL_VALUE)
+                if site != GLOBALS or not self.is_builtin(name.decode("latin1")):
+                    self.edge(self.absence.absent(site, name), node)
             case Primitive.NUMBER:
                 self.edge(self.elements(site), node)
             case Positions(keys):
@@ -4947,7 +4970,12 @@ class _Solver:
         def taken():
             self.done.add(("taken edge", function, predecessor, target))
             self.effect_graph.edge_taken(function.function, predecessor, block)
-            self.field_forwarding.edge_taken(function.function, predecessor, target)
+            taken = self.taken.setdefault(function.function, set())
+            if (predecessor, target) not in taken:
+                taken.add((predecessor, target))
+                self.field_forwarding.edge_taken(function.function, predecessor, target)
+                self.absence.changed(function.function, predecessor)
+                self.absence.changed(function.function, target)
             self.activate(function, target)
         if not narrowed:
             self.reactions.append((lambda _: taken(), self.bits({Primitive.TRUE})))
@@ -4991,8 +5019,6 @@ class _Solver:
         sides hold something, nothing does, and each value they gain can only let more through."""
         if isinstance(value, Table):
             metatables = self.held(self.shown(value.site))
-            if value.site not in self.metatabled:
-                metatables = metatables | NIL_VALUE
         else:
             metatables = NIL_VALUE
         compared = self.held(test.compared)
@@ -5142,7 +5168,10 @@ class _Solver:
 
             self.points.add((function, index, offset))
             self.effect_graph.operation(function, op)
-            self.field_forwarding.operation(function, op)
+            ran = self.ran.setdefault(function.function, {})
+            if id(op) not in ran:
+                ran[id(op)] = op
+                self.absence.changed(function.function, index)
             if isinstance(op, (ir.Call, ir.IterationStep, ir.LoadIndex, ir.StoreIndex, ir.Compute, ir.Load, ir.Store)):
                 marker = id(op) if isinstance(op, (ir.StoreIndex, ir.Store)) else op.result
                 point = (function, index, offset)
@@ -5216,6 +5245,7 @@ class _Solver:
                 suspend(signal)
                 return
         self.points.add((function, index, len(block.operations)))
+        self.absence.ended_block(function.function, index)
         self.exit_bindings[function, index] = bindings
         # the blocks after this one start from these nodes, which their operations mustn't add to
         self.unread_globals.difference_update(bindings.values())
@@ -5344,10 +5374,6 @@ class _Solver:
             if context.function in self.relevance.factories:
                 self.made_sites[found] = context
                 self.guarded |= self.bits((Table(found),))
-        if constructor in self.constructed:
-            self.constructed[found] = set(self.constructed[constructor])
-        if constructor in self.metatabled:
-            self.metatabled.add(found)
         if constructor in self.single_constructors:
             self.single_sites.add(found)
         return found
@@ -5431,8 +5457,7 @@ class _Solver:
                     nil_after(1)
                 case "getmetatable":
                     def unset(new):
-                        # a table given its metatable before anything could see it never has none
-                        if any(not isinstance(value, Table) or value.site not in self.metatabled for value in new):
+                        if any(not isinstance(value, Table) for value in new):
                             self.add(out[0], NIL_VALUE)
                     self.watch(args[0], unset)
                     self.each_table(args[0], lambda s: self.edge(self.shown(s), out[0]))
@@ -5476,7 +5501,7 @@ class _Solver:
                         self.edge(args[j], out[j])
                 case "pack":
                     table = Table(site)
-                    self.constructed[site] = {b"n"}
+                    self.absence.made_with(site, (b"n",))
                     for source in args:
                         self.edge(source, self.unpositioned(site))
                     self.add(self.written_field(site, b"n"), NUMBER)
@@ -5484,7 +5509,6 @@ class _Solver:
                     self.add(out[0], {table})
                     nil_after(1)
                 case "ls":
-                    self.constructed.setdefault(site, set())
                     self.add(self.unpositioned(site), STRING)
                     self.add(self.table_keys(site), NUMBER)
                     self.add(out[0], {Table(site)} | NIL_VALUE)
@@ -5492,7 +5516,6 @@ class _Solver:
                 case "split":
                     # what it gives for constants is the evaluator's (fold_builtin): this is what it gives for
                     # anything else
-                    self.constructed.setdefault(site, set())
                     self.dense_sites.add(site)
                     self.add(self.table_keys(site), NUMBER)
                     self.split_pieces(site, args[:3], self.keys[args[0]][0])
@@ -5860,7 +5883,7 @@ class _Solver:
         if not allocation.keys and not allocation.hash and allocation.array:
             self.dense_sites.add(site)
             self.add(self.node(("lengths", site)), {Length(allocation.array)})
-        self.constructed.setdefault(site, set()).update(k for k, _ in item.hash if isinstance(k, bytes))
+        self.absence.made_with(site, (k for k, _ in item.hash if isinstance(k, bytes)))
         # past FOLDED_PIECES its numbers are any number, as folded_stores has them
         shaped = len(item.array) + len(item.hash) > FOLDED_PIECES
         for k, v in contents.entries():
@@ -6053,34 +6076,6 @@ def _targets(targets: None | int | set[int], find: Callable[[int], int]) -> Iter
     return (find(target) for target in targets)
 
 
-def _metatabled(solver: _Solver) -> frozenset[int]:
-    """The sites whose tables have a metatable from when anything else can see them, now that the solve found what
-    each call reaches: the solve itself could only count the tables given one where they were built, while those
-    handed straight to a function that gives them one (`envtable{x=1}`, `Player:new{x=1}`) are too."""
-    functions = {fid: function for fid, function in solver.functions.items() if isinstance(fid, int)}
-
-    def callees(fid: int, call: ir.Call[ir.Solved]) -> Optional[frozenset[int]]:
-        match call.target:
-            case ir.Direct(callee):
-                return frozenset({callee})
-            case ir.Builtin():
-                return None
-        reached = solver.callees.get((fid, call.result), Reached())
-        if not reached or not all(isinstance(callee, Fn) for callee in reached):
-            return None
-        return frozenset(callee.function for callee in reached)
-    givers = metatable_givers(functions, callees)
-
-    def given(function: ir.Function[ir.Solved]) -> Callable[[ir.Call[ir.Solved]], frozenset[int]]:
-        def gives(call: ir.Call[ir.Solved]) -> frozenset[int]:
-            reached = callees(function.index, call)
-            if not reached:
-                return frozenset()
-            return frozenset.intersection(*(givers.get(callee, frozenset()) for callee in reached))
-        return gives
-    return frozenset(construction(functions.values(), given).metatabled)
-
-
 @dataclass(frozen=True)
 class FoldedCall:
     """What a builtin call the solve folded the same in every context that reached it becomes: the operations
@@ -6261,9 +6256,6 @@ def _finish(solver: _Solver) -> ValueFlow:
             key = (key[0], constructors[key[1]]) + key[2:]
         bits[key] = bits.get(key, 0) | found_bits
     bits.update(folded_bits)
-    constructed = {site: frozenset(names) for site, names in solver.constructed.items() if site not in constructors}
-    for site, constructor in folded_sites.items():
-        constructed[constructor] = constructed.get(constructor, frozenset()) | solver.constructed[site]
     # a set's bits stay as the solve left them: a context's site decodes to its constructor's, so the sets of
     # several contexts' sites decode to the one site
     values = [Table(constructors[value.site]) if isinstance(value, Table) and value.site in constructors else value
@@ -6272,14 +6264,14 @@ def _finish(solver: _Solver) -> ValueFlow:
     effect_flow = solver.effect_graph.flow(lambda context: context not in retired,
                                            lambda site: folded_sites.get(site, site))
     flow = ValueFlow(bits, values, frozenset(solver.through_values),
-                     constructed, frozenset(solver.initialized),
+                     solver.absence.finished(folded_sites), frozenset(solver.initialized),
                      frozenset(solver.invoked), CartNames(frozenset(solver.cart_names), solver.cart_names_unknown),
                      frozenset(key[1] for key in solver.done if key[0] == "function" and key[1] not in retired),
                      frozenset((key[1], key[2], key[3]) for key in solver.done
                                if key[0] == "taken edge" and key[1] not in retired),
                      frozenset(point for point in solver.points if point[0] not in retired),
                      {key: count for key, count in solver.counts.items() if _node_context(key) not in retired},
-                     frozenset(solver.bundles), _metatabled(solver),
+                     frozenset(solver.bundles),
                      frozenset(constructors.get(site, site) for site in solver.dense_sites),
                      frozenset(constructors.get(site, site) for site in solver.keyed_sites),
                      {site: tuple(part.function if isinstance(part, Context) else part for part in key)
@@ -6363,7 +6355,7 @@ def slot_contents(flow: ValueFlow, shape_keys: dict[int, tuple[bytes, ...]]) -> 
     """For each constructor site, the values each of its keys can hold in the table itself, nil among them if a read
     can find it absent. What __index gives isn't held there, so it's left out."""
     return {site: tuple(flow._get(("field", site, name)) | flow._get(("strings", site))
-                        | (frozenset() if name in flow.constructed.get(site, ()) else NIL_VALUE)
+                        | (NIL_VALUE if flow.absent(site, name) else frozenset())
                         for name in keys)
             for site, keys in shape_keys.items()}
 
@@ -6394,7 +6386,7 @@ def type_summaries(flow: ValueFlow, res: Resolution, functions: dict[int, ir.Fun
     for site, name in by_kind["field"]:
         values = held("field", site, name)
         # what reading it gives, __index included, which a read of a field this table lacks asks
-        read = values | held("strings", site) | (frozenset() if name in flow.constructed.get(site, ()) else NIL_VALUE) \
+        read = values | held("strings", site) | (NIL_VALUE if flow.absent(site, name) else frozenset()) \
             | held("lookup", site, Str(name), ir.IndexMode.LUA)
         text = name.decode("latin1")
         fields[text] = fields.get(text, NIL) | kinds(read)
