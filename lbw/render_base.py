@@ -160,7 +160,10 @@ class Renderer:
         self.cart = cart
         self.info = info
         self.c_name = c_name
-        self.function = specialised(function, cart.reach[info.index], cart.flow, cart.facts, body)
+        # executable settled the function for every context running it, which is what the generic body runs in: only
+        # a direct body, which fewer contexts run, can settle into less
+        self.function = function if body == Body.GENERIC \
+            else specialised(function, cart.reach[info.index], cart.flow, cart.facts, body)
         self.first_metatables = first_metatables(self.function)
         self.res = cart.res
         self.resumable = info.index in cart.resumable
