@@ -1526,7 +1526,7 @@ class Lowerer:
         self.current = other
 
     def lower(self, body: ast.Block) -> Function[Solved]:
-        if any(id(node) in self.res.self_tail_calls for node in ast.own_nodes(body)):
+        if any(id(node) in self.res.self_tail_calls for node in self.res.syntax.own_nodes(body)):
             # the body is a loop its self tail calls go round, so what it makes in one run lives in that run only
             self.restart = self.block()
             self.jump(self.restart)

@@ -9,7 +9,7 @@ from enum import Enum, auto
 from typing import Callable, Optional, Union
 
 from . import ast
-from .cartfold import CartFolder, GlobalAssignment, GlobalUse, NOT_LITERAL, children, constant_expression, \
+from .cartfold import CartFolder, GlobalAssignment, GlobalUse, NOT_LITERAL, constant_expression, \
     constant_values, global_assignment, literal, literals, tables_within
 from .evaluate import Evaluation, Folded, FoldedTable, Scalar, same
 from .resolve import EnvRef, FunctionInfo, GlobalRef, Resolution
@@ -97,7 +97,7 @@ def init_runs_once(start: Start) -> bool:
 def engine_runs_init_once(chunk: ast.Block, res: Resolution, init: FunctionInfo) -> bool:
     """Whether only the engine calls _init: once, after the main chunk."""
     definition = init.node
-    for node in ast.nodes(chunk):
+    for node in res.syntax.nodes(chunk):
         if not isinstance(node, ast.Name):
             continue
         binding = res.binding(node)
@@ -133,7 +133,7 @@ def start_folds(start: Start, folder: CartFolder, seeds: tuple[tuple[str, Folded
     """The calls at the start of _init worked out, by the id of their call expression."""
     if not starts_straight(start):
         return {}
-    data_globals = frozenset(node.name for node in ast.nodes(start.chunk) if isinstance(node, ast.Name)
+    data_globals = frozenset(node.name for node in start.res.syntax.nodes(start.chunk) if isinstance(node, ast.Name)
                              and isinstance(start.res.binding(node), GlobalRef) and node.name not in start.defined
                              and not start.is_builtin(node.name))
     state = state_globals(start)
@@ -244,10 +244,9 @@ def start_call(start: Start, stmt: ast.Stmt) -> Optional[StartCall]:
 def state_globals(start: Start) -> frozenset[str]:
     """The globals the main chunk assigns a constructor once whose table nothing else holds: everywhere else they
     are only indexed, to read or write a field, or measured."""
-    parents = {id(child): parent for parent in ast.nodes(start.chunk) for child in children(parent)}
     assigned: dict[str, int] = {}
     references: dict[str, list[ast.Name]] = {}
-    for node in ast.nodes(start.chunk):
+    for node in start.res.syntax.nodes(start.chunk):
         if isinstance(node, (ast.Assign, ast.CompoundAssign)):
             for target in node.targets if isinstance(node, ast.Assign) else (node.target,):
                 if isinstance(target, ast.Name) and isinstance(start.res.binding(target), GlobalRef):
@@ -263,13 +262,13 @@ def state_globals(start: Start) -> frozenset[str]:
             if not isinstance(target, ast.Name) or assigned.get(target.name) != 1 or not isinstance(value, ast.Table):
                 continue
             uses = [node for node in references[target.name] if node is not target]
-            if all(indexed_or_measured(node, parents) for node in uses):
+            if all(indexed_or_measured(node, start.res.syntax) for node in uses):
                 found.add(target.name)
     return frozenset(found)
 
 
-def indexed_or_measured(node: ast.Name, parents: dict[int, ast.Syntax]) -> bool:
-    parent = parents.get(id(node))
+def indexed_or_measured(node: ast.Name, syntax: ast.SyntaxIndex) -> bool:
+    parent = syntax.parent(node)
     if isinstance(parent, ast.UnOp) and parent.op == "#":
         return True
     return isinstance(parent, ast.Index) and parent.obj is node
@@ -285,8 +284,9 @@ def may_write(start: Start, stmt: ast.Stmt) -> Optional[tuple[set[str], set[str]
     reached: set[str] = set()
     while pending:
         node = pending.pop()
-        callees = {id(inner.func) for inner in ast.nodes(node) if isinstance(inner, ast.Call)}
-        for inner in ast.nodes(node):
+        walked = start.res.syntax.nodes(node)
+        callees = {id(inner.func) for inner in walked if isinstance(inner, ast.Call)}
+        for inner in walked:
             if isinstance(inner, (ast.Assign, ast.CompoundAssign)):
                 for target in inner.targets if isinstance(inner, ast.Assign) else (inner.target,):
                     written: ast.Expr = target

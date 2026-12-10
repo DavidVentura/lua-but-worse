@@ -713,7 +713,7 @@ class CartGen:
         it's defined."""
         assignments: dict[str, int] = {}
 
-        for node in ast.nodes(self.chunk.stmts):
+        for node in self.res.syntax.order:
             if isinstance(node, (ast.Assign, ast.CompoundAssign)):
                 for t in (node.targets if isinstance(node, ast.Assign) else (node.target,)):
                     if isinstance(t, ast.Name) and isinstance(self.res.binding(t), GlobalRef):
@@ -734,7 +734,7 @@ class CartGen:
         A call that runs before the definition would find nil in pico-8; calling the function directly instead
         only differs for carts that error."""
         # only functions something calls directly gain from a direct entry; others would just carry a wrapper
-        direct_calls = {node.func.name for node in ast.nodes(self.chunk.stmts)
+        direct_calls = {node.func.name for node in self.res.syntax.order
                         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
                         and isinstance(self.res.binding(node.func), GlobalRef)}
         return {name: info for name, info in defined.items() if name in direct_calls}

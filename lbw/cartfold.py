@@ -163,16 +163,16 @@ def global_use(res: Resolution, info: FunctionInfo, is_builtin: Callable[[str], 
     function's variable, a global by a name only known when it runs, or a builtin a folded call can't make."""
     inside = nested(info)
     # what a call statement calls: its results go nowhere, so a console call there can be made again as it was
-    body = info.definition.body
-    statement_callees = {id(node.call.func) for node in ast.nodes(body)
+    body = res.syntax.nodes(info.definition.body)
+    statement_callees = {id(node.call.func) for node in body
                          if isinstance(node, ast.CallStmt) and isinstance(node.call, ast.Call)}
     # `_ENV[name](...)` as a statement: the folding cart's _ENV gives only what a folded call may reach
-    env_callees = {id(node.call.func.obj) for node in ast.nodes(body)
+    env_callees = {id(node.call.func.obj) for node in body
                    if isinstance(node, ast.CallStmt) and isinstance(node.call, ast.Call)
                    and isinstance(node.call.func, ast.Index) and isinstance(node.call.func.obj, ast.Name)}
     names: set[str] = set()
     writes: set[str] = set()
-    for node in ast.nodes(body):
+    for node in body:
         if isinstance(node, (ast.Assign, ast.CompoundAssign)):
             for target in node.targets if isinstance(node, ast.Assign) else (node.target,):
                 if isinstance(target, ast.Name) and isinstance(res.binding(target), EnvRef):
@@ -219,12 +219,11 @@ def invariant_candidates(chunk: ast.Block, res: Resolution, pure: frozenset[str]
                          is_builtin: Callable[[str], bool]) -> tuple[Candidate, ...]:
     """The assignments at the start of the main chunk that give globals a constant value for the whole run: before
     them nothing calls more than builtins and `pure` functions, so nothing reads the globals early."""
-    parents = {id(child): parent for parent in ast.nodes(chunk) for child in children(parent)}
     assigned: dict[str, int] = {}
     env_names: list[ast.Name] = []
     # each global's names in the chunk, found once rather than by walking the chunk for each candidate's
     global_names: dict[str, list[ast.Name]] = {}
-    for node in ast.nodes(chunk):
+    for node in res.syntax.nodes(chunk):
         if isinstance(node, ast.Name) and isinstance(res.binding(node), GlobalRef):
             global_names.setdefault(node.name, []).append(node)
         if isinstance(node, ast.Name) and res.binding(node) == GlobalRef("_ENV"):
@@ -238,17 +237,17 @@ def invariant_candidates(chunk: ast.Block, res: Resolution, pure: frozenset[str]
                     # a global written by name could be any of them
                     return ()
     def only_called(node: ast.Name) -> bool:
-        index = parents.get(id(node))
+        index = res.syntax.parent(node)
         if not (isinstance(index, ast.Index) and index.obj is node):
             return False
-        call = parents.get(id(index))
+        call = res.syntax.parent(index)
         return isinstance(call, ast.Call) and call.func is index
 
     # a table read out of _ENV and only called can't be changed through it
     env_only_called = all(only_called(node) for node in env_names)
 
     def harmless(stmt: ast.Stmt) -> bool:
-        for node in ast.nodes(stmt):
+        for node in res.syntax.nodes(stmt):
             if isinstance(node, ast.MethodCall):
                 return False
             if isinstance(node, ast.Call):
@@ -270,7 +269,7 @@ def invariant_candidates(chunk: ast.Block, res: Resolution, pure: frozenset[str]
             targets = assignment.targets
             names = frozenset(t.name for t in targets if assigned[t.name] == 1)
             indexed = frozenset(name for name in names if env_only_called and all(
-                read_by_index(node, parents) for node in global_names.get(name, ())
+                read_by_index(node, res.syntax) for node in global_names.get(name, ())
                 if not any(node is t for t in targets)))
             found.append(Candidate(assignment.statement, targets, names, indexed))
             continue
@@ -279,31 +278,15 @@ def invariant_candidates(chunk: ast.Block, res: Resolution, pure: frozenset[str]
     return tuple(found)
 
 
-def _child_nodes(x: object, found: list[ast.Syntax]) -> None:
-    if isinstance(x, (list, tuple)):
-        for item in x:
-            _child_nodes(item, found)
-    elif isinstance(x, (ast.Node, ast.Block, ast.TableField)):
-        found.append(x)
-
-
-def children(node: ast.Syntax) -> list[ast.Syntax]:
-    """The nodes directly within `node`, as ast.nodes walks them."""
-    found: list[ast.Syntax] = []
-    for name in node.__dataclass_fields__:
-        _child_nodes(getattr(node, name), found)
-    return found
-
-
-def read_by_index(node: ast.Name, parents: dict[int, ast.Syntax]) -> bool:
+def read_by_index(node: ast.Name, syntax: ast.SyntaxIndex) -> bool:
     """Whether the global `node` names is read as `#name`, or as `name[key]` whose value goes no further than a
     plain read: not written, indexed again or called as a method."""
-    parent = parents.get(id(node))
+    parent = syntax.parent(node)
     if isinstance(parent, ast.UnOp) and parent.op == "#":
         return True
     if not (isinstance(parent, ast.Index) and parent.obj is node):
         return False
-    above = parents.get(id(parent))
+    above = syntax.parent(parent)
     if isinstance(above, ast.Assign) and any(parent is t for t in above.targets):
         return False
     if isinstance(above, ast.CompoundAssign) and above.target is parent:

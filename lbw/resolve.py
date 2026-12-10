@@ -143,6 +143,8 @@ class Resolution:
     # the global table is site 0. An id is an address, which differs from one compile to the next, and anything
     # ordered by it would then come out in another order each time.
     ordinals: dict[int, int] = field(default_factory=dict)
+    # the walks of the chunk the passes after resolving make, found once
+    syntax: ast.SyntaxIndex = field(default_factory=lambda: ast.SyntaxIndex(ast.Block(())))
 
     def function(self, node: ast.Function) -> FunctionInfo:
         return self.functions[id(node)]
@@ -191,11 +193,12 @@ class Resolver:
         main = self.main
         self._block_stmts(chunk)
         self._finish_gotos()
+        syntax = ast.SyntaxIndex(chunk)
         ordinals: dict[int, int] = {}
-        for node in ast.nodes(chunk):
+        for node in syntax.order:
             ordinals.setdefault(id(node), len(ordinals) + 1)
         return Resolution(main, self.functions, self.bindings, self.declarations, self.assigned_globals, self.goto_targets,
-                          self_tail_calls=self._self_tail_calls(), ordinals=ordinals)
+                          self_tail_calls=self._self_tail_calls(), ordinals=ordinals, syntax=syntax)
 
     def _self_tail_calls(self) -> frozenset[int]:
         """The tail calls of a function through the name it was defined under, which ir.py lowers to a jump back

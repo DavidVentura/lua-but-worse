@@ -485,7 +485,7 @@ def escaping_functions(res: Resolution, chunk: ast.Block, known_globals: dict[st
     called: set[int] = set()
 
     # parents come before what's inside them, so a call's callee and an assignment's targets are marked first
-    for node in ast.nodes(chunk.stmts):
+    for node in res.syntax.nodes(chunk):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
             called.add(id(node.func))
         # a known global's one assignment is its definition, not a use

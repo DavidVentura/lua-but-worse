@@ -234,3 +234,61 @@ def nodes(root: Union[Syntax, tuple[Stmt, ...]]) -> Iterator[Syntax]:
 def own_nodes(root: Union[Syntax, tuple[Stmt, ...]]) -> Iterator[Syntax]:
     """The nodes of a function's own body: a nested function is yielded, but its body has its own."""
     return _walk(root, lambda node: not isinstance(node, Function))
+
+
+def _children(x: object, found: list[Syntax]) -> None:
+    if isinstance(x, (list, tuple)):
+        for item in x:
+            _children(item, found)
+    elif isinstance(x, (Node, Block, TableField)):
+        found.append(x)
+
+
+class SyntaxIndex:
+    """A chunk's nodes in the order `nodes` walks them, found once for every pass that walks the chunk or a part of
+    it: the nodes within a node are those from its place up to where its walk ends, and each node's parent is the
+    node it is directly within."""
+
+    def __init__(self, root: Block):
+        self.order: list[Syntax] = []
+        self.ends: list[int] = []
+        self.places: dict[int, int] = {}
+        self.parents: dict[int, Syntax] = {}
+        # a node's place stands for its end, reached once everything within it is placed
+        pending: list[tuple[Syntax, Optional[Syntax]] | int] = [(root, None)]
+        while pending:
+            item = pending.pop()
+            if isinstance(item, int):
+                self.ends[item] = len(self.order)
+                continue
+            node, parent = item
+            place = len(self.order)
+            self.order.append(node)
+            self.ends.append(place)
+            self.places.setdefault(id(node), place)
+            if parent is not None:
+                self.parents[id(node)] = parent
+            pending.append(place)
+            within: list[Syntax] = []
+            for name in node.__dataclass_fields__:
+                _children(getattr(node, name), within)
+            pending.extend((child, node) for child in reversed(within))
+
+    def nodes(self, node: Syntax) -> list[Syntax]:
+        """What `nodes` walks of the node."""
+        place = self.places[id(node)]
+        return self.order[place:self.ends[place]]
+
+    def own_nodes(self, body: Block) -> list[Syntax]:
+        """What `own_nodes` walks of a function's body."""
+        place = self.places[id(body)]
+        end = self.ends[place]
+        found = []
+        while place < end:
+            node = self.order[place]
+            found.append(node)
+            place = self.ends[place] if isinstance(node, Function) else place + 1
+        return found
+
+    def parent(self, node: Syntax) -> Optional[Syntax]:
+        return self.parents.get(id(node))
