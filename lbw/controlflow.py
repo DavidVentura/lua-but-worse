@@ -143,8 +143,9 @@ def _folded(function: ir.Function[ir.Solved], blocks: list[ir.Block[ir.Solved]],
 
 def _kept(op: ir.Operation[ir.Solved]) -> ir.Operation[ir.Lowered]:
     # lowering keeps the very operation where it changes nothing, so what the solve found of it by its first result
-    # or by its id (flow_facts.operation_key) still holds
-    return cast(ir.Operation[ir.Lowered], op)
+    # or by its id (flow_facts.operation_key) still holds; the type is named as a string, as subscripting the union
+    # builds it anew at each call
+    return cast("ir.Operation[ir.Lowered]", op)
 
 
 def walked(function: ir.Function[ir.Solved], blocks: list[ir.Block[ir.Solved]],
