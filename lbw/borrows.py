@@ -3,12 +3,12 @@ reference of their own (a snapshot) because an operation before their last use c
 from dataclasses import dataclass
 from enum import Enum, auto
 from types import MappingProxyType
-from typing import TYPE_CHECKING, AbstractSet, Callable, Mapping, Optional
+from typing import TYPE_CHECKING, AbstractSet, Callable, Iterable, Iterator, Mapping, Optional
 
 from . import ir
 from .bindings import BindingKind, Bindings, is_local
 from .callplan import CallPlan, Dispatched, Expanded, JoinedNumber, OptionalValue
-from .definitions import Definitions
+from .definitions import Definitions, Position
 from .flow_facts import FunctionFacts, OperationKey, operation_key
 from .idioms import Idioms
 from .lattice import NIL, TAB, only
@@ -45,7 +45,7 @@ class Disturbance(Enum):
     """Why an operation can free a value borrowed across it, so the value takes a reference of its own."""
     # it calls what the flow can't name, a function or a metamethod
     DYNAMIC = "dynamic callee"
-    # the analyses can't place what it writes, or the value lives on past its block
+    # the analyses can't place what it writes
     UNKNOWN = "analysis imprecision"
     # it may write the key the value was read by to a table the value can have been read from
     WRITE = "write to the same key of the same sites"
@@ -129,6 +129,10 @@ class _Borrows:
         self.calls = calls
         self.cart = cart
         self.blocks = {block.index: block for block in function.blocks}
+        self.predecessors: dict[int, list[int]] = {block.index: [] for block in function.blocks}
+        for block in function.blocks:
+            for successor in ir.successors(block.end):
+                self.predecessors[successor].append(block.index)
         # a value's validity reads that of the table it was read from, found first
         self.found: dict[ir.Value, Held] = {}
         self.snapshots: dict[ir.Value, Disturbance] = {}
@@ -161,31 +165,77 @@ class _Borrows:
 
     def snapshot_reason(self, value: ir.Value, validity: Validity,
                         source: Optional[ValueSource]) -> Optional[Disturbance]:
-        """Why a load must keep what it observed: later operations, before its last use or the one it's passed to,
-        can change or free its source."""
+        """Why a load must keep what it observed: operations that can run after it and before one of its uses, or
+        the one it's passed to, can change or free its source."""
         if validity == Validity.ALWAYS:
             return None
-        block_index, position = self.defined[value].position
-        uses = self.used.storage.get(value, ())
-        if any(b != block_index for b, _ in uses):
-            return Disturbance.UNKNOWN
+        uses = self.used.storage.get(value, frozenset())
         if not uses:
             return None
-        block = self.blocks[block_index]
-        last = max(p for _, p in uses)
-        for i in range(position + 1, min(last, len(block.operations) - 1) + 1):
-            op = block.operations[i]
-            if validity == Validity.BINDING and isinstance(op, ir.Store) and op.binding == source and i < last:
-                return Disturbance.BINDING
-            if validity == Validity.MUTABLE and (i < last or self.runs_code(op)):
-                reason = self.disturbs(op, source)
-                if reason is not None:
-                    return reason
-            if validity == Validity.MUTABLE and isinstance(source, ir.Value) and source in self.bundles \
-                    and op is self.bundles[source].consumer and i < last:
-                return Disturbance.UNKNOWN
-            if validity == Validity.BINDING and isinstance(source, LocalRef) and source.var.boxed and self.runs_code(op):
-                return Disturbance.BINDING
+        for op, before_use in self.span(self.defined[value].position, uses):
+            reason = self.disturbance(op, before_use, validity, source)
+            if reason is not None:
+                return reason
+        return None
+
+    def span(self, definition: Position,
+             uses: AbstractSet[Position]) -> Iterator[tuple[ir.Operation[ir.Lowered], bool]]:
+        """The operations that can run after a value's definition and before one of its uses, each with whether a
+        use can follow it rather than it being the last one to read the value."""
+        last: dict[int, int] = {}
+        for block_index, at in uses:
+            last[block_index] = max(last.get(block_index, -1), at)
+        crossing = any(block_index != definition.block for block_index in last)
+        operations = self.blocks[definition.block].operations
+        for i in range(definition.at + 1, len(operations)):
+            if not crossing and i > last[definition.block]:
+                break
+            yield operations[i], crossing or i < last[definition.block]
+        if not crossing:
+            return
+        through = self.between(definition.block, frozenset(last) - {definition.block})
+        for block in self.function.blocks:
+            if block.index in through:
+                for op in block.operations:
+                    yield op, True
+            elif block.index in last and block.index != definition.block:
+                at = last[block.index]
+                for i in range(min(at + 1, len(block.operations))):
+                    yield block.operations[i], i < at
+
+    def between(self, start: int, ends: frozenset[int]) -> frozenset[int]:
+        """The blocks a path from start's end to the start of one of ends passes through whole, without passing
+        start again: a value start defines is the one each of them sees."""
+        forward = self.reach(ir.successors(self.blocks[start].end), lambda b: ir.successors(self.blocks[b].end), start)
+        backward = self.reach((p for end in ends for p in self.predecessors[end]), lambda b: self.predecessors[b],
+                              start)
+        return forward & backward
+
+    @staticmethod
+    def reach(first: Iterable[int], following: Callable[[int], Iterable[int]], start: int) -> frozenset[int]:
+        found: set[int] = set()
+        pending = [b for b in first if b != start]
+        while pending:
+            b = pending.pop()
+            if b in found:
+                continue
+            found.add(b)
+            pending.extend(n for n in following(b) if n != start and n not in found)
+        return frozenset(found)
+
+    def disturbance(self, op: ir.Operation[ir.Lowered], before_use: bool, validity: Validity,
+                    source: Optional[ValueSource]) -> Optional[Disturbance]:
+        if validity == Validity.BINDING and isinstance(op, ir.Store) and op.binding == source and before_use:
+            return Disturbance.BINDING
+        if validity == Validity.MUTABLE and (before_use or self.runs_code(op)):
+            reason = self.disturbs(op, source)
+            if reason is not None:
+                return reason
+        if validity == Validity.MUTABLE and isinstance(source, ir.Value) and source in self.bundles \
+                and op is self.bundles[source].consumer and before_use:
+            return Disturbance.UNKNOWN
+        if validity == Validity.BINDING and isinstance(source, LocalRef) and source.var.boxed and self.runs_code(op):
+            return Disturbance.BINDING
         return None
 
     def disturbs(self, op: ir.Operation[ir.Lowered], source: Optional[ValueSource]) -> Optional[Disturbance]:
