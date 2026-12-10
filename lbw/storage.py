@@ -11,6 +11,7 @@ for its callers, bottom up."""
 from collections import deque
 from dataclasses import dataclass
 from enum import Enum
+from functools import cached_property
 from typing import AbstractSet, Callable, Iterator, Mapping, Optional, Sequence
 
 from . import ir
@@ -649,11 +650,13 @@ class _Function:
             found.update(self.analysis.body_functions[each] for each in entered)
         return frozenset(found)
 
-    def stores(self) -> Iterator[tuple[ir.Value, ir.Value, int]]:
-        """The holders the function's operations, and the functions it calls, store values into in any context."""
+    @cached_property
+    def stores(self) -> tuple[tuple[ir.Value, ir.Value, int], ...]:
+        """The holders the function's operations, and the functions it calls, store values into in any context: the
+        same for each round of the frames, which ask it for the tables they hold."""
         if len(self.bodies) == 1:
-            return self.bodies[0].stores()
-        return iter(dict.fromkeys(store for body in self.bodies for store in body.stores()))
+            return tuple(self.bodies[0].stores())
+        return tuple(dict.fromkeys(store for body in self.bodies for store in body.stores()))
 
 
 def _cyclic(holds: Mapping[int, AbstractSet[int]]) -> frozenset[int]:
@@ -744,7 +747,7 @@ class _Frame:
 
         holds: dict[int, set[int]] = {}
         contents: list[tuple[set[int], set[int], int]] = []
-        for owner, value, depth in body.stores():
+        for owner, value, depth in body.stores:
             holders = built(owner)
             if depth:
                 contents.append((holders, built(value), depth))
@@ -849,7 +852,7 @@ class _Frame:
 
         # by holder, the tables some depth into which it holds as well
         contents: list[tuple[ir.Value, ir.Value, int]] = []
-        for owner, value, depth in body.stores():
+        for owner, value, depth in body.stores:
             if depth:
                 contents.append((owner, value, depth))
                 continue
@@ -1025,7 +1028,7 @@ class StorageAnalysis:
                             if not passes[function].issuperset(positions):
                                 passes[function].update(positions)
                                 changed = True
-        stores = {index: list(frame.body.stores()) for index, frame in frames.items()}
+        stores = {index: frame.body.stores for index, frame in frames.items()}
         found: set[int] = set()
         changed = True
         while changed:
