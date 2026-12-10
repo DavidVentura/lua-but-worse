@@ -685,9 +685,12 @@ class Absence:
                 return None
             found = []
             for value in reached.apart:
-                if not isinstance(value, self.vf.Fn):
+                if isinstance(value, self.vf.Fn):
+                    found.append(value.function)
+                elif isinstance(value, self.vf.Native):
                     return None
-                found.append(value.function)
+                # calling what isn't a function raises before anything sees the arguments, an all() iterator takes
+                # none, and a table runs its __call, which calls_of_tables has
             return frozenset(found)
         return callees
 

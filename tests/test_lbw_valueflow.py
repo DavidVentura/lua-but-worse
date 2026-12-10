@@ -188,6 +188,24 @@ def test_a_field_a_table_called_through_its_call_never_stores_reads_nil():
     assert flow.variable(variable(infos, "main", "missing")) == {Primitive.NIL}
 
 
+def test_a_field_a_function_stores_reads_without_nil_where_the_call_can_also_reach_what_raises():
+    flow, infos = solved('''
+    objects={}
+    function init(o) o.y=2 end
+    if rnd(1) < 0.5 then setup=init elseif rnd(1) < 0.5 then setup=3 end
+    function main()
+      local o={x=1}
+      setup(o)
+      add(objects,o)
+      for each in all(objects) do
+        local y=each.y
+      end
+      return 0
+    end
+    ''')
+    assert flow.variable(variable(infos, "main", "y")) == {Num(2 << 16)}
+
+
 def test_a_field_set_on_some_paths_reads_nil():
     flow, infos = solved('''
     function read(o)
