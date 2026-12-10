@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Callable, Collection, Iterable, Optional
 
 from . import ir, p8scii
 from .effect_facts import (UNKNOWN_TABLE, CapturedTable, EffectItem, EffectKind, FreshTable, GlobalTable, Key, KeyClass,
-                           Parameter, Reached, TableOrigin, WriteItem, builtin_tables, folded_keys, is_origin,
+                           Origins, Parameter, Reached, TableOrigin, WriteItem, builtin_tables, folded_keys, is_origin,
                            reached_origin)
 from .resolve import GlobalRef, LocalRef, UpvalueRef, Var
 
@@ -417,6 +417,41 @@ class _Call:
         return found
 
 
+@dataclass(frozen=True)
+class _BuiltinWrites:
+    """What a builtin does to the tables a call passes it, by the parameter each is passed at, and whether it writes
+    the key its second argument names (rawset) rather than any key or any number: builtins alike in it do alike to a
+    call's tables, so a call of many of them does it once for each kind of them."""
+    table_writes: Origins
+    array_writes: Origins
+    by_key: bool
+
+
+class _EscapedCall:
+    """The one call of the escaped functions and builtins (valueflow.Escaped) that every call whose callees hold the
+    bit of them makes: what they do is joined here once, as they escape, and each such call takes it as it would
+    take each one's, by the arguments it passes."""
+
+    def __init__(self, graph: "EffectGraph") -> None:
+        self.outward = graph.node("escaped outward", None)
+        self.passed = graph.node("escaped parameter effects", None)
+        # the merged contexts of the escaped functions, the ones the escaped call entered once a call entered it, and
+        # the most parameters one of those has
+        self.contexts: list["Context"] = []
+        self.entered: list["Context"] = []
+        self.params = 0
+        # by how many arguments a call passes before its tail, the node of what the escaped functions write through
+        # the parameters past those
+        self.tails: dict[int, int] = {}
+        # the merged calls entering the escaped functions, which the escaped call follows once the first does
+        self.entering: list[tuple["Context", ir.Value, ir.Arguments]] = []
+        # what the escaped builtins do to the tables passed them, and the calls of them
+        self.builtins: list[_BuiltinWrites] = []
+        self.calling: list[tuple["Context", ir.Value, ir.Arguments]] = []
+        # whether it follows what escapes, which it does once a call first makes it
+        self.following = False
+
+
 class EffectGraph:
     """What each context writes to globals, captured variables and tables, as nodes of an item graph the solve runs
     once the rest of it is at rest: each operation a context runs gives its own as the solve reaches it, and each
@@ -425,10 +460,11 @@ class EffectGraph:
 
     def __init__(self, solver: "_Solver", globals_site: int, site: Callable[["AbstractValue"], Optional[int]],
                  key: Callable[["AbstractValue"], Key], number: Callable[["AbstractValue"], bool],
-                 builtin: Callable[["AbstractValue"], Optional[str]]):
+                 builtin: Callable[["AbstractValue"], Optional[str]],
+                 function: Callable[["AbstractValue"], Optional[int]]):
         """site gives the constructor of the table a value is, or None for any other value; key the key a write by
         a key holding the value writes under; number whether the value is a number; builtin the name of the builtin
-        a value is, if it is one."""
+        a value is, if it is one; function the cart function a value is, if it is one."""
         self.solver, self.globals_site, self.site, self.key = solver, globals_site, site, key
         self.graph = _ItemGraph()
         self.calls: dict[tuple[int, ir.Value], _Call] = {}
@@ -436,9 +472,11 @@ class EffectGraph:
         self.joined_calls: set[tuple[_Call, int]] = set()
         # by context and call, how many of its arguments' writes go where their origins say
         self.routed: dict[tuple["Context", ir.Value], int] = {}
-        self.number, self.builtin = number, builtin
+        self.number, self.builtin, self.function = number, builtin, function
         # by node of what a value holds, what waits for it to hold a table
         self.waiting: dict[int, Optional[list[Callable[[], None]]]] = {}
+        self.writes_of: dict[str, _BuiltinWrites] = {}
+        self.escaped = _EscapedCall(self)
 
     def node(self, family: str, *rest: object) -> int:
         return self.graph.node((family, *rest))
@@ -642,12 +680,19 @@ class EffectGraph:
     def effects(self, context: "Context", kind: EffectKind, targets: Iterable[GlobalRef | Var]) -> None:
         self.graph.add_bits(self.node(OUTWARD, context), self.items(EffectItem(kind, target) for target in targets))
 
-    def builtin_effects(self, function: int, name: str, arguments: ir.Arguments, targets: tuple[int, int]) -> None:
-        """What a builtin called with arguments does to the tables they hold, which targets take: those through
-        function's parameters, and the others."""
-        tables = builtin_tables(self.solver.facts[name])
-        for kind, origins in ((EffectKind.TABLE_WRITE, tables.table_writes),
-                              (EffectKind.ARRAY_WRITE, tables.array_writes)):
+    def builtin_writes(self, name: str) -> _BuiltinWrites:
+        found = self.writes_of.get(name)
+        if found is None:
+            tables = builtin_tables(self.solver.facts[name])
+            found = self.writes_of[name] = _BuiltinWrites(tables.table_writes, tables.array_writes, name == "rawset")
+        return found
+
+    def builtin_effects(self, function: int, writes: _BuiltinWrites, arguments: ir.Arguments,
+                        targets: tuple[int, int]) -> None:
+        """What a builtin doing writes called with arguments does to the tables they hold, which targets take: those
+        through function's parameters, and the others."""
+        for kind, origins in ((EffectKind.TABLE_WRITE, writes.table_writes),
+                              (EffectKind.ARRAY_WRITE, writes.array_writes)):
             for origin in origins:
                 assert isinstance(origin, Parameter)
                 self.passed_effects(function, arguments, kind, origin, targets)
@@ -698,16 +743,19 @@ class EffectGraph:
                     self.solver.watch(self.value(function, key), numbers)
                 self.table_written(context, id(op), owner, key)
             case ir.Append(owner, _, _, _):
-                self.builtin_effects(function, "add", ir.Arguments((owner,)), self.own_targets(context))
+                self.builtin_effects(function, self.builtin_writes("add"), ir.Arguments((owner,)),
+                                     self.own_targets(context))
                 self.table_written(context, id(op), owner, frozenset({KeyClass.NUMBERS}))
             case ir.AppendResults(owner, _, _):
                 self.table_effects(context, EffectKind.TABLE_WRITE, owner)
                 self.table_effects(context, EffectKind.ARRAY_WRITE, owner)
                 self.table_written(context, id(op), owner, frozenset({KeyClass.NUMBERS}))
             case ir.Random(_, owner):
-                self.builtin_effects(function, "rnd", ir.Arguments((owner,)), self.own_targets(context))
+                self.builtin_effects(function, self.builtin_writes("rnd"), ir.Arguments((owner,)),
+                                     self.own_targets(context))
             case ir.SetMetatable(_, owner, _):
-                self.builtin_effects(function, "setmetatable", ir.Arguments((owner,)), self.own_targets(context))
+                self.builtin_effects(function, self.builtin_writes("setmetatable"), ir.Arguments((owner,)),
+                                     self.own_targets(context))
                 self.table_written(context, id(op), owner, frozenset({KeyClass.METATABLE}))
 
     def call_nodes(self, function: int, result: ir.Value, source: str) -> tuple[int, int]:
@@ -729,25 +777,8 @@ class EffectGraph:
                                 (builtin_through, (own_through,)), (builtin_others, (own_others,))):
             for target in targets:
                 self.graph.edge(source, target)
-
-        def builtin_called(name: str) -> None:
-            # what the builtin does to the tables passed is the same in each context: the tables of each value are
-            # the function's
-            if self.solver.once(("fx builtin effects", function, result, name)):
-                self.builtin_effects(function, name, arguments, (builtin_through, builtin_others))
-            facts = self.solver.facts[name]
-            # one among a call's results could be any table the cart holds, which TableWrites takes as anything
-            if not facts.writes or not arguments.prefix or not self.solver.once(("fx builtin writes", context, result, name)):
-                return
-            keys: ir.Value | frozenset[Key]
-            if name == "rawset":
-                # rawset writes the one key its second argument names
-                keys = arguments.prefix[1] if len(arguments.prefix) > 1 else frozenset({KeyClass.ANY})
-            else:
-                keys = frozenset({KeyClass.NUMBERS if facts.array_writes else KeyClass.ANY})
-            self.table_written(context, (result, name), arguments.prefix[0], keys)
         if builtin is not None:
-            builtin_called(builtin)
+            self.builtin_called(context, result, arguments, self.builtin_writes(builtin))
         if callees is None:
             return
 
@@ -755,27 +786,39 @@ class EffectGraph:
             for value in values:
                 name = self.builtin(value)
                 if name is not None:
-                    builtin_called(name)
-        self.solver.watch(callees, called)
+                    self.builtin_called(context, result, arguments, self.builtin_writes(name))
+        self.solver.watch_calls(callees, called, lambda: self.escaped_builtins_called(context, result, arguments))
+
+    def builtin_called(self, context: "Context", result: ir.Value, arguments: ir.Arguments,
+                       writes: _BuiltinWrites) -> None:
+        """context's call of result passing arguments calls a builtin doing writes to the tables passed."""
+        function = context.function
+        # what the builtin does to the tables passed is the same in each context: the tables of each value are the
+        # function's
+        if self.solver.once(("fx builtin effects", function, result, writes)):
+            self.builtin_effects(function, writes, arguments, self.call_nodes(function, result, "builtin"))
+        # one among a call's results could be any table the cart holds, which TableWrites takes as anything
+        if not writes.table_writes or not arguments.prefix \
+                or not self.solver.once(("fx builtin writes", context, result, writes)):
+            return
+        keys: ir.Value | frozenset[Key]
+        if writes.by_key:
+            # rawset writes the one key its second argument names
+            keys = arguments.prefix[1] if len(arguments.prefix) > 1 else frozenset({KeyClass.ANY})
+        else:
+            keys = frozenset({KeyClass.NUMBERS if writes.array_writes else KeyClass.ANY})
+        self.table_written(context, (result, writes), arguments.prefix[0], keys)
 
     def entered(self, caller: "Context", result: ir.Value, arguments: ir.Arguments, callee: "Context") -> None:
         """caller's call of result passing arguments entered callee, whose effects and writes are the call's, its
         arguments for its parameters. The solve tells of each callee each time it finds the call reaching it."""
-        function = caller.function
         edge = self.graph.edge
-        call = self.calls.get((function, result))
-        if call is None:
-            call = self.calls[function, result] = self.call(function, result, arguments)
+        call = self.function_call(caller.function, result, arguments)
         outward, caller_outward = self.node(OUTWARD, callee), self.node(OUTWARD, caller)
         edge(outward, caller_outward)
         edge(outward, call.outward)
         edge(self.node("parameter effects", callee), call.passed)
-        params = len(self.solver.functions[callee.function].params)
-        # what each context writes through a parameter is joined over the function's contexts the calls entered
-        if callee not in self.joined_contexts:
-            self.joined_contexts.add(callee)
-            for index in range(params):
-                edge(self.node("passed writes", callee, index), self.node("passed writes joined", callee.function, index))
+        params = self.join_context(callee)
         if arguments.tail is not None:
             # what the tail passes is anything the caller holds
             for index in range(len(arguments.prefix), params):
@@ -787,11 +830,139 @@ class EffectGraph:
             self.joined_calls.add((call, callee.function))
             for index in range(count):
                 edge(self.node("passed writes joined", callee.function, index), call.passed_writes(index))
+        self.route(caller, result, arguments, count)
+
+    def function_call(self, function: int, result: ir.Value, arguments: ir.Arguments) -> "_Call":
+        call = self.calls.get((function, result))
+        if call is None:
+            call = self.calls[function, result] = self.call(function, result, arguments)
+        return call
+
+    def join_context(self, callee: "Context") -> int:
+        """What callee writes through each parameter is joined over its function's contexts the calls entered; the
+        count of its parameters."""
+        params = len(self.solver.functions[callee.function].params)
+        if callee not in self.joined_contexts:
+            self.joined_contexts.add(callee)
+            for index in range(params):
+                self.graph.edge(self.node("passed writes", callee, index),
+                                self.node("passed writes joined", callee.function, index))
+        return params
+
+    def route(self, caller: "Context", result: ir.Value, arguments: ir.Arguments, count: int) -> None:
+        """caller's call of result writes through its first count arguments where their origins say."""
         routed = self.routed.get((caller, result), 0)
         if routed < count:
             self.routed[caller, result] = count
+            call = self.calls[caller.function, result]
             for index in range(routed, count):
                 self.routes(caller, arguments.prefix[index], call.written(index))
+
+    def escaped_call(self) -> _EscapedCall:
+        escaped = self.escaped
+        if not escaped.following:
+            escaped.following = True
+            self.solver.watch_escaped(self.escaped_values)
+        return escaped
+
+    def escaped_values(self, values: frozenset["AbstractValue"]) -> None:
+        """More functions and builtins escaped: each call through the bit of them (valueflow.Escaped) calls them
+        too."""
+        escaped = self.escaped
+        retired = self.solver.retired
+        for value in values:
+            name = self.builtin(value)
+            if name is not None:
+                writes = self.builtin_writes(name)
+                if writes in escaped.builtins:
+                    continue
+                escaped.builtins.append(writes)
+                for context, result, arguments in escaped.calling:
+                    if context not in retired:
+                        self.builtin_called(context, result, arguments, writes)
+                continue
+            function = self.function(value)
+            if function is None:
+                continue
+            callee = self.solver.merged_context(function)
+            escaped.contexts.append(callee)
+            if escaped.entering:
+                self.escaped_entering(callee)
+
+    def escaped_entering(self, callee: "Context") -> None:
+        """The escaped call enters callee, an escaped function's merged context, as the calls entering the escaped
+        functions would each."""
+        escaped = self.escaped
+        edge = self.graph.edge
+        escaped.entered.append(callee)
+        edge(self.node(OUTWARD, callee), escaped.outward)
+        edge(self.node("parameter effects", callee), escaped.passed)
+        params = self.join_context(callee)
+        for index in range(params):
+            edge(self.node("passed writes joined", callee.function, index),
+                 self.node("escaped passed writes", None, index))
+        for start, tail in escaped.tails.items():
+            for index in range(start, params):
+                edge(self.node("passed writes", callee, index), tail)
+        if params <= escaped.params:
+            return
+        before, escaped.params = escaped.params, params
+        retired = self.solver.retired
+        for caller, result, arguments in escaped.entering:
+            if caller not in retired:
+                self.escaped_parameters(caller, result, arguments, before)
+
+    def escaped_parameters(self, caller: "Context", result: ir.Value, arguments: ir.Arguments, done: int) -> None:
+        """caller's call of result passing arguments takes what the escaped functions write through its arguments
+        past the first done, as far as one of them has parameters for."""
+        escaped = self.escaped
+        count = min(escaped.params, len(arguments.prefix))
+        call = self.calls[caller.function, result]
+        for index in range(done, count):
+            self.graph.edge(self.node("escaped passed writes", None, index), call.passed_writes(index))
+        self.route(caller, result, arguments, count)
+
+    def escaped_entered(self, caller: "Context", result: ir.Value, arguments: ir.Arguments) -> None:
+        """caller's merged call of result passing arguments enters the merged context of every escaped function,
+        now and as more escape, as one call of all of them (_EscapedCall)."""
+        escaped = self.escaped_call()
+        edge = self.graph.edge
+        call = self.function_call(caller.function, result, arguments)
+        caller_outward = self.node(OUTWARD, caller)
+        edge(escaped.outward, caller_outward)
+        edge(escaped.outward, call.outward)
+        edge(escaped.passed, call.passed)
+        if arguments.tail is not None:
+            # what the tail passes is anything the caller holds
+            tail = self.escaped_tail(len(arguments.prefix))
+            edge(tail, caller_outward)
+            edge(tail, call.outward)
+        first = not escaped.entering
+        escaped.entering.append((caller, result, arguments))
+        if not first:
+            self.escaped_parameters(caller, result, arguments, 0)
+            return
+        for callee in escaped.contexts:
+            self.escaped_entering(callee)
+
+    def escaped_tail(self, start: int) -> int:
+        """The node of what the escaped functions the escaped call entered write through their parameters from
+        start on."""
+        escaped = self.escaped
+        tail = escaped.tails.get(start)
+        if tail is None:
+            tail = escaped.tails[start] = self.node("escaped tail", None, start)
+            for callee in escaped.entered:
+                for index in range(start, len(self.solver.functions[callee.function].params)):
+                    self.graph.edge(self.node("passed writes", callee, index), tail)
+        return tail
+
+    def escaped_builtins_called(self, context: "Context", result: ir.Value, arguments: ir.Arguments) -> None:
+        """context's call of result passing arguments calls every escaped builtin, now and as more escape."""
+        escaped = self.escaped_call()
+        escaped.calling.append((context, result, arguments))
+        for writes in escaped.builtins:
+            self.builtin_called(context, result, arguments, writes)
 
     def passer(self, mapping: _Passed, target: int) -> Callable[[frozenset[object]], None]:
         return lambda items: self.passed(mapping, items, target)

@@ -1324,6 +1324,15 @@ class _Bits:
     react: Callable[[int], None]
 
 
+@final
+@dataclass(frozen=True)
+class _Tops:
+    """A watcher told what its node gains as bits, the bit of a kind's escaped values (Escaped) as it is rather than
+    the values: for a reaction that does the same for each of them in every call it reacts for, which is then done
+    once for all those calls rather than for each."""
+    react: Callable[[int], None]
+
+
 @dataclass
 class _KeyPart:
     """The source values one argument of a call holds, as its key takes them, kept up as the argument gains values."""
@@ -1434,7 +1443,8 @@ class Shuffled:
 WorklistOrder = Worklist | Shuffled
 
 
-_Watcher = Callable[[frozenset[AbstractValue]], None] | _Without | _Kinds | _Within | _Admit | _Relabel | _Bits | _Sites
+_Watcher = Callable[[frozenset[AbstractValue]], None] | _Without | _Kinds | _Within | _Admit | _Relabel | _Bits | _Sites \
+    | _Tops
 _Reaction = tuple[_Watcher, int]
 _CountReaction = tuple[Callable[[ResultCount], None], ResultCount]
 _Queued = TypeVar("_Queued")
@@ -1855,7 +1865,8 @@ class _Solver:
         self.effect_graph = EffectGraph(
             self, GLOBALS, lambda value: self.constructors.get(value.site, value.site) if isinstance(value, Table) else None,
             write_key, lambda value: bool(kind(value) & NUM),
-            lambda value: value.name if isinstance(value, Native) else None)
+            lambda value: value.name if isinstance(value, Native) else None,
+            lambda value: value.function if isinstance(value, Fn) else None)
         self.field_forwarding = FieldForwarding(self, forwarding)
         # whether the forwards were checked with nothing run since
         self.forwards_checked = False
@@ -2430,7 +2441,7 @@ class _Solver:
                     if type(react) is _Relabel:
                         self.add_bits(react.target, self.relabel(react.relabelled, new))
                         continue
-                    if type(react) is _Bits:
+                    if type(react) is _Bits or type(react) is _Tops:
                         react.react(new)
                         continue
                     if type(react) is _Sites:
@@ -2443,7 +2454,7 @@ class _Solver:
 
     def react(self, react: _Watcher, bits: int) -> None:
         """Tells react bits its node gained, holding no bit of escaped values but the bit of escaped tables to a
-        watcher of sites (past_tops)."""
+        watcher of sites (past_tops), and every such bit to one told them as they are (_Tops)."""
         if type(react) is _Without:
             self.add_bits(react.target, bits & ~react.excluded)
         elif type(react) is _Kinds:
@@ -2454,7 +2465,7 @@ class _Solver:
             self.add_bits(react.target, self.admit(react.admitted, bits))
         elif type(react) is _Relabel:
             self.add_bits(react.target, self.relabel(react.relabelled, bits))
-        elif type(react) is _Bits:
+        elif type(react) is _Bits or type(react) is _Tops:
             react.react(bits)
         elif type(react) is _Sites:
             self.tell_sites(react, bits)
@@ -2474,6 +2485,8 @@ class _Solver:
         other than the root. An edge leaving out values of none of those kinds passes the bits on as they are; any
         other watcher is told the kinds' escaped values the root has passed on so far, and from then on those the
         root gains while node keeps its watchers."""
+        if type(react) is _Tops:
+            return bits
         tops = bits & self.top_bits
         if type(react) is _Sites:
             # told the escaped tables as one batch, it isn't told each of them, nor any other escaped value
@@ -2505,6 +2518,13 @@ class _Solver:
             root = self.top_root
             bits |= self.sets[root] & ~self.delta[root] & ~self.top_pending & self.kinds_mask(tops & ~told)
         return bits
+
+    def unfollow(self, watcher: int) -> None:
+        """The watcher of id watcher is told no more escaped values as the root gains them, as it has no use for them:
+        by its id, as a watcher naming itself would hold itself in a cycle."""
+        followed = self.top_watchers.pop(watcher, None)
+        if followed is not None:
+            del self.top_groups[followed[1]][watcher]
 
     def tell_escaped(self) -> None:
         """Tells the watchers of escaped values what the root gained since they were last told, those following the
@@ -2923,20 +2943,54 @@ class _Solver:
             self.effect_graph.entered(caller, result, call.arguments, callee)
             return
         graph, arguments = self.effect_graph, call.arguments
+        if callee == MERGED:
+            def called(values: frozenset[AbstractValue]) -> None:
+                for value in values:
+                    if isinstance(value, Fn):
+                        graph.entered(caller, result, arguments, self.merged_context(value.function))
+            self.watch_calls(self.node(call.callees), called,
+                             lambda: graph.escaped_entered(caller, result, arguments))
+            return
+        assert isinstance(callee, Context)
 
-        def called(values: frozenset[AbstractValue]) -> None:
-            for value in values:
-                if not isinstance(value, Fn):
-                    continue
-                if callee == MERGED:
-                    merged = self.merged_contexts.get(value.function)
-                    if merged is None:
-                        merged = self.merged_contexts[value.function] = Context(value.function, MERGED,
-                                                                                EntryMode.GENERIC)
-                    graph.entered(caller, result, arguments, merged)
-                elif isinstance(callee, Context) and value.function == callee.function:
-                    graph.entered(caller, result, arguments, callee)
-        self.watch(self.node(call.callees), called)
+        def entered(values: frozenset[AbstractValue]) -> None:
+            if Fn(callee.function) in values:
+                graph.entered(caller, result, arguments, callee)
+        self.watch(self.node(call.callees), entered)
+
+    def merged_context(self, function: int) -> Context:
+        """function's context of the merged call (megamorphic)."""
+        merged = self.merged_contexts.get(function)
+        if merged is None:
+            merged = self.merged_contexts[function] = Context(function, MERGED, EntryMode.GENERIC)
+        return merged
+
+    def watch_calls(self, node: int, called: Callable[[frozenset[AbstractValue]], None],
+                    escaped: Callable[[], None]) -> None:
+        """Tells called the functions and builtins node gains, but for the escaped ones (Escaped), and calls escaped
+        once node holds the bit of those instead: what a call does for each escaped function is the same in every
+        call whose callees hold the bit, so it is done once for all of them as they escape."""
+        held = False
+
+        def gained(bits: int) -> None:
+            nonlocal held
+            if not held and bits & self.top_bit.get(FUN, 0):
+                held = True
+                escaped()
+            functions = bits & self.kind_bits[FUN]
+            if functions:
+                called(self.decode(functions))
+        self.watch(node, _Tops(gained))
+
+    def watch_escaped(self, react: Callable[[frozenset[AbstractValue]], None]) -> None:
+        """Tells react the escaped functions and builtins (Escaped) the root holds, and each it gains."""
+        assert self.top_root is not None, "watching the escaped functions before any escaped"
+
+        def gained(bits: int) -> None:
+            functions = bits & self.kind_bits[FUN]
+            if functions:
+                react(self.decode(functions))
+        self.watch(self.top_root, _Bits(gained))
 
     def own_call(self, key: tuple[object, ...]) -> Optional[tuple[Context, ir.Value]]:
         """The context and call of a key a call or operator calls its own callees with."""
@@ -3473,9 +3527,11 @@ class _Solver:
                 merged = True
                 # only whether it merged matters from here, and the watcher keeps the set for the rest of the solve
                 reached.clear()
+                self.unfollow(watcher)
                 self.megamorphic(key, callee, args, result, accept)
                 return
             self.keep_apart(_CallsApart(key, tuple(accepted), args, result, lambda: not merged))
+        watcher = id(react)
         self.watch(callee, react)
 
     def megamorphic(self, key: tuple, callee: int, args: list[int], result: tuple,

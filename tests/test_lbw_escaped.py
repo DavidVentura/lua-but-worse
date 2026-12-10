@@ -1,7 +1,10 @@
 """Values a cart stores into the global table under a computed string key have escaped: any read of a global can give
 them. A node they reach by edges letting all of a kind through holds one bit for the kind's escaped values rather than
 each (valueflow.Escaped), which every rule reading it sees as the values themselves."""
+import pytest
+
 from conftest import EVALUATOR
+from lbw.effect_facts import WriteItem
 from lbw.solution import compare, dump, main, to_json
 from lbw import ir, valueflow
 from lbw.valueflow import EscapedTables, Num, Primitive, Shuffled, Str, Table, Worklist
@@ -124,3 +127,82 @@ def test_escaped_table_accesses_are_the_same_in_any_order_the_solve_takes_its_wo
         other = dump(EVALUATOR, TABLES, "tables", [], order)
         assert compare(queued, other) == [], order
         assert to_json(other) == to_json(queued), order
+
+
+# more escaped functions than a call reaches before it is merged with the other megamorphic calls, two builtins
+# among them, and one escaping only after the call is made
+MANY = 70
+CALLED_THROUGH_ESCAPED = "\n".join(f"function f{i}(t, u) t.a{i} = 1 g{i} = u end" for i in range(MANY)) + f'''
+fs = {{{", ".join(f"f{i}" for i in range(MANY))}, add, rawset}}
+function late(t) t.late = 1 late_global = t end
+function run(name, t, u) _ENV[name](t, u) end
+function _init()
+    for i = 1, #fs do _ENV["n"..i] = fs[i] end
+    local t = {{}}
+    run("n"..flr(rnd(9)), t, t)
+    printh(t.a1)
+end
+function _update()
+    _ENV["l"..flr(rnd(2))] = late
+end
+'''
+
+
+def run_effects(source, name, order=Worklist.QUEUED):
+    found = dump(EVALUATOR, source, name, [], order)
+    run = next(function for function, place in found.places.items() if "run" in place)
+    return found, found.sets["effects"][run], found.sets["table writes"][run]
+
+
+def test_a_merged_call_through_escaped_functions_does_what_each_of_them_does():
+    _, effects, writes = run_effects(CALLED_THROUGH_ESCAPED, "many")
+    # each function's write to its first parameter's table and to its global, the one escaping last's too
+    assert {"table write p1", "global write g0", f"global write g{MANY - 1}", "global write late_global"} <= effects
+    # add appends to its first argument, rawset writes any key of it
+    assert "array write p1" in effects
+    assert any(write.startswith("passed p1 ") and write.endswith(" ANY") for write in writes)
+
+
+# a global no write names can be any escaped value, which is only rawset here: called, it gets the bit standing for it
+WRITTEN_THROUGH_ESCAPED_BUILTIN = '''
+function inner(t) maybe_set(t, "x", "two") end
+function run(t)
+    inner(t)
+    return t.x
+end
+function _init()
+    _ENV["r"..flr(rnd(2))] = rawset
+    printh(run({}))
+end
+'''
+
+
+def effect_flows(monkeypatch, source, name):
+    flows = []
+    solve = valueflow.solve
+    monkeypatch.setattr(valueflow, "solve", lambda *given, **named: flows.append(solve(*given, **named)) or flows[-1])
+    dump(EVALUATOR, source, name, [])
+    return [{key: frozenset(flow.effect_flow.members(bits)) for key, bits in flow.effect_flow.bits.items()}
+            for flow in flows]
+
+
+@pytest.mark.parametrize("source, written", [(CALLED_THROUGH_ESCAPED, b"late"), (WRITTEN_THROUGH_ESCAPED_BUILTIN, b"x")],
+                         ids=["functions", "builtin"])
+def test_the_escaped_call_does_for_each_call_what_calling_each_escaped_function_and_builtin_would(monkeypatch, source,
+                                                                                                    written):
+    shared = effect_flows(monkeypatch, source, "shared")
+    # each call told each escaped function and builtin itself, never the bit standing for them
+    monkeypatch.setattr(valueflow._Solver, "watch_calls", lambda self, node, called, escaped: self.watch(node, called))
+    each = effect_flows(monkeypatch, source, "each")
+    assert shared == each
+    assert any(isinstance(item, WriteItem) and item.key == written
+               for flow in shared for items in flow.values() for item in items)
+
+
+def test_calls_through_escaped_functions_do_the_same_in_any_order_the_solve_takes_its_work_in():
+    for source, name in ((CALLED_THROUGH_ESCAPED, "many"), (WRITTEN_THROUGH_ESCAPED_BUILTIN, "written")):
+        queued = run_effects(source, name)[0]
+        for order in (Worklist.REVERSED, Shuffled(1), Shuffled(2)):
+            other = run_effects(source, name, order)[0]
+            assert compare(queued, other) == [], (name, order)
+            assert to_json(other) == to_json(queued), (name, order)
