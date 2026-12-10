@@ -878,6 +878,24 @@ def test_invalid_metatable_assignment_does_not_continue():
     assert flow.global_("reached") == frozenset()
 
 
+def test_setmetatable_called_through_a_value_installs_only_a_table_or_nil_on_a_table():
+    # pico-8 raises for a first argument that isn't a table and a second that is neither nil nor a table
+    flow, _ = solved('''
+    set = _ENV["setmeta".."table"]
+    t, mt = {}, {}
+    function a() bad = set(t, 5) end
+    function b() wrong = set("x", mt) end
+    function c() set(t, print) reached = 1 end
+    function main()
+      set(t, mt)
+      a() b() c()
+    end
+    ''')
+    (site,) = sites(flow.global_("t"))
+    assert flow.metatable(site) == {Table(s) for s in sites(flow.global_("mt"))}
+    assert flow.global_("bad") == flow.global_("wrong") == flow.global_("reached") == frozenset()
+
+
 def test_direct_entry_parameters_exclude_indirect_callers():
     flow, infos = solved('''
     function id(x) return x end

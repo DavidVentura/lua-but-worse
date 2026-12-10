@@ -5629,7 +5629,7 @@ class _Solver:
                 self.add_count(result, VARYING)
                 return
             self.add_count(result, ResultCount(int(entry.entry.result.name != "NONE")))
-        if name not in ("assert", "coresume", "yield"):
+        if name not in ("assert", "coresume", "yield", "setmetatable"):
             self.add(normal, {Primitive.TRUE})
         # a call in the cart is a site of its own; a builtin the cart's values make run elsewhere (as __index, from
         # foreach) shares one per builtin, so the tables it makes can't make it run somewhere new forever
@@ -5656,8 +5656,20 @@ class _Solver:
                 self.watch(args[named], self.cart_named)
             match name:
                 case "setmetatable":
-                    self.each_table(args[0], lambda s: self.edge(args[1], self.metatable(s)))
-                    self.edge(args[0], out[0])
+                    # pico-8 raises for a first argument that isn't a table and a second that is neither nil nor a
+                    # table, so a call through a value reaching it with anything else installs and gives nothing
+                    given = self.node(("set tables", key))
+                    installing = self.node(("set metatables", key))
+                    self.watch(args[0], _Bits(lambda new: self.add_bits(given, new & self.table_bits)))
+                    self.watch(args[1], _Bits(lambda new: self.add_bits(installing, new & (self.table_bits | self.nil_bit))))
+                    self.each_table(given, lambda s: self.edge(installing, self.metatable(s)))
+
+                    def installed(_new: int) -> None:
+                        if self.bits_held(given) and self.bits_held(installing) and self.once(("set result", key)):
+                            self.edge(given, out[0])
+                            self.add(normal, {Primitive.TRUE})
+                    self.watch(given, _Bits(installed))
+                    self.watch(installing, _Bits(installed))
                     nil_after(1)
                 case "getmetatable":
                     def unset(new):
