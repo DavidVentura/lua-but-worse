@@ -130,7 +130,7 @@ class Tables(Arguments):
         return ElementKey(self.number_c(key), integer)
 
     def read_elements(self, owner: ir.Value) -> Optional[Kept]:
-        return read_elements(self.flow.shape(owner), self.flow.get(owner), self.cart.elements_of)
+        return read_elements(self.flow.shape(owner), self.flow.get(owner), self.cart.elements_read)
 
     def set_index(self, owner: ir.Value, key: ir.Value, value: ir.Value, reach: Reach) -> None:
         match index_write(owner, key, reach, self.flow, self.is_num, self.writes):

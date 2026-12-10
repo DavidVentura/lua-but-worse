@@ -329,12 +329,12 @@ class Renderer:
                                            self.cart.dispatches[self.info.index],
                                            self.cart.type_summaries.globals.keys(), self.cart.is_builtin))
         self.iterator_plans = iterator_plans(self.function, self.flow, self.walks, self.cart.borrowed_loops, self.locals,
-                                             self.definitions, self.cart.elements_of)
+                                             self.definitions, self.cart.elements_read)
         self.reprs = representations(self.function, self.info, self.flow, self.definitions, self.uses, self.bundles,
                                      self.locals, self.owners, self.borrows, self.idioms, self.walks,
                                      self.iterator_plans, self.call_plans,
                                      self.native_entry.result if self.native_entry is not None else None,
-                                     CartReads(self.cart.fields, self.cart.tables, self.cart.elements_of,
+                                     CartReads(self.cart.fields, self.cart.tables, self.cart.elements_read,
                                                self.cart.type_summaries.globals.keys(), self.cart.is_builtin,
                                                self.cart.dispatches[self.info.index],
                                                Routing(self.flow, self.definitions, self.cart.direct.keys(),

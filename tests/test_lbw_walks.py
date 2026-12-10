@@ -55,7 +55,7 @@ def plans(source, name):
     emitter = emitted_function(source, name)
     walks = walk_steps(emitter.function, emitter.flow, emitter.cart.borrowed_loops)
     return list(iterator_plans(emitter.function, emitter.flow, walks, emitter.cart.borrowed_loops, emitter.locals,
-                               emitter.definitions, emitter.cart.elements_of).values())
+                               emitter.definitions, emitter.cart.elements_read).values())
 
 
 def test_an_all_loop_over_tables_whose_body_only_reads_lends_each_element():

@@ -96,7 +96,7 @@ def _lends_element(function: ir.Function[ir.Lowered], state: ir.Value, borrowed_
 
 def iterator_plans(function: ir.Function[ir.Lowered], facts: FunctionFacts, walks: Mapping[ir.Value, WalkStep],
                    borrowed_loops: AbstractSet[int], held: Bindings, defined: Definitions,
-                   elements_of: Callable[[int], Elements]) -> Mapping[ir.Value, IteratorPlan]:
+                   elements_read: Callable[[frozenset[int]], Elements]) -> Mapping[ir.Value, IteratorPlan]:
     """How each loop over an iterator steps, by its state."""
     plans: dict[ir.Value, IteratorPlan] = {}
     for block in function.blocks:
@@ -107,7 +107,7 @@ def iterator_plans(function: ir.Function[ir.Lowered], facts: FunctionFacts, walk
                 walked = _walked(facts.get(op.table))
                 borrowed = walked == Walked.TABLES and _lends_element(function, op.result, borrowed_loops, held, defined)
                 # the typed steps take only a table or nil
-                elements = read_elements(facts.shape(op.table), facts.get(op.table), elements_of) \
+                elements = read_elements(facts.shape(op.table), facts.get(op.table), elements_read) \
                     if only(facts.get(op.table), TAB | NIL) else None
                 plans[op.result] = AllWalk(walked, borrowed, elements, not borrowed and walked != Walked.STRINGS)
             elif op.result in walks:

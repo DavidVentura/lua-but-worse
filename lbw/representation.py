@@ -88,7 +88,7 @@ class CartReads:
     """What deciding how values are held reads of the cart."""
     fields: FieldCode
     tables: access.Tables
-    elements_of: Callable[[int], Elements]
+    elements_read: Callable[[frozenset[int]], Elements]
     # the cart's globals the analyses know, read from their slot
     globals: AbstractSet[str]
     is_builtin: Callable[[str], bool]
@@ -349,7 +349,7 @@ class _Representer:
         if not self.is_num(key):
             self.define(result, Repr.VALUE)
             return
-        kind = read_elements(self.facts.shape(owner), self.facts.get(owner), self.cart.elements_of)
+        kind = read_elements(self.facts.shape(owner), self.facts.get(owner), self.cart.elements_read)
         if kind is None:
             self.define(result, Repr.VALUE)
             return

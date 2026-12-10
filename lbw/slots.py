@@ -185,13 +185,13 @@ def joined(kept: Sequence[Elements]) -> Elements:
     return reduce(join, kept, empty)
 
 
-def read_elements(shapes: Shapes, types: int, elements_of: Callable[[int], Elements]) -> Optional[Kept]:
+def read_elements(shapes: Shapes, types: int, elements_read: Callable[[frozenset[int]], Elements]) -> Optional[Kept]:
     """What a read of an element of the tables a value of these shapes and types can be reads the array parts of
     every one as (join); None, for the generic access, when no one kind reads them all. Its typed versions hand
     anything that isn't a table to the generic access just as it would go, so the value can be anything else too."""
     if shapes.unknown or not shapes.sites or not types & TAB:
         return None
-    found = joined([elements_of(site) for site in shapes.sites])
+    found = elements_read(shapes.sites)
     match found:
         case Bound.MIXED:
             return None

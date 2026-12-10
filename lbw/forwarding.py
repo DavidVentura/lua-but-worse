@@ -244,10 +244,10 @@ class _Fields:
         self.idom: Optional[dict[int, int]] = None
         self.forwards: dict[int, Optional[Forward]] = {}
 
-    def may_alias(self, function: ir.Function[ir.Solved]) -> dict[ir.Value, object]:
-        """By value, what names every value that some point could know is the same as it, through any of the
-        function's code: a write through one of them changes what the others are known to hold, wherever it isn't
-        known which of them is the same as the table written."""
+    def may_alias(self, function: ir.Function[ir.Solved]) -> dict[ir.Value, frozenset[ir.Value]]:
+        """By value, every value that some point could know is the same as it, through any of the function's code: a
+        write through one of them changes what the others are known to hold, wherever it isn't known which of them is
+        the same as the table written."""
         parent: dict[object, object] = {}
 
         def find(item: object) -> object:
@@ -267,7 +267,17 @@ class _Fields:
                         union(value, ("local", binding))
                     case ir.Alias(result, value) | ir.SetMetatable(result, value, _) | ir.Pick(result, value, 0):
                         union(result, value)
-        return {item: find(item) for item in parent if isinstance(item, ir.Value)}
+        classes: dict[object, list[ir.Value]] = {}
+        for item in list(parent):
+            if isinstance(item, ir.Value):
+                classes.setdefault(find(item), []).append(item)
+        aliases: dict[ir.Value, frozenset[ir.Value]] = {}
+        for root, members in classes.items():
+            if isinstance(root, ir.Value):
+                members.append(root)
+            if len(members) > 1:
+                aliases.update(dict.fromkeys(members, frozenset(members)))
+        return aliases
 
     def take(self, source: int, target: int) -> None:
         """Takes the edge from source to target too."""
@@ -341,9 +351,14 @@ class _Fields:
                 table, name = known.first(owner), self.constants[key]
                 # a table some point knows to be this one, which this point doesn't, may be: what the field held
                 # there would otherwise be known here but not there, where more is known
-                aliases = self.aliases.get(table, table)
-                for field in [field for field in known.fields if field[1] == name and field[0] != table
-                              and self.aliases.get(field[0], field[0]) == aliases]:
+                aliases = self.aliases.get(table, frozenset())
+                # a local stored to again and again gathers many values, while few fields are known at most points
+                if len(aliases) <= len(known.fields):
+                    stale = [(alias, name) for alias in aliases if alias != table and (alias, name) in known.fields]
+                else:
+                    stale = [field for field in known.fields
+                             if field[1] == name and field[0] != table and field[0] in aliases]
+                for field in stale:
                     del known.fields[field]
                 known.fields[table, name] = frozenset({known.first(value)})
 

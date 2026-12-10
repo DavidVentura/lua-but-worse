@@ -47,7 +47,7 @@ from .fieldcode import FieldCode, HeldTables
 from .ownership import Lifetimes
 from .frame_tables import (FrameTable, calling_into_arena, frame_table, lendable, own_frame_sites,
                            written_after_building)
-from .slots import Counts, Elements, Held, Kept, Layout, SlotKind, arrangements, element_kind, stored
+from .slots import Counts, Elements, Held, Kept, Layout, SlotKind, arrangements, element_kind, joined, stored
 from .resumable import resumable_functions
 from .results import ResultCount, VARYING
 from .resolve import EnvRef, FunctionInfo, GlobalRef, Resolution, Var, resolve
@@ -773,6 +773,13 @@ class CartGen:
             return self.arranged[keys].elements
         return self.element_kinds.get(site, Kept.of(SlotKind.BOXED))
 
+    def elements_read(self, sites: frozenset[int]) -> Elements:
+        """What a read of the array parts of the tables these sites build reads them as (slots.joined)."""
+        found = self.sites_elements.get(sites)
+        if found is None:
+            found = self.sites_elements[sites] = joined([self.elements_of(site) for site in sites])
+        return found
+
     def keeps_sizes(self, site: int) -> bool:
         """Whether the tables a constructor site builds keep the sizes Lua gives their parts (rt_keep_sizes). A
         folding cart's all do, as what it gives the compiler can become any site's tables."""
@@ -935,6 +942,8 @@ class CartGen:
         self.element_kinds = {site: Kept.of(SlotKind.BOXED) if site in boxed_elements
                               else element_kind(elements.get(site, self.held(frozenset())))
                               for site in built}
+        # every read of an element through a value of the same sites joins the same array parts
+        self.sites_elements: dict[frozenset[int], Elements] = {}
         bodies = [FunctionEmitter(self, info, self.function_name(info), function, role).generate()
                   for info, function, role in emitted]
         # before the constants are counted: the _ENV table names every global by a cart string
