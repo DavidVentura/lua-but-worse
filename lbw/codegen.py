@@ -424,6 +424,7 @@ class CartGen:
         self.functions_out: list[list[str]] = []
         defined = self.defined_once()
         self.init = defined.get("_init")
+        self.init_runs_once = self.init is not None and engine_runs_init_once(chunk, res, self.init)
         self.known_globals = self.find_known_globals(defined)
         # the global _ENV is a table only for carts that name it
         self.uses_env = any(isinstance(b, GlobalRef) and b.name == "_ENV" for b in res.bindings.values())
@@ -906,7 +907,7 @@ class CartGen:
         self.framed = framed
         # the evaluator calls a folding cart's functions as it folds them, rather than the engine calling _init once
         once = [self.res.main.index] + ([self.init.index] if self.init is not None and self.hosted is None
-                                        and engine_runs_init_once(self.chunk, self.res, self.init) else [])
+                                        and self.init_runs_once else [])
         pinned = pinned_sites(self.lowered_functions, once, self.flow, framed)
         self.pinned = {site: handle for handle, site in enumerate(pinned)}
         plans: dict[int, list[ir.Function[ir.Lowered]]] = {}
@@ -1023,7 +1024,7 @@ class CartGen:
         foldable = foldable_functions(self.res, defined, self.is_builtin, frozenset(name for name, _ in invariants),
                                       Effects.CONSOLE)
         start = Start(self.chunk, self.res, defined, self.is_builtin,
-                      start_functions(self.res, defined, self.is_builtin), constant(pure_folder))
+                      start_functions(self.res, defined, self.is_builtin), constant(pure_folder), self.init_runs_once)
         starting = start_reached(start)
         seeds = start_seeds(start) if starting else ()
         if foldable == pure and not starting:

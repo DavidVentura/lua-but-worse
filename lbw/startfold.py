@@ -53,6 +53,8 @@ class Start:
     uses: dict[str, GlobalUse]
     # the value of a constant expression, as a call the compiler works out or the literal gives
     fold_constant: Callable[[str, tuple[Folded, ...]], Optional[Evaluation]]
+    # whether the cart has an _init that only the engine calls (engine_runs_init_once)
+    init_runs_once: bool
 
 
 def start_seeds(start: Start) -> tuple[tuple[str, Folded], ...]:
@@ -78,33 +80,30 @@ def start_reached(start: Start) -> frozenset[str]:
 
 def start_statements(start: Start) -> list[ast.Stmt]:
     init = start.defined.get("_init")
-    body = list(init.definition.body.stmts) if init is not None and init_runs_once(start) else []
+    body = list(init.definition.body.stmts) if init is not None and start.init_runs_once else []
     return list(start.chunk.stmts) + body
 
 
 def starts_straight(start: Start) -> bool:
     """Whether the cart starts by running the main chunk and then _init, each once from top to bottom."""
-    if "_init" not in start.defined or not init_runs_once(start):
+    if not start.init_runs_once:
         return False
     # a goto may go back to a label at the top of either, running what the walk saw run once again
     return not any(isinstance(stmt, ast.Label) for stmt in start_statements(start))
 
 
-def init_runs_once(start: Start) -> bool:
-    return engine_runs_init_once(start.chunk, start.res, start.defined["_init"])
-
-
 def engine_runs_init_once(chunk: ast.Block, res: Resolution, init: FunctionInfo) -> bool:
     """Whether only the engine calls _init: once, after the main chunk."""
     definition = init.node
+    env, named = GlobalRef("_ENV"), GlobalRef("_init")
     for node in res.syntax.nodes(chunk):
         if not isinstance(node, ast.Name):
             continue
         binding = res.binding(node)
         # through _ENV the cart may reach _init by a name it builds
-        if isinstance(binding, EnvRef) or binding == GlobalRef("_ENV"):
+        if isinstance(binding, EnvRef) or binding == env:
             return False
-        if binding == GlobalRef("_init") and not defines(chunk, node, definition):
+        if binding == named and not defines(chunk, node, definition):
             return False
     return True
 
