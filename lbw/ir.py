@@ -1,7 +1,8 @@
+import operator
 from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from functools import cached_property
-from typing import Callable, Generic, Iterator, Optional, Sequence, TypeVar, Union
+from typing import TYPE_CHECKING, Callable, Generic, Iterator, NoReturn, Optional, Sequence, TypeVar, Union
 
 from . import ast, p8scii
 from .evaluate import Evaluation, Folded, FoldedTable, LuaSizes, Scalar, constructor_sizes
@@ -29,9 +30,46 @@ class Lowered:
 Stage = TypeVar("Stage", Solved, Lowered)
 
 
-@dataclass(frozen=True)
-class Value:
-    index: int
+# a tuple underneath, so hashing one, as every dict and set of values does, runs no Python. Its hash is hash((index,)),
+# which the order sets of values are walked in follows. Only a Value equals a Value, and what a tuple does but a value
+# can't raises
+class Value(tuple[int]):
+    __slots__ = ()
+    __match_args__ = ("index",)
+
+    def __new__(cls, index: int) -> "Value":
+        return tuple.__new__(cls, (index,))
+
+    if TYPE_CHECKING:
+        @property
+        def index(self) -> int: ...  # type: ignore[override]
+    else:
+        index = property(operator.itemgetter(0))
+
+    __hash__ = tuple.__hash__
+
+    def __eq__(self, other: object) -> bool:
+        return self is other or type(other) is Value and tuple.__eq__(self, other)
+
+    def __ne__(self, other: object) -> bool:
+        return not self.__eq__(other)
+
+    def __lt__(self, other: object) -> bool:
+        return NotImplemented
+
+    __le__ = __gt__ = __ge__ = __lt__
+
+    def __iter__(self) -> NoReturn:
+        raise TypeError("a Value isn't a sequence")
+
+    def __contains__(self, item: object) -> NoReturn:
+        raise TypeError("a Value isn't a sequence")
+
+    def __getnewargs__(self) -> tuple[int]:
+        return (self[0],)
+
+    def __repr__(self) -> str:
+        return f"Value(index={self[0]})"
 
 
 @dataclass(frozen=True)

@@ -1106,7 +1106,7 @@ def _fact_context(key: tuple[object, ...]) -> Optional["Context"]:
     for part in key:
         if isinstance(part, Context):
             return part if part.site[0] == "facts" else None
-        if isinstance(part, tuple):
+        if type(part) is tuple:
             found = _fact_context(part)
             if found is not None:
                 return found
@@ -1115,7 +1115,7 @@ def _fact_context(key: tuple[object, ...]) -> Optional["Context"]:
 
 def _syntactic(key: tuple[object, ...]) -> tuple[object, ...]:
     """A call's key as the source has it, each context of the caller as its function."""
-    return tuple(part.function if isinstance(part, Context) else _syntactic(part) if isinstance(part, tuple) else part
+    return tuple(part.function if isinstance(part, Context) else _syntactic(part) if type(part) is tuple else part
                  for part in key)
 
 
@@ -2445,7 +2445,7 @@ class _Solver:
         stands for every call merged in it."""
         if isinstance(key, Context):
             return key
-        if not isinstance(key, tuple):
+        if type(key) is not tuple:
             return None
         for part in key:
             if isinstance(part, str) and part == MERGED[0]:
@@ -2504,7 +2504,7 @@ class _Solver:
         return None
 
     def write_point(self, key):
-        if isinstance(key, tuple):
+        if type(key) is tuple:
             for i, item in enumerate(key[:-1]):
                 if isinstance(item, Context):
                     point = self.operation_points.get((item, key[i + 1]))

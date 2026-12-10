@@ -34,7 +34,7 @@ def node_lasts(key: tuple[object, ...], captured: AbstractSet[int]) -> bool:
     """Whether what the node of key holds outlasts the call whose run it belongs to: captured holds the ids of the
     variables closures capture."""
     head = key[0]
-    if isinstance(head, tuple):
+    if type(head) is tuple:
         return head[0] not in CALL_BUNDLES
     if head == "var":
         return key[1] in captured
