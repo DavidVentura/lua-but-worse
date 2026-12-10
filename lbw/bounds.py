@@ -10,7 +10,7 @@ and products of those. An end given by `#t` holds only for an access of that sam
 t is neither reassigned nor captured, so every `#t` and every access is of one table.
 """
 from dataclasses import dataclass
-from typing import Optional
+from typing import Generic, Optional
 
 from . import ir
 from .loops import Domain, domains
@@ -132,72 +132,74 @@ class Bounds:
     conditions: dict[ir.Value | int, frozenset[Condition]]
 
 
-def access_bounds(function: ir.Function[ir.Stage]) -> Bounds:
-    definitions = {result: op for block in function.blocks for op in block.operations for result in ir.results(op)}
-    # each steady local's stores: its declaration's, or each step's for a loop variable
-    stores: dict[Var, list[ir.Value]] = {}
-    for block in function.blocks:
-        for op in block.operations:
-            if isinstance(op, ir.Store) and (var := _steady(op.binding)) is not None:
-                stores.setdefault(var, []).append(op.value)
-    # each loop's key, which the body stores in its variable
-    keyed = {domain.key: domain for domain in domains(function) if domain.key is not None}
-    found: dict[ir.Value, Optional[Bound]] = {}
-    needs: dict[ir.Value, frozenset[Condition]] = {}
+class _Ranges(Generic[ir.Stage]):
+    def __init__(self, function: ir.Function[ir.Stage]):
+        self.definitions: dict[ir.Value, ir.Operation[ir.Stage]] = {
+            result: op for block in function.blocks for op in block.operations for result in ir.results(op)}
+        # each steady local's stores: its declaration's, or each step's for a loop variable
+        self.stores: dict[Var, list[ir.Value]] = {}
+        for block in function.blocks:
+            for op in block.operations:
+                if isinstance(op, ir.Store) and (var := _steady(op.binding)) is not None:
+                    self.stores.setdefault(var, []).append(op.value)
+        # each loop's key, which the body stores in its variable
+        self.keyed: dict[ir.Value, Domain[ir.Stage]] = {
+            domain.key: domain for domain in domains(function) if domain.key is not None}
+        self.found: dict[ir.Value, Optional[Bound]] = {}
+        self.needs: dict[ir.Value, frozenset[Condition]] = {}
+        # each generic for's key, from 1 to the length of the table it walks if it turns out to be ipairs' loop,
+        # which walks the call's argument, or inext's, which walks the state
+        self.walked: dict[ir.Value, tuple[Condition, Var]] = {}
+        steps = {op.start: op.result for block in function.blocks for op in block.operations
+                 if isinstance(op, ir.IterationStep)}
+        picks = {op.bundle: op.result for block in function.blocks for op in block.operations
+                 if isinstance(op, ir.IterationPick) and op.index == 0}
+        for block in function.blocks:
+            for op in block.operations:
+                if not isinstance(op, ir.IterationStart):
+                    continue
+                step = steps.get(op.result)
+                pick = picks.get(step) if step is not None else None
+                if pick is None:
+                    continue
+                for kind, table in ((ir.IteratorKind.IPAIRS, op.argument), (ir.IteratorKind.INEXT, op.invariant)):
+                    walked_local = self.local(table) if table is not None else None
+                    if walked_local is not None:
+                        self.walked[pick] = ((op.loop, kind), walked_local)
+                        break
 
-    def local(value: ir.Value) -> Optional[Var]:
-        op = definitions.get(value)
+    def local(self, value: ir.Value) -> Optional[Var]:
+        op = self.definitions.get(value)
         return _steady(op.binding) if isinstance(op, ir.Load) else None
 
-    def constant(value: ir.Value) -> object:
-        op = definitions.get(value)
+    def constant(self, value: ir.Value) -> object:
+        op = self.definitions.get(value)
         return op.value if isinstance(op, ir.Constant) else None
 
-    # each generic for's key, from 1 to the length of the table it walks if it turns out to be ipairs' loop, which
-    # walks the call's argument, or inext's, which walks the state
-    walked: dict[ir.Value, tuple[Condition, Var]] = {}
-    steps = {op.start: op.result for block in function.blocks for op in block.operations
-             if isinstance(op, ir.IterationStep)}
-    picks = {op.bundle: op.result for block in function.blocks for op in block.operations
-             if isinstance(op, ir.IterationPick) and op.index == 0}
-    for block in function.blocks:
-        for op in block.operations:
-            if not isinstance(op, ir.IterationStart):
-                continue
-            step = steps.get(op.result)
-            pick = picks.get(step) if step is not None else None
-            if pick is None:
-                continue
-            for kind, table in ((ir.IteratorKind.IPAIRS, op.argument), (ir.IteratorKind.INEXT, op.invariant)):
-                walked_local = local(table) if table is not None else None
-                if walked_local is not None:
-                    walked[pick] = ((op.loop, kind), walked_local)
-                    break
-
-    def loop(domain: Domain[ir.Stage]) -> Optional[Bound]:
+    def loop(self, domain: Domain[ir.Stage]) -> Optional[Bound]:
         """What a loop's key can be, from the keys its domain visits."""
         match domain.visit:
             case ir.Visit.COUNT:
                 assert domain.count is not None
-                return counted(domain.count)
+                return self.counted(domain.count)
             case ir.Visit.SEQUENCE:
                 # ipairs stops at the first missing element, so at most at #t, the end of a table with no holes,
                 # which is all a read the bound holds for can find its element in
-                table = local(domain.source) if domain.source is not None else None
+                table = self.local(domain.source) if domain.source is not None else None
                 return Bound(Edge(1), Edge(0, table), positions=True) if table is not None else None
         # pairs gives any key, and all() gives none
         return None
 
-    def counted(state: ir.NumericState[ir.Stage]) -> Optional[Bound]:
+    def counted(self, state: ir.NumericState[ir.Stage]) -> Optional[Bound]:
         """What a numeric for's variable can be: start plus whole steps, so an integer when start is, never past
         stop."""
-        step, start = _integer(constant(state.step)), range_of(state.start)
+        step, start = _integer(self.constant(state.step)), self.range_of(state.start)
         if step is None or step == 0 or start is None:
             return None
-        stop = range_of(state.stop)
+        stop = self.range_of(state.stop)
         if stop is None:
             # a stop between integers: the last step is the integer on start's side of it
-            signed = _signed(constant(state.stop))
+            signed = _signed(self.constant(state.stop))
             if signed is None:
                 return None
             end = signed >> 16 if step > 0 else -((-signed) >> 16)
@@ -208,39 +210,39 @@ def access_bounds(function: ir.Function[ir.Stage]) -> Bounds:
             return Bound(start.low, stop.high, stride)
         return Bound(stop.low, start.high, stride, from_high=stride > 1)
 
-    def range_of(value: ir.Value) -> Optional[Bound]:
-        if value in found:
-            return found[value]
+    def range_of(self, value: ir.Value) -> Optional[Bound]:
+        if value in self.found:
+            return self.found[value]
         # a value defined through itself has no range, rather than recursing forever
-        found[value] = None
-        needs[value] = frozenset()
-        found[value] = result = compute(value)
+        self.found[value] = None
+        self.needs[value] = frozenset()
+        self.found[value] = result = self.compute(value)
         return result
 
-    def needed(*values: ir.Value) -> frozenset[Condition]:
-        return frozenset().union(*(needs.get(value, frozenset()) for value in values))
+    def needed(self, *values: ir.Value) -> frozenset[Condition]:
+        return frozenset().union(*(self.needs.get(value, frozenset()) for value in values))
 
-    def stored(value: ir.Value) -> Optional[Bound]:
-        if value in keyed:
-            return loop(keyed[value])
-        if value in walked:
-            condition, table = walked[value]
-            needs[value] = frozenset({condition})
+    def stored(self, value: ir.Value) -> Optional[Bound]:
+        if value in self.keyed:
+            return self.loop(self.keyed[value])
+        if value in self.walked:
+            condition, table = self.walked[value]
+            self.needs[value] = frozenset({condition})
             return Bound(Edge(1), Edge(0, table), positions=True)
-        return range_of(value)
+        return self.range_of(value)
 
-    def compute(value: ir.Value) -> Optional[Bound]:
-        op = definitions.get(value)
+    def compute(self, value: ir.Value) -> Optional[Bound]:
+        op = self.definitions.get(value)
         match op:
             case ir.Constant(_, bits) if (integer := _integer(bits)) is not None:
                 return Bound(Edge(integer), Edge(integer))
-            case ir.Load() if (loaded := local(value)) is not None:
-                sources = stores.get(loaded, [])
-                stored_ranges = [stored(v) for v in sources]
+            case ir.Load() if (loaded := self.local(value)) is not None:
+                sources = self.stores.get(loaded, [])
+                stored_ranges = [self.stored(v) for v in sources]
                 ranges = [r for r in stored_ranges if r is not None]
                 if not ranges or len(ranges) != len(stored_ranges):
                     return None
-                needs[value] = needed(*sources)
+                self.needs[value] = self.needed(*sources)
                 if len(ranges) == 1:
                     return ranges[0]
                 low, high = ranges[0].low, ranges[0].high
@@ -250,56 +252,59 @@ def access_bounds(function: ir.Function[ir.Stage]) -> Bounds:
                         return None
                     low, high = joined_low, joined_high
                 return Bound(low, high, positions=any(r.positions for r in ranges))
-            case ir.Compute(_, ir.Operator.LENGTH, (table,)) if (measured := local(table)) is not None:
+            case ir.Compute(_, ir.Operator.LENGTH, (table,)) if (measured := self.local(table)) is not None:
                 return Bound(Edge(0, measured), Edge(0, measured))
             case ir.Compute(_, ir.Operator.ADD, (a, b)):
-                ra, rb = range_of(a), range_of(b)
+                ra, rb = self.range_of(a), self.range_of(b)
                 if ra is None or rb is None:
                     return None
-                needs[value] = needed(a, b)
+                self.needs[value] = self.needed(a, b)
                 if rb.constant():
                     return ra.shifted(rb.low.offset, rb.high.offset)
                 if ra.constant():
                     return rb.shifted(ra.low.offset, ra.high.offset)
             case ir.Compute(_, ir.Operator.SUBTRACT, (a, b)):
-                ra, rb = range_of(a), range_of(b)
+                ra, rb = self.range_of(a), self.range_of(b)
                 if ra is None or rb is None or not rb.constant():
                     return None
-                needs[value] = needed(a, b)
+                self.needs[value] = self.needed(a, b)
                 return ra.shifted(-rb.high.offset, -rb.low.offset)
             case ir.Compute(_, ir.Operator.MULTIPLY, (a, b)):
-                ra, rb = range_of(a), range_of(b)
+                ra, rb = self.range_of(a), self.range_of(b)
                 if ra is None or rb is None or not ra.constant() or not rb.constant():
                     return None
-                needs[value] = needed(a, b)
+                self.needs[value] = self.needed(a, b)
                 products = [x * y for x in (ra.low.offset, ra.high.offset) for y in (rb.low.offset, rb.high.offset)]
                 return Bound(Edge(min(products)), Edge(max(products)))
             case ir.Alias(_, inner):
-                found_range = range_of(inner)
-                needs[value] = needed(inner)
+                found_range = self.range_of(inner)
+                self.needs[value] = self.needed(inner)
                 return found_range
         return None
 
-    def bound(owner: ir.Value, key: ir.Value) -> Optional[Bound]:
-        found_range = range_of(key)
+    def bound(self, owner: ir.Value, key: ir.Value) -> Optional[Bound]:
+        found_range = self.range_of(key)
         if found_range is None:
             return None
-        table = local(owner)
+        table = self.local(owner)
         if any(e.of is not None and e.of != table for e in (found_range.low, found_range.high)):
             return None
         return found_range
 
+
+def access_bounds(function: ir.Function[ir.Stage]) -> Bounds:
+    ranges = _Ranges(function)
     reads: dict[ir.Value, Bound] = {}
     writes: dict[int, Bound] = {}
     conditions: dict[ir.Value | int, frozenset[Condition]] = {}
     for block in function.blocks:
         for op in block.operations:
-            if isinstance(op, ir.LoadIndex) and (b := bound(op.owner, op.key)) is not None:
+            if isinstance(op, ir.LoadIndex) and (b := ranges.bound(op.owner, op.key)) is not None:
                 reads[op.result] = b
-                if needs[op.key]:
-                    conditions[op.result] = needs[op.key]
-            elif isinstance(op, ir.StoreIndex) and (b := bound(op.owner, op.key)) is not None:
+                if ranges.needs[op.key]:
+                    conditions[op.result] = ranges.needs[op.key]
+            elif isinstance(op, ir.StoreIndex) and (b := ranges.bound(op.owner, op.key)) is not None:
                 writes[id(op)] = b
-                if needs[op.key]:
-                    conditions[id(op)] = needs[op.key]
+                if ranges.needs[op.key]:
+                    conditions[id(op)] = ranges.needs[op.key]
     return Bounds(reads, writes, conditions)

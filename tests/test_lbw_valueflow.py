@@ -1,5 +1,7 @@
 """The whole-cart value flow (lbw/valueflow.py): what each variable, parameter and field can hold."""
+import gc
 import sys
+import weakref
 
 from lbw import ir, valueflow
 from lbw.cartfold import Folding
@@ -1128,6 +1130,8 @@ def test_tables_on_many_chains_are_followed_once_for_all_of_them(monkeypatch):
         solvers.append(self)
         init(self, *arguments)
     monkeypatch.setattr(valueflow._Solver, "__init__", capture)
+    # the test looks at the solver once solved, which empties it
+    monkeypatch.setattr(valueflow._Solver, "release", lambda self: None)
     levels, objects = 6, 40
     chain = ["local c0 = {} c0.__index = c0"] + [
         f"local c{i} = setmetatable({{}}, c{i - 1}) c{i}.__index = c{i}" for i in range(1, levels)]
@@ -1147,6 +1151,8 @@ def test_reads_through_the_global_table_are_told_from_the_bits_of_what_their_tab
         solvers.append(self)
         init(self, *arguments)
     monkeypatch.setattr(valueflow._Solver, "__init__", capture)
+    # the test looks at the solver once solved, which empties it
+    monkeypatch.setattr(valueflow._Solver, "release", lambda self: None)
     tables = "\n".join(f"add(every, {{x = {i}}})" for i in range(50))
     solved(f"""
     every = {{}}
@@ -1180,6 +1186,8 @@ def test_the_tables_whose_chain_reaches_the_global_table_are_found_going_over_ea
         solvers.append(self)
         init(self, *arguments)
     monkeypatch.setattr(valueflow._Solver, "__init__", capture)
+    # the test looks at the solver once solved, which empties it
+    monkeypatch.setattr(valueflow._Solver, "release", lambda self: None)
     levels, objects = 8, 60
     chain = ["local c0 = setmetatable({}, {__index = _ENV}) c0.__index = c0"] + [
         f"local c{i} = setmetatable({{}}, c{i - 1}) c{i}.__index = c{i}" for i in range(1, levels)]
@@ -1206,6 +1214,8 @@ def test_the_tables_reaching_the_global_table_kept_across_rounds_are_those_found
         solvers.append(self)
         init(self, *arguments)
     monkeypatch.setattr(valueflow._Solver, "__init__", capture)
+    # the test looks at the solver once solved, which empties it
+    monkeypatch.setattr(valueflow._Solver, "release", lambda self: None)
     solved("""
     speed = 1
     function main()
@@ -1247,6 +1257,8 @@ def test_a_call_made_in_every_context_of_its_caller_hands_its_callee_the_argumen
         solvers.append(self)
         init(self, *arguments)
     monkeypatch.setattr(valueflow._Solver, "__init__", capture)
+    # the test looks at the solver once solved, which empties it
+    monkeypatch.setattr(valueflow._Solver, "release", lambda self: None)
     callers = 30
     calls = "\n".join(f"printh(outer({{n={i}}}))" for i in range(callers))
     flow, infos = solved(f"""
@@ -1459,6 +1471,8 @@ def test_the_tables_of_every_chain_whose_index_can_be_a_function_are_found_in_on
         solvers.append(self)
         init(self, *arguments)
     monkeypatch.setattr(valueflow._Solver, "__init__", capture)
+    # the test looks at the solver once solved, which empties it
+    monkeypatch.setattr(valueflow._Solver, "release", lambda self: None)
     levels, objects = 6, 40
     chain = ["local c0 = setmetatable({}, {__index = function(t, k) return 'found' end}) c0.__index = c0"] + [
         f"local c{i} = setmetatable({{}}, c{i - 1}) c{i}.__index = c{i}" for i in range(1, levels)]
@@ -1480,6 +1494,8 @@ def test_what_getmetatable_gives_is_found_once_for_each_metatable(monkeypatch):
         solvers.append(self)
         init(self, *arguments)
     monkeypatch.setattr(valueflow._Solver, "__init__", capture)
+    # the test looks at the solver once solved, which empties it
+    monkeypatch.setattr(valueflow._Solver, "release", lambda self: None)
     metas, objects = 8, 40
     made = "\n".join(f"add(objects, setmetatable({{n = {i}}}, metas[flr(rnd({metas})) + 1]))" for i in range(objects))
     flow, _ = solved(f"""
@@ -1507,6 +1523,8 @@ def test_an_access_reading_many_tables_calls_their_index_functions_without_a_cal
         solvers.append(self)
         init(self, *arguments)
     monkeypatch.setattr(valueflow._Solver, "__init__", capture)
+    # the test looks at the solver once solved, which empties it
+    monkeypatch.setattr(valueflow._Solver, "release", lambda self: None)
     objects = 40
     made = "\n".join(f"add(objects, setmetatable({{n = {i}}}, mt))" for i in range(objects))
     flow, _ = solved(f"""
@@ -1656,3 +1674,41 @@ def test_a_factory_reading_back_a_field_it_set_keeps_its_table_apart_from_what_c
     end
     ''')
     assert flow.variable(variable(infos, "make", "r")) == {Primitive.NUMBER}
+
+
+def test_reference_counting_frees_the_solver_once_its_facts_are_taken():
+    # compiles pause collections, so whatever the solve built held in a cycle would stay until the compile ends
+    src = '''
+    proto={hit=function(self) self.n+=1 end}
+    function make() return setmetatable({n=0}, {__index=proto}) end
+    function _update()
+      local o=make()
+      o:hit()
+      local t={x=1}
+      t.x+=1
+      local co=cocreate(function(v) yield(t.x+v) end)
+      coresume(co, 2)
+      for k,v in pairs(t) do print(k..v) end
+    end
+    '''
+    tree = parse(src)
+    res = resolve(tree)
+    arguments = solving(tree, res)
+    held = []
+    finish = valueflow._finish
+
+    def finishing(solver):
+        held.extend(weakref.ref(part) for part in (solver, solver.absence, solver.effect_graph,
+                                                    solver.effect_graph.graph, solver.field_forwarding))
+        return finish(solver)
+    valueflow._finish = finishing
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        flow = valueflow.solve(*arguments)
+        assert held and not [ref for ref in held if ref() is not None]
+    finally:
+        valueflow._finish = finish
+        if enabled:
+            gc.enable()
+    assert flow.invoked

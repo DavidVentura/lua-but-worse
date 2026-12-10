@@ -611,24 +611,24 @@ Operation = (Line[Stage] | Constant[Stage] | Load[Stage] | Store[Stage] | Variad
              IterationStart[Stage] | IterationStep[Stage] | NumericState[Stage] | NumericNext[Stage] | CallsSelf[Stage])
 
 
+def _operand_values(x: object, produced: set[Value], found: list[Value]) -> None:
+    if isinstance(x, Value):
+        if x not in produced:
+            found.append(x)
+    elif isinstance(x, (tuple, list)):
+        for y in x:
+            _operand_values(y, produced, found)
+    elif isinstance(x, Arguments):
+        _operand_values(x.values(), produced, found)
+    elif isinstance(x, (Indirect, CaptureValue)):
+        _operand_values(x.value, produced, found)
+
+
 def operands(item: Union[Operation[Stage], "Terminator"]) -> tuple[Value, ...]:
     produced = set(results(item)) if not isinstance(item, (Jump, Branch, Return, Unreachable)) else set()
-    found = []
-
-    def walk(x: object) -> None:
-        if isinstance(x, Value):
-            if x not in produced:
-                found.append(x)
-        elif isinstance(x, (tuple, list)):
-            for y in x:
-                walk(y)
-        elif isinstance(x, Arguments):
-            walk(x.values())
-        elif isinstance(x, (Indirect, CaptureValue)):
-            walk(x.value)
-
+    found: list[Value] = []
     for name in item.__dataclass_fields__:
-        walk(getattr(item, name))
+        _operand_values(getattr(item, name), produced, found)
     return tuple(found)
 
 

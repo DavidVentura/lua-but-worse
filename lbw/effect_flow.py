@@ -816,6 +816,10 @@ class EffectGraph:
             self.graph.add_bits(target, self.graph.held_bits(writes) & self.graph.mask(new))
         self.sites(table, gained_sites)
 
+    def release(self) -> None:
+        vars(self.graph).clear()
+        vars(self).clear()
+
     def flow(self, live: Callable[["Context"], bool], site: Callable[[int], int]) -> EffectFlow:
         """What the passes after the solve read: each context family joined over the function's contexts that live,
         and each call's, the sites of writes as site gives them."""

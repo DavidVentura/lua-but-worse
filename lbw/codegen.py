@@ -9,7 +9,6 @@ held, so every exit path is leak-free by construction.
 Parameters that are never assigned are read straight from `args` (borrowed, never released), and numeric for
 loops count with raw fixed-point integers.
 """
-import gc
 from dataclasses import dataclass, replace
 from enum import Enum
 from fractions import Fraction
@@ -456,9 +455,6 @@ class CartGen:
         flow = valueflow.solve(res, solved, self.is_builtin, self.direct, self.facts, builtin_folder, entry_points,
                                defined.get("_init"), host_calls, order,
                                Forwarding.NONE if self.uses_env else Forwarding.FIELDS)
-        # the solve's graph is garbage from here, but held in cycles (its watchers close over the solver), and the
-        # compile pauses collections: collected only at the end, it would stay beside everything built after it
-        gc.collect()
         executables = {fid: executable(function, flow, self.facts) for fid, function in solved.items()}
         del solved
         self.lowered_functions = {fid: code.function for fid, code in executables.items()}

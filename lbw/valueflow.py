@@ -1692,6 +1692,14 @@ class _Solver:
         # whether the forwards were checked with nothing run since
         self.forwards_checked = False
 
+    def release(self) -> None:
+        # the reactions close over the solver and its parts, and are held by them: emptied once the facts are taken
+        # out, they hold nothing that holds them
+        self.absence.release()
+        self.effect_graph.release()
+        self.field_forwarding.release()
+        vars(self).clear()
+
     # ---- the graph ----
 
     def node(self, key: tuple) -> int:
@@ -3190,28 +3198,32 @@ class _Solver:
             return any(Table(GLOBALS) in held(((("args", context, call.result)), j))
                        for context in contexts[fid] for j in range(REST + 1))
 
+        def call_reads(fid: int, op: ir.Call[ir.Solved]) -> GlobalReads:
+            result, target, arguments = op.result, op.target, op.arguments
+            found: GlobalReads = frozenset()
+            if isinstance(target, ir.Method):
+                method = frozenset({names[target.name]}) if target.name in names else frozenset()
+                found = indexed(fid, arguments.prefix[0], lambda: method, ir.IndexMode.LUA)
+            if isinstance(target, ir.Direct):
+                return found
+            callees = Reached() if isinstance(target, ir.Builtin) \
+                else self.callees.get((fid, result), Reached())
+            if all(isinstance(callee, Fn) for callee in callees) and not isinstance(target, ir.Builtin) \
+                    or not passed(fid, op):
+                return found
+            return EveryGlobal.EVERY
+
         def reads(fid: int, op: ir.Operation[ir.Solved]) -> GlobalReads:
             match op:
                 case ir.LoadIndex(_, owner, key, mode):
                     return indexed(fid, owner, lambda: keyed(fid, key), mode)
-                case ir.Call(result, target, arguments, _):
-                    found: GlobalReads = frozenset()
-                    if isinstance(target, ir.Method):
-                        method = frozenset({names[target.name]}) if target.name in names else frozenset()
-                        found = indexed(fid, arguments.prefix[0], lambda: method, ir.IndexMode.LUA)
-                    if isinstance(target, ir.Direct):
-                        return found
-                    callees = Reached() if isinstance(target, ir.Builtin) \
-                        else self.callees.get((fid, result), Reached())
-                    if all(isinstance(callee, Fn) for callee in callees) and not isinstance(target, ir.Builtin) \
-                            or not passed(fid, op):
-                        return found
-                    return EveryGlobal.EVERY
+                case ir.Call():
+                    return call_reads(fid, op)
                 case ir.IterationStep(_, start):
                     # a builtin's loop walks the table it was given, and any other calls the loop's function
                     if Table(GLOBALS) in held(("v", fid, start)):
                         return EveryGlobal.EVERY
-                    return reads(fid, ir.step_call(self.starts[fid, start], op))
+                    return call_reads(fid, ir.step_call(self.starts[fid, start], op))
                 case ir.Load() | ir.Store() | ir.Alias() | ir.Phi() | ir.Pick() | ir.Closure() | ir.StoreIndex() \
                         | ir.SetMetatable() | ir.Append() | ir.AppendResults() | ir.Retain() | ir.Line() \
                         | ir.Constant() | ir.Allocate():
@@ -6384,7 +6396,7 @@ def _finish(solver: _Solver) -> ValueFlow:
                      effect_flow, solver.field_forwarding.forwarded())
     # the reactions close over the solver, so it would wait for a collection, which compile_cart pauses, to free all
     # it built: without them it goes as soon as it's done
-    solver.watchers = solver.count_watchers = None
+    solver.release()
     return flow
 
 

@@ -763,6 +763,9 @@ class Absence:
             if unmetatabled is not None and observed.unmetatabled:
                 self.solver.add(unmetatabled, nil)
 
+    def release(self) -> None:
+        vars(self).clear()
+
     def finished(self, constructors: Mapping[int, int]) -> dict[int, Observed]:
         """By site of the solved flow, what code finds missing of its tables: the cart's constructors, and the
         builtins' tables, those a builtin call folded into a constructor of its own as that one's."""

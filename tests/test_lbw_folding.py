@@ -539,6 +539,8 @@ def test_the_tables_of_builtin_calls_are_sites_apart_from_the_constructors_folde
         solvers.append(self)
         init(self, *arguments)
     monkeypatch.setattr(valueflow._Solver, "__init__", capture)
+    # the test looks at the solver once solved, which empties it
+    monkeypatch.setattr(valueflow._Solver, "release", lambda self: None)
     src = '''
     function loaddata() rows = {{1, 2}, {3, 4, 5}, {"a"}} end
     function _init() loaddata() end

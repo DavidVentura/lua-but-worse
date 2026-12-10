@@ -111,6 +111,8 @@ def test_a_call_whose_key_would_name_too_many_values_runs_in_a_context_of_its_ca
         solvers.append(self)
         init(self, *arguments)
     monkeypatch.setattr(valueflow._Solver, "__init__", capture)
+    # the test looks at the solver once solved, which empties it
+    monkeypatch.setattr(valueflow._Solver, "release", lambda self: None)
     monkeypatch.setattr(valueflow, "KEY_VALUES", 1)
     flow, infos = solved(GROWING)
     f = function(infos, "f").index
@@ -242,6 +244,8 @@ def test_a_table_a_factory_context_made_passed_back_into_that_context_is_one_wit
         solvers.append(self)
         init(self, *arguments)
     monkeypatch.setattr(valueflow._Solver, "__init__", capture)
+    # the test looks at the solver once solved, which empties it
+    monkeypatch.setattr(valueflow._Solver, "release", lambda self: None)
     # a key names every table by its constructor, so the context making one is the one its own tables enter
     monkeypatch.setattr(valueflow, "KEY_DEPTH", 0)
     solved('''

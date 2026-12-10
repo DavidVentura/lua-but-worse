@@ -623,6 +623,9 @@ class FieldForwarding:
         self.reads.setdefault(key, []).append((context, found, result))
         return found
 
+    def release(self) -> None:
+        vars(self).clear()
+
     def forwarded(self) -> dict[int, dict[ir.Value, ForwardedRead]]:
         """By function and read, each read the solve reached whose forward holds."""
         found: dict[int, dict[ir.Value, ForwardedRead]] = {}
@@ -652,11 +655,12 @@ class FieldForwarding:
                 changed = True
             self.forwards[key] = forward
         found = _Round(self)
+        privacy = _Privacy(found)
         dropping = True
         while dropping:
             dropping = False
             for key in self.reads:
-                if key in self.dropped or found.holds(key[0], self.forwards[key]):
+                if key in self.dropped or found.holds(key[0], self.forwards[key], privacy):
                     continue
                 self.drop(key)
                 dropping = changed = True
@@ -682,7 +686,6 @@ class _Round:
         # by function, the loop of each call that starts one
         self.call_loops: dict[int, dict[ir.Value, int]] = {}
         self.defined: Optional[frozenset[str]] = None
-        self.privacy = _Privacy(self)
 
     def held(self, key: tuple[object, ...]) -> frozenset["AbstractValue"]:
         node = self.solver.ids.get(key)
@@ -719,7 +722,7 @@ class _Round:
                 for meta in self.held(("meta", site)) if isinstance(meta, self.vf.Table))
         return found
 
-    def holds(self, function: int, forward: Forward) -> bool:
+    def holds(self, function: int, forward: Forward, privacy: "_Privacy") -> bool:
         vf = self.vf
         definition, load = forward.definition, forward.load
         owners = self.value(function, definition.owner) | self.value(function, load.owner)
@@ -746,7 +749,7 @@ class _Round:
             if id(op) not in ran or not self.kill(function, op).hits(sites, forward.key):
                 continue
             if private is None:
-                private = self.privacy.private(function, forward.root)
+                private = privacy.private(function, forward.root)
             # a write through another table of the root's sites can't be to a table only the function's own values
             # ever held, unless it is handed one of them
             if private and private.isdisjoint(ir.operands(op)):

@@ -279,19 +279,19 @@ def invariant_candidates(chunk: ast.Block, res: Resolution, pure: frozenset[str]
     return tuple(found)
 
 
+def _child_nodes(x: object, found: list[ast.Syntax]) -> None:
+    if isinstance(x, (list, tuple)):
+        for item in x:
+            _child_nodes(item, found)
+    elif isinstance(x, (ast.Node, ast.Block, ast.TableField)):
+        found.append(x)
+
+
 def children(node: ast.Syntax) -> list[ast.Syntax]:
     """The nodes directly within `node`, as ast.nodes walks them."""
     found: list[ast.Syntax] = []
-
-    def walk(x: object) -> None:
-        if isinstance(x, (list, tuple)):
-            for item in x:
-                walk(item)
-        elif isinstance(x, (ast.Node, ast.Block, ast.TableField)):
-            found.append(x)
-
     for name in node.__dataclass_fields__:
-        walk(getattr(node, name))
+        _child_nodes(getattr(node, name), found)
     return found
 
 
@@ -651,18 +651,18 @@ def tables_within(values: tuple[Folded, ...]) -> list[FoldedTable]:
     """Every table within `values`, each once, in an order that depends on nothing but what they hold."""
     found: list[FoldedTable] = []
     seen: set[int] = set()
-
-    def walk(value: Folded) -> None:
-        if not isinstance(value, FoldedTable) or id(value) in seen:
-            return
-        seen.add(id(value))
-        found.append(value)
-        for item in value.array:
-            walk(item)
-        for key, item in value.hash:
-            walk(key)
-            walk(item)
-
     for value in values:
-        walk(value)
+        _tables_within(value, seen, found)
     return found
+
+
+def _tables_within(value: Folded, seen: set[int], found: list[FoldedTable]) -> None:
+    if not isinstance(value, FoldedTable) or id(value) in seen:
+        return
+    seen.add(id(value))
+    found.append(value)
+    for item in value.array:
+        _tables_within(item, seen, found)
+    for key, item in value.hash:
+        _tables_within(key, seen, found)
+        _tables_within(item, seen, found)
