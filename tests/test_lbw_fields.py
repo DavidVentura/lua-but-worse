@@ -318,3 +318,37 @@ def solved(source: str, name: str = "f") -> ir.Function[ir.Solved]:
     finally:
         valueflow.solve = original
     return found[info.index]
+
+
+VECTORS = '''
+function vec(x, y) return {x=x, y=y} end
+function scaled(v, m) return vec(v.x * m, v.y * m) end
+function dot(a, b) return a.x * b.x + a.y * b.y end
+'''
+
+
+def test_a_write_to_another_table_of_the_site_keeps_what_is_known_of_one_only_the_function_holds():
+    assert field_reads(VECTORS + '''
+    function f(a, b) local p = scaled(a, 2) local u = dot(p, b) b.x = p.x * u printh(p.x + u) end
+    function main() f(vec(1, 2), vec(3, 4)) return 0 end
+    ''') == 1
+
+
+def test_a_write_to_another_table_of_the_site_reads_again_one_a_global_was_given():
+    assert field_reads(VECTORS + '''
+    function f(a, b) local p = scaled(a, 2) last = p b.x = p.x printh(p.x) end
+    function main() last = vec(0, 0) f(vec(1, 2), last) return 0 end
+    ''') == 2
+
+
+def test_a_write_to_another_table_of_the_site_reads_again_one_a_callee_may_keep_or_hand_back():
+    assert field_reads(VECTORS + '''
+    function keep(t) last = t end
+    function f(a, b) local p = scaled(a, 2) keep(p) b.x = p.x printh(p.x) end
+    function main() last = vec(0, 0) f(vec(1, 2), vec(3, 4)) f(vec(1, 2), last) return 0 end
+    ''') == 2
+    assert field_reads(VECTORS + '''
+    function same(t) return t end
+    function f(a) local p = scaled(a, 2) local q = same(p) q.x = 5 printh(p.x) end
+    function main() f(vec(1, 2)) return 0 end
+    ''') == 1

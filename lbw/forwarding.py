@@ -18,7 +18,7 @@ from .effect_facts import Key, KeyClass, WriteItem, builtin_tables, overlaps
 from .effect_flow import CALL_OUTWARD, Running
 from .builtin_facts import Calls
 from .lattice import FUN, TAB
-from .resolve import Binding, GlobalRef, LocalRef
+from .resolve import Binding, GlobalRef, LocalRef, Var
 
 if TYPE_CHECKING:
     from .valueflow import AbstractValue, Context, _Solver
@@ -574,6 +574,13 @@ class FieldForwarding:
         self.contexts: dict[int, list["Context"]] = {}
         # by function, the operations the solve ran in any of its contexts
         self.ran = solver.ran
+        self.code: dict[int, _Code] = {}
+
+    def code_of(self, function: int) -> "_Code":
+        code = self.code.get(function)
+        if code is None:
+            code = self.code[function] = _Code(self.solver.functions[function])
+        return code
 
     def running(self, context: "Context") -> None:
         self.contexts.setdefault(context.function, []).append(context)
@@ -675,6 +682,7 @@ class _Round:
         # by function, the loop of each call that starts one
         self.call_loops: dict[int, dict[ir.Value, int]] = {}
         self.defined: Optional[frozenset[str]] = None
+        self.privacy = _Privacy(self)
 
     def held(self, key: tuple[object, ...]) -> frozenset["AbstractValue"]:
         node = self.solver.ids.get(key)
@@ -733,7 +741,18 @@ class _Round:
         sites = self.sites(self.value(function, forward.root))
         # what the solve never ran writes nothing
         ran = self.forwarding.ran.get(function, {})
-        return not any(self.kill(function, op).hits(sites, forward.key) for op in forward.between if id(op) in ran)
+        private: Optional[frozenset[ir.Value]] = None
+        for op in forward.between:
+            if id(op) not in ran or not self.kill(function, op).hits(sites, forward.key):
+                continue
+            if private is None:
+                private = self.privacy.private(function, forward.root)
+            # a write through another table of the root's sites can't be to a table only the function's own values
+            # ever held, unless it is handed one of them
+            if private and private.isdisjoint(ir.operands(op)):
+                continue
+            return False
+        return True
 
     def handlers(self, function: int, family: str, access: tuple[str, int | ir.Value]) -> frozenset["AbstractValue"]:
         """What the chains of an access's tables call or go on to under its metamethod, in the function's contexts."""
@@ -957,3 +976,242 @@ class _Round:
         for index in range(len(arguments.prefix) if arguments is not None else 0):
             self.written(found, ("written", function, ("call", result, index)))
         return found
+
+
+class _Code:
+    """A function's code as privacy reads it: where each value is defined and used, and the values its plain locals
+    are given and give back."""
+
+    def __init__(self, function: ir.Function[ir.Solved]):
+        self.function = function
+        self.defined: dict[ir.Value, ir.Operation[ir.Solved]] = {}
+        self.uses: dict[ir.Value, list[ir.Operation[ir.Solved] | ir.Terminator]] = {}
+        self.loads: dict[Var, list[ir.Value]] = {}
+        self.stores: dict[Var, list[ir.Value]] = {}
+        self.returns: list[ir.Return] = []
+        for block in function.blocks:
+            for op in block.operations:
+                for result in ir.results(op):
+                    self.defined[result] = op
+                for value in dict.fromkeys(ir.operands(op)):
+                    self.uses.setdefault(value, []).append(op)
+                match op:
+                    case ir.Load(result, LocalRef(var)) if not var.boxed:
+                        self.loads.setdefault(var, []).append(result)
+                    case ir.Store(LocalRef(var), value, _) if not var.boxed:
+                        self.stores.setdefault(var, []).append(value)
+            for value in dict.fromkeys(ir.operands(block.end)):
+                self.uses.setdefault(value, []).append(block.end)
+            if isinstance(block.end, ir.Return):
+                self.returns.append(block.end)
+        self.params = {param.var for param in function.params}
+
+
+class Returning(Enum):
+    """What a function returning the table does to it."""
+    # the caller gets it once the function's frame is done, so nothing the frame runs can have reached it that way
+    ENDS = "ends"
+    # the caller gets it as the call's result, which it can keep anywhere
+    ESCAPES = "escapes"
+
+
+class _Privacy:
+    """Which tables only a function's own values ever hold: tables it builds, or that every function a call reaches
+    builds and hands back that way, which nothing stores, captures, or hands to code that may keep them. No other
+    table, global or closure can reach such a table, so code writing through anything but those values writes some
+    other table, whatever the sites. What the solve runs and reaches only grows, so a table only stops being private
+    as it does: this is found again from the solve as it is, at each check. Functions calling one another are
+    assumed to keep what they are handed private until found otherwise, the largest answer that holds."""
+
+    def __init__(self, round_: "_Round"):
+        self.round = round_
+        self.vf = round_.vf
+        # by summary, whether it holds: ("fresh", function) for a function handing back only private tables,
+        # ("kept", function, index) for one keeping the parameter at index to its own values
+        self.summaries: dict[tuple[object, ...], bool] = {}
+        self.assuming: set[tuple[object, ...]] = set()
+        self.assumed: set[tuple[object, ...]] = set()
+        self.refuted = False
+
+    def private(self, function: int, root: ir.Value) -> frozenset[ir.Value]:
+        """The values of function's that may hold root's tables, where those tables are private; empty if not."""
+        while True:
+            self.refuted = False
+            found = self.found(function, root)
+            if not self.refuted:
+                return found
+            # what was found assuming a summary that turned out not to hold is found again without it
+            self.summaries = {key: holds for key, holds in self.summaries.items() if not holds}
+
+    def found(self, function: int, root: ir.Value) -> frozenset[ir.Value]:
+        seeds = self.origins(function, root, set())
+        if not seeds:
+            return frozenset()
+        held = self.holders(function, seeds, Returning.ENDS)
+        return held if held is not None else frozenset()
+
+    def summary(self, key: tuple[object, ...], find: Callable[[], bool]) -> bool:
+        found = self.summaries.get(key)
+        if found is not None:
+            if key in self.assuming:
+                self.assumed.add(key)
+            return found
+        self.summaries[key] = True
+        self.assuming.add(key)
+        holds = find()
+        self.assuming.discard(key)
+        self.summaries[key] = holds
+        if not holds and key in self.assumed:
+            self.refuted = True
+        self.assumed.discard(key)
+        return holds
+
+    def fresh(self, callee: int) -> bool:
+        """Whether every table a function hands back is private to it until it returns."""
+        def find() -> bool:
+            code = self.round.forwarding.code_of(callee)
+            seeds: set[ir.Value] = set()
+            for end in code.returns:
+                for value in end.values.values():
+                    found = self.origins(callee, value, set())
+                    if found is None:
+                        return False
+                    seeds.update(found)
+            return self.holders(callee, frozenset(seeds), Returning.ENDS) is not None
+        return self.summary(("fresh", callee), find)
+
+    def kept(self, callee: int, index: int) -> bool:
+        """Whether a function keeps what it is passed at index to its own values, handing it back to nothing."""
+        def find() -> bool:
+            function = self.round.solver.functions[callee]
+            if index >= len(function.params):
+                return not function.variadic
+            var = function.params[index].var
+            if var.boxed:
+                return False
+            loads = self.round.forwarding.code_of(callee).loads.get(var, [])
+            return self.holders(callee, frozenset(loads), Returning.ESCAPES) is not None
+        return self.summary(("kept", callee, index), find)
+
+    def calls_fresh(self, function: int, op: ir.Call[ir.Solved]) -> bool:
+        called = self.round.callees(function, op)
+        assert called is not None
+        for value in called[0]:
+            if isinstance(value, self.vf.Fn):
+                if not self.fresh(value.function):
+                    return False
+            elif self.vf._callable(value):
+                return False
+        return True
+
+    def origins(self, function: int, value: ir.Value, seen: set[ir.Value]) -> Optional[frozenset[ir.Value]]:
+        """The values building or handed back the tables value can hold, where each is private to function from
+        where it is made; None if value can hold any other table."""
+        if value in seen or not any(isinstance(each, self.vf.Table) for each in self.round.value(function, value)):
+            return frozenset()
+        seen.add(value)
+        code = self.round.forwarding.code_of(function)
+        op = code.defined.get(value)
+        sources: Iterable[ir.Value]
+        match op:
+            case ir.Allocate():
+                return frozenset({value})
+            case ir.Call() if self.calls_fresh(function, op):
+                return frozenset({value})
+            case ir.Alias(_, source) | ir.Pick(_, source, _) | ir.SetMetatable(_, source, _):
+                return self.origins(function, source, seen)
+            case ir.Phi(_, incoming):
+                sources = [source for _, source in incoming]
+            case ir.Load(_, LocalRef(var)) if not var.boxed and var not in code.params:
+                sources = code.stores.get(var, [])
+            case _:
+                return None
+        found: set[ir.Value] = set()
+        for source in sources:
+            each = self.origins(function, source, seen)
+            if each is None:
+                return None
+            found.update(each)
+        return frozenset(found)
+
+    def holders(self, function: int, seeds: frozenset[ir.Value], returning: Returning) \
+            -> Optional[frozenset[ir.Value]]:
+        """Every value of function's that can hold what seeds hold, where nothing the solve ran of it lets any other
+        table, global, closure or code that may keep it reach one of those tables; None where something can."""
+        code = self.round.forwarding.code_of(function)
+        ran = self.round.forwarding.ran.get(function, {})
+        held = set(seeds)
+        pending = sorted(seeds, key=_order)
+        while pending:
+            value = pending.pop()
+            for use in code.uses.get(value, ()):
+                if isinstance(use, ir.Return):
+                    if returning == Returning.ESCAPES:
+                        return None
+                    continue
+                if isinstance(use, (ir.Jump, ir.Branch, ir.Unreachable)):
+                    continue
+                if id(use) not in ran:
+                    continue
+                given = self.gives(function, use, value, held, code)
+                if given is None:
+                    return None
+                for each in given:
+                    if each not in held:
+                        held.add(each)
+                        pending.append(each)
+        return frozenset(held)
+
+    def gives(self, function: int, op: ir.Operation[ir.Solved], value: ir.Value, held: set[ir.Value],
+              code: _Code) -> Optional[Iterable[ir.Value]]:
+        """The values an operation using value makes hold its table as well, None if it lets anything else reach
+        it."""
+        round_ = self.round
+        match op:
+            case ir.Alias(result) | ir.Pick(result) | ir.Phi(result):
+                return (result,)
+            case ir.SetMetatable(result, _, metatable) if metatable not in held:
+                return (result,)
+            case ir.Store(LocalRef(var), _, _) if not var.boxed:
+                return code.loads.get(var, [])
+            case ir.LoadIndex(result, _, key, _) if key not in held:
+                if round_.invokes(function, "index handlers", ("load", result)):
+                    return None
+                return ()
+            case ir.StoreIndex(_, key, stored, _) if key not in held and stored not in held:
+                handlers = round_.handlers(function, "newindex handlers", ("store", id(op)))
+                if any(map(self.vf._functions, handlers)):
+                    return None
+                return ()
+            case ir.Append(_, stored, position, arguments) if stored not in held and position not in held \
+                    and (arguments is None or held.isdisjoint(arguments.values())):
+                return ()
+            case ir.AppendResults(_, _, bundle) if bundle not in held:
+                return ()
+            case ir.Call():
+                return self.passes(function, op, held)
+        return None
+
+    def passes(self, function: int, op: ir.Call[ir.Solved], held: set[ir.Value]) -> Optional[Iterable[ir.Value]]:
+        """What a call handed one of the tables does with it: nothing else reaches it where every function the call
+        reaches keeps the parameter it takes it as."""
+        round_ = self.round
+        target, arguments = op.target, op.arguments
+        if isinstance(target, ir.Builtin) or arguments.tail is not None and arguments.tail in held:
+            return None
+        if isinstance(target, ir.Indirect) and target.value in held:
+            return None
+        if isinstance(target, ir.Method) and round_.invokes(function, "index handlers", ("call", op.result)):
+            return None
+        called = round_.callees(function, op)
+        assert called is not None
+        for index, argument in enumerate(arguments.prefix):
+            if argument not in held:
+                continue
+            for value in called[0]:
+                if isinstance(value, self.vf.Fn):
+                    if not self.kept(value.function, index):
+                        return None
+                elif isinstance(value, (self.vf.Native, self.vf.Table)):
+                    return None
+        return ()
