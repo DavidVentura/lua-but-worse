@@ -1689,6 +1689,8 @@ class _Solver:
             write_key, lambda value: bool(kind(value) & NUM),
             lambda value: value.name if isinstance(value, Native) else None)
         self.field_forwarding = FieldForwarding(self, forwarding)
+        # whether the forwards were checked with nothing run since
+        self.forwards_checked = False
 
     # ---- the graph ----
 
@@ -2025,15 +2027,21 @@ class _Solver:
 
     def run(self) -> None:
         # a forward the solve finds doesn't hold gives its read what reading the table finds, which can grow what
-        # the solve finds of the rest
-        self.run_to_rest()
+        # the solve finds of the rest. A check reads only what the solve found, so one after a check that changed
+        # nothing, with nothing run since, would find the same
+        if not self.run_to_rest() and self.forwards_checked:
+            return
         while self.field_forwarding.check():
             self.run_to_rest()
+        self.forwards_checked = True
 
-    def run_to_rest(self) -> None:
+    def run_to_rest(self) -> bool:
+        """Runs what is pending until nothing is, and tells whether there was anything."""
         effects = self.effect_graph.graph
+        ran = False
         while (self.pending or self.reactions or self.count_pending or self.apart or self.at_rest or self.growing
                or self.absence.busy() or effects.busy()):
+            ran = True
             if not (self.pending or self.reactions or self.count_pending):
                 # what code can find missing follows the paths and calls the solve found, and the nil it adds is
                 # there before anything is decided from what reads give, as which context a call's key enters
@@ -2136,6 +2144,7 @@ class _Solver:
                     if values is None:
                         values = self.decode(new)
                     react(values)
+        return ran
 
     def collapse_cycles(self) -> int:
         """Merges each strongly connected component of the edges between representatives into one of its nodes
