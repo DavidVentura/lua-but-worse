@@ -11,7 +11,7 @@ C variables.
 Expressions whose type isn't known here are ANY: parameters, upvalues, globals, table fields and the results
 of calls into Lua code.
 """
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import Callable, Iterable, Iterator as Iterating, Mapping, Optional
 
@@ -101,6 +101,23 @@ class _Summary:
     given: tuple[tuple[int, '_Summary'], ...]
 
 
+@dataclass(frozen=True)
+class _Joined:
+    """What a step's callees read, and what all of them surely write (call_all)."""
+    reads: frozenset[str]
+    writes: frozenset[str]
+    # the summaries of those outside the caller's cycle, which the caller's summary records as given
+    given: tuple[tuple[int, _Summary], ...]
+
+
+@dataclass(frozen=True)
+class _Cycle:
+    """The summaries the functions of a cycle gave last, and the steps' callees joined while they hold, as the
+    same tuple of callees is called from many steps."""
+    summaries: Mapping[int, _Summary]
+    joined: dict[tuple[int, ...], _Joined] = field(default_factory=dict)
+
+
 # builtins that run the cart's own code before they return, through the functions they're given. menuitem
 # only keeps its callback for the pause menu, which can't open before _init.
 class _StartOrder:
@@ -128,6 +145,8 @@ class _StartOrder:
         self.previous: dict[int, _Summary] = {}
         self.changed: set[int] = set()
         self.cache: dict[int, _Summary] = {}
+        # by a step's callees none of which is in the caller's cycle, their join from cache while it holds
+        self.joined: dict[tuple[int, ...], _Joined] = {}
 
     def runs_builtin_code(self, name: str) -> bool:
         runs = self.builtin_runs.get(name)
@@ -335,11 +354,12 @@ class _StartOrder:
             return
         inside = set(members)
         if len(members) == 1 and members[0] not in self.own_reads(members[0])[1]:
-            self.cache[members[0]] = self.summarize(members[0], {})
+            self.cache[members[0]] = self.summarize(members[0], _Cycle({}))
             return
         current = {fid: _Summary(frozenset(), self.reads_of(fid), True, frozenset(), ()) for fid in members}
         while True:
-            found = {fid: self.summarize(fid, current) for fid in members}
+            cycle = _Cycle(current)
+            found = {fid: self.summarize(fid, cycle) for fid in members}
             if all(found[fid].writes == current[fid].writes and found[fid].reads == current[fid].reads
                    for fid in inside):
                 break
@@ -360,24 +380,26 @@ class _StartOrder:
             self.cache[fid] = summary
         return True
 
-    def call_all(self, called: tuple[int, ...], initial: set[str], read: set[str], current: Mapping[int, _Summary],
+    def call_all(self, called: tuple[int, ...], initial: set[str], read: set[str], cycle: _Cycle,
                  given: dict[int, _Summary]) -> set[str]:
         """What surely holds after one of called, each as a call of it takes it: what each of them reads goes from
         initial once, and what all of them write joins it once, as a call can reach hundreds of functions. A function
-        of the caller's own cycle gives what it gave last (current)."""
-        reads: set[str] = set()
-        written: list[frozenset[str]] = []
-        for fid in called:
-            summary = current.get(fid)
-            if summary is None:
-                summary = self.cache[fid]
-                given.setdefault(fid, summary)
-            reads |= summary.reads
-            written.append(summary.writes)
-        read |= reads - initial
-        return initial | frozenset.intersection(*written)
+        of the caller's own cycle gives what it gave last."""
+        inside = cycle.summaries
+        joins = cycle.joined if any(fid in inside for fid in called) else self.joined
+        joined = joins.get(called)
+        if joined is None:
+            summaries = [inside[fid] if fid in inside else self.cache[fid] for fid in called]
+            joined = joins[called] = _Joined(
+                frozenset().union(*(summary.reads for summary in summaries)),
+                frozenset.intersection(*(summary.writes for summary in summaries)),
+                tuple((fid, self.cache[fid]) for fid in called if fid not in inside))
+        for fid, summary in joined.given:
+            given.setdefault(fid, summary)
+        read |= joined.reads - initial
+        return initial | joined.writes
 
-    def summarize(self, fid: int, current: Mapping[int, _Summary]) -> _Summary:
+    def summarize(self, fid: int, cycle: _Cycle) -> _Summary:
         """The globals a call of fid surely assigns, and those it reads before it assigns them, from a start
         where none are. What a call starts with only adds to the first and takes from the second, so one summary
         serves every call: told apart by what each starts with, a cart whose calls start with many different
@@ -414,7 +436,7 @@ class _StartOrder:
                         done.add(step.store)
                         assigns.add(step.store)
                     if step.called:
-                        done = self.call_all(step.called, done, read, current, given)
+                        done = self.call_all(step.called, done, read, cycle, given)
                 match block.end:
                     case ir.Jump(target):
                         edges[block.index, target] = done
@@ -432,6 +454,7 @@ class _StartOrder:
         self.global_reads = global_reads
         self.refresh()
         self.cache = {}
+        self.joined = {}
         started = self.summary(main)
         read = set(started.reads)
         done: set[str] = set(started.writes)
