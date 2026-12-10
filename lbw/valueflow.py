@@ -1136,18 +1136,26 @@ class ValueFlow:
         key = (sites, names)
         found = self.handler_sets.get(key)
         if found is None:
-            found = frozenset().union(*(self.site_handlers(site, name) for site in sites for name in names))
-            found = self.handler_sets[key] = self.handler_values.setdefault(found, found)
+            found = self.handler_sets[key] = self.joined(self.site_handlers(site, name)
+                                                         for site in sites for name in names)
         return found
 
     def site_handlers(self, site: int, name: str) -> frozenset:
         key = (site, name)
         found = self.site_handler_sets.get(key)
         if found is None:
-            found = frozenset().union(*(self.field(meta.site, name.encode('latin1')) | self.string_writes(meta.site)
-                                        for meta in self.metatable(site) if isinstance(meta, Table)))
-            found = self.site_handler_sets[key] = self.handler_values.setdefault(found, found)
+            k = name.encode('latin1')
+            found = self.site_handler_sets[key] = self.joined(
+                held for meta in self.metatable(site) if isinstance(meta, Table)
+                for held in (self.field(meta.site, k), self.string_writes(meta.site)))
         return found
+
+    def joined(self, parts: Iterable[frozenset[AbstractValue]]) -> frozenset[AbstractValue]:
+        """The union of parts, as one set for every union of the same values. The parts are mostly the same sets,
+        each holding every escaped value of its kinds, so each is joined once."""
+        distinct = list({id(part): part for part in parts}.values())
+        found = distinct[0] if len(distinct) == 1 else frozenset().union(*distinct)
+        return self.handler_values.setdefault(found, found)
 
     def absent(self, site: int, name: bytes) -> bool:
         """Whether a read can find name missing in site's tables."""

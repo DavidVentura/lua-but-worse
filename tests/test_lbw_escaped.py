@@ -8,7 +8,7 @@ from lbw.effect_facts import WriteItem
 from lbw.solution import compare, dump, main, to_json
 from lbw import ir, valueflow
 from lbw.valueflow import EscapedTables, Num, Primitive, Shuffled, Str, Table, Worklist
-from test_lbw_valueflow import solved_with_solver
+from test_lbw_valueflow import solved, solved_with_solver
 
 ESCAPING = '''
 function one() return 1 end
@@ -225,3 +225,23 @@ def test_the_writes_to_the_same_tables_under_the_same_keys_are_found_once():
     assert graph.write_bits(frozenset({1, 2, 3}), frozenset({b"b", b"a"})) == first
     assert len(graph.asked_writes) == 1
     assert first == graph.pairs_bits([1, 2, 3], [b"a", b"b"])
+
+
+def test_the_handlers_of_tables_are_the_union_of_their_metatables_fields_joined_once():
+    flow, _ = solved('''
+mt={__index=function() return 1 end}
+a=setmetatable({}, mt)
+b=setmetatable({}, mt)
+_ENV["e"..flr(rnd(2))] = a
+printh(a.x + b.y)
+''')
+    sites = frozenset(table.site for name in ("a", "b") for table in flow.global_(name) if isinstance(table, Table))
+    names = ("__index", "__add")
+    expected = frozenset().union(*(flow.field(meta.site, name.encode()) | flow.string_writes(meta.site)
+                                   for site in sites for meta in flow.metatable(site) if isinstance(meta, Table)
+                                   for name in names))
+    found = flow.handlers(sites, names)
+    assert found == expected and any(not isinstance(value, Primitive) for value in found)
+    assert flow.handlers(frozenset(sites), names) is found
+    first = flow.field(next(iter(flow.metatable(min(sites)))).site, b"__index")
+    assert flow.joined([first, first]) is flow.joined([first])
