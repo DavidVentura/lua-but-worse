@@ -1,7 +1,8 @@
-"""Field forwarding (lbw/fields.py): which reads of a table's field become a value the function already has."""
+"""Field forwarding (lbw/forwarding.py): which reads of a table's field become a value the function already has."""
 from lbw.cartfold import Folding
 from lbw import ir
 from lbw.codegen import CartGen
+from lbw.forwarding import field_forwards
 from lbw.compile import builtins_from
 from lbw.parser import parse
 from lbw.resolve import resolve
@@ -261,3 +262,59 @@ def test_a_read_forwarded_to_what_was_written_has_the_written_value_s_facts():
     alias, = [op for block in function.blocks for op in block.operations if isinstance(op, ir.Alias)]
     assert facts.get(alias.value) == NUM
     assert facts.get(alias.result) == NUM
+
+
+def test_a_read_after_a_write_reads_again_and_later_reads_take_that_one():
+    assert field_reads('''
+    function set(t) t.x = 9 end
+    function f(p) local a = p.x set(p) local b = p.x local c = p.x printh(a + b + c) end
+    function main() f({x=rnd(1)}) return 0 end
+    ''') == 2
+
+
+def test_a_read_takes_the_nearest_access_every_path_goes_through():
+    function = solved('''
+    function f(p, c) local a = p.x if c then printh(1) end local b = p.x if c then printh(2) end printh(a + b + p.x) end
+    function main() f({x=rnd(1)}, true) return 0 end
+    ''')
+    forwards = field_forwards(function, edges(function))
+    reads = [op for block in function.blocks for op in block.operations if isinstance(op, ir.LoadIndex)]
+    assert len(reads) == 3 and len(forwards) == 2
+    assert forwards[reads[1].result].definition is reads[0]
+    assert forwards[reads[2].result].definition is reads[1]
+    # what can write a table between them: the second printh, and the sum's operator a metamethod could take
+    between = forwards[reads[2].result].between
+    assert {type(op) for op in between} == {ir.Call, ir.Compute}
+    assert sum(isinstance(op, ir.Call) for op in between) == 1
+
+
+def test_a_store_on_one_path_keeps_the_read_after_it_from_any_earlier_value():
+    function = solved('''
+    function f(p, c) local a = p.x if c then p.x = 3 end printh(a + p.x) end
+    function main() f({x=rnd(1)}, true) return 0 end
+    ''')
+    assert field_forwards(function, edges(function)) == {}
+
+
+def edges(function: ir.Function[ir.Solved]) -> frozenset[tuple[int, int]]:
+    """Every edge of a function's code, as a solve taking all of them would."""
+    return frozenset((block.index, target) for block in function.blocks for target in ir.successors(block.end))
+
+
+def solved(source: str, name: str = "f") -> ir.Function[ir.Solved]:
+    tree = parse(source)
+    res = resolve(tree)
+    info = next(info for info in res.functions.values() if info.node is not None and info.node.name == name)
+    found = {}
+
+    def keep(res, functions, *rest):
+        found.update(functions)
+        return original(res, functions, *rest)
+    import lbw.valueflow as valueflow
+    original = valueflow.solve
+    valueflow.solve = keep
+    try:
+        CartGen(tree, res, builtins_from(EVALUATOR, []), [], "fields.lua", True, folding=Folding.BUILTINS)
+    finally:
+        valueflow.solve = original
+    return found[info.index]

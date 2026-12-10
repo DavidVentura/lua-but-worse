@@ -134,7 +134,7 @@ def solved_in(src: str, order: valueflow.WorklistOrder):
     tree = parse(src)
     res = resolve(tree)
     arguments = solving(tree, res, ())
-    return valueflow.solve(*arguments[:-1], order), valueflow._infos(res)
+    return valueflow.solve(*arguments[:-2], order, arguments[-1]), valueflow._infos(res)
 
 
 ORDERS = (valueflow.Worklist.QUEUED, valueflow.Worklist.REVERSED, valueflow.Shuffled(1))

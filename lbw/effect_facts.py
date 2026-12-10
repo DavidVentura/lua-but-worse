@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 from enum import Enum
+from types import MappingProxyType
 from typing import Callable, Iterable, Mapping, TypeGuard
 from . import ir
 from .builtin_facts import Builtin, Calls
@@ -148,6 +149,19 @@ class KeyClass(Enum):
 Key = bytes | int | KeyClass
 
 
+def overlaps(left: frozenset[Key], right: frozenset[Key]) -> bool:
+    if not left or not right:
+        return False
+    if left & right or KeyClass.ANY in left or KeyClass.ANY in right:
+        return True
+    for classes, values in ((left, right), (right, left)):
+        if KeyClass.NUMBERS in classes and any(isinstance(key, int) for key in values):
+            return True
+        if KeyClass.STRINGS in classes and any(isinstance(key, bytes) for key in values):
+            return True
+    return False
+
+
 def folded_keys(contents: ir.Contents) -> frozenset[Key]:
     """The keys a folded table's constructor writes: a boolean one is among any key."""
     found: set[Key] = set()
@@ -229,10 +243,11 @@ def passed_origins(origins: Origins, arguments: ir.Arguments, of: Callable[[ir.V
     return frozenset(result)
 
 
-def table_origins(function: ir.Function[ir.Stage], builtins: Mapping[str, Builtin]) -> dict[ir.Value, Origins]:
+def table_origins(function: ir.Function[ir.Stage], builtins: Mapping[str, Builtin],
+                  forwarded: Mapping[ir.Value, ir.Value] = MappingProxyType({})) -> dict[ir.Value, Origins]:
     """Where each value's tables can come from, as the function's own code says: a parameter, a field of one, a
     global or captured variable, a constructor of its own or a builtin call making its tables, or anywhere
-    (UNKNOWN_TABLE)."""
+    (UNKNOWN_TABLE). forwarded gives the table each read the solve forwarded (now an alias) reads."""
     origins: dict[ir.Value, Origins] = {}
     aliases: dict[LocalRef | ir.Cell, Origins] = {binding: frozenset({Parameter(i)})
                                                   for i, binding in enumerate(function.params)}
@@ -263,6 +278,9 @@ def table_origins(function: ir.Function[ir.Stage], builtins: Mapping[str, Builti
                 put(result, frozenset(reached_origin(origin) for origin in get(owner)))
             case ir.Phi(result, _):
                 put(result, frozenset(o for _, value in op.incoming for o in get(value)))
+            case ir.Alias(result, _) if result in forwarded:
+                # what a forwarded read takes is still the field of the table it reads, as the read was
+                put(result, frozenset(reached_origin(origin) for origin in get(forwarded[result])))
             case ir.Alias(result, value) | ir.SetMetatable(result, value, _) | ir.IteratorState(result, _, value) | ir.Pick(result, value, 0):
                 put(result, get(value))
             case ir.Call(result, ir.Builtin(name), _, source) if builtins[name].fresh:

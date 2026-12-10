@@ -31,9 +31,8 @@ from .c import KindChecks, closure_signature
 from .api import Identifier, Invocation, Number, ParseError, flags, identifier, natural, read_macro
 from .lattice import ANY, BOOL, NIL, NONE, NUM, SCALAR, STR, TAB, Body, only, operator_metamethods
 from .types import FunctionAnalyses, constructor_keys, escaping_functions, grow_constructors, grown_keys, named_accesses
-from .fields import forward_fields
-from .controlflow import executable, forwarding
-from .known import settle
+from .forwarding import Forwarding
+from .controlflow import executable
 from .table_writes import TableWrites, operation_effects
 from .effects import borrowed_loops, infer_effects
 from .presize import presized_loops
@@ -453,8 +452,10 @@ class CartGen:
         finally:
             if functions is not None:
                 functions.close()
+        # with _ENV a cart's globals are a table's fields, which it can read and write by a name it computes
         flow = valueflow.solve(res, solved, self.is_builtin, self.direct, self.facts, builtin_folder, entry_points,
-                               defined.get("_init"), host_calls, order)
+                               defined.get("_init"), host_calls, order,
+                               Forwarding.NONE if self.uses_env else Forwarding.FIELDS)
         # the solve's graph is garbage from here, but held in cycles (its watchers close over the solver), and the
         # compile pauses collections: collected only at the end, it would stay beside everything built after it
         gc.collect()
@@ -493,15 +494,6 @@ class CartGen:
         self.type_summaries = replace(self.type_summaries, functions=records)
         self.table_writes = TableWrites(self.lowered_functions, self.effects, flow)
         self.operation_effects = operation_effects(self.lowered_functions, self.effects, self.table_writes)
-        if not self.uses_env:
-            forwarded = forward_fields(self.lowered_functions, forwarding(
-                self.lowered_functions, self.table_writes, self.operation_effects, flow))
-            # a table whose reads all went to the values stored into it is seen by nothing
-            self.lowered_functions = {fid: settle(function, flow, Body.GENERIC, self.facts).function
-                                      for fid, function in forwarded.items()}
-            self.analyses.rewrite(self.lowered_functions)
-            # the operations the code is now made of, the forwarded reads aliases of what they read
-            self.operation_effects = operation_effects(self.lowered_functions, self.effects, self.table_writes)
         self.written_after_building = written_after_building(self.lowered_functions, self.operation_effects)
         self.native_functions: dict[int, NativeEntry] = {}
         # functions that can also be called through a value, but whose direct calls pass more than anything: they

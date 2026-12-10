@@ -21,7 +21,7 @@ from collections.abc import Iterator as Iterating, Set
 from dataclasses import dataclass, field
 from enum import Enum, auto
 from functools import partial
-from typing import TYPE_CHECKING, Callable, Iterable, Optional, TypeVar, final
+from typing import TYPE_CHECKING, Callable, Iterable, Mapping, Optional, TypeVar, final
 
 from . import ir, p8scii
 from .fix32 import ARITHMETIC as FIX32_ARITHMETIC, BITWISE as FIX32_BITWISE, COMPARISON as FIX32_COMPARISON, Fix32, \
@@ -31,6 +31,7 @@ from .builtin_facts import NUMERIC, Builtin
 from .results import ResultCount, VARYING
 from .effect_facts import Key as WriteKey, KeyClass
 from .effect_flow import EffectFlow, EffectGraph, OwnCall
+from .forwarding import FieldForwarding, ForwardedRead, Forwarding
 from .lattice import ARITHMETIC, BITWISE, BOOL, COMPARISON, FALSE, FUN, METAMETHODS, NIL, NONE, \
     NUM, STR, TAB, THREAD, TRUE, Body, Contents, FunctionRecord, Parameters, Shapes, TypeSummaries, operator_metamethods
 from .bounds import Bound, Condition, Range, access_bounds
@@ -741,6 +742,8 @@ class ValueFlow:
     made_texts: frozenset[bytes] = frozenset()
     # what each context and each call does, its callees included (effect_flow.EffectGraph)
     effect_flow: EffectFlow = field(default_factory=lambda: EffectFlow([], {}))
+    # by function and read, each read the solve found takes an earlier access's value (forwarding.py)
+    forwarded: Mapping[int, Mapping[ir.Value, ForwardedRead]] = field(default_factory=dict)
 
     def __post_init__(self):
         # sets joined over contexts or sites can hold several numbers, which together are any number
@@ -1426,7 +1429,7 @@ class _GlobalsReach:
 class _Solver:
     def __init__(self, res: Resolution, functions: dict[int, ir.Function[ir.Solved]], infos: dict[int, FunctionInfo],
                  is_builtin: Callable[[str], bool], direct: dict, facts: dict[str, Builtin], initialized: set[str],
-                 folder: Folder, order: WorklistOrder = Worklist.QUEUED):
+                 folder: Folder, order: WorklistOrder = Worklist.QUEUED, forwarding: Forwarding = Forwarding.NONE):
         self.res, self.is_builtin, self.folder = res, is_builtin, folder
         # what is decided once the solve has nothing else to do (run), each deciding from the sets as they are then
         # what it does, which runs once every one has decided
@@ -1662,6 +1665,7 @@ class _Solver:
             self, GLOBALS, lambda value: self.constructors.get(value.site, value.site) if isinstance(value, Table) else None,
             write_key, lambda value: bool(kind(value) & NUM),
             lambda value: value.name if isinstance(value, Native) else None)
+        self.field_forwarding = FieldForwarding(self, forwarding)
 
     # ---- the graph ----
 
@@ -1994,7 +1998,14 @@ class _Solver:
         self.done.add(key)
         return True
 
-    def run(self):
+    def run(self) -> None:
+        # a forward the solve finds doesn't hold gives its read what reading the table finds, which can grow what
+        # the solve finds of the rest
+        self.run_to_rest()
+        while self.field_forwarding.check():
+            self.run_to_rest()
+
+    def run_to_rest(self) -> None:
         effects = self.effect_graph.graph
         while (self.pending or self.reactions or self.count_pending or self.apart or self.at_rest or self.growing
                or effects.busy()):
@@ -2240,7 +2251,7 @@ class _Solver:
 
     # ---- what holds values ----
 
-    def v(self, function: int, value: ir.Value) -> int:
+    def v(self, function: "int | Context", value: ir.Value) -> int:
         node = self.node(("v", function, value))
         if isinstance(function, Context):
             self.edge(node, self.node(("v", function.function, value)))
@@ -4665,7 +4676,7 @@ class _Solver:
             self.edge(self.pos(custom_bundle, 1), valid_second)
         self.each_table(self.v(function, state), tables)
 
-    def operation(self, function: int, op):
+    def operation(self, function: Context, op):
         match op:
             case ir.Constant(result, value):
                 self.add(self.v(function, result), {constant(value)})
@@ -4688,9 +4699,10 @@ class _Solver:
                 if mode == ir.IndexMode.LUA and isinstance(name, bytes):
                     self.field_loads[function, result] = FieldLoad(owner, name)
                 access = ("load", function, result)
+                found = self.field_forwarding.target(function, op)
                 self.take_bound(function, result, access, lambda: self.lapse_read(
-                    access, self.v(function, owner), self.v(function, key), self.v(function, result), mode))
-                self.read(access, self.v(function, owner), self.v(function, key), self.v(function, result), mode)
+                    access, self.v(function, owner), self.v(function, key), found, mode))
+                self.read(access, self.v(function, owner), self.v(function, key), found, mode)
             case ir.StoreIndex(owner, key, value, mode, slot):
                 if self.stores_at_end(function.function, op):
                     self.end_stores.add(("store", function, id(op)))
@@ -4811,6 +4823,7 @@ class _Solver:
         lowered = self.functions[function]
         if isinstance(function, Context):
             self.effect_graph.running(function)
+            self.field_forwarding.running(function)
         self.bundles |= {(function, op.result) for block in lowered.blocks for op in block.operations
                          if isinstance(op, (ir.Call, ir.Variadic, ir.IterationStep))}
         self.steps |= {(function, op.result) for block in lowered.blocks for op in block.operations
@@ -4934,6 +4947,7 @@ class _Solver:
         def taken():
             self.done.add(("taken edge", function, predecessor, target))
             self.effect_graph.edge_taken(function.function, predecessor, block)
+            self.field_forwarding.edge_taken(function.function, predecessor, target)
             self.activate(function, target)
         if not narrowed:
             self.reactions.append((lambda _: taken(), self.bits({Primitive.TRUE})))
@@ -5128,6 +5142,7 @@ class _Solver:
 
             self.points.add((function, index, offset))
             self.effect_graph.operation(function, op)
+            self.field_forwarding.operation(function, op)
             if isinstance(op, (ir.Call, ir.IterationStep, ir.LoadIndex, ir.StoreIndex, ir.Compute, ir.Load, ir.Store)):
                 marker = id(op) if isinstance(op, (ir.StoreIndex, ir.Store)) else op.result
                 point = (function, index, offset)
@@ -5948,12 +5963,14 @@ def _start_order(res: Resolution, functions: dict[int, ir.Function[ir.Solved]], 
 
 def solve(res: Resolution, functions: dict[int, ir.Function[ir.Solved]], is_builtin: Callable[[str], bool],
           direct: dict, facts: dict[str, Builtin], folder: Folder, entry_points: Iterable[str],
-          init: Optional[FunctionInfo] = None, host_calls: Iterable[str] = (), order: WorklistOrder = Worklist.QUEUED) -> ValueFlow:
+          init: Optional[FunctionInfo] = None, host_calls: Iterable[str] = (), order: WorklistOrder = Worklist.QUEUED,
+          forwarding: Forwarding = Forwarding.NONE) -> ValueFlow:
     """Every set in the cart; entry_points are the globals the engine calls, with no arguments, after the main
     chunk has run, and host_calls those the compiler's evaluator calls then with any number of scalars and
-    strings."""
+    strings. forwarding says whether a read of a field can take an earlier access's value (forwarding.py)."""
     infos = _infos(res)
-    solver = _Solver(res, functions, infos, is_builtin, direct, facts, set(res.assigned_globals), folder, order)
+    solver = _Solver(res, functions, infos, is_builtin, direct, facts, set(res.assigned_globals), folder, order,
+                     forwarding)
     built = Counter(op.source.expression for function in functions.values() for block in function.blocks
                     for op in block.operations if isinstance(op, ir.Allocate))
     solver.single_constructors = frozenset(op.source.expression for op in loop_free_allocations(functions[res.main.index])
@@ -6268,7 +6285,7 @@ def _finish(solver: _Solver) -> ValueFlow:
                      {site: tuple(part.function if isinstance(part, Context) else part for part in key)
                       for key, site in solver.builtin_sites.items() if site not in folded_sites},
                      *_own_calls(solver), dict(constructors), folded_calls, _made_texts(solver, folded_calls),
-                     effect_flow)
+                     effect_flow, solver.field_forwarding.forwarded())
     # the reactions close over the solver, so it would wait for a collection, which compile_cart pauses, to free all
     # it built: without them it goes as soon as it's done
     solver.watchers = solver.count_watchers = None

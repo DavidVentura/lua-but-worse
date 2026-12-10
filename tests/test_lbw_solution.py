@@ -86,16 +86,15 @@ def test_a_constructors_keys_and_what_it_stores_are_named_by_its_site_and_key():
     assert named["c4.key[b'a']"] == frozenset({"s:a"})
 
 
-def test_a_values_kinds_are_those_codegen_reads_after_the_solve():
+def test_a_forwarded_read_has_the_value_stored_and_not_the_field_s():
     source = """
     function f(p) p.x = flr(rnd(3)) printh(p.x) end
     local p = {} f(p) p.x = nil f(p)
     """
     found = dump(EVALUATOR, source, "forwarded", [], Worklist.QUEUED)
-    # the read of p.x is forwarded after the solve to the number just stored, though the solve found the field's nil
-    forwarded = [key for key, kinds in found.sets["kind"].items()
-                 if kinds == {"number"} and found.sets["value"].get(key) == {"nil", "number"}]
-    assert forwarded, found.sets["kind"]
+    # the field holds nil too, which the read forwarded to the number just stored never finds
+    assert {"nil", "number"} not in found.sets["value"].values()
+    assert any(values == {"number"} for key, values in found.sets["value"].items() if key.startswith("f1 "))
 
 
 def solution(facts: dict[str, dict[str, frozenset[str] | str]]) -> Solution:

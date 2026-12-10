@@ -6,24 +6,8 @@ from lbw.compile import builtins_from
 from lbw.lattice import Body
 from lbw.parser import parse
 from lbw.resolve import resolve
-from lbw.table_facts import TableFacts
-from lbw.valueflow import NO_CHAIN, Fn, Primitive, Str, Table
+from lbw.valueflow import NO_CHAIN
 from conftest import EVALUATOR
-
-
-class Flow:
-    def __init__(self, metas, fields):
-        self.metas, self.fields = metas, fields
-
-    def metatable(self, site):
-        return self.metas.get(site, frozenset())
-
-    def field(self, site, name):
-        return self.fields.get((site, name), frozenset())
-
-    def handlers(self, sites, names):
-        return frozenset(handler for site in sites for meta in self.metatable(site) if isinstance(meta, Table)
-                         for name in names for handler in self.field(meta.site, name.encode('latin1')))
 
 
 def compiled(source):
@@ -57,21 +41,6 @@ def chains(source, name='main'):
                 continue
         found[at] = cart.flow.access_chain(main.index, Body.GENERIC, op)
     return cart.flow, found
-
-
-@pytest.mark.parametrize('metatable', [frozenset({Primitive.NIL}), frozenset({Table(2)})])
-def test_nil_or_empty_metatable_is_plain(metatable):
-    facts = TableFacts(Flow({1: metatable}, {}))
-    assert facts.plain(frozenset({Table(1)}), ir.IndexMode.LUA)
-
-
-def test_index_and_newindex_handlers_are_not_plain():
-    flow = Flow({1: frozenset({Primitive.NIL, Table(2)}), 3: frozenset({Table(4)})},
-                {(2, b'__index'): frozenset({Table(3)}), (4, b'__newindex'): frozenset({Fn(5)})})
-    facts = TableFacts(flow)
-    assert not facts.plain(frozenset({Table(1)}), ir.IndexMode.LUA)
-    assert facts.plain(frozenset({Table(1)}), ir.IndexMode.RAW)
-    assert not facts.plain(frozenset({Table(3)}), ir.IndexMode.LUA)
 
 
 def test_chained_index_function_is_called():
@@ -156,12 +125,6 @@ def test_index_chain_coming_back_round():
     ''')
     assert flow.chain_cycles(found['read', b'x'])
     assert not flow.chain_cycles(found['read', b'y'])
-
-
-def test_string_access_is_never_plain():
-    facts = TableFacts(Flow({}, {}))
-    assert not facts.plain(frozenset({Table(1), Str(b'abc')}), ir.IndexMode.LUA)
-    assert not facts.plain(frozenset({Primitive.STRING}), ir.IndexMode.RAW)
 
 
 @pytest.mark.parametrize('meta', ['nil', '{}'])

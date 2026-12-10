@@ -17,7 +17,7 @@ from typing import Iterable, Mapping, Optional
 from . import ir, p8scii
 from .flow_facts import OperationKey, operation_key
 from .calls import Callees, Invocation, known_passed
-from .effect_facts import Key as Key, KeyClass as KeyClass, Parameter, WriteItem
+from .effect_facts import Key as Key, KeyClass as KeyClass, Parameter, WriteItem, overlaps as overlaps
 from .effect_facts import Effects, folded_keys
 from .effects import EffectSummaries
 from .resolve import GlobalRef
@@ -32,19 +32,6 @@ SiteKeys = Mapping[int, Keys]
 NUMBER_KEYS: Keys = frozenset({KeyClass.NUMBERS})
 ANY_KEY: Keys = frozenset({KeyClass.ANY})
 METATABLE_KEYS: Keys = frozenset({KeyClass.METATABLE})
-
-
-def overlaps(left: Keys, right: Keys) -> bool:
-    if not left or not right:
-        return False
-    if left & right or KeyClass.ANY in left or KeyClass.ANY in right:
-        return True
-    for classes, values in ((left, right), (right, left)):
-        if KeyClass.NUMBERS in classes and any(isinstance(key, int) for key in values):
-            return True
-        if KeyClass.STRINGS in classes and any(isinstance(key, bytes) for key in values):
-            return True
-    return False
 
 
 def _merged(sites: Iterable[SiteKeys]) -> dict[int, Keys]:

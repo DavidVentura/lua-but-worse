@@ -1,17 +1,12 @@
-from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from types import MappingProxyType
-from typing import Optional, Sequence, TypeGuard, TypeVar, cast
+from typing import Optional, Sequence, cast
 
 from . import ir
 from .builtin_facts import Builtin
 from .known import settle
 from .lattice import Body
-from .resolve import Binding, LocalRef
-from .table_facts import TableFacts
-from .flow_facts import OperationKey, Ran, Reach, body_ran, operation_key
-from .table_writes import KeyClass, OperationEffect, OperationEffects, TableWrites, Writes
+from .flow_facts import Ran, Reach, body_ran, operation_key
 from .valueflow import Context, Primitive, ValueFlow
 
 
@@ -23,7 +18,8 @@ class ExecutableCode:
 
 def executable(function: ir.Function[ir.Solved], flow: ValueFlow, facts: Mapping[str, Builtin]) -> ExecutableCode:
     reached, edges = flow.reached(function.index, Body.GENERIC), flow.edges(function.index, Body.GENERIC)
-    blocks = [_pruned(block, tuple(op for position, op in enumerate(block.operations) if reached.at(block, position)),
+    blocks = [_pruned(block, tuple(_forwarded(op, function.index, flow) for position, op in enumerate(block.operations)
+                                   if reached.at(block, position)),
                       reached.at(block, len(block.operations)), edges)
               for block in function.blocks if reached.at(block, 0)]
     if not blocks:
@@ -40,6 +36,14 @@ def executable(function: ir.Function[ir.Solved], flow: ValueFlow, facts: Mapping
                                  frame_storage=function.frame_storage, result_storage=function.result_storage),
                      flow, Body.GENERIC, facts).function
     return ExecutableCode(settled, _reach(function, flow, made))
+
+
+def _forwarded(op: ir.Operation[ir.Solved], function: int, flow: ValueFlow) -> ir.Operation[ir.Solved]:
+    """The operation, or the value a read the solve found forwarded takes, which it keeps the result of."""
+    if not isinstance(op, ir.LoadIndex):
+        return op
+    read = flow.forwarded.get(function, {}).get(op.result)
+    return op if read is None else ir.Alias(op.result, read.value)
 
 
 def _reach(function: ir.Function[ir.Solved], flow: ValueFlow,
@@ -285,237 +289,3 @@ def reverse_postorder(blocks: list[ir.Block[ir.Lowered]]) -> list[ir.Block[ir.Lo
         stack.append((successor, iter(ir.successors(by_index[successor].end))))
     assert len(order) == len(blocks), "a block that runs is reached from the entry"
     return order[::-1]
-
-
-Field = tuple[ir.Value, bytes | int, ir.IndexMode]
-Fields = dict[Field, ir.Value]
-Locals = dict[LocalRef | ir.Cell, ir.Value]
-Known = tuple[Fields, Locals, dict[ir.Value, ir.Value]]
-
-
-class _Forwarding:
-    def __init__(self, fid: int, function: ir.Function[ir.Lowered], writes: TableWrites,
-                 operations: Mapping[OperationKey, OperationEffect],
-                 flow: ValueFlow):
-        self.fid, self.function, self.flow, self.writes, self.operations = fid, function, flow, writes, operations
-        self.constants = {op.result: op.value for block in function.blocks for op in block.operations
-                          if isinstance(op, ir.Constant) and isinstance(op.value, (bytes, int))
-                          and not isinstance(op.value, bool)}
-        self.tables = TableFacts(flow)
-        self.plain_owners: dict[tuple[ir.Value, ir.IndexMode], bool] = {}
-        # every field any state has known, by the allocation sites of its owner and its key, so a write finds the
-        # fields it may change without going through every field known, of its table or any other
-        self.at_site: dict[int, dict[bytes | int, set[Field]]] = {}
-
-    @staticmethod
-    def tracked(binding: Binding | ir.Cell) -> TypeGuard[LocalRef | ir.Cell]:
-        # a closure sharing a boxed local can change it whenever code runs
-        return isinstance(binding, ir.Cell) or isinstance(binding, LocalRef) and not binding.var.boxed
-
-    def plain(self, owner: ir.Value, mode: ir.IndexMode) -> bool:
-        """Whether every table the value can be accesses its own fields, and it's never a string. Anything
-        else it can be fails to index, so once a read or write of it went through, it was one of those tables."""
-        if (owner, mode) not in self.plain_owners:
-            values = self.flow.value(self.fid, owner)
-            # a string's field is a piece of it, which the runtime lends from a ring that later reads overwrite
-            self.plain_owners[owner, mode] = self.tables.plain(values, mode)
-        return self.plain_owners[owner, mode]
-
-    def field(self, owner: ir.Value, key: ir.Value, mode: ir.IndexMode, same: dict[ir.Value, ir.Value]) -> Optional[Field]:
-        constant = self.constants.get(key)
-        if constant is None or not self.plain(owner, mode):
-            return None
-        if mode == ir.IndexMode.RAW and self.plain(owner, ir.IndexMode.LUA):
-            mode = ir.IndexMode.LUA
-        return same.get(owner, owner), constant, mode
-
-    def present(self, owner: ir.Value, key: ir.Value, same: dict[ir.Value, ir.Value], fields: Fields) -> Optional[ir.Value]:
-        """What a read of a table whose metatables can redirect it gives, where the table itself holds the key: the
-        value it was last given here, which isn't nil, so __index isn't asked."""
-        constant = self.constants.get(key)
-        if constant is None or self.plain(owner, ir.IndexMode.LUA) or not self.plain(owner, ir.IndexMode.RAW):
-            return None
-        stored = fields.get((same.get(owner, owner), constant, ir.IndexMode.RAW))
-        if stored is None or Primitive.NIL in self.flow.value(self.fid, stored):
-            return None
-        return stored
-
-    def landing(self, op: ir.StoreIndex[ir.Lowered], same: dict[ir.Value, ir.Value]) -> Optional[Field]:
-        """The field a write of a table whose metatables have __index stores to, where none of them has a __newindex
-        that could take it: the table's own, as a raw write's."""
-        constant = self.constants.get(op.key)
-        if constant is None or self.plain(op.owner, ir.IndexMode.LUA) or not self.plain(op.owner, ir.IndexMode.RAW):
-            return None
-        writing = self.flow.access_chain(self.fid, Body.GENERIC, op)
-        if writing.invokes or writing.redirected:
-            return None
-        return same.get(op.owner, op.owner), constant, ir.IndexMode.RAW
-
-    def written(self, op: ir.Operation[ir.Lowered]) -> Writes:
-        return self.operations[operation_key(op)].writes
-
-    def kept(self, fields: Fields, writes: Writes) -> None:
-        """Forgets the known fields the writes may change."""
-        # a long run of operations writing nothing known mustn't copy every field known at each
-        for write in writes.writes:
-            # a call can write to tables of hundreds of sites, of which few have fields known
-            if len(self.at_site) < len(write.sites):
-                written = ((site, write.sites[site]) for site in self.at_site if site in write.sites)
-            else:
-                written = ((site, keys) for site, keys in write.sites.items() if site in self.at_site)
-            for site, keys in written:
-                by_key = self.at_site[site]
-                # a known field's key is a constant, which only these classes of keys overlap
-                if KeyClass.ANY in keys:
-                    changed = list(by_key)
-                else:
-                    changed = [key for key in keys if not isinstance(key, KeyClass)]
-                    if KeyClass.NUMBERS in keys:
-                        changed += [key for key in by_key if isinstance(key, int)]
-                    if KeyClass.STRINGS in keys:
-                        changed += [key for key in by_key if isinstance(key, bytes)]
-                for key in changed:
-                    for field in by_key.get(key, ()):
-                        fields.pop(field, None)
-
-    def known(self, fields: Fields, field: Field, value: ir.Value) -> None:
-        for site in self.writes.sites(self.fid, field[0]):
-            self.at_site.setdefault(site, {}).setdefault(field[1], set()).add(field)
-        fields[field] = value
-
-    @staticmethod
-    def mentioned(known: Known) -> set[ir.Value]:
-        """The values a state mentions. In a block run from it, an operation's results can only be among what's known
-        already when it runs again, which means they were in what the block started from: it defines nothing twice,
-        and uses nothing before defining it."""
-        fields, locals_, same = known
-        found = {value for (owner, _, _), value in fields.items() for value in (owner, value)}
-        found.update(locals_.values())
-        found.update(same.keys())
-        found.update(same.values())
-        return found
-
-    def step(self, op: ir.Operation[ir.Lowered], known: Known, mentioned: set[ir.Value]) -> Optional[ir.Alias[ir.Lowered]]:
-        """Steps the state over the operation, changing it in place: a block runs on a copy of its own, as copying
-        every field known at each operation of a long block would take time growing with its square. `mentioned` is
-        what the state the block started from mentions."""
-        fields, locals_, same = known
-        # in a loop an operation defines its results again, so what was known of their last values no longer holds
-        defined = set(ir.results(op))
-        if not mentioned.isdisjoint(defined):
-            for field in [field for field, value in fields.items() if field[0] in defined or value in defined]:
-                del fields[field]
-            for local in [local for local, value in locals_.items() if value in defined]:
-                del locals_[local]
-            for value in [value for value, origin in same.items() if value in defined or origin in defined]:
-                del same[value]
-        match op:
-            case ir.Load(result, binding) if self.tracked(binding):
-                if binding in locals_:
-                    same[result] = locals_[binding]
-                else:
-                    locals_[binding] = result
-                return None
-            case ir.Store(binding, value, _) if self.tracked(binding):
-                locals_[binding] = same.get(value, value)
-                return None
-            case ir.Alias(result, value) | ir.SetMetatable(result, value, _) | ir.Pick(result, value, 0):
-                same[result] = same.get(value, value)
-                return None
-            case ir.LoadIndex(result, owner, key, ir.IndexMode.LUA) if (stored := self.present(owner, key, same, fields)) is not None:
-                return ir.Alias(result, stored)
-            case ir.LoadIndex(result, owner, key, mode) if (read := self.field(owner, key, mode, same)) is not None:
-                if read in fields:
-                    return ir.Alias(result, fields[read])
-                self.known(fields, read, result)
-                return None
-            case ir.StoreIndex(owner, key, value, mode) if (stored_field := self.field(owner, key, mode, same)) is not None:
-                # a write by one key changes no other key, of this table or any other; the owner's metatables
-                # cannot redirect this write, so __newindex can't run here
-                self.kept(fields, self.written(op))
-                self.known(fields, stored_field, value)
-                return None
-            case ir.StoreIndex(_, _, value, ir.IndexMode.LUA) if (landed := self.landing(op, same)) is not None:
-                self.kept(fields, self.written(op))
-                self.known(fields, landed, value)
-                return None
-        writes = self.written(op)
-        if writes.anything:
-            fields.clear()
-            return None
-        self.kept(fields, writes)
-        return None
-
-    def run(self) -> dict[tuple[int, int], ir.Value]:
-        # every operation of the lowered code is one some context ran (executable)
-        blocks = {block.index: block for block in self.function.blocks}
-        entry = self.function.blocks[0].index
-        # the executable blocks end only where the flow went, and a call that is no loop goes on past what the
-        # flow saw as its loop's blocks
-        successors = {index: set(ir.successors(block.end)) for index, block in blocks.items()}
-        predecessors: dict[int, set[int]] = {index: set() for index in blocks}
-        for source, targets in successors.items():
-            for target in targets:
-                predecessors[target].add(source)
-        ins: dict[int, Known] = {}
-        outs: dict[int, Known] = {}
-        queue = deque([entry])
-        pending = {entry}
-        while queue:
-            index = queue.popleft()
-            pending.remove(index)
-            incoming = [outs[p] for p in predecessors[index] if p in outs]
-            if index == entry:
-                incoming.append(({}, {}, {}))
-            if not incoming:
-                continue
-            known = self.meet(incoming)
-            if index in ins:
-                known = self.meet([ins[index], known])
-            if ins.get(index) == known and index in outs:
-                continue
-            ins[index] = known
-            mentioned = self.mentioned(known)
-            known = self.copy(known)
-            for op in blocks[index].operations:
-                self.step(op, known, mentioned)
-            if outs.get(index) == known:
-                continue
-            outs[index] = known
-            for target in successors[index] - pending:
-                queue.append(target)
-                pending.add(target)
-        replacements: dict[tuple[int, int], ir.Value] = {}
-        for index, known in ins.items():
-            mentioned = self.mentioned(known)
-            known = self.copy(known)
-            for position, op in enumerate(blocks[index].operations):
-                alias = self.step(op, known, mentioned)
-                if alias is not None:
-                    replacements[index, position] = alias.value
-        return replacements
-
-    @staticmethod
-    def copy(known: Known) -> Known:
-        fields, locals_, same = known
-        return dict(fields), dict(locals_), dict(same)
-
-    @staticmethod
-    def meet(states: list[Known]) -> Known:
-        return (_common([fields for fields, _, _ in states]), _common([locals_ for _, locals_, _ in states]),
-                _common([same for _, _, same in states]))
-
-
-K = TypeVar("K")
-
-
-def _common(maps: list[dict[K, ir.Value]]) -> dict[K, ir.Value]:
-    """What every one of maps holds alike."""
-    first, *rest = maps
-    return {item: value for item, value in first.items() if all(other.get(item) == value for other in rest)}
-
-
-def forwarding(functions: dict[int, ir.Function[ir.Lowered]], writes: TableWrites, operations: OperationEffects,
-               flow: ValueFlow) -> Mapping[int, Mapping[tuple[int, int], ir.Value]]:
-    return MappingProxyType({fid: MappingProxyType(_Forwarding(fid, function, writes, operations[fid], flow).run())
-                             for fid, function in functions.items()})

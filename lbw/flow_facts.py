@@ -164,11 +164,6 @@ def project_body(function: ir.Function[ir.Lowered], summaries: TypeSummaries, bo
     operations = tuple(op for block in function.blocks for op in block.operations if operation_key(op) in ran)
     definitions = {value: op for op in operations for value in ir.results(op)}
     held = {value: flow.body_value(function.index, body, value) for value in definitions}
-    # an alias is the value it renames, so it holds no more than that value does: one made after the solve, of a read
-    # forwarded to the value stored there, still has the facts the solve found for the read
-    for op in operations:
-        if isinstance(op, ir.Alias) and op.value in held and held[op.value] <= held[op.result]:
-            held[op.result] = held[op.value]
     values = {value: kinds(sources) for value, sources in held.items()}
     shapes = {value: Shapes(frozenset(v.site for v in sources if isinstance(v, Table)))
               for value, sources in held.items()}

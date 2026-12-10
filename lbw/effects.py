@@ -76,9 +76,10 @@ def _unfollowed(local: Effects) -> Effects:
 class FunctionEffects:
     def __init__(self, function: ir.Function[ir.Lowered], analysis: FunctionFacts, summaries: TypeSummaries):
         self.flow = analysis
-        self.origins = table_origins(function, summaries.facts)
-        operations = [op for block in function.blocks for op in block.operations]
         assert summaries.flow is not None
+        self.origins = table_origins(function, summaries.facts, {
+            result: read.owner for result, read in summaries.flow.forwarded.get(function.index, {}).items()})
+        operations = [op for block in function.blocks for op in block.operations]
         # an operator that may run a metamethod calls what the flow found it can, with what handler_arguments says
         self.calls: list[Invocation[ir.Lowered]] = [op for op in operations if isinstance(op, ir.Call)
                                         or isinstance(op, ir.Compute) and self.runs_code(op)]

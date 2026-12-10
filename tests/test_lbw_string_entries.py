@@ -16,7 +16,9 @@ def first_and_all(call: str, inputs: str) -> str:
     function main()
         local args={''' + inputs + '''}
         for round=1,2 do
-            local s,i,n=args[1],args[2],args[3]
+            -- by keys the compiler doesn't know, as it knows every constant key of a table nothing else writes
+            local at=round-round
+            local s,i,n=args[at+1],args[at+2],args[at+3]
             local first=''' + call + '''
             printh(tostr(first))
             show(''' + call + ''')
