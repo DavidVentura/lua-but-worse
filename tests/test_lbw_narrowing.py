@@ -1,5 +1,5 @@
 from lbw import ast
-from lbw.lattice import ANY, NIL, NUM, STR
+from lbw.lattice import ANY, FALSY, NIL, NUM, STR
 from test_lbw_types import analysis_of_first
 
 
@@ -37,6 +37,31 @@ def test_type_guards_narrow_both_branches():
         if type(x) == "number" then printh(x) else printh(x) end
     end
     """, "x") == [ANY, NUM, ANY & ~NUM]
+
+
+def test_not_narrows_as_the_test_it_negates_with_the_branches_swapped():
+    assert reads("""
+    function probe(x)
+        if not x then printh(x) else printh(x) end
+        if not not x then printh(x) else printh(x) end
+        if not (type(x) == "number") then printh(x) else printh(x) end
+        if not (x == nil) then printh(x) else printh(x) end
+        if not x or x == 1 then printh(x) else printh(x) end
+    end
+    """, "x") == [ANY, FALSY, ANY & ~FALSY,
+                  ANY, ANY & ~FALSY, FALSY,
+                  ANY, ANY & ~NUM, NUM,
+                  ANY, ANY & ~NIL, NIL,
+                  ANY, ANY & ~FALSY, ANY, ANY & ~FALSY]
+
+
+def test_a_loop_on_not_leaves_its_variable_set():
+    assert reads("""
+    function probe(x)
+        while not x do printh(x) x = 1 end
+        printh(x)
+    end
+    """, "x") == [ANY, FALSY, ANY & ~FALSY]
 
 
 def test_early_return_excludes_nil_after_the_guard():

@@ -5289,7 +5289,17 @@ class _Solver:
             return {}
         definitions, origins, predecessors = self.function_layout(lowered)
 
+        def tested(value: ir.Value, truth: bool, condition: ir.Condition) -> tuple[ir.Value, bool]:
+            # a not is true exactly where its operand is falsy, so a branch on it tests the operand with the edges
+            # swapped; a not is never nil, so only a truthiness test sees through it
+            op = definitions.get(value)
+            while condition == ir.Condition.TRUTHY and isinstance(op, ir.Compute) and op.operator == ir.Operator.NOT:
+                value, truth = op.inputs[0], not truth
+                op = definitions.get(value)
+            return value, truth
+
         def predicate(value, truth, condition=ir.Condition.TRUTHY):
+            value, truth = tested(value, truth, condition)
             mask = ~(NIL if condition == ir.Condition.NON_NIL else NIL | FALSE) if truth else (
                 NIL if condition == ir.Condition.NON_NIL else NIL | FALSE)
             op = definitions.get(value)
@@ -5334,10 +5344,10 @@ class _Solver:
             loaded = self.load_bindings.get((function, value))
             return (*loaded, Narrowing(mask), origins[value]) if loaded is not None else None
 
-        truth = end.yes == target
-        op = definitions.get(end.value)
+        value, truth = tested(end.value, end.yes == target, end.condition)
+        op = definitions.get(value)
         if not isinstance(op, ir.Phi):
-            found = predicate(end.value, truth, end.condition)
+            found = predicate(value, truth, end.condition)
             if found is None:
                 return {}
             binding, source, mask, _origin = found
