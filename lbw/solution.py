@@ -31,7 +31,7 @@ from .results import ResultCount
 from .slots import Bound, Counting, Elements, Holds, Kept, SlotKind
 from .table_writes import Key, KeyClass, Summary
 from .valueflow import GLOBALS, OTHER_KEYS, REST, AbstractValue, Coroutine, Fn, Iterator, Length, Native, Num, \
-    Positions, Primitive, Shuffled, Str, Table, ValueFlow, Walking, Worklist, WorklistOrder
+    Positions, Primitive, Shuffled, SiteSet, Str, Table, ValueFlow, Walking, Worklist, WorklistOrder
 
 FORMAT = 1
 
@@ -359,22 +359,22 @@ def _function_facts(facts: _Facts, names: _Names, cart: CartGen, flow: ValueFlow
     folded = {(fid, value) for (fid, _), call in flow.folded_calls.items() for value in call.fresh}
     stored = {(function.index, value): name for function in cart.lowered_functions.values()
               for value, name in _constructor_values(function, names).items()}
-    for held in flow.bits:
-        match held:
-            case ("v", int(fid), ir.Value(index) as value) if (fid, value) not in folded:
-                for body in _bodies(flow, fid):
-                    facts.may("value", f"f{fid} {body.value} {stored.get((fid, value), f'v{index}')}",
-                              names.values(flow.body_value(fid, body, value)))
-            case (("ret", int(fid)), int(position)):
-                facts.may("result", f"f{fid} r{position}", names.values(flow.result(fid, position)))
-            case ("method", int(fid), call):
-                facts.may("method", f"f{fid} {_value_index(call)}", names.values(flow.method(fid, call)))
-            case ("operator", int(fid), operation):
-                facts.may("operator", f"f{fid} {_value_index(operation)}", names.values(flow.operator(fid, operation)))
-            case ("walking", int(fid), int(loop)):
-                facts.may("walk", f"f{fid} loop{loop}", names.values(flow._get(held)))
-            case ("var", int(variable)):
-                facts.may("variable", names.variable(variable), names.values(flow._get(held)))
+    for fid, value in flow.sets.function_values:
+        if (fid, value) in folded:
+            continue
+        for body in _bodies(flow, fid):
+            facts.may("value", f"f{fid} {body.value} {stored.get((fid, value), _value_index(value))}",
+                      names.values(flow.body_value(fid, body, value)))
+    for fid, position in flow.sets.function_results:
+        facts.may("result", f"f{fid} r{position}", names.values(flow.result(fid, position)))
+    for fid, call in flow.sets.methods:
+        facts.may("method", f"f{fid} {_value_index(call)}", names.values(flow.method(fid, call)))
+    for fid, operation in flow.sets.operators:
+        facts.may("operator", f"f{fid} {_value_index(operation)}", names.values(flow.operator(fid, operation)))
+    for fid, loop in flow.sets.walks:
+        facts.may("walk", f"f{fid} loop{loop}", names.values(flow.walks(fid, loop)))
+    for variable in flow.sets.variables:
+        facts.may("variable", names.variable(variable), names.values(flow.variable(names.variables[variable])))
     for context, value in flow.bundles:
         for body in _bodies(flow, context.function):
             for position in range(REST + 1):
@@ -405,25 +405,25 @@ def _count(count: ResultCount) -> str:
 
 
 def _site_facts(facts: _Facts, names: _Names, cart: CartGen, flow: ValueFlow) -> None:
-    families = {"elem": "elements", "strings": "strings", "others": "others", "keys": "keys", "meta": "metatable",
-                "lengths": "lengths", "body": "coroutine body"}
+    families = {SiteSet.ELEMENTS: "elements", SiteSet.STRINGS: "strings", SiteSet.OTHERS: "others",
+                SiteSet.KEYS: "keys", SiteSet.METATABLES: "metatable", SiteSet.LENGTHS: "lengths",
+                SiteSet.BODIES: "coroutine body"}
     sites: set[int] = set()
-    for held in flow.bits:
-        match held:
-            case ("field", int(site), bytes(name)):
-                facts.may("field", f"{names.site(site)} {_bytes(name)}", names.values(flow.field(site, name)))
-            # reads at known positions look up keys a solve without positions has no lookups of; what they find is
-            # in what their results hold
-            case ("lookup", int(), Positions(), _):
-                continue
-            case ("lookup", int(site), key, ir.IndexMode() as mode):
-                looked_up = "other" if key == OTHER_KEYS else names.value(key)
-                facts.may("lookup", f"{names.site(site)} {looked_up} {mode.name}", names.values(flow._get(held)))
-            case (str(kind), int(site)) if kind in families:
-                facts.may(families[kind], names.site(site), names.values(flow._get(held)))
-            case _:
-                continue
-        sites.add(held[1])
+    for site, field_name in flow.sets.fields:
+        facts.may("field", f"{names.site(site)} {_bytes(field_name)}", names.values(flow.field(site, field_name)))
+        sites.add(site)
+    for site, looked, mode in flow.sets.lookups:
+        # reads at known positions look up keys a solve without positions has no lookups of; what they find is
+        # in what their results hold
+        if isinstance(looked, Positions):
+            continue
+        looked_up = "other" if looked == OTHER_KEYS else names.value(looked)
+        facts.may("lookup", f"{names.site(site)} {looked_up} {mode.name}", names.values(flow.lookup(site, looked, mode)))
+        sites.add(site)
+    for site_family, site in flow.sets.site_sets:
+        if site_family in families:
+            facts.may(families[site_family], names.site(site), names.values(flow.site_set(site_family, site)))
+            sites.add(site)
     sites |= {value.site for value in flow.values if isinstance(value, Table)}
     # a builtin call's sites in each of its contexts are one site to the dump: it is one only where every one is
     joined: dict[str, list[int]] = {}
@@ -438,9 +438,8 @@ def _site_facts(facts: _Facts, names: _Names, cart: CartGen, flow: ValueFlow) ->
         facts.must(family, "sites", (name for name, members in joined.items() if all(site in surely for site in members)))
     # the names of each site's fields no read can find missing
     fields: dict[int, list[bytes]] = {}
-    for key in flow.bits:
-        if key[0] == "field":
-            fields.setdefault(key[1], []).append(key[2])
+    for site, field_name in flow.sets.fields:
+        fields.setdefault(site, []).append(field_name)
     constructed: dict[str, list[frozenset[bytes]]] = {}
     for site in flow.absence:
         present = frozenset(name for name in fields.get(site, ()) if not flow.absent(site, name))

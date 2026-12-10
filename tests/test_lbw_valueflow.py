@@ -1,4 +1,5 @@
 """The whole-cart value flow (lbw/valueflow.py): what each variable, parameter and field can hold."""
+import dataclasses
 import gc
 import sys
 import weakref
@@ -51,6 +52,24 @@ def solved(src: str, apis: tuple = ()):
     res = resolve(tree)
     flow = valueflow.solve(*solving(tree, res, apis))
     return flow, valueflow._infos(res)
+
+
+def solved_with_solver(monkeypatch, src: str):
+    solvers = []
+    init = valueflow._Solver.__init__
+
+    def capture(self, *arguments):
+        solvers.append(self)
+        init(self, *arguments)
+    monkeypatch.setattr(valueflow._Solver, "__init__", capture)
+    monkeypatch.setattr(valueflow._Solver, "release", lambda self: None)
+    flow, infos = solved(src)
+    return flow, infos, solvers[-1]
+
+
+def held(solver, key: tuple) -> frozenset:
+    node = solver.ids.get(key)
+    return solver.held(node) if node is not None else frozenset()
 
 
 def function(infos, name):
@@ -680,8 +699,8 @@ def test_nonreturning_metamethod_does_not_activate_continuation():
     assert flow.global_("reached") == frozenset()
 
 
-def test_coroutine_yields_and_resumes_are_scoped_to_the_coroutine():
-    flow, infos = solved('''
+def test_coroutine_yields_and_resumes_are_scoped_to_the_coroutine(monkeypatch):
+    flow, infos, solver = solved_with_solver(monkeypatch, '''
     function pause(value) return yield(value) end
     function main()
       local one=cocreate(function() pause(1) end)
@@ -694,14 +713,14 @@ def test_coroutine_yields_and_resumes_are_scoped_to_the_coroutine():
     ''')
     one, = (value for value in flow.variable(variable(infos, "main", "one")) if isinstance(value, valueflow.Coroutine))
     two, = (value for value in flow.variable(variable(infos, "main", "two")) if isinstance(value, valueflow.Coroutine))
-    assert flow._get((("yielded", one.site), 0)) == {ONE}
-    assert flow._get((("yielded", two.site), 0)) == {Str(b"x")}
-    assert Str(b"y") not in flow._get((("resumed", one.site), 0))
-    assert Primitive.NUMBER not in flow._get((("resumed", two.site), 0))
+    assert held(solver, (("yielded", one.site), 0)) == {ONE}
+    assert held(solver, (("yielded", two.site), 0)) == {Str(b"x")}
+    assert Str(b"y") not in held(solver, (("resumed", one.site), 0))
+    assert Primitive.NUMBER not in held(solver, (("resumed", two.site), 0))
 
 
-def test_coroutine_context_reaches_metamethod_callbacks():
-    flow, infos = solved('''
+def test_coroutine_context_reaches_metamethod_callbacks(monkeypatch):
+    flow, infos, solver = solved_with_solver(monkeypatch, '''
     function main()
       local obj=setmetatable({}, {__index=function() yield("from callback") return 1 end})
       local co=cocreate(function() local x=obj.missing end)
@@ -709,7 +728,7 @@ def test_coroutine_context_reaches_metamethod_callbacks():
     end
     ''')
     co, = (value for value in flow.variable(variable(infos, "main", "co")) if isinstance(value, valueflow.Coroutine))
-    assert Str(b"from callback") in flow._get((("yielded", co.site), 0))
+    assert Str(b"from callback") in held(solver, (("yielded", co.site), 0))
 
 
 def test_nonreturning_operator_with_scalar_operand_does_not_continue():
@@ -1058,10 +1077,10 @@ def test_operators_whose_tables_answer_with_many_metamethods_call_each_once():
         assert len(flow.function_contexts[info.index]) == 1
 
 
-def test_a_read_along_a_chain_of_more_index_tables_than_megamorphic_finds_the_last():
+def test_a_read_along_a_chain_of_more_index_tables_than_megamorphic_finds_the_last(monkeypatch):
     count = valueflow.MEGAMORPHIC + 6
     chain = "\n".join(f"t{i}=setmetatable({{}},{{__index=t{i - 1}}})" for i in range(2, count + 1))
-    flow, infos = solved(f'''
+    flow, infos, solver = solved_with_solver(monkeypatch, f'''
     t1={{deep="found"}}
     {chain}
     function main()
@@ -1069,7 +1088,7 @@ def test_a_read_along_a_chain_of_more_index_tables_than_megamorphic_finds_the_la
       return v
     end
     ''')
-    assert flow.bits.get(("merged chain", b"__index"))
+    assert held(solver, ("merged chain", b"__index"))
     assert Str(b"found") in flow.variable(variable(infos, "main", "v"))
 
 
@@ -1086,6 +1105,14 @@ def test_collapsing_cycles_leaves_every_set_as_it_was(monkeypatch):
     end
     ''')
     arguments = solving(tree, resolve(tree))
+    solvers = []
+    init = valueflow._Solver.__init__
+
+    def capture(self, *given):
+        solvers.append(self)
+        init(self, *given)
+    monkeypatch.setattr(valueflow._Solver, "__init__", capture)
+    monkeypatch.setattr(valueflow._Solver, "release", lambda self: None)
 
     def solved_once():
         return valueflow.solve(*arguments)
@@ -1100,8 +1127,22 @@ def test_collapsing_cycles_leaves_every_set_as_it_was(monkeypatch):
     merged.clear()
     apart = solved_once()
     assert not merged
-    assert collapsed.bits.keys() == apart.bits.keys()
-    assert all(collapsed._get(key) == apart._get(key) for key in apart.bits)
+    assert published(collapsed) == published(apart)
+    assert held_sets(solvers[0]) == held_sets(solvers[1])
+
+
+def published(flow) -> dict[str, object]:
+    found: dict[str, object] = {}
+    for each in dataclasses.fields(flow.sets):
+        held = getattr(flow.sets, each.name)
+        found[each.name] = {key: flow._decode(bits) if isinstance(bits, int) else bits for key, bits in held.items()} \
+            if isinstance(held, dict) else held
+    return found
+
+
+def held_sets(solver) -> dict[tuple, frozenset]:
+    retired = {node for context in solver.retired for node in solver.context_nodes[context]}
+    return {key: solver.held(node) for key, node in solver.ids.items() if node not in retired and solver.bits_held(node)}
 
 
 def test_an_edge_without_nil_passes_values_on_without_decoding_them(monkeypatch):
@@ -1280,8 +1321,8 @@ def test_a_call_made_in_every_context_of_its_caller_hands_its_callee_the_argumen
     assert sites(flow.parameter(function(infos, "inner"), 0)) == sites(flow.parameter(function(infos, "outer"), 0))
 
 
-def test_a_bounded_read_gathers_what_the_tables_it_reads_ask_rather_than_a_node_for_each():
-    flow, infos = solved('''
+def test_a_bounded_read_gathers_what_the_tables_it_reads_ask_rather_than_a_node_for_each(monkeypatch):
+    flow, infos, solver = solved_with_solver(monkeypatch, '''
     mt={__index=function(t,k) return "fallback" end}
     function make(i) local t={} t[i]=i return setmetatable(t,mt) end
     function main()
@@ -1296,7 +1337,7 @@ def test_a_bounded_read_gathers_what_the_tables_it_reads_ask_rather_than_a_node_
     read = flow.variable(variable(infos, "main", "v"))
     # make's table misses the elements below 3, which its __index answers
     assert Str(b"fallback") in read and Primitive.NUMBER in read, read
-    assert not [key for key in flow.bits if key[0] == "lookup" and isinstance(key[1], tuple)]
+    assert not [key for key in solver.ids if key[0] == "lookup" and isinstance(key[1], tuple)]
 
 
 def test_calls_of_a_table_made_before_it_has_a_call_handler_reach_the_handler_once_it_does():

@@ -121,7 +121,12 @@ def test_a_call_whose_key_would_name_too_many_values_runs_in_a_context_of_its_ca
     # the context the call entered before is out of the solution: what it found, the call site's context found too
     retired = [context for context in solvers[-1].retired if context.function == f]
     assert retired
-    assert not any(key[1] in retired for key in flow.bits if len(key) > 1)
+    published = flow.sets
+    assert not any(key[0] in retired for key in [*published.context_values, *published.bundle_positions,
+                                                 *published.parameters, *published.context_results,
+                                                 *published.call_counts])
+    assert not any(key[2] in retired for key in published.access_handlers)
+    assert not set(retired) & (published.coroutine_contexts | set(published.return_counts))
 
 
 def test_a_function_keyed_by_the_tables_its_own_contexts_make_has_few_contexts():
