@@ -17,7 +17,6 @@ from . import ir, p8scii
 from .effect_facts import Key, KeyClass, WriteItem, builtin_tables, overlaps
 from .effect_flow import CALL_OUTWARD, Running
 from .builtin_facts import Calls
-from .lattice import FUN, TAB
 from .resolve import Binding, GlobalRef, LocalRef, Var
 
 if TYPE_CHECKING:
@@ -799,12 +798,7 @@ class _Round:
     def may_define(self, name: str) -> bool:
         """Whether some table's metatable may hold a function or table under name (TypeSummaries.may_define)."""
         if self.defined is None:
-            vf = self.vf
-            metatables = {meta.site for key in list(self.solver.ids) if key[0] == "meta"
-                          for meta in self.held(key) if isinstance(meta, vf.Table)}
-            self.defined = frozenset(
-                each for each in vf.METAMETHODS for meta in metatables
-                if vf.kinds(self.held(("field", meta, p8scii.encode(each))) | self.held(("strings", meta))) & (FUN | TAB))
+            self.defined = self.solver.defined_metamethods()
         return name in self.defined
 
     def calls_back(self, name: str) -> bool:

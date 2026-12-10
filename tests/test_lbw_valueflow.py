@@ -4,6 +4,8 @@ import gc
 import sys
 import weakref
 
+import pytest
+
 from lbw import ir, valueflow
 from lbw.cartfold import Folding
 from lbw.codegen import CartGen
@@ -894,6 +896,21 @@ def test_setmetatable_called_through_a_value_installs_only_a_table_or_nil_on_a_t
     (site,) = sites(flow.global_("t"))
     assert flow.metatable(site) == {Table(s) for s in sites(flow.global_("mt"))}
     assert flow.global_("bad") == flow.global_("wrong") == flow.global_("reached") == frozenset()
+
+
+@pytest.mark.parametrize("found", ['_ENV["setmeta".."table"]', "_ENV.setmetatable"])
+def test_a_metamethod_installed_through_setmetatable_held_as_a_value_reads_globals_before_they_are_assigned(found):
+    # del compares by __eq, which here runs while the main chunk still hasn't assigned speed
+    flow, _ = solved(f'''
+    set = {found}
+    function eq(a, b) seen = speed return true end
+    mt = {{__eq = eq}}
+    a, b = set({{}}, mt), set({{}}, mt)
+    del({{a}}, b)
+    speed = 5
+    function main() end
+    ''')
+    assert Primitive.NIL in flow.global_("seen")
 
 
 def test_direct_entry_parameters_exclude_indirect_callers():

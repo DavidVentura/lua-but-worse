@@ -1696,6 +1696,7 @@ class _Solver:
         # the nodes of each fact-keyed context, and those no call is keyed by any more: a context's nodes are
         # found by their keys (_node_context)
         self.context_nodes: dict[Context, list[int]] = defaultdict(list)
+        self.metatable_nodes: list[int] = []
         self.retired: set[Context] = set()
         # the representatives of merged cycles, which can hold the nodes of live contexts too
         self.merged_heads: set[int] = set()
@@ -2481,7 +2482,29 @@ class _Solver:
         return self.node(("keys", site))
 
     def metatable(self, site: int) -> int:
-        return self.node(("meta", site))
+        key = ("meta", site)
+        node = self.ids.get(key)
+        if node is None:
+            node = self.node(key)
+            self.metatable_nodes.append(node)
+        return node
+
+    def defined_metamethods(self) -> frozenset[str]:
+        """The metamethods some table's metatable can hold a function or table under, as the solve has it now."""
+        callable_ = 0
+        for index, value in enumerate(self.values):
+            if _callable(value):
+                callable_ |= 1 << index
+
+        def defines(key: tuple[object, ...]) -> bool:
+            node = self.ids.get(key)
+            return node is not None and bool(self.bits_held(node) & callable_)
+        installed = 0
+        for node in self.metatable_nodes:
+            installed |= self.bits_held(node)
+        metatables = {meta.site for meta in self.decode_bits(installed & self.table_bits)}
+        return defined_metamethods(metatables, lambda site, name: defines(("field", site, name)),
+                                   lambda site: defines(("strings", site)))
 
     # ---- multiple values ----
 
@@ -6175,6 +6198,18 @@ class _Solver:
             self.add(node, NIL_VALUE if j >= count.value else values if j == 0 else later)
 
 
+def defined_metamethods(metatables: Iterable[int], field_defines: Callable[[int, bytes], bool],
+                        strings_define: Callable[[int], bool]) -> frozenset[str]:
+    """The metamethods the tables of metatables' sites can hold a function or table under, by whether a site's field
+    of a name, or what it holds under unknown strings, can hold one."""
+    found: set[str] = set()
+    for meta in metatables:
+        if strings_define(meta):
+            return frozenset(METAMETHODS)
+        found.update(name for name in METAMETHODS if name not in found and field_defines(meta, p8scii.encode(name)))
+    return frozenset(found)
+
+
 def _infos(res: Resolution) -> dict[int, FunctionInfo]:
     found, pending = {}, [res.main]
     while pending:
@@ -6185,18 +6220,13 @@ def _infos(res: Resolution) -> dict[int, FunctionInfo]:
 
 
 def _start_order(res: Resolution, functions: dict[int, ir.Function[ir.Solved]], facts: dict[str, Builtin],
-                 callees: dict[tuple[int, ir.Value], Reached],
+                 metamethods: frozenset[str], callees: dict[tuple[int, ir.Value], Reached],
                  handled: dict[tuple[int, ir.Value | int], Reached]) -> "_StartOrder":
     """The globals that hold what they were assigned by the time anything but the main chunk reads them, asked once
-    the solve settles each round."""
+    the solve settles each round, where operators and builtins can run the metamethods the solve found some
+    metatable can define."""
     from .types import _StartOrder
-    # without setmetatable no operator or index can run the cart's code, so only calls can
-    metatables = "setmetatable" in res.assigned_globals or any(
-        isinstance(op, ir.Call) and isinstance(op.target, ir.Builtin) and op.target.name == "setmetatable"
-        or isinstance(op, ir.Load) and op.binding == GlobalRef("setmetatable")
-        for function in functions.values() for block in function.blocks for op in block.operations)
-    summaries = TypeSummaries(fields=None if metatables else {}, metamethods=frozenset(METAMETHODS) if metatables else frozenset(),
-                              facts=facts)
+    summaries = TypeSummaries(metamethods=metamethods, facts=facts)
     return _StartOrder(functions, summaries, frozenset(res.assigned_globals), callees, handled)
 
 
@@ -6254,10 +6284,15 @@ def solve(res: Resolution, functions: dict[int, ir.Function[ir.Solved]], is_buil
     # first gain nil, until nothing changes. Up to the first read of a global still taken to be initialized that
     # finds it nil, every value the cart handles is one the solve found, so every call reaches what the start
     # order followed, which shows that global assigned before that read: no such read exists
-    start_order = _start_order(res, functions, facts, solver.callees, solver.handled)
+    # what operators and builtins can run is what the solve finds metatables can define, which a round can only grow:
+    # the start order is asked again from those whenever they grew, so a round can only find fewer globals initialized
+    start_order: Optional[_StartOrder] = None
     reach = _GlobalsReach(solver)
     while True:
         solver.run()
+        metamethods = solver.defined_metamethods()
+        if start_order is None or start_order.summaries.metamethods != metamethods:
+            start_order = _start_order(res, functions, facts, metamethods, solver.callees, solver.handled)
         initialized = start_order.initialized(res.main.index, init.index if init is not None else None,
                                               solver.table_global_reads(reach))
         if initialized == solver.initialized:
@@ -6656,8 +6691,8 @@ def type_summaries(flow: ValueFlow, res: Resolution, functions: dict[int, ir.Fun
         any_field |= kinds(flow.string_writes(site))
     metatables = {m.site for family, site in flow.sets.site_sets if family is SiteSet.METATABLES
                   for m in flow.metatable(site) if isinstance(m, Table)}
-    metamethods = frozenset(name for name in METAMETHODS for m in metatables
-                            if kinds(flow.field(m, p8scii.encode(name)) | flow.string_writes(m)) & (FUN | TAB))
+    metamethods = defined_metamethods(metatables, lambda site, name: bool(kinds(flow.field(site, name)) & (FUN | TAB)),
+                                      lambda site: bool(kinds(flow.string_writes(site)) & (FUN | TAB)))
     index_functions = any(kinds(flow.field(m, b"__index") | flow.string_writes(m)) & FUN for m in metatables)
 
     def parameters(function: int, body: Body) -> Optional[Parameters]:
