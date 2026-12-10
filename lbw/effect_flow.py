@@ -578,12 +578,12 @@ class EffectGraph:
         """Tells react of the sites of the tables node holds, as it gains them."""
         found: set[int] = set()
 
-        def gained(values: frozenset["AbstractValue"]) -> None:
-            new = frozenset(site for value in values if (site := self.site(value)) is not None) - found
+        def gained(sites: frozenset[int]) -> None:
+            new = sites - found
             if new:
                 found.update(new)
                 react(new)
-        self.solver.watch(node, gained)
+        self.solver.each_constructor_batch(node, gained)
 
     def written(self, function: int, marker: object, table: ir.Value, keys: ir.Value | frozenset[Key]) -> int:
         """The node of the writes of function's operation of marker to the tables of table under keys, or the keys a

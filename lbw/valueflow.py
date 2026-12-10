@@ -1179,6 +1179,14 @@ class _Relabel:
     relabelled: _Relabelled
 
 
+@final
+@dataclass(frozen=True)
+class _Bits:
+    """A watcher told what its node gains as bits, for one that asks only something the bits answer without
+    decoding them: whether nil is among them, or the sites of the tables among them."""
+    react: Callable[[int], None]
+
+
 @dataclass
 class _KeyPart:
     """The source values one argument of a call holds, as its key takes them, kept up as the argument gains values."""
@@ -1289,7 +1297,7 @@ class Shuffled:
 WorklistOrder = Worklist | Shuffled
 
 
-_Watcher = Callable[[frozenset[AbstractValue]], None] | _Without | _Within | _Admit | _Relabel
+_Watcher = Callable[[frozenset[AbstractValue]], None] | _Without | _Within | _Admit | _Relabel | _Bits
 _Reaction = tuple[_Watcher, int]
 _CountReaction = tuple[Callable[[ResultCount], None], ResultCount]
 _Queued = TypeVar("_Queued")
@@ -1465,6 +1473,12 @@ class _Solver:
         self.values: list[AbstractValue] = []
         # the bits of the numbers met so far (Num), and of any number, which a set holding two numbers holds instead
         self.num_bits = 0
+        # the bits of the tables met so far, and of nil once met
+        self.table_bits = 0
+        self.nil_bit = 0
+        # by the bits of some tables, their sites (table_sites) and their constructors, as a watcher asked for them
+        self.bits_sites: dict[int, frozenset[int]] = {}
+        self.bits_constructors: dict[int, frozenset[int]] = {}
         self.number_bit = self.bits(NUMBER)
         self.decoded: dict[int, frozenset] = {}
         # most nodes have no watcher and pass their values to one node, and a cart makes very many nodes: None
@@ -1702,6 +1716,10 @@ class _Solver:
                 self.values.append(value)
                 if type(value) is Num:
                     self.num_bits |= 1 << index
+                elif type(value) is Table:
+                    self.table_bits |= 1 << index
+                elif value is Primitive.NIL:
+                    self.nil_bit = 1 << index
             result |= 1 << index
         return result
 
@@ -2056,6 +2074,8 @@ class _Solver:
                     self.add_bits(react.target, self.admit(react.admitted, values))
                 elif type(react) is _Relabel:
                     self.add_bits(react.target, self.relabel(react.relabelled, values))
+                elif type(react) is _Bits:
+                    react.react(values)
                 else:
                     react(self.decode(values))
                 continue
@@ -2106,6 +2126,9 @@ class _Solver:
                         continue
                     if type(react) is _Relabel:
                         self.add_bits(react.target, self.relabel(react.relabelled, new))
+                        continue
+                    if type(react) is _Bits:
+                        react.react(new)
                         continue
                     if values is None:
                         values = self.decode(new)
@@ -3235,8 +3258,8 @@ class _Solver:
                 return None
             return lambda: send(names)
 
-        def tables(new):
-            found = self.table_sites(new)
+        def tables(new: int) -> None:
+            found = self.bits_table_sites(new)
             if not found:
                 return
             batches.append(found)
@@ -3254,7 +3277,7 @@ class _Solver:
                 waiting.update(names)
             send([k for k in new if not isinstance(k, Str) or fixed]
                  + ([Primitive.STRING] if past and named else []))
-        self.watch(owner, tables)
+        self.watch(owner, _Bits(tables))
         self.watch(field_key, keys)
 
     def read(self, key: tuple, owner: int, field_key: int, result: int, mode: ir.IndexMode):
@@ -3405,8 +3428,8 @@ class _Solver:
         on it, and what they hold under k can gain many values."""
         node = self.node(("misses", site, k))
         if self.once(("misses", site, k)):
-            self.watch(self.site_slots(site, k), lambda new: self.add(node, {Primitive.TRUE})
-                       if Primitive.NIL in new else None)
+            self.watch(self.site_slots(site, k), _Bits(lambda new: self.add(node, {Primitive.TRUE})
+                                                       if new & self.nil_bit else None))
         return node
 
     def chain_handlers(self, site: int, name: bytes) -> int:
@@ -3531,12 +3554,12 @@ class _Solver:
         """Adds nil to node once site's tables can miss k and a read of them can stop there: when a table can be
         without a metatable, or have one whose __index is nil. An __index function gives what the access calls it
         for, and an __index table is read on along the chain."""
-        def missed(new):
-            if Primitive.NIL not in new or not self.once(("missed", site, k, node)):
+        def missed(new: int) -> None:
+            if not new & self.nil_bit or not self.once(("missed", site, k, node)):
                 return
             self.edge(self.chain_end(site), node)
         if self.once(("missing", site, k, node)):
-            self.watch(self.site_slots(site, k), missed)
+            self.watch(self.site_slots(site, k), _Bits(missed))
 
     def chain_end(self, site: int) -> int:
         """Nil once a read missing its key in site's tables can stop there (missing_ends). It's the same for every
@@ -4201,13 +4224,42 @@ class _Solver:
         sites = frozenset(value.site for value in values if isinstance(value, Table))
         return self.site_batches.setdefault(sites, sites)
 
+    def bits_table_sites(self, bits: int) -> frozenset[int]:
+        """table_sites of the values of bits."""
+        tables = bits & self.table_bits
+        if not tables:
+            return frozenset()
+        found = self.bits_sites.get(tables)
+        if found is None:
+            if len(self.bits_sites) >= DECODE_CACHE:
+                self.bits_sites.clear()
+            found = self.bits_sites[tables] = self.table_sites(self.decode_bits(tables))
+        return found
+
     def each_batch(self, node: int, react: Callable[[frozenset[int]], None]):
         """Calls react with the sites of the tables node gains, as they come in together."""
-        def tables(new: frozenset) -> None:
-            sites = self.table_sites(new)
+        def tables(new: int) -> None:
+            sites = self.bits_table_sites(new)
             if sites:
                 react(sites)
-        self.watch(node, tables)
+        self.watch(node, _Bits(tables))
+
+    def each_constructor_batch(self, node: int, react: Callable[[frozenset[int]], None]) -> None:
+        """Calls react with the constructors of the tables node gains, a clone's as the table it clones, as they
+        come in together."""
+        def gained(new: int) -> None:
+            tables = new & self.table_bits
+            if not tables:
+                return
+            found = self.bits_constructors.get(tables)
+            if found is None:
+                if len(self.bits_constructors) >= DECODE_CACHE:
+                    self.bits_constructors.clear()
+                constructors = self.constructors
+                found = self.bits_constructors[tables] = frozenset(
+                    constructors.get(table.site, table.site) for table in self.decode_bits(tables))
+            react(found)
+        self.watch(node, _Bits(gained))
 
     def batch_spread(self, family: tuple, sites: frozenset[int], member: Callable[[int], int]) -> int:
         """A node whose values go to member's node of each of sites, made once for the batch (batch_union)."""
