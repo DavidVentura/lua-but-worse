@@ -111,6 +111,8 @@ class _ItemGraph:
         self.site_writes: dict[int, int] = {}
         # by site and key, the index of the write to it
         self.write_index: dict[int, dict[Key, int]] = {}
+        # by the sites and keys write_bits was asked, what it gave
+        self.asked_writes: dict[tuple[frozenset[int], frozenset[Key]], int] = {}
         self.pending: list[int] = []
         self.reactions: list[tuple[Callable[[frozenset[object]], None], int]] = []
         # by what a node's key names second, its context where it has one, the nodes to clear when it retires
@@ -154,9 +156,19 @@ class _ItemGraph:
                 self.site_writes[item.site] = self.site_writes.get(item.site, 0) | 1 << index
         return index
 
-    def write_bits(self, sites: Iterable[int], keys: Collection[Key]) -> int:
+    def write_bits(self, sites: Collection[int], keys: Collection[Key]) -> int:
         """The bits of the writes to each of sites under each of keys, found by site and key rather than by a
-        WriteItem made and hashed for each pair, as a node can gain one for each pair of many sites and keys at once."""
+        WriteItem made and hashed for each pair, as a node can gain one for each pair of many sites and keys at once.
+        Each is found once: the writes of many operations to the escaped tables ask the same sites and keys."""
+        asked = (frozenset(sites), frozenset(keys))
+        found = self.asked_writes.get(asked)
+        if found is None:
+            # in the order asked, which numbers the writes met first
+            found = self.asked_writes[asked] = self.pairs_bits(sites, keys)
+        return found
+
+    def pairs_bits(self, sites: Iterable[int], keys: Collection[Key]) -> int:
+        """write_bits, found pair by pair."""
         indices: list[int] = []
         for site in sites:
             by_key = self.write_index.get(site)
@@ -636,7 +648,7 @@ class EffectGraph:
         sites: set[int] = set()
         found_keys: set[Key] = set()
 
-        def add(new_sites: Iterable[int], new_keys: Collection[Key]) -> None:
+        def add(new_sites: Collection[int], new_keys: Collection[Key]) -> None:
             self.graph.add_bits(node, self.graph.write_bits(new_sites, new_keys))
 
         def gained_sites(new: frozenset[int]) -> None:

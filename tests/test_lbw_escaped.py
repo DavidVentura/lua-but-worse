@@ -211,3 +211,17 @@ def test_the_bits_of_escaped_values_are_the_lowest_of_every_set(monkeypatch):
     assert solver.values[:4] == [valueflow.Escaped(kind) for kind in valueflow.ESCAPING_KINDS]
     assert solver.top_bits and solver.top_bits < 1 << 4
     assert solver.escaped_tables_bit == solver.top_bit[valueflow.TAB]
+
+
+def test_watchers_of_nil_and_of_sites_never_follow_escaped_values(monkeypatch):
+    _, _, solver = solved_with_solver(monkeypatch, TABLES)
+    assert not any(isinstance(react, (valueflow._Nil, valueflow._Sites)) for react, _, _ in solver.top_watchers.values())
+
+
+def test_the_writes_to_the_same_tables_under_the_same_keys_are_found_once():
+    from lbw.effect_flow import _ItemGraph
+    graph = _ItemGraph()
+    first = graph.write_bits({3, 1, 2}, {b"a", b"b"})
+    assert graph.write_bits(frozenset({1, 2, 3}), frozenset({b"b", b"a"})) == first
+    assert len(graph.asked_writes) == 1
+    assert first == graph.pairs_bits([1, 2, 3], [b"a", b"b"])

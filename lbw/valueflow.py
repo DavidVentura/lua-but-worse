@@ -1330,6 +1330,13 @@ class _Sites:
 
 @final
 @dataclass(frozen=True)
+class _Nil:
+    """A watcher told each time its node gains nil, which no escaped value is, so it never follows them."""
+    react: Callable[[], None]
+
+
+@final
+@dataclass(frozen=True)
 class _Bits:
     """A watcher told what its node gains as bits, for one that asks only something the bits answer without
     decoding them: whether nil is among them, or the sites of the tables among them."""
@@ -1456,9 +1463,9 @@ WorklistOrder = Worklist | Shuffled
 
 
 _Watcher = Callable[[frozenset[AbstractValue]], None] | _Without | _Kinds | _Within | _Admit | _Relabel | _Bits | _Sites \
-    | _Tops
+    | _Tops | _Nil
 # the watchers told bits rather than values
-_ENCODED_WATCHERS = frozenset({_Without, _Kinds, _Within, _Admit, _Relabel, _Bits, _Sites})
+_ENCODED_WATCHERS = frozenset({_Without, _Kinds, _Within, _Admit, _Relabel, _Bits, _Sites, _Nil})
 _Reaction = tuple[_Watcher, int]
 _CountReaction = tuple[Callable[[ResultCount], None], ResultCount]
 _Queued = TypeVar("_Queued")
@@ -2479,6 +2486,10 @@ class _Solver:
                     if type(react) is _Sites:
                         self.tell_sites(react, new)
                         continue
+                    if type(react) is _Nil:
+                        if new & self.nil_bit:
+                            react.react()
+                        continue
                     if values is None:
                         values = self.decode(new)
                     react(values)
@@ -2501,6 +2512,9 @@ class _Solver:
             react.react(bits)
         elif type(react) is _Sites:
             self.tell_sites(react, bits)
+        elif type(react) is _Nil:
+            if bits & self.nil_bit:
+                react.react()
         else:
             react(self.decode(bits))
 
@@ -2523,6 +2537,8 @@ class _Solver:
         if type(react) is _Sites:
             # told the escaped tables as one batch, it isn't told each of them, nor any other escaped value
             return bits & ~self.top_bits | tops & self.escaped_tables_bit
+        if type(react) is _Nil:
+            return bits & ~self.top_bits
         if type(react) is _Without or type(react) is _Kinds:
             passing = 0
             if isinstance(react, _Without):
@@ -4033,8 +4049,7 @@ class _Solver:
         on it, and what they hold under k can gain many values."""
         node = self.node(("misses", site, k))
         if self.once(("misses", site, k)):
-            self.watch(self.site_slots(site, k), _Bits(lambda new: self.add(node, {Primitive.TRUE})
-                                                       if new & self.nil_bit else None))
+            self.watch(self.site_slots(site, k), _Nil(lambda: self.add(node, {Primitive.TRUE})))
         return node
 
     def chain_handlers(self, site: int, name: bytes) -> int:
@@ -4159,12 +4174,11 @@ class _Solver:
         """Adds nil to node once site's tables can miss k and a read of them can stop there: when a table can be
         without a metatable, or have one whose __index is nil. An __index function gives what the access calls it
         for, and an __index table is read on along the chain."""
-        def missed(new: int) -> None:
-            if not new & self.nil_bit or not self.once(("missed", site, k, node)):
-                return
-            self.edge(self.chain_end(site), node)
+        def missed() -> None:
+            if self.once(("missed", site, k, node)):
+                self.edge(self.chain_end(site), node)
         if self.once(("missing", site, k, node)):
-            self.watch(self.site_slots(site, k), _Bits(missed))
+            self.watch(self.site_slots(site, k), _Nil(missed))
 
     def chain_end(self, site: int) -> int:
         """Nil once a read missing its key in site's tables can stop there (missing_ends). It's the same for every
@@ -4187,8 +4201,7 @@ class _Solver:
         """Nil once the __index of meta's tables, as metatables, can be nil."""
         node = self.node(("unhandled", meta))
         if self.once(("unhandled", meta)):
-            self.watch(self.site_slots(meta, Str(b"__index")),
-                       lambda handlers: self.add(node, NIL_VALUE) if Primitive.NIL in handlers else None)
+            self.watch(self.site_slots(meta, Str(b"__index")), _Nil(lambda: self.add(node, NIL_VALUE)))
         return node
 
     def merged_lookup(self, k: Keyed, mode: ir.IndexMode) -> int:
