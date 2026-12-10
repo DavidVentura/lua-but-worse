@@ -206,3 +206,8 @@ def test_calls_through_escaped_functions_do_the_same_in_any_order_the_solve_take
             other = run_effects(source, name, order)[0]
             assert compare(queued, other) == [], (name, order)
             assert to_json(other) == to_json(queued), (name, order)
+def test_the_bits_of_escaped_values_are_the_lowest_of_every_set(monkeypatch):
+    _, _, solver = solved_with_solver(monkeypatch, ESCAPING)
+    assert solver.values[:4] == [valueflow.Escaped(kind) for kind in valueflow.ESCAPING_KINDS]
+    assert solver.top_bits and solver.top_bits < 1 << 4
+    assert solver.escaped_tables_bit == solver.top_bit[valueflow.TAB]

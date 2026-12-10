@@ -1445,6 +1445,8 @@ WorklistOrder = Worklist | Shuffled
 
 _Watcher = Callable[[frozenset[AbstractValue]], None] | _Without | _Kinds | _Within | _Admit | _Relabel | _Bits | _Sites \
     | _Tops
+# the watchers told bits rather than values
+_ENCODED_WATCHERS = frozenset({_Without, _Kinds, _Within, _Admit, _Relabel, _Bits, _Sites})
 _Reaction = tuple[_Watcher, int]
 _CountReaction = tuple[Callable[[ResultCount], None], ResultCount]
 _Queued = TypeVar("_Queued")
@@ -1617,7 +1619,9 @@ class _Solver:
         self.propagated = 0
         self.next_cycle_search = 0
         self.index: dict[AbstractValue, int] = {}
-        self.values: list[AbstractValue] = []
+        # the bits of escaped values come first: whether a set holds one is asked of nearly every value it gains, and
+        # the lowest bits are found without going over the rest of the set
+        self.values: list[AbstractValue] = [Escaped(escaping) for escaping in ESCAPING_KINDS]  # type: ignore[misc]
         # the bits of the numbers met so far (Num), and of any number, which a set holding two numbers holds instead
         self.num_bits = 0
         # the bits of the tables met so far, and of nil once met
@@ -1636,6 +1640,7 @@ class _Solver:
         self.top_root: Optional[int] = None
         self.top_bit: dict[int, int] = {}
         self.top_bits = 0
+        self.escaped_tables_bit = 0
         self.top_masks: dict[int, int] = {}
         # by the bits of some kinds, their escaped values, until the root gains more
         self.escaped_cache: dict[int, int] = {}
@@ -1931,10 +1936,10 @@ class _Solver:
         for escaping in ESCAPING_KINDS:
             if escaping in self.top_bit or not new & self.kind_bits[escaping]:
                 continue
-            escaped = Escaped(escaping)
-            index = self.index[escaped] = len(self.values)  # type: ignore[index]
-            self.values.append(escaped)  # type: ignore[arg-type]
+            index = ESCAPING_KINDS.index(escaping)
             self.top_bit[escaping] = 1 << index
+            if escaping == TAB:
+                self.escaped_tables_bit = 1 << index
             self.top_bits |= 1 << index
             self.top_masks.clear()
             raised |= 1 << index
@@ -2006,12 +2011,14 @@ class _Solver:
     def bits_held(self, node: int) -> int:
         if self.representative[node] != node:
             node = self.find(node)
-        return self.full(self.sets[node])
+        bits = self.sets[node]
+        return self.full(bits) if bits & self.top_bits else bits
 
     def held(self, node: int) -> frozenset:
         if self.representative[node] != node:
             node = self.find(node)
-        return self.decode(self.full(self.sets[node]))
+        bits = self.sets[node]
+        return self.decode(self.full(bits) if bits & self.top_bits else bits)
 
     def add(self, node: int, values: Iterable[AbstractValue]):
         self.add_bits(node, self.bits(values))
@@ -2022,7 +2029,7 @@ class _Solver:
         new = bits & ~self.sets[node]
         if new & (self.num_bits | self.number_bit):
             new = self.numbered(node, new)
-        if new and (self.top_bits or node == self.top_root):
+        if new and (node == self.top_root or self.sets[node] & self.top_bits or new & self.top_bits):
             new = self.past_escaped(node, new)
             if not new:
                 # escaped values passed to a node holding their bit are work all the same, which the search for
@@ -2045,17 +2052,20 @@ class _Solver:
             self.escaped_cache.clear()
             return new | self.raise_tops(new)
         held = self.sets[node]
-        tops = (held | new) & self.top_bits
+        # each with the bits of escaped values rather than with what node holds: a node can hold very many values
+        held_tops = held & self.top_bits
+        raised = new & self.top_bits & ~held_tops
+        tops = held_tops | raised
         if not tops:
             return new
-        raised = tops & ~held
         if raised:
             # the escaped values it had of those kinds are the bit's now: edges made from it later pass the bit alone,
             # and what it hasn't passed on yet goes on as the bit, its watchers told them by the root
             implied = self.escaped_values(raised)
             self.sets[node] = held ^ (held & implied)
             self.delta[node] ^= self.delta[node] & implied
-        return new ^ (new & self.escaped_values(tops))
+        escaped = self.escaped_cache.get(tops)
+        return new ^ (new & (self.escaped_values(tops) if escaped is None else escaped))
 
     def numbered(self, node: int, new: int) -> int:
         """What of new a representative node gains, numbers met: a node holding one number holds Num, one holding two
@@ -2112,9 +2122,15 @@ class _Solver:
             watchers.append(react)
         # through the worklist rather than now: reactions add watchers of their own, and long chains of them would
         # otherwise nest as deep as the cart's longest path of values
-        if self.sets[node]:
-            self.queue_reaction(react, self.sets[node] & ~self.top_bits if node == self.top_root else self.sets[node],
-                                node)
+        bits = self.sets[node]
+        if not bits:
+            return
+        if node == self.top_root:
+            bits &= ~self.top_bits
+        if bits & self.top_bits:
+            bits = self.past_tops(react, bits, node)
+        if bits:
+            self.reactions.append((react, bits))
 
     def queue_reaction(self, react: _Watcher, bits: int, node: int) -> None:
         """Tells react through the worklist bits node gained, the escaped values in place of their bits."""
@@ -2364,7 +2380,10 @@ class _Solver:
                 continue
             if self.reactions:
                 react, values = self.next_reaction()
-                self.react(react, values)
+                if type(react) is _Bits:
+                    react.react(values)
+                else:
+                    self.react(react, values)
                 continue
             if self.propagated >= self.next_cycle_search:
                 edges = self.collapse_cycles()
@@ -2390,8 +2409,9 @@ class _Solver:
                         target = self.find(target)
                     unseen = new & ~sets[target]
                     if unseen and top_bits:
-                        tops = (sets[target] | unseen) & top_bits
-                        if target == root or tops & ~sets[target]:
+                        # as past_escaped, with the bits of escaped values rather than all the target holds
+                        tops = sets[target] & top_bits
+                        if target == root or unseen & top_bits & ~tops:
                             self.add_bits(target, unseen)
                             continue
                         if tops:
@@ -2477,7 +2497,7 @@ class _Solver:
         sites = self.bits_table_sites(bits)
         if sites:
             react.react(sites)
-        if bits & self.top_bit.get(TAB, 0):
+        if bits & self.escaped_tables_bit:
             react.react(EscapedTables.ALL)
 
     def past_tops(self, react: _Watcher, bits: int, node: int) -> int:
@@ -2490,7 +2510,7 @@ class _Solver:
         tops = bits & self.top_bits
         if type(react) is _Sites:
             # told the escaped tables as one batch, it isn't told each of them, nor any other escaped value
-            return bits & ~self.top_bits | tops & self.top_bit.get(TAB, 0)
+            return bits & ~self.top_bits | tops & self.escaped_tables_bit
         if type(react) is _Without or type(react) is _Kinds:
             passing = 0
             if isinstance(react, _Without):
@@ -2535,8 +2555,16 @@ class _Solver:
             escaped = new & self.kinds_mask(tops)
             if not escaped:
                 continue
+            # the watchers told the same values decode them once
+            values: Optional[frozenset[AbstractValue]] = None
             for react in self.watchers_in_order(reacts):
-                self.react(react, escaped)
+                if type(react) in _ENCODED_WATCHERS:
+                    self.react(react, escaped)
+                    continue
+                assert callable(react)
+                if values is None:
+                    values = self.decode(escaped)
+                react(values)
 
     def collapse_cycles(self) -> int:
         """Merges each strongly connected component of the edges between representatives into one of its nodes
