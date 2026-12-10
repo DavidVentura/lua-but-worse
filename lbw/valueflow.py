@@ -892,11 +892,16 @@ class ValueFlow:
         return self._held("parameter", self.sets.parameters, (context, index))
 
     def body_value(self, function: int, body: Body, value: ir.Value) -> frozenset:
+        # settling, projecting, ownership and storage each ask it of the same values
+        found = self.decoded.get(("body value", (function, body, value)))
+        if found is not None:
+            return found
         bits = 0
         values = self.sets.context_values
         for context in self.body_contexts(function, body):
             bits |= values.get((context, value), 0)
-        return self._decode(bits)
+        found = self.decoded["body value", (function, body, value)] = self._decode(bits)
+        return found
 
     def return_count(self, function: int, body: Body) -> Optional[ResultCount]:
         returned = self.sets.return_counts
