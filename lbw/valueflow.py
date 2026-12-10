@@ -145,6 +145,17 @@ class Escaped:
     kind: int
 
 
+class EscapedTables(Enum):
+    """The tables that escaped (Escaped) as one batch of sites, for what a node holding the bit of escaped tables
+    does with each of them: what it does with each is the same for every such node, so it is done once for all of them
+    as they escape, and each node takes that."""
+    ALL = "escaped tables"
+
+
+# the sites of some tables a node gained together, or every escaped table
+Batch = frozenset[int] | EscapedTables
+
+
 class EntryMode(Enum):
     DIRECT = "direct"
     GENERIC = "generic"
@@ -1299,6 +1310,14 @@ class _Relabel:
 
 @final
 @dataclass(frozen=True)
+class _Sites:
+    """A watcher told the sites of the tables its node gains, as they come in together, and the escaped tables as one
+    batch once it gains their bit: whatever it does with a batch is what it does with each of its tables."""
+    react: Callable[[Batch], None]
+
+
+@final
+@dataclass(frozen=True)
 class _Bits:
     """A watcher told what its node gains as bits, for one that asks only something the bits answer without
     decoding them: whether nil is among them, or the sites of the tables among them."""
@@ -1415,7 +1434,7 @@ class Shuffled:
 WorklistOrder = Worklist | Shuffled
 
 
-_Watcher = Callable[[frozenset[AbstractValue]], None] | _Without | _Kinds | _Within | _Admit | _Relabel | _Bits
+_Watcher = Callable[[frozenset[AbstractValue]], None] | _Without | _Kinds | _Within | _Admit | _Relabel | _Bits | _Sites
 _Reaction = tuple[_Watcher, int]
 _CountReaction = tuple[Callable[[ResultCount], None], ResultCount]
 _Queued = TypeVar("_Queued")
@@ -1660,7 +1679,7 @@ class _Solver:
         # the writes among them kept the length of while it held
         self.lapsed: set[tuple] = set()
         # by bounded access writing number keys, the tables it reached as the bound held, how and where
-        self.bounded_stores: dict[tuple, list[tuple[frozenset[int], NumberStore, ir.IndexMode]]] = defaultdict(list)
+        self.bounded_stores: dict[tuple, list[tuple[Batch, NumberStore, ir.IndexMode]]] = defaultdict(list)
         # sites whose tables are built at a known length with no holes, unless an element can be nil: split calls
         # and constructors of only positional values
         self.dense_sites: set[int] = set()
@@ -2414,13 +2433,17 @@ class _Solver:
                     if type(react) is _Bits:
                         react.react(new)
                         continue
+                    if type(react) is _Sites:
+                        self.tell_sites(react, new)
+                        continue
                     if values is None:
                         values = self.decode(new)
                     react(values)
         return ran
 
     def react(self, react: _Watcher, bits: int) -> None:
-        """Tells react bits its node gained, holding no bit of escaped values."""
+        """Tells react bits its node gained, holding no bit of escaped values but the bit of escaped tables to a
+        watcher of sites (past_tops)."""
         if type(react) is _Without:
             self.add_bits(react.target, bits & ~react.excluded)
         elif type(react) is _Kinds:
@@ -2433,8 +2456,18 @@ class _Solver:
             self.add_bits(react.target, self.relabel(react.relabelled, bits))
         elif type(react) is _Bits:
             react.react(bits)
+        elif type(react) is _Sites:
+            self.tell_sites(react, bits)
         else:
             react(self.decode(bits))
+
+    def tell_sites(self, react: _Sites, bits: int) -> None:
+        """Tells react the sites of the tables among bits, and the escaped tables if bits holds their bit."""
+        sites = self.bits_table_sites(bits)
+        if sites:
+            react.react(sites)
+        if bits & self.top_bit.get(TAB, 0):
+            react.react(EscapedTables.ALL)
 
     def past_tops(self, react: _Watcher, bits: int, node: int) -> int:
         """What to tell react of bits node gained, some of them the bits of escaped values of some kinds, node being
@@ -2442,6 +2475,9 @@ class _Solver:
         other watcher is told the kinds' escaped values the root has passed on so far, and from then on those the
         root gains while node keeps its watchers."""
         tops = bits & self.top_bits
+        if type(react) is _Sites:
+            # told the escaped tables as one batch, it isn't told each of them, nor any other escaped value
+            return bits & ~self.top_bits | tops & self.top_bit.get(TAB, 0)
         if type(react) is _Without or type(react) is _Kinds:
             passing = 0
             if isinstance(react, _Without):
@@ -3648,7 +3684,7 @@ class _Solver:
                 return value in self.functions[function].constants
         return False
 
-    def tables_and_keys(self, owner: int, field_key: int, react: Callable[[frozenset[int], frozenset], None],
+    def tables_and_keys(self, owner: int, field_key: int, react: Callable[[Batch, frozenset], None],
                         project: Callable[[AbstractValue], Keyed]):
         """Calls react with each batch of sites whose tables owner gains together and the keys field_key gains, as
         project tells them apart, once for each pair. An access can
@@ -3663,7 +3699,7 @@ class _Solver:
         from every name it has then: a name used the moment it came would be used or not by how many came before
         it, which hangs on the order the solve takes its work in. A constant's key is the one name it ever has, and
         is used at once."""
-        batches: list[frozenset[int]] = []
+        batches: list[Batch] = []
         named = False
         fixed = self.fixed_key(field_key)
         # every site has had these, which a site that came later had all of then
@@ -3686,10 +3722,7 @@ class _Solver:
                 return None
             return lambda: send(names)
 
-        def tables(new: int) -> None:
-            found = self.bits_table_sites(new)
-            if not found:
-                return
+        def tables(found: Batch) -> None:
             batches.append(found)
             if sent:
                 react(found, frozenset(sent))
@@ -3705,7 +3738,7 @@ class _Solver:
                 waiting.update(names)
             send([k for k in new if not isinstance(k, Str) or fixed]
                  + ([Primitive.STRING] if past and named else []))
-        self.watch(owner, _Bits(tables))
+        self.watch(owner, _Sites(tables))
         self.watch(field_key, keys)
 
     def read(self, key: tuple, owner: int, field_key: int, result: int, mode: ir.IndexMode):
@@ -3747,7 +3780,7 @@ class _Solver:
                 self.add(result, NIL_VALUE)
         self.watch(owner, strings)
 
-    def read_sites(self, key: tuple, sites: frozenset[int], k: Keyed, result: int, mode: ir.IndexMode):
+    def read_sites(self, key: tuple, sites: Batch, k: Keyed, result: int, mode: ir.IndexMode):
         self.add(self.node(("normal access", key)), {Primitive.TRUE})
         k = _layout_key(k)
         if _numbered(k) and key in self.bounded:
@@ -3757,7 +3790,7 @@ class _Solver:
         self.edge(self.batch_union(("site lookups", k, mode), sites, lambda site: self.site_lookup(site, k, mode)),
                   result)
 
-    def chain_calls(self, name: bytes, key: tuple, sites: frozenset[int], k: Keyed, field_key: int, target: int):
+    def chain_calls(self, name: bytes, key: tuple, sites: Batch, k: Keyed, field_key: int, target: int):
         """Calls, for the read (__index) or write (__newindex) of key with sites' tables under k, the functions
         name holds in the metatables along their chain of name tables, as far as those tables can miss k. Only these
         calls are the access's own: what the tables and those along their chain hold is read and written the same
@@ -3784,11 +3817,19 @@ class _Solver:
         self.edge(self.batch_union(("chains handlers", name), sites, lambda site: self.chain_handlers(site, name)),
                   handlers)
 
-    def handled_union(self, family: tuple[object, ...], sites: frozenset[int], name: bytes,
+    def handled_union(self, family: tuple[object, ...], sites: Batch, name: bytes,
                       member: Callable[[int], int], target: int) -> None:
         """target takes what member's node of each of sites holds, as batch_union gathers it, each site's once its
         metatables can hold something under name (when_handled): member's node of a key along site's chain of name
         tables holds nothing until then, and most sites never have a metatable."""
+        if isinstance(sites, EscapedTables):
+            key = family + (sites,)
+            fresh = key not in self.ids
+            node = self.node(key)
+            if fresh:
+                self.each_escaped(lambda batch: self.handled_union(family, batch, name, member, node))
+            self.edge(node, target)
+            return
         if len(sites) == 1:
             (site,) = sites
             self.when_handled(site, name, lambda: self.edge(member(site), target))
@@ -4168,7 +4209,7 @@ class _Solver:
         keys = range(high, low - 1, -bound.stride) if bound.from_high else range(low, high + 1, bound.stride)
         return Positions(tuple(sorted(keys)))
 
-    def bounded_read(self, key: tuple, sites: frozenset[int], k: Keyed, result: int, mode: ir.IndexMode):
+    def bounded_read(self, key: tuple, sites: Batch, k: Keyed, result: int, mode: ir.IndexMode):
         """What a bounded read of an element from sites' tables gives at this access, following __index chains, into
         result. What the access's __index calls give comes in once any table it reads asks a function, and the
         functions along the chains of all of them are gathered for the access: an access reading many tables would
@@ -4389,7 +4430,7 @@ class _Solver:
         self.watch(self.node(("custom handlers", "custom", function, step)), custom)
 
         # the access's own call of __newindex takes any of its keys with any of its values, as a write's does
-        def keyed(sites: frozenset[int], keys: frozenset[Keyed]) -> None:
+        def keyed(sites: Batch, keys: frozenset[Keyed]) -> None:
             if mode != ir.IndexMode.LUA:
                 return
             for k in keys:
@@ -4428,7 +4469,13 @@ class _Solver:
             for site in tuple(copy.sources):
                 self.copy_tables(key, copy, site, batch, mode)
         self.each_table(self.v(function, start.result), walked)
-        self.each_batch(owner, written)
+
+        # each table written counts towards MEGAMORPHIC, so the escaped tables are told one by one
+        def tables(new: int) -> None:
+            batch = self.bits_table_sites(new)
+            if batch:
+                written(batch)
+        self.watch(owner, _Bits(tables))
 
     def copied_keys(self, key: tuple[object, ...], copy: _Copy, site: int, new: frozenset[AbstractValue],
                     mode: ir.IndexMode) -> None:
@@ -4538,13 +4585,11 @@ class _Solver:
                                    partial(self.site_stored, k=Primitive.STRING, mode=mode))
         self.edge_without(values, stored, NIL_VALUE)
 
-    def store_sites(self, key: tuple, sites: frozenset[int], k: Keyed, value: int, mode: ir.IndexMode):
+    def store_sites(self, key: tuple, sites: Batch, k: Keyed, value: int, mode: ir.IndexMode):
         if k == Primitive.NIL:
             return
-        if GLOBALS in sites and (isinstance(k, Str) or k == Primitive.STRING):
-            self.record_write(key, {k})
-            if k == Primitive.STRING:
-                self.escaping_writes.add(key)
+        if isinstance(k, Str) or k == Primitive.STRING:
+            self.global_stored(key, sites, k)
         self.add(self.node(("normal access", key)), {Primitive.TRUE})
         if isinstance(k, Positions) or k == Primitive.NUMBER:
             self.stored_numbers(key, sites, mode, value, k if isinstance(k, Positions) else self.bound_positions(key))
@@ -4554,7 +4599,19 @@ class _Solver:
         self.edge(value, self.batch_spread(("sites stored", _layout_key(k), mode), sites,
                                            lambda site: self.site_stored(site, _layout_key(k), mode)))
 
-    def stored_numbers(self, key: tuple, sites: frozenset[int], mode: ir.IndexMode, value: int,
+    def global_stored(self, key: tuple[object, ...], sites: Batch, name: Str | Primitive) -> None:
+        """The write of key into sites' tables under name, a constant string or any string, writes that global if
+        the global table is one of them."""
+        if isinstance(sites, EscapedTables):
+            self.each_escaped(lambda batch: self.global_stored(key, batch, name))
+            return
+        if GLOBALS not in sites:
+            return
+        self.record_write(key, {name})
+        if name == Primitive.STRING:
+            self.escaping_writes.add(key)
+
+    def stored_numbers(self, key: tuple, sites: Batch, mode: ir.IndexMode, value: int,
                        where: Optional[Positions]):
         """What a write with number keys at this access stores in sites' tables, at the positions where or at any
         key. Every access writing at their end or not, as the same sizing (number_sizing), shares one node for each
@@ -4586,7 +4643,7 @@ class _Solver:
         for sites, ends, mode in self.bounded_stores.pop(key, ()):
             self.edge(self.number_writes[key], self.numbers_stored(sites, ends, mode, Sizing.RESIZES, None))
 
-    def numbers_stored(self, sites: frozenset[int], ends: NumberStore, mode: ir.IndexMode,
+    def numbers_stored(self, sites: Batch, ends: NumberStore, mode: ir.IndexMode,
                        sizing: "Sizing | Bound", where: Optional[Positions]) -> int:
         """What writes with number keys store in sites' tables, following __newindex tables, where ends tells
         whether they write at their end and sizing how they change their length (size_elements). Every access
@@ -4712,13 +4769,20 @@ class _Solver:
             found = self.bits_sites[tables] = self.table_sites(self.decode_bits(tables))
         return found
 
-    def each_batch(self, node: int, react: Callable[[frozenset[int]], None]):
-        """Calls react with the sites of the tables node gains, as they come in together."""
+    def each_batch(self, node: int, react: Callable[[Batch], None]):
+        """Calls react with the sites of the tables node gains, as they come in together, and with the escaped tables
+        once it gains their bit."""
+        self.watch(node, _Sites(react))
+
+    def each_escaped(self, react: Callable[[frozenset[int]], None]) -> None:
+        """Calls react with the sites of the escaped tables, as the node they escape into gains them together."""
+        assert self.top_root is not None
+
         def tables(new: int) -> None:
             sites = self.bits_table_sites(new)
             if sites:
                 react(sites)
-        self.watch(node, _Bits(tables))
+        self.watch(self.top_root, _Bits(tables))
 
     def each_constructor_batch(self, node: int, react: Callable[[frozenset[int]], None]) -> None:
         """Calls react with the constructors of the tables node gains, a clone's as the table it clones, as they
@@ -4737,8 +4801,15 @@ class _Solver:
             react(found)
         self.watch(node, _Bits(gained))
 
-    def batch_spread(self, family: tuple, sites: frozenset[int], member: Callable[[int], int]) -> int:
+    def batch_spread(self, family: tuple, sites: Batch, member: Callable[[int], int]) -> int:
         """A node whose values go to member's node of each of sites, made once for the batch (batch_union)."""
+        if isinstance(sites, EscapedTables):
+            key = family + (sites,)
+            fresh = key not in self.ids
+            node = self.node(key)
+            if fresh:
+                self.each_escaped(lambda batch: self.edge(node, self.batch_spread(family, batch, member)))
+            return node
         if len(sites) == 1:
             (site,) = sites
             return member(site)
@@ -4750,10 +4821,18 @@ class _Solver:
                 self.edge(node, member(site))
         return node
 
-    def batch_union(self, family: tuple, sites: frozenset[int], member: Callable[[int], int]) -> int:
+    def batch_union(self, family: tuple, sites: Batch, member: Callable[[int], int]) -> int:
         """What member's node of each of sites holds, gathered once for the batch: the tables a node gains come in
         the same batches for the many nodes the same values reach, along chains of __index tables say, so each of
-        them joins the batch rather than each of its tables."""
+        them joins the batch rather than each of its tables. Every node holding the escaped tables joins one node
+        of the family, which joins each batch of them as they escape."""
+        if isinstance(sites, EscapedTables):
+            key = family + (sites,)
+            fresh = key not in self.ids
+            node = self.node(key)
+            if fresh:
+                self.each_escaped(lambda batch: self.edge(self.batch_union(family, batch, member), node))
+            return node
         if len(sites) == 1:
             (site,) = sites
             return member(site)

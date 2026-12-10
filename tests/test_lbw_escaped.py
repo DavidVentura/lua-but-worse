@@ -3,7 +3,9 @@ them. A node they reach by edges letting all of a kind through holds one bit for
 each (valueflow.Escaped), which every rule reading it sees as the values themselves."""
 from conftest import EVALUATOR
 from lbw.solution import compare, dump, main, to_json
-from lbw.valueflow import Shuffled, Worklist
+from lbw import ir, valueflow
+from lbw.valueflow import EscapedTables, Num, Primitive, Shuffled, Str, Table, Worklist
+from test_lbw_valueflow import solved_with_solver
 
 ESCAPING = '''
 function one() return 1 end
@@ -73,3 +75,52 @@ def test_the_escape_report_names_the_writes_and_the_facts(tmp_path, capsys):
     shown = capsys.readouterr().out
     assert "escapes by the write at line" in shown and "held as one bit: " in shown
     assert "function" in shown.splitlines()[0]
+
+
+TABLES = '''
+box={n=1}
+other={n="s"}
+function _init()
+    local k = "t"..flr(rnd(2))
+    _ENV[k] = box
+    local a = _ENV[k]
+    printh(a.n)
+    local b = _ENV["u"..flr(rnd(2))]
+    printh(b.n)
+    a.m = true
+    printh(box.m)
+end
+function _update()
+    -- escapes after the accesses above hold the bit: they still read and write it
+    _ENV["v"..flr(rnd(2))] = other
+    _ENV["w"..flr(rnd(2))] = _ENV
+    local c = _ENV["x"..flr(rnd(2))]
+    c.y = 5
+    printh(y)
+end
+'''
+
+
+def table_of(flow, name):
+    (table,) = [value for value in flow.global_(name) if isinstance(value, Table)]
+    return table
+
+
+def test_accesses_of_escaped_tables_by_one_name_share_one_node_fed_as_tables_escape(monkeypatch):
+    flow, _, solver = solved_with_solver(monkeypatch, TABLES)
+    shared = solver.ids[("site lookups", Str(b"n"), ir.IndexMode.LUA, EscapedTables.ALL)]
+    assert {Num(1 << 16), Str(b"s")} <= solver.held(shared)
+    # no access is told the escaped tables one by one
+    assert not any(isinstance(react, valueflow._Sites) for react, _, _ in solver.top_watchers.values())
+    assert Primitive.TRUE in flow.field(table_of(flow, "box").site, b"m")
+    assert Primitive.TRUE in flow.field(table_of(flow, "other").site, b"m")
+    # the global table escaped too, so a write into the escaped tables writes globals
+    assert Num(5 << 16) in flow.global_("y")
+
+
+def test_escaped_table_accesses_are_the_same_in_any_order_the_solve_takes_its_work_in():
+    queued = dump(EVALUATOR, TABLES, "tables", [], Worklist.QUEUED)
+    for order in (Worklist.REVERSED, Shuffled(1), Shuffled(2), Shuffled(3)):
+        other = dump(EVALUATOR, TABLES, "tables", [], order)
+        assert compare(queued, other) == [], order
+        assert to_json(other) == to_json(queued), order
