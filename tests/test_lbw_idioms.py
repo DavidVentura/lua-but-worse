@@ -1,6 +1,6 @@
 from conftest import emitted_function
 from lbw import ir
-from lbw.definitions import definitions
+from lbw.function_index import FunctionIndex
 from lbw.flow_facts import operation_key
 from lbw.idioms import idioms
 from lbw.lattice import Body
@@ -9,7 +9,7 @@ from lbw.lattice import Body
 def found(source, name, test_hooks=True):
     emitter = emitted_function(source, name, test_hooks=test_hooks, body=Body.GENERIC)
     function = emitter.function
-    defined = definitions(function)
+    defined = FunctionIndex(function).definitions
     walks = {op.state for block in function.blocks for op in block.operations if isinstance(op, ir.IteratorNext)}
     return function, defined, idioms(function, emitter.flow, emitter.info, defined, walks, emitter.cart.unread_globals)
 

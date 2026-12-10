@@ -4,7 +4,8 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Iterable, Mapping, Optional, Sequence, TypeVar
 
 from . import ast, ir
-from .bounds import Bound, access_bounds
+from .bounds import Bound
+from .function_index import FunctionIndex, OperationKey as OperationKey, operation_key as operation_key
 from .lattice import NIL, NONE, NUM, SCALAR, Body, Contents, Shapes, NO_SHAPES, TypeSummaries, constant_type, only
 from .results import ResultCount
 from .resolve import Binding, LocalRef, Resolution
@@ -83,17 +84,6 @@ class OperationFacts:
     chain: Optional[AccessChain] = None
 
 
-# what an operation is known by among a function's facts: its first result, or its id if it gives none. Compiling
-# keeps both for an operation it keeps (controlflow.executable), so this is how a fact the solve found of an operation
-# of the solved code is read for the operation of the lowered code it became
-OperationKey = ir.Value | int
-
-
-def operation_key(op: ir.Operation[ir.Stage]) -> OperationKey:
-    results = ir.results(op)
-    return results[0] if results else id(op)
-
-
 @dataclass(frozen=True)
 class Ran:
     # what the solve ran of lowered code in some contexts: the operations made of those it ran, by operation_key, the
@@ -116,6 +106,8 @@ def body_ran(reach: Reach, contexts: Iterable[Context]) -> Ran:
 @dataclass(frozen=True)
 class FunctionFacts(FlowQueries):
     function: ir.Function[ir.Lowered]
+    # the function's code as one index, which the passes reading these facts read it through
+    index: FunctionIndex
     values: Mapping[ir.Value, int]
     shapes: Mapping[ir.Value, Shapes]
     var_types: Mapping[int, int]
@@ -153,16 +145,17 @@ class FunctionFacts(FlowQueries):
         return self.expression_types[res.ordinal(expression)]
 
 
-def project_body(function: ir.Function[ir.Lowered], summaries: TypeSummaries, body: Body,
-                 reach: Reach) -> FunctionFacts:
+def project_body(index: FunctionIndex, summaries: TypeSummaries, body: Body, reach: Reach) -> FunctionFacts:
+    function = index.function
     flow = summaries.flow
     assert flow is not None
     contexts = flow.body_contexts(function.index, body)
     if not contexts and any(block.operations or not isinstance(block.end, ir.Unreachable) for block in function.blocks):
         raise ValueError('cannot project an unreached function body')
     ran = body_ran(reach, contexts).operations
-    operations = tuple(op for block in function.blocks for op in block.operations if operation_key(op) in ran)
-    definitions = {value: op for op in operations for value in ir.results(op)}
+    keyed = [(op, key, made) for op, key, made in zip(index.operations, index.keys, index.results) if key in ran]
+    operations = tuple(op for op, _, _ in keyed)
+    definitions = {value: op for op, _, made in keyed for value in made}
     held = {value: flow.body_value(function.index, body, value) for value in definitions}
     values = {value: kinds(sources) for value, sources in held.items()}
     shapes = {value: Shapes(frozenset(v.site for v in sources if isinstance(v, Table)))
@@ -184,39 +177,38 @@ def project_body(function: ir.Function[ir.Lowered], summaries: TypeSummaries, bo
         var_types[id(var)] = var_types.get(id(var), NONE) | types
     counts = {}
     bundles = {}
-    for block in function.blocks:
-        for op in block.operations:
-            if not isinstance(op, (ir.Call, ir.IteratorNext, ir.Variadic)) or op.result not in ran:
-                continue
-            observed = [seen for context in contexts if context in reach and op.result in reach[context].operations
-                        if (seen := flow.call_count(context, op.result)) is not None]
-            count = reduce(ResultCount.join, observed) if observed else None
-            counts[op.result] = count
-            if count is not None:
-                bundles[op.result] = tuple(Contents(kinds(sources),
-                                                    Shapes(frozenset(v.site for v in sources if isinstance(v, Table))))
-                                           for sources in (flow.body_bundle(function.index, body, op.result, position)
-                                                           for position in range(REST + 1)))
+    for op in operations:
+        if not isinstance(op, (ir.Call, ir.IteratorNext, ir.Variadic)):
+            continue
+        observed = [seen for context in contexts if context in reach and op.result in reach[context].operations
+                    if (seen := flow.call_count(context, op.result)) is not None]
+        count = reduce(ResultCount.join, observed) if observed else None
+        counts[op.result] = count
+        if count is not None:
+            bundles[op.result] = tuple(Contents(kinds(sources),
+                                                Shapes(frozenset(v.site for v in sources if isinstance(v, Table))))
+                                       for sources in (flow.body_bundle(function.index, body, op.result, position)
+                                                       for position in range(REST + 1)))
     invocations = Invocations(summaries, lambda value: values.get(value, NONE),
                               lambda value: shapes.get(value, NO_SHAPES), definitions)
     facts = {}
-    for op in operations:
+    for op, key, _ in keyed:
         match op:
             case ir.LoadIndex() | ir.StoreIndex():
                 chain = flow.access_chain(function.index, body, op)
-                facts[operation_key(op)] = OperationFacts(chain.invokes, chain=chain)
+                facts[key] = OperationFacts(chain.invokes, chain=chain)
             case ir.Call(_, ir.Method()):
                 chain = flow.access_chain(function.index, body, op)
-                facts[operation_key(op)] = OperationFacts(False, chain.invokes, chain=chain)
+                facts[key] = OperationFacts(False, chain.invokes, chain=chain)
             case ir.IteratorState():
-                facts[operation_key(op)] = OperationFacts(invocations.runs_code(op),
-                                                          custom_iteration=invocations.custom(op.kind, op.table))
+                facts[key] = OperationFacts(invocations.runs_code(op),
+                                            custom_iteration=invocations.custom(op.kind, op.table))
             case ir.IteratorControl() | ir.IteratorNext():
-                facts[operation_key(op)] = OperationFacts(invocations.runs_code(op),
-                                                          custom_iteration=invocations.custom_state(op.kind, op.state))
+                facts[key] = OperationFacts(invocations.runs_code(op),
+                                            custom_iteration=invocations.custom_state(op.kind, op.state))
             case _:
-                facts[operation_key(op)] = OperationFacts(invocations.runs_code(op))
-    bounds = access_bounds(function)
+                facts[key] = OperationFacts(invocations.runs_code(op))
+    bounds = index.bounds
 
     def within(owner: ir.Value, at: ir.Value | int, bound: Optional[Bound]) -> bool:
         sites = shapes.get(owner, NO_SHAPES)
@@ -238,7 +230,7 @@ def project_body(function: ir.Function[ir.Lowered], summaries: TypeSummaries, bo
     expression_types = {source: values.get(value, NONE) for source, value in function.expressions.items()}
     read_types = {source: values.get(value, NONE) for source, value in function.expressions.items()
                   if isinstance(definitions.get(value), ir.Load)}
-    return FunctionFacts(function, _immutable(values), _immutable(shapes), _immutable(var_types), boxed,
+    return FunctionFacts(function, index, _immutable(values), _immutable(shapes), _immutable(var_types), boxed,
                          _immutable(initial), _immutable(function.constants), _immutable(counts), _immutable(bundles),
                          MappingProxyType(summaries.direct), MappingProxyType(summaries.shape_keys), operations,
                          _immutable(facts), _immutable(expression_types), _immutable(read_types), found_elements,

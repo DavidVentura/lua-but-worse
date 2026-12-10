@@ -16,6 +16,7 @@ from typing import Iterable, Mapping, Optional
 
 from . import ir, p8scii
 from .flow_facts import OperationKey, operation_key
+from .function_index import FunctionIndex
 from .calls import Callees, Invocation, known_passed
 from .effect_facts import Key as Key, KeyClass as KeyClass, Parameter, WriteItem, overlaps as overlaps
 from .effect_facts import Effects, folded_keys
@@ -281,7 +282,7 @@ class OperationEffect:
 OperationEffects = Mapping[int, Mapping[OperationKey, OperationEffect]]
 
 
-def operation_effects(functions: Mapping[int, ir.Function[ir.Lowered]], effects: EffectSummaries,
+def operation_effects(functions: Mapping[int, FunctionIndex], effects: EffectSummaries,
                       writes: TableWrites) -> OperationEffects:
     """What each operation of functions does, by function and operation_key, which codegen reads of it."""
     # most operations do nothing to anything else, which one object says for all of them
@@ -290,5 +291,5 @@ def operation_effects(functions: Mapping[int, ir.Function[ir.Lowered]], effects:
     def projected(fid: int, op: ir.Operation[ir.Lowered]) -> OperationEffect:
         found = OperationEffect(effects.operation(fid, op), writes.operation(fid, op))
         return nothing if found == nothing else found
-    return {fid: {operation_key(op): projected(fid, op) for block in function.blocks for op in block.operations}
-            for fid, function in functions.items()}
+    return {fid: {key: projected(fid, op) for op, key in zip(index.operations, index.keys)}
+            for fid, index in functions.items()}

@@ -1,7 +1,6 @@
 """Where each value of a lowered function is made: the block and position of the operation giving it, and that
 operation."""
 from dataclasses import dataclass
-from types import MappingProxyType
 from typing import Mapping, NamedTuple, Optional
 
 from . import ir
@@ -43,12 +42,3 @@ class Definitions:
         found = self.operation(table)
         assert isinstance(found, ir.Allocate), "a table built here is an Allocate's"
         return found
-
-
-def definitions(function: ir.Function[ir.Lowered]) -> Definitions:
-    found = {}
-    for block in function.blocks:
-        for i, op in enumerate(block.operations):
-            for value in ir.results(op):
-                found[value] = Defined(Position(block.index, i), op)
-    return Definitions(MappingProxyType(found))

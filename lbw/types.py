@@ -21,6 +21,7 @@ from .effect_facts import builtin_effects
 from .invocation import Invocations
 from .lattice import ANY, TypeSummaries, ANY_SHAPE, Body
 from .flow_facts import FunctionFacts, OperationKey, Reach, operation_key, project_body
+from .function_index import FunctionIndex
 from .layout import MAX_KEYS
 from .valueflow import EveryGlobal, Fn, GlobalReads, Iterator, Native, Reached
 
@@ -49,10 +50,11 @@ class FunctionAnalyses:
                 continue
             generic = flow.body_contexts(fid, Body.GENERIC)
             direct = flow.body_contexts(fid, Body.DIRECT)
-            self.bodies[fid, Body.GENERIC] = project_body(function, self.summaries, Body.GENERIC, self.reach[fid])
+            index = FunctionIndex(function)
+            self.bodies[fid, Body.GENERIC] = project_body(index, self.summaries, Body.GENERIC, self.reach[fid])
             if direct:
                 self.bodies[fid, Body.DIRECT] = self.bodies[fid, Body.GENERIC] if direct == generic \
-                    else project_body(function, self.summaries, Body.DIRECT, self.reach[fid])
+                    else project_body(index, self.summaries, Body.DIRECT, self.reach[fid])
             else:
                 self.bodies.pop((fid, Body.DIRECT), None)
         self.functions = dict(functions)
@@ -69,6 +71,9 @@ class FunctionAnalyses:
 
     def body(self, function: int, role: Body = Body.GENERIC) -> FunctionFacts:
         return self.bodies[function, role]
+
+    def index(self, function: int) -> FunctionIndex:
+        return self.bodies[function, Body.GENERIC].index
 
 
 @dataclass(frozen=True)

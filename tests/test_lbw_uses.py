@@ -1,6 +1,6 @@
 from conftest import emitted_function
 from lbw import ir
-from lbw.definitions import definitions
+from lbw.function_index import FunctionIndex
 from lbw.idioms import idioms
 from lbw.lattice import Body
 from lbw.uses import result_bundles, value_uses
@@ -9,7 +9,7 @@ from lbw.uses import result_bundles, value_uses
 def analysed(source, name):
     emitter = emitted_function(source, name, body=Body.GENERIC)
     function = emitter.function
-    defined = definitions(function)
+    defined = FunctionIndex(function).definitions
     walks = {op.state for block in function.blocks for op in block.operations if isinstance(op, ir.IteratorNext)}
     found = idioms(function, emitter.flow, emitter.info, defined, walks, emitter.cart.unread_globals)
     used = value_uses(function, found, walks)

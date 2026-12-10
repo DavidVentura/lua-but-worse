@@ -489,8 +489,9 @@ class CartGen:
         self.in_coroutines = flow.coroutine_functions()
         self.type_summaries = replace(self.type_summaries, functions=records)
         self.table_writes = TableWrites(self.lowered_functions, self.effects, flow)
-        self.operation_effects = operation_effects(self.lowered_functions, self.effects, self.table_writes)
-        self.written_after_building = written_after_building(self.lowered_functions, self.operation_effects)
+        indexes = {fid: self.analyses.index(fid) for fid in self.lowered_functions}
+        self.operation_effects = operation_effects(indexes, self.effects, self.table_writes)
+        self.written_after_building = written_after_building(indexes, self.operation_effects)
         self.native_functions: dict[int, NativeEntry] = {}
         # functions that can also be called through a value, but whose direct calls pass more than anything: they
         # get a second body for those calls, typed by what they pass
@@ -518,10 +519,9 @@ class CartGen:
         self.source_order = {info.index: position for position, (info, _) in enumerate(self.function_bodies())}
         # what a call through a value or an operator's metamethod can reach, where the flow knows it, is called
         # straight through native entries
-        self.dispatches = {fid: {op.result: dispatch for block in function.blocks for op in block.operations
-                                 if isinstance(op, (ir.Call, ir.Compute))
+        self.dispatches = {fid: {op.result: dispatch for op in index.operations if isinstance(op, (ir.Call, ir.Compute))
                                  and (dispatch := self.call_dispatch(fid, invocations[fid], op)) is not None}
-                           for fid, function in self.lowered_functions.items()}
+                           for fid, index in indexes.items()}
         # a call or operator surely reaching one cart function is a call of it to the storage analysis, so the table
         # that builds can take storage from the frame like any direct call's
         self.direct_calls = {fid: {result: dispatch.targets[0] for result, dispatch in dispatches.items()
@@ -531,11 +531,9 @@ class CartGen:
                                        {fid: scan.callees for fid, scan in self.effects.scans.items()}, self.facts,
                                        self.direct_calls, self.flow, self.reach)
         self.borrowed_loops = frozenset().union(*(
-            borrowed_loops(self.table_writes, self.operation_effects[fid], function)
-            for fid, function in self.lowered_functions.items()))
-        self.presized = {fid: presized_loops(function, self.analyses.body(fid), self.table_writes,
-                                             self.operation_effects[fid])
-                         for fid, function in self.lowered_functions.items()}
+            borrowed_loops(self.table_writes, self.operation_effects[fid], index) for fid, index in indexes.items()))
+        self.presized = {fid: presized_loops(self.analyses.body(fid), self.table_writes, self.operation_effects[fid])
+                         for fid in self.lowered_functions}
         # a function whose one result is always a table it builds takes storage for it from each direct call,
         # which passes its own frame's or none, so one body serves both
         for info, _ in self.function_bodies():

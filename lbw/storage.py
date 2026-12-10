@@ -301,7 +301,7 @@ class _Body:
         self.callees = analysis.callees[function.index]
         # by call, the bodies of the contexts it enters in these contexts: none where it doesn't run in them
         self.entered = entered
-        self.operations = [op for block in function.blocks for op in block.operations]
+        self.operations = self.facts.index.operations
         self.returns = [block.end for block in function.blocks if isinstance(block.end, ir.Return)]
         self.params = {binding: min(index, REST) for index, binding in enumerate(function.params)}
         self.variadic = range(min(len(function.params), REST), REST + 1)

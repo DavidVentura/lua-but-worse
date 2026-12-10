@@ -14,7 +14,8 @@ from .calls import passed
 from .controlflow import specialised
 from .absence import first_metatables
 from .walks import AllWalk, WalkStep, iterator_plans, walk_steps
-from .definitions import Position, definitions
+from .definitions import Position
+from .function_index import FunctionIndex
 from .idioms import idioms
 from .bindings import BindingKind, Live, bindings, is_local
 from .value_liveness import liveness
@@ -164,6 +165,7 @@ class Renderer:
         # a direct body, which fewer contexts run, can settle into less
         self.function = function if body == Body.GENERIC \
             else specialised(function, cart.reach[info.index], cart.flow, cart.facts, body)
+        self.index = FunctionIndex(self.function)
         self.first_metatables = first_metatables(self.function)
         self.res = cart.res
         self.resumable = info.index in cart.resumable
@@ -296,7 +298,7 @@ class Renderer:
         self.flow = self.cart.analyses.body(self.info.index, self.body)
         self.blocks = {block.index: block for block in self.function.blocks}
         self.walks = walk_steps(self.function, self.flow, self.cart.borrowed_loops)
-        self.definitions = definitions(self.function)
+        self.definitions = self.index.definitions
         # the statement each operation belongs to, counted from its block's start; its end shares the last one
         self.segments: dict[int, list[int]] = {}
         for block in self.function.blocks:

@@ -7,7 +7,7 @@ from .resolve import GlobalRef, LocalRef, UpvalueRef
 from .effect_facts import (Effects, FreshTable, Origins, Parameter, UNKNOWN_TABLE, builtin_effects, from_items,
                            passed_origins, table_origins)
 from .lattice import FunctionRecord, TypeSummaries
-from .loops import domains
+from .function_index import FunctionIndex
 from .types import FunctionAnalyses
 from .flow_facts import FunctionFacts, operation_key
 from .effect_flow import EffectFlow, Running
@@ -79,7 +79,7 @@ class FunctionEffects:
         assert summaries.flow is not None
         self.origins = table_origins(function, summaries.facts, {
             result: read.owner for result, read in summaries.flow.forwarded.get(function.index, {}).items()})
-        operations = [op for block in function.blocks for op in block.operations]
+        operations = analysis.index.operations
         # an operator that may run a metamethod calls what the flow found it can, with what handler_arguments says
         self.calls: list[Invocation[ir.Lowered]] = [op for op in operations if isinstance(op, ir.Call)
                                         or isinstance(op, ir.Compute) and self.runs_code(op)]
@@ -187,7 +187,7 @@ def infer_effects(lowered: dict[int, ir.Function[ir.Lowered]],
 
 
 def borrowed_loops(writes: "TableWrites", operations: "Mapping[OperationKey, OperationEffect]",
-                   function: ir.Function[ir.Lowered]) -> frozenset[int]:
+                   index: FunctionIndex) -> frozenset[int]:
     # a loop whose body can't write the keys of the walked table its steps visit keeps every element there, so each
     # one can be lent to the body without counting a reference: all() and ipairs visit its integer keys; pairs
     # walks every key, so its body mustn't write any, which also leaves each entry where the next step looks for it
@@ -195,7 +195,8 @@ def borrowed_loops(writes: "TableWrites", operations: "Mapping[OperationKey, Ope
 
     visited = {ir.Visit.ELEMENTS: NUMBER_KEYS, ir.Visit.SEQUENCE: NUMBER_KEYS, ir.Visit.ENTRIES: ANY_KEY}
     found = set()
-    for domain in domains(function):
+    function = index.function
+    for domain in index.domains:
         if domain.source is None:
             continue
         table = writes.sites(function.index, domain.source)

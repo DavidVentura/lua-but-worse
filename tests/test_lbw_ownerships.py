@@ -1,6 +1,6 @@
 from conftest import emitted_function
 from lbw import ir
-from lbw.definitions import definitions
+from lbw.function_index import FunctionIndex
 from lbw.lattice import Body
 from lbw.ownership import Lifetimes, Ownership, ownerships
 
@@ -9,7 +9,7 @@ def owned(source, name):
     emitter = emitted_function(source, name, body=Body.GENERIC)
     function = emitter.function
     cart = emitter.cart
-    found = ownerships(function, emitter.flow, cart.flow, Body.GENERIC, definitions(function), emitter.locals.kinds.keys(),
+    found = ownerships(function, emitter.flow, cart.flow, Body.GENERIC, FunctionIndex(function).definitions, emitter.locals.kinds.keys(),
                        Lifetimes(cart.captured_functions, cart.framed, cart.pinned, cart.flow.made_texts))
     return function, found
 

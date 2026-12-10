@@ -20,12 +20,13 @@ from . import ir
 from .effect_facts import Effects
 from .flow_facts import FunctionFacts, OperationKey, operation_key
 from .lattice import NIL, STR, TAB, only
-from .loops import Domain, domains
+from .definitions import Definitions
+from .loops import Domain
 from .resolve import Binding, GlobalRef, LocalRef, UpvalueRef
 from .table_writes import NUMBER_KEYS, OperationEffect, TableWrites, Writes
 
 _ONE = 1 << 16
-_Definitions = Mapping[ir.Value, ir.Operation[ir.Lowered]]
+_Definitions = Definitions
 _Stores = Mapping[Binding | ir.Cell, list[ir.Value]]
 
 
@@ -52,18 +53,19 @@ class _Write:
     op: ir.Operation[ir.Lowered]
 
 
-def presized_loops(function: ir.Function[ir.Lowered], facts: FunctionFacts, writes: TableWrites,
+def presized_loops(facts: FunctionFacts, writes: TableWrites,
                    operations: Mapping[OperationKey, OperationEffect]) -> dict[ir.Value, tuple[Presize, ...]]:
     """The tables each loop of the function grows, by the loop's state value; `operations` holds what each operation
     of the function may do, its callees' effects included."""
-    definitions = {result: op for block in function.blocks for op in block.operations for result in ir.results(op)}
+    function = facts.index.function
+    definitions = facts.index.definitions
     stores: dict[Binding | ir.Cell, list[ir.Value]] = {}
     for block in function.blocks:
         for op in block.operations:
             if isinstance(op, ir.Store):
                 stores.setdefault(op.binding, []).append(op.value)
     found: dict[ir.Value, tuple[Presize, ...]] = {}
-    every = domains(function)
+    every = facts.index.domains
     for domain in every:
         enclosing = tuple(other for other in every if any(block is domain.header for block in other.body))
         presized = _presized(domain, enclosing, function, facts, writes, operations, definitions, stores)
@@ -159,7 +161,7 @@ def _growing(op: ir.Operation[ir.Lowered], domain: Domain[ir.Lowered], function:
 
 
 def _binding(value: ir.Value, definitions: _Definitions) -> Optional[Binding]:
-    op = definitions.get(value)
+    op = definitions.operation(value)
     if not isinstance(op, ir.Load) or isinstance(op.binding, ir.Cell):
         return None
     if isinstance(op.binding, GlobalRef) and op.binding.name == "_ENV":
@@ -168,11 +170,11 @@ def _binding(value: ir.Value, definitions: _Definitions) -> Optional[Binding]:
 
 
 def _is_length_plus_one(key: ir.Value, owner: ir.Value, facts: FunctionFacts, definitions: _Definitions) -> bool:
-    op = definitions.get(key)
+    op = definitions.operation(key)
     if not isinstance(op, ir.Compute) or op.operator != ir.Operator.ADD:
         return False
     for length, one in (op.inputs, op.inputs[::-1]):
-        measured = definitions.get(length)
+        measured = definitions.operation(length)
         if facts.constants.get(one) != _ONE or not isinstance(measured, ir.Compute):
             continue
         if measured.operator != ir.Operator.LENGTH or facts.operation_facts[operation_key(measured)].invokes:
@@ -189,7 +191,7 @@ def _is_key(key: ir.Value, domain: Domain[ir.Lowered], function: ir.Function[ir.
     """Whether the key is the loop's own, in a domain that visits 1, 2, ... up to its count."""
     if domain.key is None:
         return False
-    op = definitions.get(key)
+    op = definitions.operation(key)
     if not isinstance(op, ir.Load) or not isinstance(op.binding, LocalRef):
         return False
     var = op.binding.var
