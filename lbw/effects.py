@@ -35,11 +35,11 @@ class EffectSummaries:
         # most tables
         self.calls: dict[Effects, Effects] = {}
 
-    def operation(self, function: int, op: ir.Operation[ir.Lowered]) -> Effects:
-        """What op does, its callees' effects included."""
+    def operation(self, function: int, key: "OperationKey", op: ir.Operation[ir.Lowered]) -> Effects:
+        """What op, known by key, does, its callees' effects included."""
         scan = self.scans[function]
         if not isinstance(op, (ir.Call, ir.Compute)) or op.result not in scan.callees:
-            return scan.effect(op)
+            return scan.own[key]
         solved = self.solved_flow
         found = Effects.joined((scan.call_local(op), self.solved(solved.get("call effects", function, op.result)),
                                 self.reaching(solved.get("call reaches", function, op.result))))
@@ -89,7 +89,9 @@ class FunctionEffects:
         self.builtins = {name: builtin_effects(name, summaries) for name in names}
         # what a call does itself, which its function's effects and the call's own both take
         self.local_calls: dict[ir.Value, Effects] = {}
-        self.local = Effects.joined(self.effect(op) for op in operations)
+        # what each operation does itself, which the function's own effects join and each operation's take
+        self.own = {key: self.effect(op) for op, key in zip(operations, analysis.index.keys)}
+        self.local = Effects.joined(self.own.values())
 
     def get(self, value: ir.Value) -> Origins:
         return self.origins.get(value, frozenset())

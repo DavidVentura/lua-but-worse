@@ -288,8 +288,8 @@ def operation_effects(functions: Mapping[int, FunctionIndex], effects: EffectSum
     # most operations do nothing to anything else, which one object says for all of them
     nothing = OperationEffect(Effects(), Writes())
 
-    def projected(fid: int, op: ir.Operation[ir.Lowered]) -> OperationEffect:
-        found = OperationEffect(effects.operation(fid, op), writes.operation(fid, op))
+    def projected(fid: int, key: OperationKey, op: ir.Operation[ir.Lowered]) -> OperationEffect:
+        found = OperationEffect(effects.operation(fid, key, op), writes.operation(fid, op))
         return nothing if found == nothing else found
-    return {fid: {key: projected(fid, op) for op, key in zip(index.operations, index.keys)}
+    return {fid: {key: projected(fid, key, op) for op, key in zip(index.operations, index.keys)}
             for fid, index in functions.items()}
