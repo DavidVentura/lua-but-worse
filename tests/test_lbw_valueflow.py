@@ -1820,3 +1820,20 @@ def test_kinds_of_a_set_are_those_of_its_values_by_type():
         assert valueflow.kinds(chosen) == expected
         assert valueflow.kinds(frozenset(chosen)) == expected
         assert valueflow.kinds(iter(chosen)) == expected
+
+
+def test_an_existing_keyed_call_accepts_new_bundles_and_their_later_values(monkeypatch):
+    _, infos, solver = solved_with_solver(monkeypatch, '''
+    function identity(value) return value end
+    function main() return identity(1) end
+    ''')
+    identity = function(infos, "identity")
+    call = next(call for call in solver.site_calls.values() if call.callee.function == identity.index)
+    key, result = call.callers[0]
+    args = solver.values_bundle(("later arguments",), [frozenset({Str(b"new bundle")})])
+    solver.invoke_function(key, call.callee, args, result, call.entry == valueflow.EntryMode.GENERIC)
+    solver.run()
+    assert Str(b"new bundle") in held(solver, (result, 0))
+    solver.add(args[0], {Str(b"later value")})
+    solver.run()
+    assert {ONE, Str(b"new bundle"), Str(b"later value")} <= held(solver, (result, 0))

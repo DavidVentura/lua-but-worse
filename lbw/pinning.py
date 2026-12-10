@@ -26,13 +26,14 @@ def pinned_sites(functions: Mapping[int, ir.Function[ir.Lowered]], starts: Itera
     found = []
     for fid in run_once(functions, starts, flow):
         function = functions[fid]
+        stores = global_stores(function)
         for allocate in loop_free_allocations(function):
             site = allocate.source.expression
             if built[site] != 1 or site in framed or not isinstance(allocate.storage, ir.HeapStorage):
                 continue
             if allocate.construction == ir.Construction.DATA and held_by_folded_table(function, allocate.result):
                 continue
-            if any(kept_forever(function, allocate, store, flow) for store in global_stores(function)):
+            if any(kept_forever(function, allocate, store, flow) for store in stores):
                 found.append(site)
     return tuple(found)
 

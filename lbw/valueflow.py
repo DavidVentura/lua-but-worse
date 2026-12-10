@@ -3265,19 +3265,20 @@ class _Solver:
         function = callee.function
         site = _syntactic(key)
         bundle = ("call args", site, callee, entry)
-        joined = self.positions(bundle)
+        call = self.site_calls.get(bundle)
+        joined = self.positions(bundle) if call is None else call.args
         source_bundle = self.keys[args[0]][0]
         if self.once(("call count", key, callee, source_bundle)):
             self.watch_count(source_bundle, lambda count: self.add_count(bundle, count))
-        for source, target in zip(args, joined):
-            self.edge(source, target)
+        if self.once(("call edges", bundle, tuple(args))):
+            for source, target in zip(args, joined):
+                self.edge(source, target)
         if not self.once(("invoke", key, callee)):
             return
         self.reached(key, callee)
         self.invoked.add(function)
         if entry == EntryMode.GENERIC:
             self.through_values.add(function)
-        call = self.site_calls.get(bundle)
         if call is None:
             relevant = tuple(sorted(self.relevance.positions[function]))
             parts = tuple(_KeyPart() for _ in relevant)
