@@ -7,7 +7,7 @@ callees pass theirs on to it. What a callee writes through a parameter is joined
 and each call takes only the writes to the sites of the tables it passes there."""
 from dataclasses import dataclass
 from enum import Enum
-from typing import TYPE_CHECKING, Callable, Iterable, Optional
+from typing import TYPE_CHECKING, Callable, Collection, Iterable, Optional
 
 from . import ir, p8scii
 from .effect_facts import (UNKNOWN_TABLE, CapturedTable, EffectItem, EffectKind, FreshTable, GlobalTable, Key, KeyClass,
@@ -109,6 +109,8 @@ class _ItemGraph:
         self.items: list[GraphItem] = []
         # by site, the bits of the writes to it
         self.site_writes: dict[int, int] = {}
+        # by site and key, the index of the write to it
+        self.write_index: dict[int, dict[Key, int]] = {}
         self.pending: list[int] = []
         self.reactions: list[tuple[Callable[[frozenset[object]], None], int]] = []
         # by what a node's key names second, its context where it has one, the nodes to clear when it retires
@@ -140,14 +142,41 @@ class _ItemGraph:
     def bits(self, items: Iterable[GraphItem]) -> int:
         result = 0
         for item in items:
-            index = self.index.get(item)
-            if index is None:
-                index = self.index[item] = len(self.items)
-                self.items.append(item)
-                if isinstance(item, WriteItem):
-                    self.site_writes[item.site] = self.site_writes.get(item.site, 0) | 1 << index
-            result |= 1 << index
+            result |= 1 << self.item_index(item)
         return result
+
+    def item_index(self, item: GraphItem) -> int:
+        index = self.index.get(item)
+        if index is None:
+            index = self.index[item] = len(self.items)
+            self.items.append(item)
+            if isinstance(item, WriteItem):
+                self.site_writes[item.site] = self.site_writes.get(item.site, 0) | 1 << index
+        return index
+
+    def write_bits(self, sites: Iterable[int], keys: Collection[Key]) -> int:
+        """The bits of the writes to each of sites under each of keys, found by site and key rather than by a
+        WriteItem made and hashed for each pair, as a node can gain one for each pair of many sites and keys at once."""
+        indices: list[int] = []
+        for site in sites:
+            by_key = self.write_index.get(site)
+            if by_key is None:
+                by_key = self.write_index[site] = {}
+            for key in keys:
+                index = by_key.get(key)
+                if index is None:
+                    index = by_key[key] = self.item_index(WriteItem(site, key))
+                indices.append(index)
+        if len(indices) < 8:
+            result = 0
+            for index in indices:
+                result |= 1 << index
+            return result
+        # a shift and an or per index would each make a new int as wide as the result
+        bitmap = bytearray((max(indices) >> 3) + 1)
+        for index in indices:
+            bitmap[index >> 3] |= 1 << (index & 7)
+        return int.from_bytes(bitmap, "little")
 
     def decode(self, bits: int) -> frozenset[object]:
         return frozenset(self.items[index] for index in bit_indices(bits))
@@ -569,8 +598,8 @@ class EffectGraph:
         sites: set[int] = set()
         found_keys: set[Key] = set()
 
-        def add(new_sites: Iterable[int], new_keys: Iterable[Key]) -> None:
-            self.graph.add_bits(node, self.items(WriteItem(site, key) for site in new_sites for key in new_keys))
+        def add(new_sites: Iterable[int], new_keys: Collection[Key]) -> None:
+            self.graph.add_bits(node, self.graph.write_bits(new_sites, new_keys))
 
         def gained_sites(new: frozenset[int]) -> None:
             sites.update(new)
