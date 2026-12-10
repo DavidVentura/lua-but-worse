@@ -32,3 +32,22 @@ def test_a_checking_build_tests_what_it_holds_as_values_against_what_the_solve_f
              if isinstance(op, ir.Allocate) and op.keys}
     assert built and not built & {value for value, _ in checked}
     assert emitter.checked.params
+
+
+FORWARDED = '''
+function f(o)
+    if o.pos[1] != nil and o.pos[2] != nil then return o.pos[1] + o.pos[2] end
+    return 0
+end
+function main() printh(f({pos = {flr(rnd(3)), 2}})) printh(f({pos = {}})) return 0 end
+'''
+
+
+def test_an_alias_of_a_tested_value_is_not_tested_again():
+    emitter = emitted_function(FORWARDED, "f", kind_checks=KindChecks.CHECKED, body=Body.GENERIC)
+    aliases = {op.result: op.value for block in emitter.function.blocks for op in block.operations
+               if isinstance(op, ir.Alias)}
+    assert aliases
+    checked = {value for tests in emitter.checked.results.values() for value, _ in tests}
+    assert checked & set(aliases.values())
+    assert not checked & aliases.keys()

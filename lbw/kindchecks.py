@@ -36,6 +36,15 @@ def _built_later(op: ir.Operation[ir.Lowered]) -> bool:
     return isinstance(op, ir.Allocate) and not isinstance(op, ir.FoldedAllocate) and bool(op.keys or op.positional)
 
 
+def _source_tested(op: ir.Operation[ir.Lowered], facts: FunctionFacts) -> bool:
+    # an alias is its source's value, which was tested where it was given, so nothing new is learned by testing it
+    # again unless the solve found the alias narrower than its source
+    if not isinstance(op, ir.Alias):
+        return False
+    source = facts.get(op.value)
+    return source != NONE and source & ~facts.get(op.result) == 0
+
+
 def checked_kinds(function: ir.Function[ir.Lowered], facts: FunctionFacts, reprs: Representations,
                   mode: KindChecks) -> CheckedKinds:
     if mode != KindChecks.CHECKED:
@@ -43,7 +52,7 @@ def checked_kinds(function: ir.Function[ir.Lowered], facts: FunctionFacts, reprs
     results: dict[Position, tuple[tuple[ir.Value, int], ...]] = {}
     for block in function.blocks:
         for i, op in enumerate(block.operations):
-            if _built_later(op):
+            if _built_later(op) or _source_tested(op, facts):
                 continue
             # numbers and booleans held unboxed were converted from values already checked here
             checked = tuple((value, facts.get(value)) for value in ir.results(op)
