@@ -1619,6 +1619,10 @@ class _Solver:
                                                   if isinstance(op, (ir.Allocate, ir.Call)))]) + 1
         # by cocreate in the cart, the coroutines its contexts made of their own
         self.coroutine_sites: dict[tuple[int, ir.Value], set[int]] = {}
+        # by function and value, each context's node of it; and a node joining them, made once something watches what
+        # the value holds in any of the function's contexts as the solve runs
+        self.value_contexts: dict[tuple[int, ir.Value], list[tuple[Context, int]]] = {}
+        self.value_joins: dict[tuple[int, ir.Value], int] = {}
         # (FunctionInfo.index, Value) of the values that are several values at once
         self.bundles: set[tuple[int, ir.Value]] = set()
         # (context, result) of the generic for steps, and by function and result their starts
@@ -2357,10 +2361,38 @@ class _Solver:
     # ---- what holds values ----
 
     def v(self, function: "int | Context", value: ir.Value) -> int:
-        node = self.node(("v", function, value))
-        if isinstance(function, Context):
-            self.edge(node, self.node(("v", function.function, value)))
+        key = ("v", function, value)
+        node = self.ids.get(key)
+        if node is not None:
+            return node
+        assert isinstance(function, Context), "a function's own node of a value is a join of its contexts'"
+        node = self.node(key)
+        joined = (function.function, value)
+        self.value_contexts.setdefault(joined, []).append((function, node))
+        join = self.value_joins.get(joined)
+        if join is not None:
+            self.edge(node, join)
         return node
+
+    def function_value(self, function: int, value: ir.Value) -> int:
+        """A node of what the value holds in any of the function's contexts, for what watches it as the solve runs."""
+        joined = (function, value)
+        join = self.value_joins.get(joined)
+        if join is not None:
+            return join
+        join = self.value_joins[joined] = self.node(("v", function, value))
+        for context, node in self.value_contexts.get(joined, ()):
+            if context not in self.retired:
+                self.edge(node, join)
+        return join
+
+    def function_bits(self, function: int, value: ir.Value) -> int:
+        """What the value holds in any of the function's contexts, as the solve has it now."""
+        bits = 0
+        for context, node in self.value_contexts.get((function, value), ()):
+            if context not in self.retired:
+                bits |= self.bits_held(node)
+        return bits
 
     def var(self, var: Var) -> int:
         if var.captured:
@@ -2945,7 +2977,6 @@ class _Solver:
             self.edge(given[min(i, REST)], self.var(param))
         for j in range(REST + 1):
             self.edge(given[REST if j == REST else min(len(params) + j, REST)], self.pos(("va", context), j))
-            self.edge(self.pos(("ret", context), j), self.pos(("ret", context.function), j))
         self.watch_count(("context args", context), lambda count: self.add_count(
             ("va", context), VARYING if count.value is None else ResultCount(max(0, count.value - len(params)))))
 
@@ -3220,13 +3251,17 @@ class _Solver:
             node = self.ids.get(key)
             return self.held(node) if node is not None else frozenset()
 
+        def value(fid: int, at: ir.Value) -> frozenset[AbstractValue]:
+            return self.decode(self.function_bits(fid, at))
+
         def keyed(fid: int, key: ir.Value) -> GlobalReads:
             constant = self.functions[fid].constants.get(key)
             if isinstance(constant, bytes):
                 return frozenset({names[constant]}) if constant in names else frozenset()
-            keys = held(("v", fid, key))
-            if all(isinstance(k, Str) for k in keys):
-                return frozenset(names[k.value] for k in keys if k.value in names)
+            keys = value(fid, key)
+            strings = [k for k in keys if isinstance(k, Str)]
+            if len(strings) == len(keys):
+                return frozenset(names[k.value] for k in strings if k.value in names)
             return EveryGlobal.EVERY
 
         # as bits, the global table, and the tables whose chain reaches it: an access's tables are most of the
@@ -3239,11 +3274,11 @@ class _Solver:
             return reaching_bits[0], reaching_bits[1]
 
         def indexed(fid: int, owner: ir.Value, key: Callable[[], GlobalReads], mode: ir.IndexMode) -> GlobalReads:
-            node = self.ids.get(("v", fid, owner))
-            if node is None:
+            held_bits = self.function_bits(fid, owner)
+            if not held_bits:
                 return frozenset()
             globals_table, chained = reaching_tables()
-            if self.bits_held(node) & (chained if mode == ir.IndexMode.LUA else globals_table):
+            if held_bits & (chained if mode == ir.IndexMode.LUA else globals_table):
                 return key()
             return frozenset()
 
@@ -3274,14 +3309,14 @@ class _Solver:
                     return call_reads(fid, op)
                 case ir.IterationStep(_, start):
                     # a builtin's loop walks the table it was given, and any other calls the loop's function
-                    if Table(GLOBALS) in held(("v", fid, start)):
+                    if Table(GLOBALS) in value(fid, start):
                         return EveryGlobal.EVERY
                     return call_reads(fid, ir.step_call(self.starts[fid, start], op))
                 case ir.Load() | ir.Store() | ir.Alias() | ir.Phi() | ir.Pick() | ir.Closure() | ir.StoreIndex() \
                         | ir.SetMetatable() | ir.Append() | ir.AppendResults() | ir.Retain() | ir.Line() \
                         | ir.Constant() | ir.Allocate():
                     return frozenset()
-            if any(Table(GLOBALS) in held(("v", fid, value)) for value in ir.operands(op)):
+            if any(Table(GLOBALS) in value(fid, operand) for operand in ir.operands(op)):
                 return EveryGlobal.EVERY
             return frozenset()
         return reads
@@ -6392,13 +6427,12 @@ def _published(solver: _Solver, constructors: Mapping[int, int], retired: Set[Co
             held = solver.bits_held(index)
             if not held:
                 continue
+            if type(head[1]) is not Context:
+                continue
             if head[0] == "b":
-                if type(head[1]) is Context:
-                    sets.bundle_positions[head[1], head[2], key[1]] = held
-            elif type(head[1]) is Context:
-                sets.context_results[head[1], key[1]] = held
+                sets.bundle_positions[head[1], head[2], key[1]] = held
             else:
-                sets.function_results[head[1], key[1]] = held
+                sets.context_results[head[1], key[1]] = held
             continue
         if head not in _PUBLISHED or index in retired_nodes:
             continue
@@ -6406,11 +6440,10 @@ def _published(solver: _Solver, constructors: Mapping[int, int], retired: Set[Co
         if not held:
             continue
         match head:
+            # a function's values are joined from its contexts' (_finish), as only some are joined as the solve runs
             case "v":
                 if type(key[1]) is Context:
                     sets.context_values[key[1], key[2]] = held
-                else:
-                    sets.function_values[key[1], key[2]] = held
             case "field":
                 published = (constructors.get(key[1], key[1]), key[2])
                 sets.fields[published] = sets.fields.get(published, 0) | held
@@ -6476,10 +6509,12 @@ def _finish(solver: _Solver) -> ValueFlow:
         key = (constructors.get(site, site), Str(name), ir.IndexMode.LUA)
         sets.lookups[key] = sets.lookups.get(key, 0) | gave
     sets.context_values.update(folded_values)
-    joined: dict[tuple[int, ir.Value], int] = {}
-    for (context, value), encoded in folded_values.items():
-        joined[context.function, value] = joined.get((context.function, value), 0) | encoded
-    sets.function_values.update(joined)
+    for (context, value), held in sets.context_values.items():
+        joined = (context.function, value)
+        sets.function_values[joined] = sets.function_values.get(joined, 0) | held
+    for (context, position), held in sets.context_results.items():
+        returned = (context.function, position)
+        sets.function_results[returned] = sets.function_results.get(returned, 0) | held
     # a set's bits stay as the solve left them: a context's site decodes to its constructor's, so the sets of
     # several contexts' sites decode to the one site
     values = [Table(constructors[value.site]) if isinstance(value, Table) and value.site in constructors else value

@@ -444,7 +444,7 @@ class EffectGraph:
         return self.graph.node((family, *rest))
 
     def value(self, function: int, value: ir.Value) -> int:
-        return self.solver.node(("v", function, value))
+        return self.solver.function_value(function, value)
 
     def items(self, items: Iterable[GraphItem]) -> int:
         return self.graph.bits(items)

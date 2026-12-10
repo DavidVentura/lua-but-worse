@@ -692,7 +692,7 @@ class _Round:
         return self.solver.held(node) if node is not None else frozenset()
 
     def value(self, function: int, value: ir.Value) -> frozenset["AbstractValue"]:
-        return self.held(("v", function, value))
+        return self.solver.decode(self.solver.function_bits(function, value))
 
     def items(self, key: tuple[object, ...]) -> frozenset[object]:
         graph = self.solver.effect_graph.graph
