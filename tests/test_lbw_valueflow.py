@@ -913,6 +913,23 @@ def test_a_metamethod_installed_through_setmetatable_held_as_a_value_reads_globa
     assert Primitive.NIL in flow.global_("seen")
 
 
+def test_unpack_gives_nil_only_at_positions_a_table_can_lack():
+    flow, _ = solved('''
+    function f(s)
+      first, second, third = unpack(split(s, "|"))
+    end
+    function main()
+      f("x|y|out") f("p|q|r") f(rnd(2) < 1 and "a|b|c" or "d|e|f")
+      g1, g2, g3 = unpack({1, 2})
+      h1, h2 = unpack({1, 2}, 2)
+    end
+    ''')
+    for name in ("first", "second", "third", "g1", "g2"):
+        assert Primitive.NIL not in flow.global_(name), name
+    assert Primitive.NIL in flow.global_("g3")
+    assert Primitive.NIL in flow.global_("h1")
+
+
 def test_direct_entry_parameters_exclude_indirect_callers():
     flow, infos = solved('''
     function id(x) return x end
@@ -1403,7 +1420,9 @@ def test_unpack_gives_every_element_of_every_table_it_can_unpack_at_each_positio
     ''')
     for name in "abcd":
         held = flow.variable(variable(infos, "main", name))
-        assert Primitive.NUMBER in held and Primitive.NIL in held and (Primitive.STRING in held or Str(b"a") in held), held
+        assert Primitive.NUMBER in held and (Primitive.STRING in held or Str(b"a") in held), held
+        # both tables have a first and a second element
+        assert (Primitive.NIL in held) == (name in "cd"), held
 
 
 def test_every_key_read_along_a_chain_finds_what_its_tables_hold_whether_or_not_the_chain_merges():

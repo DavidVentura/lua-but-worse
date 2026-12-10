@@ -3962,6 +3962,10 @@ class _Solver:
                           bool(self.bits_held(self.elements(site)) & self.bits(NIL_VALUE)),
                           self.held(self.node(("lengths", site)))).within(bound)
 
+    def unpacked_missing(self, position: Range, target: int, site: int) -> None:
+        """target is nil once site's tables can miss the element at position."""
+        self.watch(self.missing(position, site), _Bits(lambda _new: self.add_bits(target, self.nil_bit or self.bits(NIL_VALUE))))
+
     def missing(self, bound: Range, site: int) -> int:
         """Whether a read the bound holds for can miss an element of site's tables, as soon as within() no longer
         holds; it only ever stops holding, as what it asks of only grows."""
@@ -5663,7 +5667,7 @@ class _Solver:
         # foreach) shares one per builtin, so the tables it makes can't make it run somewhere new forever
         site = self.builtin_site(key if key[0] == "call" else ("native", name))
 
-        def gives(values, first=0, last=REST):
+        def gives(values: Iterable[AbstractValue], first: int = 0, last: int = REST) -> None:
             for j in range(first, last + 1):
                 self.add(out[j], values)
 
@@ -5730,7 +5734,17 @@ class _Solver:
                     for j in range(REST + 1):
                         self.edge(unpacked, out[j])
                     self.each_table(args[0], lambda s: self.edge(self.elements(s), unpacked))
-                    gives(NIL_VALUE)
+                    # unpack(t) gives t[1] to t[#t], so a position is nil only where a table can miss that element;
+                    # given more arguments, it can start or end anywhere
+                    for j in range(REST):
+                        position = Range(j + 1, False, j + 1, False, 1, False, False)
+                        self.each_table(args[0], partial(self.unpacked_missing, position, out[j]))
+                    gives(NIL_VALUE, REST)
+
+                    def bounded(count: ResultCount) -> None:
+                        if count != ResultCount(1):
+                            gives(NIL_VALUE)
+                    self.watch_count(self.keys[args[0]][0], bounded)
                 case "select":
                     for j in range(REST + 1):
                         for source in args[1:]:
