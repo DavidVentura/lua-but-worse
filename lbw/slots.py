@@ -6,7 +6,7 @@ sorted order only where it writes C.
 from collections import Counter
 from dataclasses import dataclass, replace
 from enum import Enum, Flag, auto
-from functools import reduce
+from functools import cached_property, reduce
 from typing import Callable, Optional, Sequence, Union
 
 from .lattice import BOOL, FUN, NIL, NUM, STR, TAB, Shapes
@@ -299,8 +299,13 @@ class Layout:
     # what the array parts of its tables keep their elements as
     elements: Elements
 
+    @cached_property
+    def counts(self) -> Counter[SlotKind]:
+        # each slot's place is worked out from the counts before it, once for every read and write of a field
+        return Counter(kept.kind for kept in self.kinds)
+
     def count(self, kind: SlotKind) -> int:
-        return Counter(kept.kind for kept in self.kinds)[kind]
+        return self.counts[kind]
 
     def uncounted(self, kind: SlotKind) -> int:
         """How many of the kind's slots take no reference number, which come after the others of the kind."""
