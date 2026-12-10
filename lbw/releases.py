@@ -184,20 +184,22 @@ class _Planner:
 
     def block(self, block: ir.Block[ir.Lowered]) -> None:
         uses_at = self.used.by_position[block.index]
+        steps = self.live.steps[block.index]
         for (i, op), (live_after, live_before) in zip(enumerate(block.operations), self.live.block_liveness(block),
                                                       strict=True):
             position = Position(block.index, i)
-            ending = self.live.with_sources(uses_at[i] | self.live.binding_uses(op)) - live_after
+            step = steps[i]
+            ending = step.read - live_after
             takes = self.operation(op, position, live_after, live_before,
                                    lambda value: self.ending(value, ending, live_before))
             if takes:
                 self.takes[position] = MappingProxyType(takes)
             taken = {holder for holder in takes.values() if holder is not None}
-            defined = self.live.binding_definitions(op)
+            defined = step.bound
             # what wasn't live before this operation holds nothing, unless the operation filled it: a local's slot
             # isn't, since a store nothing reads is skipped
             results = set(ir.results(op))
-            items = {item for item in self.live.with_sources(results | uses_at[i] | self.live.binding_uses(op) | defined)
+            items = {item for item in step.read | self.live.with_sources(step.defined)
                      if item in live_before or item in results
                      or item in defined and self.held.kind(item) != BindingKind.SLOT}
             released = items - live_after - taken
