@@ -1654,6 +1654,9 @@ class _Solver:
         self.table_calls: dict[int, list[_TableCall]] = {}
         self.callable_sites: set[int] = set()
         self.chain_followers: dict[tuple[int, bytes], _ChainFollowers] = {}
+        # by site and metamethod name, what waits for the site's metatables to hold something under it (when_handled),
+        # or None once they can
+        self.handled_waiting: dict[tuple[int, bytes], Optional[list[Callable[[], None]]]] = {}
         # by access writing number keys, the value it writes (stored)
         self.number_writes: dict[tuple, int] = {}
         # (FunctionInfo.index, the call's result) -> what the call reached, in any context
@@ -3346,15 +3349,55 @@ class _Solver:
         # a table holding a constant string key isn't asked past: only a key it can miss goes on along its chain.
         # Any other key can always be missing
         if isinstance(k, Str):
-            self.edge(self.batch_union(("keyed chains functions", name, k), sites,
-                                       lambda site: self.keyed_chain_functions(site, name, k)), functions)
-            self.edge(self.batch_union(("keyed chains handlers", name, k), sites,
-                                       lambda site: self.keyed_chain_handlers(site, name, k)), handlers)
+            self.handled_union(("keyed chains functions", name, k), sites, name,
+                               lambda site: self.keyed_chain_functions(site, name, k), functions)
+            self.handled_union(("keyed chains handlers", name, k), sites, name,
+                               lambda site: self.keyed_chain_handlers(site, name, k), handlers)
             return
         self.edge(self.batch_union(("chains functions", name), sites, lambda site: self.chain_functions(site, name)),
                   functions)
         self.edge(self.batch_union(("chains handlers", name), sites, lambda site: self.chain_handlers(site, name)),
                   handlers)
+
+    def handled_union(self, family: tuple[object, ...], sites: frozenset[int], name: bytes,
+                      member: Callable[[int], int], target: int) -> None:
+        """target takes what member's node of each of sites holds, as batch_union gathers it, each site's once its
+        metatables can hold something under name (when_handled): member's node of a key along site's chain of name
+        tables holds nothing until then, and most sites never have a metatable."""
+        if len(sites) == 1:
+            (site,) = sites
+            self.when_handled(site, name, lambda: self.edge(member(site), target))
+            return
+        key = family + (sites,)
+        fresh = key not in self.ids
+        node = self.node(key)
+        if fresh:
+            for site in sorted(sites):
+                def join(site: int = site) -> None:
+                    self.edge(member(site), node)
+                self.when_handled(site, name, join)
+        self.edge(node, target)
+
+    def when_handled(self, site: int, name: bytes, then: Callable[[], None]) -> None:
+        """Calls then once site's metatables can hold something under name, which the nodes of each key along its
+        chain of name tables wait for, rather than each key building them for a site that never has a metatable."""
+        waiting = self.handled_waiting.get((site, name), [])
+        if waiting is None:
+            then()
+            return
+        waiting.append(then)
+        if (site, name) in self.handled_waiting:
+            return
+        self.handled_waiting[site, name] = waiting
+
+        def gained(_new: int) -> None:
+            found = self.handled_waiting[site, name]
+            if found is None:
+                return
+            self.handled_waiting[site, name] = None
+            for each in found:
+                each()
+        self.watch(self.handlers(site, name), _Bits(gained))
 
     def chain_call(self, name: bytes, key: tuple, functions: int, field_key: int, target: int):
         if not self.once(("chain call", name, key)):
@@ -3512,7 +3555,7 @@ class _Solver:
                               lambda: self.join(node, self.merged_lookup(k, mode), Flow.INTO))
         # a table holding a constant string key gives what it holds, and only one that can miss it asks __index
         if isinstance(k, Str):
-            self.when_missing(site, k, follow)
+            self.when_handled(site, b"__index", lambda: self.when_missing(site, k, follow))
         else:
             follow()
         return node
