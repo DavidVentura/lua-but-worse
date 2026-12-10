@@ -14,7 +14,8 @@ CALL_NODES = frozenset({"v", "param", "normal", "normal access", "normal operati
 # the tables along a site's chains of __index or __newindex tables, its own included, any other held by a metatable
 # already; and the tables an access or operator calls a metamethod with, as a call's arguments are
 CHAIN_NODES = frozenset({"chain", "chains", "keyed chain", "keyed chains", "merged chain", "chained", "asking",
-                         "askings", "custom tables", "index tables", "newindex tables"})
+                         "askings", "custom tables", "index tables", "newindex tables", "escaped keyed chain",
+                         "escaped handled chain", "escaped handled"})
 # what a write stores on its way into the tables it writes, each of which looks at what it gains for itself
 STORE_NODES = frozenset({"site stored", "sites stored", "slot written", "merged stored", "number stored",
                          "numbers stored", "number chained", "numbers chained", "tables keys"})

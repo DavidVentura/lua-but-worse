@@ -245,3 +245,55 @@ printh(a.x + b.y)
     assert flow.handlers(frozenset(sites), names) is found
     first = flow.field(next(iter(flow.metatable(min(sites)))).site, b"__index")
     assert flow.joined([first, first]) is flow.joined([first])
+
+
+# every escaped table can miss any name, as a write of nil under a computed key into any of them can make it miss it:
+# the chains and the writes through every escaped table by one name are then the same for each of them
+MISSING = '''
+mt={__index=function(t, k) asked = k return 7 end, __newindex=function(t, k, v) stored = v end}
+a=setmetatable({}, mt)
+b=setmetatable({n=1}, {__index={q="s"}, __newindex={}})
+function _init()
+    -- sub's string is known not to be a constant from the start, a concatenation's only once the solve comes to rest
+    local k = sub("efgh", rnd(4))
+    _ENV[k] = a
+    _ENV[k.."f"] = b
+    local h = _ENV[k]
+    got = h.q
+    h.z = true
+    h[k] = _ENV[k]
+    h[k] = nil
+end
+'''
+
+
+def per_table(monkeypatch):
+    """Has the solve follow the chains through every escaped table for each of them."""
+    def when_escaped_miss(self, key, shared, each):
+        if self.once(("escaped miss", key)):
+            each()
+    monkeypatch.setattr(valueflow._Solver, "when_escaped_miss", when_escaped_miss)
+
+
+def test_chains_through_every_escaped_table_are_followed_once_for_all_of_them(monkeypatch):
+    flow, _, solver = solved_with_solver(monkeypatch, MISSING)
+    assert solver.bits_held(solver.escaped_misses())
+    assert ("escaped keyed chain", b"__index", Str(b"q")) in solver.ids
+    # b's __index table gives its q, and mt's __index function is asked it and gives a number
+    assert {Str(b"s"), Primitive.NUMBER} <= flow.global_("got")
+    assert Str(b"q") in flow.global_("asked")
+    assert Primitive.TRUE in flow.global_("stored")
+    shared = dump(EVALUATOR, MISSING, "missing", [])
+    per_table(monkeypatch)
+    each = dump(EVALUATOR, MISSING, "missing", [])
+    assert compare(shared, each) == []
+    assert to_json(each) == to_json(shared)
+
+
+def test_chains_through_every_escaped_table_are_the_same_in_any_order_the_solve_takes_its_work_in():
+    queued = dump(EVALUATOR, MISSING, "missing", [], Worklist.QUEUED)
+    for order in (Worklist.REVERSED, Shuffled(1), Shuffled(2), Shuffled(3)):
+        other = dump(EVALUATOR, MISSING, "missing", [], order)
+        assert compare(queued, other) == [], order
+        assert to_json(other) == to_json(queued), order
+

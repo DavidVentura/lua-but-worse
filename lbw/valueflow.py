@@ -3926,6 +3926,10 @@ class _Solver:
         handlers = self.node((ACCESS_HANDLERS[name], key))
         # a table holding a constant string key isn't asked past: only a key it can miss goes on along its chain.
         # Any other key can always be missing
+        if isinstance(k, Str) and isinstance(sites, EscapedTables):
+            self.edge(self.escaped_chain_functions(name, k), functions)
+            self.edge(self.escaped_chain_handlers(name, k), handlers)
+            return
         if isinstance(k, Str):
             self.handled_union(("keyed chains functions", name, k), sites, name,
                                lambda site: self.keyed_chain_functions(site, name, k), functions)
@@ -4023,9 +4027,101 @@ class _Solver:
 
     def keyed_chain_step(self, site: int, name: bytes, k: Str, chain: int) -> None:
         self.add(chain, {Table(site)})
-        self.each_batch(self.handlers(site, name), lambda handlers: self.edge(
-            self.batch_union(("keyed chains", name, k), handlers, lambda handler: self.keyed_chain(handler, name, k)),
-            chain))
+        self.each_batch(self.handlers(site, name), lambda handlers: self.edge(self.keyed_chains(name, k, handlers), chain))
+
+    def keyed_chains(self, name: bytes, k: Str, sites: Batch) -> int:
+        """keyed_chain of each of sites, gathered once for the batch."""
+        if isinstance(sites, EscapedTables):
+            return self.escaped_keyed_chain(name, k)
+        return self.batch_union(("keyed chains", name, k), sites, lambda site: self.keyed_chain(site, name, k))
+
+    def keyed_chains_handlers(self, name: bytes, k: Str, sites: Batch) -> int:
+        """keyed_chain_handlers of each of sites, gathered once for the batch."""
+        if isinstance(sites, EscapedTables):
+            return self.escaped_chain_handlers(name, k)
+        return self.batch_union(("keyed chains handlers", name, k), sites,
+                                lambda site: self.keyed_chain_handlers(site, name, k))
+
+    def escaped_misses(self) -> int:
+        """True once every escaped table, and every one to escape, can miss every constant string key: a write
+        into the escaped tables under a computed string key can store nil, which each of them holds under any string
+        from then on."""
+        return self.node(("escaped misses",))
+
+    def when_escaped_miss(self, key: tuple[object, ...], shared: Callable[[], None],
+                          each: Callable[[], None]) -> None:
+        """Calls shared once every escaped table can miss every constant string key (escaped_misses), or each if the
+        solve comes to rest first. What a key's chain through every escaped table does is then the same for each of
+        them, and shared does it once for all of them, for every name, rather than once for each table and name as
+        each does: a cart whose tables can be any escaped table's metatable has every escaped table along the chain
+        of every other. Either gives the same; shared only waits for what makes it hold."""
+        if not self.once(("escaped miss", key)):
+            return
+        decided = False
+
+        def decide(choice: Callable[[], None]) -> None:
+            nonlocal decided
+            if not decided:
+                decided = True
+                choice()
+        self.watch(self.escaped_misses(), _Bits(lambda _new: decide(shared)))
+        self.at_rest.append(lambda: None if decided else lambda: decide(each))
+
+    def escaped_handlers(self, name: bytes) -> int:
+        """What the metatables of every escaped table hold under name."""
+        return self.batch_union(("escaped handlers", name), EscapedTables.ALL, lambda site: self.handlers(site, name))
+
+    def escaped_handled(self, name: bytes) -> int:
+        """The escaped tables whose metatables can hold something under name."""
+        node = self.node(("escaped handled", name))
+        if self.once(("escaped handled", name)):
+            def handled(batch: frozenset[int]) -> None:
+                for site in sorted(batch):
+                    self.when_handled(site, name, lambda site=site: self.add(node, {Table(site)}))
+            self.each_escaped(handled)
+        return node
+
+    def escaped_keyed_chain(self, name: bytes, k: Str) -> int:
+        """keyed_chain of every escaped table: once each can miss k, each is along it, and so is the keyed chain of
+        every table their metatables hold under name."""
+        node = self.node(("escaped keyed chain", name, k))
+
+        def shared() -> None:
+            self.add_bits(node, self.escaped_tables_bit)
+            self.each_batch(self.escaped_handlers(name), lambda handlers: self.edge(
+                self.keyed_chains(name, k, handlers), node))
+        self.when_escaped_miss(("chain", name, k), shared, lambda: self.edge(self.batch_union(
+            ("keyed chains", name, k), EscapedTables.ALL, lambda site: self.keyed_chain(site, name, k)), node))
+        return node
+
+    def escaped_chain_handlers(self, name: bytes, k: Str) -> int:
+        """keyed_chain_handlers of every escaped table, as escaped_keyed_chain."""
+        node = self.node(("escaped keyed chain handlers", name, k))
+
+        def shared() -> None:
+            handlers = self.escaped_handlers(name)
+            self.edge(handlers, node)
+            self.each_batch(handlers, lambda tables: self.edge(self.keyed_chains_handlers(name, k, tables), node))
+        self.when_escaped_miss(("handlers", name, k), shared, lambda: self.handled_union(
+            ("keyed chains handlers", name, k), EscapedTables.ALL, name,
+            lambda site: self.keyed_chain_handlers(site, name, k), node))
+        return node
+
+    def escaped_chain_functions(self, name: bytes, k: Str) -> int:
+        """keyed_chain_functions of every escaped table whose metatables can hold something under name, as
+        escaped_keyed_chain."""
+        node = self.node(("escaped keyed chain functions", name, k))
+
+        def shared() -> None:
+            chain = self.node(("escaped handled chain", name, k))
+            self.edge(self.escaped_handled(name), chain)
+            self.each_batch(self.escaped_handlers(name), lambda handlers: self.edge(
+                self.keyed_chains(name, k, handlers), chain))
+            self.handled_tables(chain, name, node)
+        self.when_escaped_miss(("functions", name, k), shared, lambda: self.handled_union(
+            ("keyed chains functions", name, k), EscapedTables.ALL, name,
+            lambda site: self.keyed_chain_functions(site, name, k), node))
+        return node
 
     def keyed_chain_functions(self, site: int, name: bytes, k: Str) -> int:
         """The tables along keyed_chain whose name can be a function."""
@@ -4044,9 +4140,7 @@ class _Solver:
     def keyed_handlers_step(self, site: int, name: bytes, k: Str, node: int) -> None:
         handlers = self.handlers(site, name)
         self.edge(handlers, node)
-        self.each_batch(handlers, lambda tables: self.edge(self.batch_union(
-            ("keyed chains handlers", name, k), tables, lambda handler: self.keyed_chain_handlers(handler, name, k)),
-            node))
+        self.each_batch(handlers, lambda tables: self.edge(self.keyed_chains_handlers(name, k, tables), node))
 
     def when_missing(self, site: int, k: Str, then: Callable[[], None]) -> None:
         """Calls then once site's tables can miss k, when what reading k from them finds can be nil."""
@@ -4713,8 +4807,11 @@ class _Solver:
             return
         if _layout_key(k) == OTHER_KEYS:
             self.add(self.batch_spread(("tables keys",), sites, self.table_keys), {k})
-        self.edge(value, self.batch_spread(("sites stored", _layout_key(k), mode), sites,
-                                           lambda site: self.site_stored(site, _layout_key(k), mode)))
+        stored = self.batch_spread(("sites stored", _layout_key(k), mode), sites,
+                                   lambda site: self.site_stored(site, _layout_key(k), mode))
+        self.edge(value, stored)
+        if isinstance(sites, EscapedTables) and k == Primitive.STRING and self.once(("escaped misses", mode)):
+            self.watch(stored, _Nil(lambda: self.add(self.escaped_misses(), {Primitive.TRUE})))
 
     def global_stored(self, key: tuple[object, ...], sites: Batch, name: Str | Primitive) -> None:
         """The write of key into sites' tables under name, a constant string or any string, writes that global if
