@@ -4152,7 +4152,9 @@ class _Solver:
             nonlocal merged
             if merged:
                 return
-            callees.update(map(self.syntactic_value, new))
+            # a value that is neither a function nor a table runs nothing, which a call can reach as many of as the
+            # cart has (invoke_each)
+            callees.update(self.syntactic_value(c) for c in new if kind(c) & (FUN | TAB))
             if len(callees) > MEGAMORPHIC:
                 merged = True
                 # only whether it merged matters from here, and the watchers keep the set for the rest of the solve

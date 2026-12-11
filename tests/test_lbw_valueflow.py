@@ -1309,6 +1309,21 @@ def test_calls_of_few_functions_still_take_only_what_they_are_passed():
             assert flow.parameter(info, 0) == {ONE}
 
 
+def test_a_method_holding_more_texts_than_megamorphic_beside_its_function_is_not_merged():
+    count = valueflow.MEGAMORPHIC + 6
+    texts = "\n".join(f'if rnd(1)<0.5 then o.m="s{i}" end' for i in range(1, count + 1))
+    flow, infos = solved(f'''
+    o={{m=function(self,a) return a end}}
+    function main()
+      {texts}
+      o:m(1)
+      return 0
+    end
+    ''')
+    method = next(info for info in infos.values() if info.node is not None and info.node.name is None)
+    assert flow.parameter(method, 1) == {ONE}
+
+
 def test_a_merged_call_of_a_table_calls_its_handler_without_nesting():
     count = valueflow.MEGAMORPHIC + 6
     functions = "\n".join(f"fs[{i}]=function(a) return a end" for i in range(1, count))
