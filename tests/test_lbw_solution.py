@@ -188,6 +188,18 @@ def test_a_fact_is_wider_as_its_family_orders_it(old, new, expected):
     assert widened(compare(before, after)) == (expected[0] == Direction.WIDER)
 
 
+def test_a_read_naming_a_key_of_escaped_tables_sees_what_the_other_solve_reads_of_any_string_from_them():
+    old = solution({"escaped values": {"table": frozenset({"t:c5"})},
+                    "escaped lookup": {"string LUA": frozenset({"number", "nil"})}})
+    new = solution({"escaped values": {"table": frozenset({"t:c5"})},
+                    "escaped lookup": {"string LUA": frozenset({"number", "nil"}), "s:x LUA": frozenset({"number"})},
+                    "lookup": {"c5 s:x LUA": frozenset({"number"})}})
+    assert compare(old, new) == []
+    wider = solution({"escaped values": {"table": frozenset({"t:c5"})},
+                      "lookup": {"c5 s:x LUA": frozenset({"t:c6"})}})
+    assert widened(compare(old, wider))
+
+
 def test_compare_fails_only_when_a_fact_got_wider(tmp_path):
     narrow = solution({"value": {"f1 generic v3": frozenset({"number"})}})
     wide = solution({"value": {"f1 generic v3": frozenset({"number", "nil"})}})

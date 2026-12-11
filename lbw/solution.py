@@ -843,7 +843,8 @@ def _seen_by_name(solution: Solution, family: str, key: str) -> Optional[frozens
 def _read_by_escaped_lookup(solution: Solution, other: Solution, key: str) -> bool:
     """Whether what other's lookup of key holds beyond solution's is within what solution's reads of the name from any
     escaped table take (escaped lookup), the site being an escaped table's: such a read takes the name's escaped
-    lookup rather than each escaped table's own, which then holds only what reads naming the table take, if any."""
+    lookup rather than each escaped table's own, which then holds only what reads naming the table take, if any. A
+    read of any string from them can be one by the name as well (_seen_by_name)."""
     held = solution.sets["lookup"].get(key, frozenset())
     beyond = [name for name in other.sets["lookup"].get(key, frozenset()) if name not in held and not _within(name, held)]
     if not beyond:
@@ -851,8 +852,11 @@ def _read_by_escaped_lookup(solution: Solution, other: Solution, key: str) -> bo
     site, _, read = key.partition(" ")
     if f"t:{site}" not in solution.sets["escaped values"].get(_KIND_NAMES[TAB], frozenset()):
         return False
-    shared = solution.sets["escaped lookup"].get(read)
-    return shared is not None and all(name in shared or _within(name, shared) for name in beyond)
+    looked_up, _, mode = read.rpartition(" ")
+    lookups = solution.sets["escaped lookup"]
+    shared = lookups.get(read, frozenset()) | (lookups.get(f"string {mode}", frozenset())
+                                               if looked_up.startswith("s:") else frozenset())
+    return all(name in shared or _within(name, shared) for name in beyond)
 
 
 def _value_place(key: str) -> Optional[str]:
