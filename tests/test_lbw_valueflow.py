@@ -871,6 +871,19 @@ def test_a_concatenation_of_an_operand_holding_no_text_yet_waits_for_the_texts_c
     assert flow.variable(variable(infos, "f", "s")) == {Str(b"ab")}
 
 
+def test_a_concatenation_with_the_empty_text_has_not_made_the_text_it_concatenates_later():
+    # "a".."" is decided first, before the write of "b" the loop holds back: the "a" it gives is the operand's own
+    flow, infos = solved('''
+    t = {q = ""}
+    function f() local s = "a"..t.q return s end
+    f()
+    for i in inext,{1} do end
+    t.q = "b"
+    f()
+    ''')
+    assert flow.variable(variable(infos, "f", "s")) == {Str(b"a"), Str(b"ab")}
+
+
 def test_a_call_reaching_many_values_that_run_nothing_is_not_merged():
     names = ",".join(f"s{i}" for i in range(valueflow.MEGAMORPHIC + 6))
     flow, infos = solved(f'''

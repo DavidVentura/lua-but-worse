@@ -269,6 +269,7 @@ FOLDED_PIECES = 64
 # records from tables of many constant texts, each concatenated with a constant naming the fields, and texts
 # concatenated by a loop that no concatenation's own texts tell apart (concat_at_rest) stop here
 CONCATENATED_TEXTS = 256
+EMPTY_TEXT = Str(b"")
 # the tables, functions and strings a call's key can name before the call runs in a context of its call site: as
 # its arguments gain values one at a time, each key it passes through on the way is a context of its own, and the
 # calls passing many are the ones a context per key would follow over and over
@@ -6120,9 +6121,12 @@ class _Solver:
                        for value in left + right}
             if any(waiting in made for made in origins.values()):
                 return lambda: self.add(result, STRING)
-            # a pair one of which is neither text nor a number raises, and gives nothing
-            texts = [(text, origins[first] | origins[second] | {waiting}) for first in left for second in right
-                     if (text := self.concatenated(first, second)) is not None]
+            # a pair one of which is neither text nor a number raises, and gives nothing; one of which is the empty
+            # text gives the other's text no longer, which this concatenation then hasn't made: "a".."" is the "a" a
+            # later "a".."b" concatenates, which isn't a text growing round a loop
+            texts = [(text, origins[first] | origins[second] | (frozenset() if EMPTY_TEXT in (first, second)
+                                                                else {waiting}))
+                     for first in left for second in right if (text := self.concatenated(first, second)) is not None]
             if not texts:
                 return lambda: self.add(result, STRING)
 
