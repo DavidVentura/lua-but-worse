@@ -785,7 +785,7 @@ class Escapes:
     values: Mapping[int, int] = field(default_factory=dict)
     # the writes storing into the global table under a computed string key, by function and source line
     sources: frozenset[tuple[int, int]] = frozenset()
-    # by published family (SolvedSets' field) and key, the kinds whose escaped values its node held as their bit
+    # by published family (SolvedSets' field) and key, the kinds some of whose escaped values its node held
     held: Mapping[tuple[str, object], int] = field(default_factory=dict)
 
 
@@ -7285,16 +7285,17 @@ def _folded_calls(solver: _Solver) \
     return calls, bits, sites
 
 
-def _escaped_kinds(solver: _Solver, node: NodeId) -> int:
-    """The kinds whose escaped values node holds as their bit."""
-    tops = solver.sets[solver.find(node)] & solver.top_bits
-    return sum(escaping for escaping, bit in solver.top_bit.items() if tops & bit)
+def _escaped_kinds(solver: _Solver, held: int) -> int:
+    """The kinds some of whose escaped values held, a node's bits_held, holds."""
+    # by what the node holds rather than by the bits of escaped values it holds: a value that reached it before
+    # escaping is held by itself, so which nodes take the bit depends on the order of the solve
+    return sum(escaping for escaping, bit in solver.top_bit.items() if held & solver.escaped_values(bit))
 
 
 def _published(solver: _Solver, constructors: Mapping[int, int], retired: Set[Context],
                held_escaped: dict[tuple[str, object], int]) -> SolvedSets:
     """What the passes after the solve read of its nodes, a site by its constructor's site, and into held_escaped,
-    those holding the bit of escaped values (Escapes.held)."""
+    those holding escaped values (Escapes.held)."""
     sets = SolvedSets()
     escaping = bool(solver.top_bits)
     # a retired context is in no fact: what it found, the context its call left it for found as well
@@ -7314,7 +7315,7 @@ def _published(solver: _Solver, constructors: Mapping[int, int], retired: Set[Co
                 sets.bundle_positions[context, bundle[2], key.position] = held
             else:
                 sets.context_results[context, key.position] = held
-            if escaping and (tops := _escaped_kinds(solver, node)):
+            if escaping and (tops := _escaped_kinds(solver, held)):
                 fact: tuple[str, object] = ("bundle_positions", (context.function, bundle[2], key.position)) \
                     if bundle[0] == "b" else ("function_results", (context.function, key.position))
                 held_escaped[fact] = held_escaped.get(fact, 0) | tops
@@ -7324,7 +7325,7 @@ def _published(solver: _Solver, constructors: Mapping[int, int], retired: Set[Co
         held = solver.bits_held(node)
         if not held:
             continue
-        if escaping and (tops := _escaped_kinds(solver, node)):
+        if escaping and (tops := _escaped_kinds(solver, held)):
             named = _published_key(key, constructors)
             if named is not None:
                 held_escaped[named] = held_escaped.get(named, 0) | tops

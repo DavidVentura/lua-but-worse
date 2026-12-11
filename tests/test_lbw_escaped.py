@@ -75,6 +75,19 @@ def test_escaped_values_are_the_same_in_any_order_the_solve_takes_its_work_in():
         assert to_json(other) == to_json(queued), order
 
 
+def test_a_node_holding_a_value_from_before_it_escaped_holds_escaped_values_of_its_kind():
+    found = dump(EVALUATOR, '''
+function _init()
+    local co = cocreate(function() yield() end)
+    _ENV["c"..flr(rnd(2))] = co
+    coresume(co)
+end
+''', "early", [], Worklist.QUEUED)
+    assert "thread" in found.sets["escaped values"]
+    # the local never takes the bit: it held the coroutine before it escaped
+    assert "thread" in found.sets["escaped"].get("variable f1.co#0", ())
+
+
 def test_the_escape_report_names_the_writes_and_the_facts(tmp_path, capsys):
     (tmp_path / "escaping.json").write_text(to_json(facts()))
     assert main(["escaped", "--list", str(tmp_path / "escaping.json")]) == 0
