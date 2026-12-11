@@ -1194,8 +1194,7 @@ def published(flow) -> dict[str, object]:
 
 def held_sets(solver) -> dict[tuple, frozenset]:
     retired = {node for context in solver.retired for node in solver.context_nodes[context]}
-    return {(type(key), *(getattr(key, f.name) for f in dataclasses.fields(key))): solver.held(node)
-            for node, key in enumerate(solver.keys)
+    return {(type(key), *key): solver.held(node) for node, key in enumerate(solver.keys)
             if node not in retired and solver.bits_held(node)}
 
 

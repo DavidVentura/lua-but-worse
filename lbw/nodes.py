@@ -2,10 +2,11 @@
 a node by its family and the parts of its key."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from enum import Enum
+from operator import itemgetter
 from typing import TYPE_CHECKING, Callable, Generic, NewType, Optional, Protocol, Self, TypeVar, \
-    TypeVarTuple, Unpack, dataclass_transform
+    TypeVarTuple, Unpack, cast, dataclass_transform
 
 if TYPE_CHECKING:
     from . import ir
@@ -45,25 +46,46 @@ BundleKey = tuple[object, ...]
 MergedFrame = tuple[str]
 
 
-_Key = TypeVar("_Key")
-
-
-# a frozen dataclass's generated methods cost every import of the solver and the making of each of its nodes' keys,
-# so the keys are frozen only to the type checker
-@dataclass_transform(frozen_default=True)
-def node_key(cls: type[_Key]) -> type[_Key]:
-    return dataclass(slots=True, eq=False)(cls)
-
-
 def _facts_context(part: object) -> Optional[Context]:
     return part if isinstance(part, Context) and part.site[0] == "facts" else None
 
 
-@node_key
-class NodeKey:
+# a key is the tuple of its parts, so that the family finds it by the parts' tuple and holds no other copy of them
+class NodeKey(tuple[object, ...]):
+    __slots__ = ()
+
+    def __new__(cls, *parts: object) -> Self:
+        return tuple.__new__(cls, parts)
+
+    if TYPE_CHECKING:
+        @classmethod
+        def of(cls, parts: tuple[object, ...]) -> Self: ...
+    else:
+        # a family makes each key of its parts without a call into Python
+        of = classmethod(tuple.__new__)
+
+    def __repr__(self) -> str:
+        return type(self).__name__ + tuple.__repr__(self)
+
     def owner(self) -> Optional[Context]:
         """The fact-keyed context the node belongs to, whose nodes go once it retires."""
         return None
+
+
+_Key = TypeVar("_Key", bound=NodeKey)
+
+
+# a dataclass's generated methods would cost every import of the solver, and a key of its own fields a second copy of
+# the parts the family finds it by
+@dataclass_transform(frozen_default=True, eq_default=False)
+def node_key(cls: type[_Key]) -> type[_Key]:
+    names = list(getattr(cls, "__match_args__", ()))
+    names += [name for name in vars(cls).get("__annotations__", {}) if name not in names]
+    namespace = {name: value for name, value in vars(cls).items() if name not in ("__dict__", "__weakref__")}
+    namespace.update({name: property(itemgetter(index)) for index, name in enumerate(names)})
+    namespace["__slots__"] = ()
+    namespace["__match_args__"] = tuple(names)
+    return type(cls.__name__, cls.__bases__, namespace)
 
 
 Ts = TypeVarTuple("Ts")
@@ -74,22 +96,27 @@ T = TypeVar("T")
 class Graph(Protocol):
     def new_node(self, key: NodeKey) -> NodeId: ...
 
+    # whether node_made is told of each node of a kind, asked once for each family
+    def notices(self, kind: type[NodeKey]) -> bool: ...
+
     # once the node is found by its key: what it makes then can find it
     def node_made(self, key: NodeKey, node: NodeId) -> None: ...
 
 
 class Family(dict[tuple[Unpack[Ts]], NodeId], Generic[Unpack[Ts], K]):
     """A family's nodes by the parts of their keys, each made as it is first asked for."""
-    __slots__ = ("make", "graph")
+    __slots__ = ("kind", "graph", "noticed")
 
     def __init__(self, make: Callable[[Unpack[Ts]], K], graph: Graph) -> None:
         super().__init__()
-        self.make, self.graph = make, graph
+        self.kind, self.graph = cast("type[NodeKey]", make), graph
+        self.noticed = graph.notices(self.kind)
 
     def __missing__(self, parts: tuple[Unpack[Ts]]) -> NodeId:
-        key = self.make(*parts)
-        node = self[parts] = self.graph.new_node(key)
-        self.graph.node_made(key, node)
+        key = self.kind.of(parts)
+        node = self[cast("tuple[Unpack[Ts]]", key)] = self.graph.new_node(key)
+        if self.noticed:
+            self.graph.node_made(key, node)
         return node
 
     def made_now(self, parts: tuple[Unpack[Ts]]) -> tuple[NodeId, bool]:
@@ -102,16 +129,18 @@ class Family(dict[tuple[Unpack[Ts]], NodeId], Generic[Unpack[Ts], K]):
 
 class Family1(dict[T, NodeId], Generic[T, K]):
     """A family whose keys have one part, by that part."""
-    __slots__ = ("make", "graph")
+    __slots__ = ("kind", "graph", "noticed")
 
     def __init__(self, make: Callable[[T], K], graph: Graph) -> None:
         super().__init__()
-        self.make, self.graph = make, graph
+        self.kind, self.graph = cast("type[NodeKey]", make), graph
+        self.noticed = graph.notices(self.kind)
 
     def __missing__(self, part: T) -> NodeId:
-        key = self.make(part)
+        key = self.kind.of((part,))
         node = self[part] = self.graph.new_node(key)
-        self.graph.node_made(key, node)
+        if self.noticed:
+            self.graph.node_made(key, node)
         return node
 
     def made_now(self, part: T) -> tuple[NodeId, bool]:
@@ -181,7 +210,7 @@ class Variable(NodeKey):
 
 @node_key
 class Param(InFunction):
-    index: int
+    parameter: int
 
 
 @node_key
@@ -192,7 +221,7 @@ class BindingAt(InFunction):
 
 @node_key
 class CellVar(InFunction):
-    index: int
+    cell: int
 
 
 @node_key
@@ -262,7 +291,7 @@ class LoopWalks(InFunction):
 @node_key
 class IterationValue(InFunction):
     result: ir.Value
-    index: int
+    position: int
 
 
 @node_key
@@ -285,7 +314,7 @@ class FoldedStored(InFunction):
 @node_key
 class Position(NodeKey):
     bundle: BundleKey
-    index: int
+    position: int
 
     def owner(self) -> Optional[Context]:
         return _facts_context(self.bundle[1]) if len(self.bundle) > 1 else None
@@ -303,7 +332,7 @@ class SiteNode(NodeKey):
 @node_key
 class ClonedNode(SiteNode):
     def at(self, site: int) -> Self:
-        return replace(self, site=site)
+        return self.of((site, *self[1:]))
 
 
 @node_key

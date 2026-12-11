@@ -1937,6 +1937,9 @@ class _Solver:
         self.watchers.append(None)
         return index
 
+    def notices(self, kind: type[NodeKey]) -> bool:
+        return kind.owner is not NodeKey.owner or issubclass(kind, ClonedNode)
+
     def node_made(self, key: NodeKey, node: NodeId) -> None:
         owner = key.owner()
         if owner is not None:
@@ -7199,12 +7202,12 @@ def _published(solver: _Solver, constructors: Mapping[int, int], retired: Set[Co
             if type(context) is not Context:
                 continue
             if bundle[0] == "b":
-                sets.bundle_positions[context, bundle[2], key.index] = held
+                sets.bundle_positions[context, bundle[2], key.position] = held
             else:
-                sets.context_results[context, key.index] = held
+                sets.context_results[context, key.position] = held
             if escaping and (tops := _escaped_kinds(solver, node)):
-                fact: tuple[str, object] = ("bundle_positions", (context.function, bundle[2], key.index)) \
-                    if bundle[0] == "b" else ("function_results", (context.function, key.index))
+                fact: tuple[str, object] = ("bundle_positions", (context.function, bundle[2], key.position)) \
+                    if bundle[0] == "b" else ("function_results", (context.function, key.position))
                 held_escaped[fact] = held_escaped.get(fact, 0) | tops
             continue
         if type(key) not in _PUBLISHED or node in retired_nodes:
