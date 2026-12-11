@@ -588,3 +588,23 @@ def test_a_call_at_the_start_reads_the_tables_it_is_given_as_the_folding_cart_la
     assert run.returncode == 0, run.stdout + run.stderr
     folded, ran = run.stdout.splitlines()
     assert folded == ran == "easy,*normal,hard,impossible,0.375-24hi7"
+
+
+def test_seeds_given_by_calls_folded_alike_are_tables_apart_as_when_the_cart_runs(tmp_path, run_cart):
+    # make() folds once for both seeds: a and b sharing what it gave would be one table, and c the one a holds
+    src = '''
+    function make() return {n = 1} end
+    a = make()
+    b = make()
+    function pick() c = b end
+    function _init() pick() end
+    function main()
+      c.n = 5
+      printh(a.n .. b.n .. tostr(c == b) .. tostr(c == a))
+      return 0
+    end
+    '''
+    assert direct_calls(lowered(src, "_init")) == []
+    run = run_cart(src, tmp_path, Runner.INIT)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout == "15truefalse\n"

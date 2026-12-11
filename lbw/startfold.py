@@ -57,16 +57,26 @@ class Start:
     init_runs_once: bool
 
 
-def start_seeds(start: Start) -> tuple[tuple[str, Folded], ...]:
-    """The constants the main chunk and the start of _init assign to globals, in order."""
-    found: list[tuple[str, Folded]] = []
+# the constants each assignment of the main chunk and the start of _init gives globals, by the id of its statement,
+# in order
+Seeds = dict[int, tuple[tuple[str, Folded], ...]]
+
+
+def start_seeds(start: Start) -> Seeds:
+    """The constants the main chunk and the start of _init assign to globals."""
+    found: Seeds = {}
     for stmt in start_statements(start):
         assignment = constant_assignment(start, stmt)
-        if assignment is not None:
-            values = constant_values(assignment.statement, start.fold_constant)
-            if values is not None:
-                found.extend((target.name, value) for target, value in zip(assignment.targets, values))
-    return tuple(found)
+        if assignment is None:
+            continue
+        values = constant_values(assignment.statement, start.fold_constant)
+        if values is not None:
+            found[id(stmt)] = tuple((target.name, value) for target, value in zip(assignment.targets, values))
+    return found
+
+
+def ordered_seeds(seeds: Seeds) -> tuple[tuple[str, Folded], ...]:
+    return tuple(seed for assigned in seeds.values() for seed in assigned)
 
 
 def start_reached(start: Start) -> frozenset[str]:
@@ -128,7 +138,7 @@ def definition(stmt: ast.Stmt) -> bool:
         and isinstance(stmt.targets[0], ast.Name)
 
 
-def start_folds(start: Start, folder: CartFolder, seeds: tuple[tuple[str, Folded], ...]) -> dict[int, StartFold]:
+def start_folds(start: Start, folder: CartFolder, seeds: Seeds) -> dict[int, StartFold]:
     """The calls at the start of _init worked out, by the id of their call expression."""
     if not starts_straight(start):
         return {}
@@ -137,7 +147,7 @@ def start_folds(start: Start, folder: CartFolder, seeds: tuple[tuple[str, Folded
                              and not start.is_builtin(node.name))
     state = state_globals(start)
     seeded: dict[str, list[Folded]] = {}
-    for name, value in seeds:
+    for name, value in ordered_seeds(seeds):
         seeded.setdefault(name, []).append(value)
     # what folded calls may assign, as the folding cart's analysis sees it assigned
     assigned = frozenset().union(*(use.writes for use in start.uses.values()))
@@ -198,7 +208,9 @@ def start_folds(start: Start, folder: CartFolder, seeds: tuple[tuple[str, Folded
                     continue
         assignment = constant_assignment(start, stmt)
         if assignment is not None:
-            assigned_values = constant_values(assignment.statement, start.fold_constant)
+            # a seed's very tables, which the folding cart is given: folding the statement again makes others
+            assigned_values = [value for _, value in seeds[id(stmt)]] if id(stmt) in seeds \
+                else constant_values(assignment.statement, start.fold_constant)
             if assigned_values is not None:
                 for target, value in zip(assignment.targets, assigned_values):
                     env[target.name], origins[target.name] = value, Origin.SEED

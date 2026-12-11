@@ -23,7 +23,7 @@ from .evaluate import Evaluation, Evaluator, Folded
 from .folding import Folder
 from .cartfold import CartFolder, Effects, Folding, definitions, foldable_builtin, foldable_functions, \
     invariant_candidates, invariant_values, pure_functions, recorded_console, start_functions
-from .startfold import Start, StartFold, engine_runs_init_once, start_folds, start_reached, start_seeds
+from .startfold import Start, StartFold, engine_runs_init_once, ordered_seeds, start_folds, start_reached, start_seeds
 from .ownership import immortal
 from .pinning import pinned_sites
 from .c import KindChecks, closure_signature
@@ -1036,12 +1036,12 @@ class CartGen:
         start = Start(self.chunk, self.res, defined, self.is_builtin,
                       start_functions(self.res, defined, self.is_builtin), constant(pure_folder), self.init_runs_once)
         starting = start_reached(start)
-        seeds = start_seeds(start) if starting else ()
+        seeds = start_seeds(start) if starting else {}
         if foldable == pure and not starting:
             return pure_folder, {}
         pure_folder.close()
         # what the pure functions gave stays true in a cart with more functions
-        functions = replace(folder(foldable | starting, foldable, invariants + seeds), folded=dict(pure_folder.folded))
+        functions = replace(folder(foldable | starting, foldable, invariants + ordered_seeds(seeds)), folded=dict(pure_folder.folded))
         return functions, start_folds(replace(start, fold_constant=constant(functions)), functions, seeds)
 
     def env_support(self) -> list[str]:

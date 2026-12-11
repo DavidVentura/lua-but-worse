@@ -467,7 +467,8 @@ class CartFolder:
         key = (name, tuple((type(arg), arg) for arg in args))
         if key not in self.folded:
             self.folded[key] = self.ask(name, args)
-        return self.folded[key]
+        # each call makes tables of its own, which another call folding alike doesn't share
+        return copy.deepcopy(self.folded[key])
 
     def ask(self, name: str, args: tuple[Folded, ...]) -> Optional[Evaluation]:
         _, globals_at = self.built()
