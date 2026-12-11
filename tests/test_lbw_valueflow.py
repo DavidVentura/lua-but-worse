@@ -689,6 +689,24 @@ def test_a_concatenation_of_constants_stops_at_a_later_operand_holding_nothing()
     assert flow.global_("reached") == frozenset()
 
 
+def test_a_call_reaching_many_values_that_run_nothing_is_not_merged():
+    names = ",".join(f"s{i}" for i in range(valueflow.MEGAMORPHIC + 6))
+    flow, infos = solved(f'''
+    t = split("{names}")
+    function f(x) return x end
+    function g(x) return x end
+    function main()
+      local c = t[flr(rnd(70))]
+      if rnd() < 0.5 then c = f end
+      if rnd() < 0.5 then c = g end
+      local r = c(1)
+      return 0
+    end
+    ''')
+    # merged, f would take anything as its parameter
+    assert flow.variable(variable(infos, "f", "x")) == {ONE}
+
+
 def test_nonreturning_metamethod_does_not_activate_continuation():
     flow, _ = solved('''
     function forever() forever() end

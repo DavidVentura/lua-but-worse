@@ -4058,12 +4058,17 @@ class _Solver:
                 return
             accepted = []
             for c in new:
-                if kind(c) & accept:
-                    accepted.append(c)
-                    reached.add(self.syntactic_value(c))
-                    # past megamorphic the call is merged whatever else it holds
-                    if len(reached) > megamorphic:
-                        break
+                if not kind(c) & accept:
+                    continue
+                accepted.append(c)
+                # a value that is neither a function nor a table runs nothing, which a call can reach as many of as
+                # the cart has (invoke)
+                if not kind(c) & (FUN | TAB):
+                    continue
+                reached.add(self.syntactic_value(c))
+                # past megamorphic the call is merged whatever else it holds
+                if len(reached) > megamorphic:
+                    break
             if len(reached) > megamorphic:
                 merged = True
                 # only whether it merged matters from here, and the watcher keeps the set for the rest of the solve
