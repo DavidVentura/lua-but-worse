@@ -21,7 +21,7 @@ from . import ast
 from .builtin_facts import BUILTINS
 from .evaluate import COMPILE, Build, Evaluation, Evaluator, Folded, FoldedTable, Handles, StartReply, StartRequest, \
     constructor_sizes, item_key, same, tables_within
-from .resolve import EnvRef, FunctionInfo, GlobalRef, LocalRef, Resolution, UpvalueRef, is_constant_glyph
+from .resolve import EnvRef, FunctionInfo, GlobalRef, HeaderRef, LocalRef, Resolution, UpvalueRef, is_constant_glyph
 
 # builtins with their own state or whose values can't be read back as constants: coroutines and metatables
 UNFOLDABLE_BUILTINS = frozenset({"cocreate", "coresume", "costatus", "yield", "setmetatable", "getmetatable"})
@@ -198,6 +198,11 @@ def global_use(res: Resolution, info: FunctionInfo, is_builtin: Callable[[str], 
                     return None
                 if not is_constant_glyph(res, name):
                     names.add(name)
+            case HeaderRef(name):
+                # the builtin it always holds, or nil
+                if is_builtin(name) and not foldable_builtin(name) and not (
+                        effects == Effects.CONSOLE and recorded_console(name) and id(node) in statement_callees):
+                    return None
             case _:
                 return None
     # an assigned global is named too: what the function leaves there can depend on what was there
@@ -253,7 +258,7 @@ def invariant_candidates(chunk: ast.Block, res: Resolution, pure: frozenset[str]
                 return False
             if isinstance(node, ast.Call):
                 func = node.func
-                if not (isinstance(func, ast.Name) and isinstance(res.binding(func), GlobalRef)):
+                if not (isinstance(func, ast.Name) and isinstance(res.binding(func), (GlobalRef, HeaderRef))):
                     return False
                 name = func.name
                 if name in UNFOLDABLE_BUILTINS or not (name in pure or is_builtin(name)):

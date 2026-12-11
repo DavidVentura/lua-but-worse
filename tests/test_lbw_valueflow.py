@@ -547,11 +547,11 @@ def test_a_string_position_reads_nil_unless_its_key_is_bounded_within_the_string
 
 def test_top_level_code_reads_a_builtin_before_the_cart_overrides_it():
     flow, _ = solved('''
-    saved = tostr
-    function tostr(v) return saved(v) end
-    function main() printh(tostr(1)) return 0 end
+    saved = abs
+    function abs(v) return saved(v) end
+    function main() printh(abs(1)) return 0 end
     ''')
-    assert valueflow.Native("tostr") in flow.global_("saved")
+    assert valueflow.Native("abs") in flow.global_("saved")
 
 
 def test_the_carts_load_and_reload_can_name_are_gathered():

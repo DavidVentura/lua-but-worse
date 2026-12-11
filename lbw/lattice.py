@@ -132,6 +132,8 @@ class TypeSummaries:
     elements: dict[int, Contents] = field(default_factory=dict)
     # whether some metatable's __index is a function, which then runs for a field a table lacks
     index_functions: bool = False
+    # whether the global tostr can hold anything but the builtin, which print, printh and stop then call
+    tostr_replaced: bool = False
     # the whole cart's value flow, which bounds what each value of each function can hold
     flow: Optional["ValueFlow"] = None
 

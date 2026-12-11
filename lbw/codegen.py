@@ -18,7 +18,7 @@ from typing import Callable, Iterable, Optional, Sequence
 from . import ast, ir, p8scii
 from .allocation import plan_allocations
 from .fix32 import decimal_bits
-from .builtin_facts import BUILTINS, NUMERIC, Builtin, Calls, Retains
+from .builtin_facts import BUILTINS, NUMERIC, TOSTR_CONVERTING, Builtin, Calls, Retains
 from .evaluate import Evaluation, Evaluator, Folded
 from .folding import Folder
 from .cartfold import CartFolder, Effects, Folding, definitions, foldable_builtin, foldable_functions, \
@@ -50,7 +50,7 @@ from .frame_tables import (FrameTable, calling_into_arena, frame_table, lendable
 from .slots import Counts, Elements, Held, Kept, Layout, SlotKind, arrangements, element_kind, joined, stored
 from .resumable import resumable_functions
 from .results import ResultCount, VARYING
-from .resolve import EnvRef, FunctionInfo, GlobalRef, Resolution, Var, resolve
+from .resolve import HEADER_LOCALS, EnvRef, FunctionInfo, GlobalRef, Resolution, Var, resolve
 from .lexer import GLYPH_GLOBALS
 
 
@@ -133,7 +133,8 @@ def api_functions(header: Path, macro: str) -> dict[str, Builtin]:
             results=results, fewer=fewer, type=t | NIL if results == VARYING else t,
             retains=Retains.EVERYTHING if "RETAINS" in effects else Retains.NOTHING,
             reads="READS" in effects, writes=False, array_writes=False, allocates="ALLOCATES" in effects, external=True,
-            suspends="SUSPENDS" in effects, calls=Calls.ALWAYS if "CALLS" in effects else Calls.NEVER, numeric=None,
+            suspends="SUSPENDS" in effects, calls=Calls.ALWAYS if "CALLS" in effects
+            else Calls.TOSTR if name in TOSTR_CONVERTING else Calls.NEVER, numeric=None,
             fails=True)
     return found
 
@@ -456,6 +457,12 @@ class CartGen:
         flow = valueflow.solve(res, solved, self.is_builtin, self.direct, self.facts, builtin_folder, entry_points,
                                defined.get("_init"), host_calls, order,
                                Forwarding.NONE if self.uses_env else Forwarding.FIELDS)
+        # a cart that can replace the global tostr has print, printh and stop call it, which only their generic entries
+        # do here
+        self.tostr_replaced = flow.tostr_replaced()
+        if self.tostr_replaced:
+            self.direct = {name: entries for name, entries in self.direct.items() if name not in TOSTR_CONVERTING}
+        self.converting: set[str] = set()
         executables = {fid: executable(function, flow, self.facts) for fid, function in solved.items()}
         del solved
         self.lowered_functions = {fid: code.function for fid, code in executables.items()}
@@ -811,12 +818,40 @@ class CartGen:
         named = (name for name in (*self.globals, *GLYPH_GLOBALS) if p8scii.encode(name) == key)
         return self.global_index(next(named, ''.join(p8scii.CHARS[byte] for byte in key)))
 
+    def global_written(self, name: str) -> bool:
+        """Whether the cart can store into the global of a name: through _ENV by its own name, or by a key it
+        computes."""
+        return bool(self.flow.field(valueflow.GLOBALS, p8scii.encode(name)) | self.flow.string_writes(valueflow.GLOBALS))
+
     def is_builtin(self, name: str) -> bool:
         # a cart may define its own function under a builtin's name
         return name in self.builtins and name not in self.res.assigned_globals
 
     def builtin_symbol(self, name: str) -> str:
+        if self.tostr_replaced and name in TOSTR_CONVERTING:
+            self.converting.add(name)
+            return f"tostr_{self.builtins[name]}"
         return self.builtins[name]
+
+    def converting_definition(self, name: str) -> str:
+        """The entry of a builtin that turns its first argument into text with the global tostr, which the cart
+        can replace through _ENV."""
+        symbol = self.builtins[name]
+        assert "tostr" in self.globals, "the global tostr is replaced only through _ENV, which keeps it in a slot"
+        return "\n".join([
+            f"static void tostr_{symbol}(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {{",
+            f"    if (nargs == 0) {{ {symbol}(out, nout, args, nargs); return; }}",
+            "    rt_value passed[nargs];",
+            "    memcpy(passed, args, nargs * sizeof(rt_value));",
+            "    rt_value tostr = RT_NIL_V, text = RT_NIL_V;",
+            f"    rt_store(&tostr, G[{self.globals['tostr']}]);",
+            "    rt_call(&text, 1, tostr, args, 1);",
+            "    rt_release(&tostr);",
+            "    passed[0] = text;",
+            f"    {symbol}(out, nout, passed, nargs);",
+            "    rt_release(&text);",
+            "}",
+        ])
 
     @staticmethod
     def closure_handle(name: str) -> str:
@@ -995,9 +1030,11 @@ class CartGen:
         if self.unreached & self.function_names.keys():
             out.append(closure_signature(UNREACHABLE)
                        + ' { (void)self; (void)out; (void)nout; (void)args; (void)nargs; rt_error("called a function proven never called"); }')
-        for name in sorted(self.used_wrappers):
-            w = self.builtin_wrapper(name)
-            out.append(closure_signature(w) + f" {{ (void)self; {self.builtins[name]}(out, nout, args, nargs); }}")
+        wrappers = [closure_signature(self.builtin_wrapper(name))
+                    + f" {{ (void)self; {self.builtin_symbol(name)}(out, nout, args, nargs); }}"
+                    for name in sorted(self.used_wrappers)]
+        out += [self.converting_definition(name) for name in sorted(self.converting)]
+        out += wrappers
         out.append("")
         for body in bodies:
             out.extend(body)
@@ -1051,6 +1088,11 @@ class CartGen:
         Builtins the cart calls directly and global functions it calls without a lookup can be read but not
         replaced, since those calls wouldn't see the new value; names the cart never uses as globals live in
         a table of their own."""
+        # print, printh and stop call the global tostr through its slot once the cart stores there by its name
+        # (ValueFlow.tostr_replaced); until then a store by a computed key into it is refused as for any builtin the
+        # compiled cart calls
+        if self.tostr_replaced:
+            self.global_index("tostr")
         for name in list(self.globals):
             self.const_str(p8scii.encode(name))
         index_key = self.const_str(b"__index")
@@ -1068,8 +1110,13 @@ class CartGen:
         builtins = sorted(n for n in self.builtins if n not in self.globals and self.is_builtin(n))
         for name in builtins:
             self.const_str(p8scii.encode(name))
+        # the cart calls a header local's builtin through the local, so the global is the cart's to replace through
+        # _ENV: once it does, the global is the replacement, kept with the names the cart never uses as globals
+        replaceable = frozenset(name for name in builtins
+                                if name in HEADER_LOCALS and name != "tostr" and self.global_written(name))
         for i, name in enumerate(builtins):
-            entries[self.const_str(p8scii.encode(name))] = "{ENV_REFUSED, 0}" if refused(name) else f"{{ENV_BUILTIN, {i}}}"
+            kind = "ENV_HEADER" if name in replaceable else "ENV_BUILTIN"
+            entries[self.const_str(p8scii.encode(name))] = "{ENV_REFUSED, 0}" if refused(name) else f"{{{kind}, {i}}}"
         # the glyph globals the cart never assigns are compiled as constants, but are on pico-8's _ENV all the same,
         # so an object whose __index is _ENV reads ⬅️ under a local _ENV
         glyphs = sorted(n for n in GLYPH_GLOBALS if n not in self.globals)
@@ -1082,7 +1129,8 @@ class CartGen:
             if self.hosted is not None else "        rt_rawget(&v, ENV_REST, args[1]);"
         wrappers = [self.builtin_wrapper(n) for n in builtins]
         lines = [
-            "enum { ENV_NONE, ENV_SLOT, ENV_FIXED, ENV_BUILTIN, ENV_GLYPH, ENV_REFUSED };",
+            "enum { ENV_NONE, ENV_SLOT, ENV_FIXED, ENV_BUILTIN, ENV_GLYPH, ENV_REFUSED"
+            + (", ENV_HEADER" if replaceable else "") + " };",
             "typedef struct { uint8_t kind; uint16_t index; } env_name;",
             f"static const env_name ENV_NAMES[{CHAR_STRS + len(self.consts)}] = {{",
         ] + [f"    [{k}] = {v}," for k, v in sorted(entries.items())] + [
@@ -1090,6 +1138,10 @@ class CartGen:
             f"static const rt_fn ENV_BUILTIN_FN[{max(len(wrappers), 1)}] = {{{', '.join(wrappers) or 'NULL'}}};",
             f"static const uint16_t ENV_BUILTIN_CLOSURE[{max(len(wrappers), 1)}] = {{{', '.join(self.closure_handle(w) for w in wrappers) or '0'}}};",
             f"static const int32_t ENV_GLYPH_BITS[{max(len(glyph_bits), 1)}] = {{{', '.join(glyph_bits) or '0'}}};",
+        ] + ([
+            "// which header locals' globals the cart replaced, then held in ENV_REST",
+            f"static bool ENV_REPLACED[{len(builtins)}];",
+        ] if replaceable else []) + [
             "",
             "// cart strings are handles 0..RT_CHAR_STRS+K-1, so a key's handle finds its entry",
             "static env_name env_name_of(rt_value key) {",
@@ -1104,7 +1156,13 @@ class CartGen:
             "        return;",
             "    }",
             "    rt_value v = RT_NIL_V;",
+        ] + ([
+            "    if (n.kind == ENV_HEADER && ENV_REPLACED[n.index]) {",
+            "        rt_rawget(&v, ENV_REST, args[1]);",
+            "    } else if (n.kind == ENV_BUILTIN || n.kind == ENV_HEADER) {",
+        ] if replaceable else [
             "    if (n.kind == ENV_BUILTIN) {",
+        ]) + [
             "        rt_closure_static(&v, ENV_BUILTIN_FN[n.index], ENV_BUILTIN_CLOSURE[n.index]);",
             "    } else if (n.kind == ENV_GLYPH) {",
             "        v = RT_NUM_BITS(ENV_GLYPH_BITS[n.index]);",
@@ -1123,6 +1181,7 @@ class CartGen:
             "    if (n.kind == ENV_SLOT) {",
             "        rt_store(&G[n.index], args[2]);",
             "    } else {",
+        ] + (["        if (n.kind == ENV_HEADER) ENV_REPLACED[n.index] = true;"] if replaceable else []) + [
             "        rt_rawset(ENV_REST, args[1], args[2]);",
             "    }",
             "    rt_return(out, nout, NULL, 0);",
@@ -1131,6 +1190,7 @@ class CartGen:
             "// after a restart the runtime is fresh, so the old tables are already gone",
             "static void env_init(void) {",
             "    ENV_REST = rt_table_new(0, 0);",
+        ] + (["    memset(ENV_REPLACED, 0, sizeof(ENV_REPLACED));"] if replaceable else []) + [
             "    ENV = rt_table_new(0, 0);",
             "    rt_value meta = rt_table_new(0, 2);",
             "    rt_value f = RT_NIL_V;",

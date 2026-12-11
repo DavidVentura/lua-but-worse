@@ -11,7 +11,7 @@ from .fix32 import ARITHMETIC, COMPARISON, Fix32, negate
 from .folding import Folder
 from .layout import MAX_ELEMENTS, MAX_KEYS
 from .lexer import GLYPH_GLOBALS
-from .resolve import Binding, EnvRef, FunctionInfo, GlobalRef, LocalRef, Resolution, UpvalueRef, Var, \
+from .resolve import Binding, EnvRef, FunctionInfo, GlobalRef, HeaderRef, LocalRef, Resolution, UpvalueRef, Var, \
     is_constant_glyph
 from .results import ResultCount
 
@@ -892,6 +892,9 @@ class Lowerer:
             return result
         if isinstance(binding, LocalRef) and binding.var in self.local_constants:
             return self.constant(self.local_constants[binding.var])
+        if isinstance(binding, HeaderRef) and not self.is_builtin(binding.name):
+            # its global held nil at startup: rand, which pico-8's header names but has no builtin for
+            return self.constant()
         result = self.value()
         self.emit(Load(result, binding))
         return result

@@ -12,7 +12,13 @@ class Calls(Enum):
     EQUALITY = "equality"
     # it starts a loop, which can call __pairs or __ipairs
     ITERATION = "iteration"
+    # it turns its first argument into text with the global tostr, which the cart can replace through _ENV
+    TOSTR = "tostr"
     ALWAYS = "always"
+
+
+# the builtins pico-8 turns the first argument of into text with the global tostr, rather than the builtin itself
+TOSTR_CONVERTING = frozenset({"print", "printh", "stop"})
 
 
 class Retains(Enum):
@@ -221,7 +227,7 @@ BUILTINS = {
                         numeric=None, fails=True),
 
     "printh": Builtin(results=ResultCount(0), type=NONE, retains=Retains.NOTHING, reads=False, writes=False,
-                      array_writes=False, allocates=False, external=True, suspends=False, calls=Calls.NEVER,
+                      array_writes=False, allocates=False, external=True, suspends=False, calls=Calls.TOSTR,
                       numeric=None, fails=False),
     # the random number generator's state is the runtime's own
     "srand": Builtin(results=ResultCount(0), type=NONE, retains=Retains.NOTHING, reads=False, writes=False,

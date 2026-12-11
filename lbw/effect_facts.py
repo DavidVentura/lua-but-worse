@@ -313,6 +313,8 @@ def _calls_back(name: str, calls: Calls, summaries: TypeSummaries) -> bool:
             return summaries.may_define("__eq")
         case Calls.ITERATION:
             return custom_iteration(ir.IteratorKind[name.upper()], summaries)
+        case Calls.TOSTR:
+            return summaries.tostr_replaced
         case Calls.ALWAYS:
             return True
 

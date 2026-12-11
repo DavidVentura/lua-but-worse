@@ -12,7 +12,7 @@ from . import ast
 from .cartfold import CartFolder, GlobalAssignment, GlobalUse, NOT_LITERAL, constant_expression, \
     constant_values, global_assignment, literal, literals
 from .evaluate import Evaluation, Folded, FoldedTable, Scalar, same, tables_within
-from .resolve import EnvRef, FunctionInfo, GlobalRef, Resolution
+from .resolve import EnvRef, FunctionInfo, GlobalRef, HeaderRef, Resolution
 
 
 class Unknown(Enum):
@@ -311,6 +311,10 @@ def may_write(start: Start, stmt: ast.Stmt) -> Optional[tuple[set[str], set[str]
                 return None
             if isinstance(inner, ast.Call):
                 callee = inner.func
+                if isinstance(callee, ast.Name) and isinstance(start.res.binding(callee), HeaderRef):
+                    if not start.is_builtin(callee.name):
+                        return None
+                    continue
                 if not (isinstance(callee, ast.Name) and isinstance(start.res.binding(callee), GlobalRef)):
                     return None
                 if callee.name in start.defined and not start.is_builtin(callee.name):

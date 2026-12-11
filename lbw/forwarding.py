@@ -829,6 +829,8 @@ class _Round:
             case Calls.ITERATION:
                 metamethod = ir.IteratorKind[name.upper()].metamethod
                 return metamethod is not None and self.may_define(metamethod.decode())
+            case Calls.TOSTR:
+                return self.solver.tostr_replaced()
         return True
 
     def builtin(self, function: int, result: ir.Value, name: str, arguments: Optional[ir.Arguments],

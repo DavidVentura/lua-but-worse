@@ -7,7 +7,7 @@ captured variables are copied into the closure when it is created.
 from dataclasses import dataclass, field, replace
 from typing import Callable, Iterable, Optional, Union
 
-from . import ast
+from . import ast, p8scii
 from .lexer import GLYPH_GLOBALS
 
 
@@ -21,12 +21,14 @@ class ResolveError(Exception):
         self.line = line
 
 
-# pico-8 reads and writes these on the globals whatever _ENV is in scope, so a function taking a table as its _ENV
-# still draws and does arithmetic; every other free name is a field of that table (as pico-8 0.2.7 behaves)
-GLOBAL_UNDER_ENV = frozenset("""
-    add atan2 band bnot bor bxor ceil chr circ circfill clip color cos del deli fget fillp flr fset line lshr max
-    memcpy memset mget mid min mset ord oval ovalfill pal palt peek peek2 peek4 pget poke poke2 poke4 pset rect
-    rectfill rotl rotr sget shl shr sin spr srand sset sspr sub time tline tonum tostr
+# pico-8 runs a cart after a hidden header declaring these as locals of the main chunk, each holding what the global
+# of its name held at startup (`local time,sub,... = time,sub,...`), so the cart calls them through those locals:
+# a store into the global table leaves them be, a local _ENV hides none of them, and assigning one by name assigns
+# the local, leaving the global as it was
+HEADER_LOCALS = tuple("""
+    time sub chr ord tostr tonum add del deli clip color pal palt fillp pget pset sget sset fget fset circ circfill
+    rect rectfill oval ovalfill line spr sspr mget mset tline peek poke peek2 poke2 peek4 poke4 memcpy memset max min
+    mid flr ceil cos sin atan2 rand srand band bor bxor bnot shl shr lshr rotl rotr
 """.split())
 
 @dataclass(eq=False)
@@ -67,13 +69,20 @@ class GlobalRef:
 
 
 @dataclass(frozen=True)
+class HeaderRef:
+    """A local of the hidden header (HEADER_LOCALS) the cart never assigns, so it always holds what the global of its
+    name held when the cart started: the builtin, or nil for a name that has none."""
+    name: str
+
+
+@dataclass(frozen=True)
 class EnvRef:
     """A free name under a local `_ENV`: a field of that local's value rather than a global."""
     env: Union[LocalRef, UpvalueRef]
     name: str
 
 
-Binding = Union[LocalRef, UpvalueRef, GlobalRef, EnvRef]
+Binding = Union[LocalRef, UpvalueRef, GlobalRef, HeaderRef, EnvRef]
 
 
 BindingKey = tuple[Union[int, str, "BindingKey"], ...]
@@ -90,6 +99,8 @@ def binding_order(binding: Binding) -> BindingKey:
             return (2, name)
         case EnvRef(env, name):
             return (3, binding_order(env), name)
+        case HeaderRef(name):
+            return (4, name)
     raise TypeError(f"not a binding: {binding!r}")
 
 
@@ -132,7 +143,8 @@ class Resolution:
     functions: dict[int, FunctionInfo]          # id(ast.Function) -> info
     bindings: dict[int, Binding]                # id(ast.Name) -> binding
     declarations: dict[int, list[Var]]          # id(Local / LocalFunction / for statement) -> declared vars
-    # globals assigned somewhere in the cart; predefined glyph globals that are never assigned are constants
+    # globals assigned somewhere in the cart, by name or by a literal key of the global _ENV; predefined glyph globals
+    # that are never assigned are constants
     assigned_globals: set[str]
     goto_targets: dict[int, ast.Label]          # id(ast.Goto) -> label
     # the main chunk's _ENV, declared for a cart that assigns the global _ENV (resolve_cart)
@@ -156,7 +168,8 @@ class Resolution:
         return self.bindings[id(name)]
 
     def builtin_name(self, e: ast.Expr, is_builtin: Callable[[str], bool]) -> Optional[str]:
-        if isinstance(e, ast.Name) and isinstance(self.binding(e), GlobalRef) and is_builtin(e.name):
+        """The builtin a name always holds: a global the cart never assigns, or a header local it never assigns."""
+        if isinstance(e, ast.Name) and isinstance(self.binding(e), (GlobalRef, HeaderRef)) and is_builtin(e.name):
             return e.name
         return None
 
@@ -174,6 +187,8 @@ class Resolver:
         self.bindings: dict[int, Binding] = {}
         self.declarations: dict[int, list[Var]] = {}
         self.assigned_globals: set[str] = set()
+        # header locals the cart assigns, which resolve_cart declares as locals of the main chunk
+        self.assigned_header: set[str] = set()
         self.goto_targets: dict[int, ast.Label] = {}
         self.declared = 0
         self.main = FunctionInfo(node=None, parent=None, index=0)
@@ -253,9 +268,14 @@ class Resolver:
                 var.reassigned = True
             self.bindings[id(name_node)] = self._var_ref(var, name_node.line)
             return
+        if name_node.name in HEADER_LOCALS:
+            if assigned:
+                self.assigned_header.add(name_node.name)
+            self.bindings[id(name_node)] = HeaderRef(name_node.name)
+            return
         # as in Lua 5.2, a free name is a field of the _ENV in scope; only the cart's own is the globals
         env = self._lookup("_ENV")
-        if env is not None and name_node.name not in GLOBAL_UNDER_ENV:
+        if env is not None:
             self.bindings[id(name_node)] = EnvRef(self._var_ref(env, name_node.line), name_node.name)
             return
         self.bindings[id(name_node)] = GlobalRef(name_node.name)
@@ -399,6 +419,13 @@ class Resolver:
         elif isinstance(t, ast.Index):
             self._expr(t.obj)
             self._expr(t.key)
+            # `_ENV.name = v` assigns the global as `name = v` would where no local is named so; a header local's
+            # global no name of the cart reads, so its builtin stays the header local's
+            if isinstance(t.obj, ast.Name) and self.bindings[id(t.obj)] == GlobalRef("_ENV") \
+                    and isinstance(t.key, ast.String):
+                name = "".join(p8scii.CHARS[byte] for byte in t.key.value)
+                if name not in HEADER_LOCALS:
+                    self.assigned_globals.add(name)
         else:
             raise AssertionError(f"unassignable target {t!r}")
 
@@ -462,23 +489,50 @@ class Resolver:
 
 
 def resolve(chunk: ast.Block) -> Resolution:
-    return Resolver().resolve(chunk)
+    resolver = Resolver()
+    res = resolver.resolve(chunk)
+    assert not resolver.assigned_header, \
+        f"the chunk assigns header locals {sorted(resolver.assigned_header)}, which only resolve_cart declares"
+    return res
 
 
 def resolve_cart(chunk: ast.Block) -> tuple[ast.Block, Resolution]:
-    """The cart as Lua 5.2 runs it, and its resolution. There the main chunk's _ENV is a local every function
-    captures, and a free name a field of it. The compiler gives free names the globals' slots instead, as `_ENV`
-    can only change where the cart declares its own; a cart that assigns the global _ENV declares the chunk's
-    one first, so that assigning it rebinds every free name of the cart, the globals reached through the _ENV
-    table as before."""
-    res = resolve(chunk)
+    """The cart as pico-8 runs it, and its resolution. The header locals the cart assigns are declared before its
+    first statement, each starting as the builtin its header local holds; those it never assigns stay HeaderRefs,
+    the builtins themselves, which no function has to capture.
+
+    In Lua 5.2 the main chunk's _ENV is a local every function captures, and a free name a field of it. The
+    compiler gives free names the globals' slots instead, as `_ENV` can only change where the cart declares its
+    own; a cart that assigns the global _ENV declares the chunk's one first, so that assigning it rebinds every
+    free name of the cart, the globals reached through the _ENV table as before."""
+    resolver = Resolver()
+    res = resolver.resolve(chunk)
+    assigned = tuple(name for name in HEADER_LOCALS if name in resolver.assigned_header)
+    header = (ast.Local(0, assigned, tuple(ast.Name(0, name) for name in assigned)),) if assigned else ()
+    declared = ast.Block(header + chunk.stmts) if assigned else chunk
+    if assigned:
+        res = resolve(declared)
     if "_ENV" not in res.assigned_globals:
-        return chunk, res
-    declaration = ast.Local(0, ("_ENV",), (ast.Name(0, "_ENV"),))
-    declared = ast.Block((declaration,) + chunk.stmts)
+        return declared, _header_last(res, header)
+    env_declaration = ast.Local(0, ("_ENV",), (ast.Name(0, "_ENV"),))
+    declared = ast.Block(header + (env_declaration,) + chunk.stmts)
     res = resolve(declared)
-    [env] = res.declarations[id(declaration)]
-    return declared, replace(res, chunk_env=env)
+    [env] = res.declarations[id(env_declaration)]
+    return declared, replace(_header_last(res, header), chunk_env=env)
+
+
+def _header_last(res: Resolution, header: tuple[ast.Stmt, ...]) -> Resolution:
+    """The resolution with the header's declaration numbered after the cart's own nodes, which then keep the
+    numbers they have in a cart that assigns no header local."""
+    if not header:
+        return res
+    declared = {id(node) for stmt in header for node in res.syntax.nodes(stmt)}
+    ordered = [node for node in res.syntax.order if id(node) not in declared] \
+        + [node for node in res.syntax.order if id(node) in declared]
+    ordinals: dict[int, int] = {}
+    for node in ordered:
+        ordinals.setdefault(id(node), len(ordinals) + 1)
+    return replace(res, ordinals=ordinals)
 
 
 def is_constant_glyph(res: Resolution, name: str) -> bool:

@@ -12,7 +12,7 @@ from .definitions import Definitions, Position
 from .flow_facts import FunctionFacts, OperationKey, operation_key
 from .idioms import Idioms
 from .lattice import NIL, TAB, only
-from .resolve import Binding, FunctionInfo, GlobalRef, LocalRef, UpvalueRef
+from .resolve import Binding, FunctionInfo, GlobalRef, HeaderRef, LocalRef, UpvalueRef
 from .table_writes import METATABLE_KEYS, Keys, OperationEffect, TableWrites
 from .uses import UNUSED_SKIPPED, Bundle, Uses
 from .valueflow import AccessChain
@@ -326,6 +326,8 @@ class _Borrows:
             case GlobalRef("_ENV"):
                 return Defined(ALWAYS, True)
             case GlobalRef(name) if name not in self.cart.typed_globals and self.cart.is_builtin(name):
+                return Defined(ALWAYS, False)
+            case HeaderRef():
                 return Defined(ALWAYS, False)
             case GlobalRef():
                 return Defined(Held(Validity.MUTABLE, GlobalSource(binding)), True)

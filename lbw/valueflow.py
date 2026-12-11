@@ -28,7 +28,7 @@ from . import ir, p8scii
 from .fix32 import ARITHMETIC as FIX32_ARITHMETIC, BITWISE as FIX32_BITWISE, COMPARISON as FIX32_COMPARISON, Fix32, \
     bitwise_not, negate, reads_as_number
 from .evaluate import Evaluation, Folded, FoldedTable
-from .builtin_facts import NUMERIC, Builtin
+from .builtin_facts import NUMERIC, Builtin, Calls
 from .results import ResultCount, VARYING
 from .effect_facts import Key as WriteKey, KeyClass
 from .effect_flow import EffectFlow, EffectGraph, OwnCall
@@ -44,7 +44,7 @@ from .nodes import (AccessHandlers, AtPosition, BatchFamily, Batched, BundleKey,
                     Coroutines, Elem, EntryMode, EscapedGroup, EscapedLookup, Family1, Field, Fields, IndexHandlers, Keys, Lengths, Lookup, LoopWalks,
                     Meta, Method, NewindexHandlers, NodeId, NodeKey, Nodes, OpKey, Operator, Others, Param, Position,
                     Resized, Scattered, Strings, Unpositioned, V, Variable)
-from .resolve import EnvRef, FunctionInfo, GlobalRef, LocalRef, Resolution, UpvalueRef, Var
+from .resolve import EnvRef, FunctionInfo, GlobalRef, HeaderRef, LocalRef, Resolution, UpvalueRef, Var
 from .lexer import GLYPH_GLOBALS, GLYPH_KEYS
 
 if TYPE_CHECKING:
@@ -1224,6 +1224,12 @@ class ValueFlow:
 
     def global_(self, name: str) -> frozenset:
         return self.field(GLOBALS, p8scii.encode(name))
+
+    def tostr_replaced(self) -> bool:
+        """Whether the global tostr, which print, printh and stop turn their argument into text with, can hold
+        anything but the builtin: stored there by its name, as the _ENV table refuses a store by a computed key into
+        the global of a builtin the compiled cart calls, which tostr is until the cart names it."""
+        return bool(self.global_("tostr") - {Native("tostr")})
 
     def within(self, site: int, bound: Range) -> bool:
         """Whether a read the bound holds for finds an element in every table of site (_Solver.within)."""
@@ -3328,6 +3334,11 @@ class _Solver:
     def access_handlers(self, name: bytes) -> Family1[OpKey, IndexHandlers] | Family1[OpKey, NewindexHandlers]:
         """The nodes of what the __index or __newindex calls of each access can call."""
         return self.nodes.index_handlers if name == b"__index" else self.nodes.newindex_handlers
+
+    def tostr_replaced(self) -> bool:
+        """Whether the global tostr can hold anything but the builtin, as the solve has it now."""
+        written = self.nodes.field.get((GLOBALS, b"tostr"))
+        return written is not None and bool(self.held(written) - {Native("tostr")})
 
     def defined_metamethods(self) -> frozenset[str]:
         """The metamethods some table's metatable can hold a function or table under, as the solve has it now."""
@@ -5636,6 +5647,10 @@ class _Solver:
                     self.add(result, {Native(name)})
                 else:
                     self.start_value(name, result)
+            case HeaderRef(name):
+                # what its global held at startup, whatever the cart stores into the global since (ir.py lowers one
+                # with no builtin to nil)
+                self.add(result, {Native(name)})
             case EnvRef(env, name):
                 self.read(("env", function, op.result), self.var(env.var), self.constant_node(frozenset({Str(p8scii.encode(name))})),
                           result, ir.IndexMode.LUA)
@@ -6776,6 +6791,19 @@ class _Solver:
                 self.fact_sites[found] = self.context_depth[maker]
         return found
 
+    def converted_with_tostr(self, key: tuple, argument: NodeId) -> None:
+        """A builtin call turning argument into text with the global tostr calls what the cart stores there."""
+        converter = self.pos(("tostr",) + key, 0)
+        stored = self.field(GLOBALS, b"tostr")
+        self.edge(stored, converter)
+
+        # once the cart stores into tostr by its name, a store by a computed key can reach it too (ValueFlow.tostr_replaced)
+        def replaced(new):
+            if any(value != Native("tostr") for value in new) and self.once(("tostr replaced", key)):
+                self.edge(self.strings(GLOBALS), converter)
+        self.watch(stored, replaced)
+        self.invoke_each(key, converter, self.values_bundle(("tostr",) + key, [argument]), ("ignored",) + key)
+
     def builtin(self, name: str, args: list[NodeId], result: tuple, key: tuple, arity: ResultCount, fewest: int,
                 called: BuiltinCall = BuiltinCall.THROUGH_VALUE):
         """A call of builtin `name`, passing `arity` arguments, at least `fewest` of them where that varies."""
@@ -6834,6 +6862,8 @@ class _Solver:
                 self.watch_count(self.bundle_of(args[0]), publish_count)
                 for argument in set(tracked_args):
                     self.watch(argument, publish_count)
+            if self.facts[name].calls == Calls.TOSTR:
+                self.converted_with_tostr(key, args[0])
             # load() names the cart to start first, reload() the one to read from fourth
             named = {"load": 0, "reload": 3}.get(name)
             if named is not None:
@@ -7392,13 +7422,13 @@ def _infos(res: Resolution) -> dict[int, FunctionInfo]:
 
 
 def _start_order(res: Resolution, functions: dict[int, ir.Function[ir.Solved]], facts: dict[str, Builtin],
-                 metamethods: frozenset[str], callees: dict[tuple[int, ir.Value], Reached],
+                 metamethods: frozenset[str], tostr_replaced: bool, callees: dict[tuple[int, ir.Value], Reached],
                  handled: dict[tuple[int, ir.Value | int], Reached]) -> "_StartOrder":
     """The globals that hold what they were assigned by the time anything but the main chunk reads them, asked once
     the solve settles each round, where operators and builtins can run the metamethods the solve found some
     metatable can define."""
     from .types import _StartOrder
-    summaries = TypeSummaries(metamethods=metamethods, facts=facts)
+    summaries = TypeSummaries(metamethods=metamethods, facts=facts, tostr_replaced=tostr_replaced)
     return _StartOrder(functions, summaries, frozenset(res.assigned_globals), callees, handled)
 
 
@@ -7463,8 +7493,11 @@ def solve(res: Resolution, functions: dict[int, ir.Function[ir.Solved]], is_buil
     while True:
         solver.run()
         metamethods = solver.defined_metamethods()
-        if start_order is None or start_order.summaries.metamethods != metamethods:
-            start_order = _start_order(res, functions, facts, metamethods, solver.callees, solver.handled)
+        tostr_replaced = solver.tostr_replaced()
+        if start_order is None or start_order.summaries.metamethods != metamethods \
+                or start_order.summaries.tostr_replaced != tostr_replaced:
+            start_order = _start_order(res, functions, facts, metamethods, tostr_replaced, solver.callees,
+                                       solver.handled)
         initialized = start_order.initialized(res.main.index, init.index if init is not None else None,
                                               solver.table_global_reads(reach))
         if initialized == solver.initialized:
@@ -8071,4 +8104,5 @@ def type_summaries(flow: ValueFlow, res: Resolution, functions: dict[int, ir.Fun
     return TypeSummaries(
         functions=records, globals=globals_, fields=fields, any_field=any_field, metamethods=metamethods,
         shape_keys=constructor_keys(functions), direct=dict(direct), facts=facts,
-        elements={site: flow.contents(flow.elements(site)) for site in sites}, index_functions=index_functions, flow=flow)
+        elements={site: flow.contents(flow.elements(site)) for site in sites}, index_functions=index_functions,
+        tostr_replaced=flow.tostr_replaced(), flow=flow)

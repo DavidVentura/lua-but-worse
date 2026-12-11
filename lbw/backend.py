@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, AbstractSet
 from . import ir
 from .c import KindChecks, Type as CType, kinds
 from .lattice import only
-from .resolve import Binding, GlobalRef, LocalRef, UpvalueRef
+from .resolve import Binding, GlobalRef, HeaderRef, LocalRef, UpvalueRef
 from .ownership import Ownership
 from .flow_facts import operation_key
 from .definitions import Position
@@ -262,14 +262,19 @@ class FunctionEmitter(Calls, Tables, Loops, Frame):
             case GlobalRef(name) if name in self.cart.type_summaries.globals:
                 self.define(result, CReference(f"G[{self.cart.global_index(name)}]"))
             case GlobalRef(name) if self.cart.is_builtin(name):
-                slot = self.slots.values[result]
-                wrapper = self.cart.builtin_wrapper(name)
-                self.emit(f"rt_closure_static(&{self.slot_ref(slot)}, {wrapper}, {self.cart.closure_handle(wrapper)});")
-                self.values[result] = Emitted(Repr.VALUE, self.slot_ref(slot), owned=slot)
+                self.builtin_value(result, name)
+            case HeaderRef(name):
+                self.builtin_value(result, name)
             case GlobalRef(name):
                 self.define(result, CReference(f"G[{self.cart.global_index(name)}]"))
             case _:
                 raise AssertionError(f"unhandled binding {binding!r}")
+
+    def builtin_value(self, result: ir.Value, name: str) -> None:
+        slot = self.slots.values[result]
+        wrapper = self.cart.builtin_wrapper(name)
+        self.emit(f"rt_closure_static(&{self.slot_ref(slot)}, {wrapper}, {self.cart.closure_handle(wrapper)});")
+        self.values[result] = Emitted(Repr.VALUE, self.slot_ref(slot), owned=slot)
 
     def closure(self, result: ir.Value, captures: tuple[ir.CaptureValue | ir.CaptureCell, ...], function: int) -> None:
         from .codegen import CodegenError

@@ -20,7 +20,7 @@ from .flow_facts import FunctionFacts, operation_key
 from .idioms import Idioms
 from .lattice import NIL, NUM, SCALAR, TAB, only
 from .ownership import Ownership, Ownerships
-from .resolve import Binding, FunctionInfo, GlobalRef, LocalRef, UpvalueRef
+from .resolve import Binding, FunctionInfo, GlobalRef, HeaderRef, LocalRef, UpvalueRef
 from .slots import Elements, read_elements
 from .uses import UNUSED_SKIPPED, Bundle, Uses
 from .writes import AppendForm, append_form
@@ -331,6 +331,8 @@ class _Representer:
             return
         match binding:
             case GlobalRef(name) if name != "_ENV" and name not in self.cart.globals and self.cart.is_builtin(name):
+                self.set(result, OWNED_VALUE)
+            case HeaderRef():
                 self.set(result, OWNED_VALUE)
             case UpvalueRef() | GlobalRef():
                 self.define(result, Repr.VALUE)
