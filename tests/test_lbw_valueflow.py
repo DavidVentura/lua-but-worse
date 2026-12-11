@@ -1040,7 +1040,49 @@ def test_calls_that_reach_many_functions_follow_each_function_once():
     assert len(reached) == count
     for info in reached:
         assert len(flow.function_contexts[info.index]) == 1
-        assert flow.parameter(info, 0) == {ONE, Str(b"x")}
+        # reached through the merged call, a function takes anything: every number, string, nil and boolean, and the
+        # escaped values, among them the "x" it was passed
+        assert flow.parameter(info, 0) == {Primitive.NIL, Primitive.FALSE, Primitive.TRUE, Primitive.NUMBER,
+                                           Primitive.STRING, Str(b"x")}
+
+
+def test_what_the_merged_call_passes_escapes_and_its_functions_take_every_escaped_value():
+    count = valueflow.MEGAMORPHIC + 6
+    functions = "\n".join(f"fs[{i}]=function(a) return a end" for i in range(1, count + 1))
+    flow, infos = solved(f'''
+    fs={{}}
+    {functions}
+    function main()
+      _ENV["e"..flr(rnd(2))]=main
+      local passed={{}}
+      for i=1,#fs do fs[i](passed) end
+      local read=_ENV["r"..flr(rnd(2))]
+      return 0
+    end
+    ''')
+    passed = flow.variable(variable(infos, "main", "passed"))
+    main = next(value for value in flow.global_("main") if isinstance(value, valueflow.Fn))
+    # a read of a global by a name the solve can't know can give the table the merged call was passed
+    assert passed < flow.variable(variable(infos, "main", "read"))
+    for info in infos.values():
+        if info.node is not None and info.node.name is None:
+            assert passed | {main} < flow.parameter(info, 0)
+
+
+def test_calls_of_few_functions_still_take_only_what_they_are_passed():
+    count = valueflow.MEGAMORPHIC - 1
+    functions = "\n".join(f"fs[{i}]=function(a) return a end" for i in range(1, count + 1))
+    flow, infos = solved(f'''
+    fs={{}}
+    {functions}
+    function main()
+      for i=1,#fs do fs[i](1) end
+      return 0
+    end
+    ''')
+    for info in infos.values():
+        if info.node is not None and info.node.name is None:
+            assert flow.parameter(info, 0) == {ONE}
 
 
 def test_a_merged_call_of_a_table_calls_its_handler_without_nesting():

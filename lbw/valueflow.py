@@ -244,7 +244,10 @@ STRING = frozenset({Primitive.STRING})
 # the lattice kinds whose values can escape (Escaped), and the node they escape into: what writes store into the
 # global table under a computed string key, which every read of a global takes
 ESCAPING_KINDS = (TAB, FUN, STR, THREAD)
+ESCAPING_MASK = TAB | FUN | STR | THREAD
 ESCAPED_INTO = Strings(GLOBALS)
+# what of anything no node holds as escaped values: every number, string, nil and boolean
+UNESCAPED_ANYTHING = NIL_VALUE | NUMBER | BOOLEAN | STRING
 # the kind of each type of value of those kinds, but for Primitive.STRING
 _ESCAPING = {Table: TAB, Fn: FUN, Native: FUN, Iterator: FUN, Str: STR, Coroutine: THREAD}
 # calls whose callee can be more functions than this are merged with each other (_Solver.megamorphic)
@@ -3697,8 +3700,19 @@ class _Solver:
         if caller is not None:
             self.link_frames(caller, MERGED, key)
         if self.once(("merged callees",)):
+            # the functions the merged call reaches take anything rather than the union of what every merged call
+            # passes: that union is most of a cart's values, which followed one by one through each function costs
+            # more of the solve than the precision is worth, while anything is held as the bits of escaped values.
+            # Those bits stand only for escaped values, so what the merged calls pass escapes for them to cover it
+            root = self.strings(GLOBALS)
+            anything = self.positions(("merged params",))
+            self.watch_count(("merged args",), lambda count: self.add_count(("merged params",), count))
+            for j in range(REST + 1):
+                self.watch(merged_args[j], _Kinds(root, ESCAPING_MASK))
+                self.edge(root, anything[j])
+                self.add(anything[j], UNESCAPED_ANYTHING)
             self.watch(self.nodes.merged_reached(), self.merged_reach.update)
-            self.watch(callees, lambda new: [self.invoke(MERGED, c, merged_args, ("merged result",)) for c in new])
+            self.watch(callees, lambda new: [self.invoke(MERGED, c, anything, ("merged result",)) for c in new])
 
     def compared(self, key: tuple, values: NodeId):
         """values are compared with each other by == inside a builtin (rt_eq), which calls the __eq of a table's

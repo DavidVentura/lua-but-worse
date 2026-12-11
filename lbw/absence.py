@@ -231,6 +231,16 @@ class _Observer:
         self.everything(state)
         return state if self.following == Following.ON else _Gone.ESCAPED
 
+    def lost(self, state: _Fresh) -> Optional[_Fresh]:
+        """The table after a call that runs code the solve doesn't follow apart with it, None where the walk drops it.
+        Followed on, it is LOST: that code can store or clear any key and give it any metatable, and whatever the
+        functions the call was followed into before did is within that, so the walk only grows as a call's callees
+        grow into the merged call."""
+        if self.following == Following.DROPS:
+            return None
+        self.everything(state)
+        return replace(state, keys=LOST.stored, metatable=LOST.metatable, metatabled=LOST.metatabled)
+
     def passed(self, state: _Fresh, observed: Observed) -> None:
         """What a function the table is passed to finds missing, of a table that came in as state."""
         self.read |= observed.read - state.keys
@@ -442,7 +452,7 @@ class _Walk(Generic[ir.Stage]):
             return None
         callees = self.callees(op)
         if callees is None:
-            return None
+            return observer.lost(state)
         # a method is looked up in its receiver first, which runs no code with no metatable on any path
         if isinstance(op.target, ir.Method) and passed[0] == 0:
             observer.name(state, op.target.name)

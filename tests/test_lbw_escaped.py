@@ -161,9 +161,11 @@ def test_a_merged_call_through_escaped_functions_does_what_each_of_them_does():
     _, effects, writes = run_effects(CALLED_THROUGH_ESCAPED, "many")
     # each function's write to its first parameter's table and to its global, the one escaping last's too
     assert {"table write p1", "global write g0", f"global write g{MANY - 1}", "global write late_global"} <= effects
-    # add appends to its first argument, rawset writes any key of it
+    # add appends to its first argument, rawset writes any key of it: passed through the merged call, the table
+    # escaped, so the write is to the table itself rather than to run's parameter
     assert "array write p1" in effects
-    assert any(write.startswith("passed p1 ") and write.endswith(" ANY") for write in writes)
+    table = next(write.split()[1] for write in writes if write.startswith("older c"))
+    assert f"older {table} ANY" in writes
 
 
 # a global no write names can be any escaped value, which is only rawset here: called, it gets the bit standing for it
