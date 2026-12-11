@@ -2931,8 +2931,8 @@ class _Solver:
 
     def entries(self, site: int) -> NodeId:
         """Every value a table can hold, whatever its key: what pairs gives."""
-        node = self.nodes.entries[site]
-        if self.once(("entries", site)):
+        node, fresh = self.nodes.entries.made_now(site)
+        if fresh:
             for part in (self.nodes.fields[site], self.strings(site), self.elements(site), self.others(site)):
                 self.edge(part, node)
         return node
@@ -3716,8 +3716,8 @@ class _Solver:
     def shown(self, site: int) -> NodeId:
         """What getmetatable gives for site's tables: nil where one can have no metatable yet, or was given nil, and a
         metatable holding __metatable gives that instead of itself."""
-        node = self.nodes.shown[site]
-        if not self.once(("shown", site)):
+        node, fresh = self.nodes.shown.made_now(site)
+        if not fresh:
             return node
         self.edge(self.absence.unmetatabled(site), node)
 
@@ -3733,8 +3733,8 @@ class _Solver:
     def shows(self, meta: int) -> NodeId:
         """What getmetatable gives for a table whose metatable is one of meta's tables, the same for every table that
         has it."""
-        node = self.nodes.shows[meta]
-        if not self.once(("shows", meta)):
+        node, fresh = self.nodes.shows.made_now(meta)
+        if not fresh:
             return node
         protection, strings = self.field(meta, b"__metatable"), self.strings(meta)
         self.edge_without(protection, node, NIL_VALUE)
@@ -3749,8 +3749,8 @@ class _Solver:
 
     def handlers(self, site: int, name: bytes) -> NodeId:
         """Every value site's metatables hold under name, gathered once for all who look it up."""
-        node = self.nodes.handlers[site, name]
-        if self.once(("handlers", site, name)):
+        node, fresh = self.nodes.handlers.made_now((site, name))
+        if fresh:
             self.watch(self.metatable(site), lambda new: self.metatables_handlers(new, name, node))
         return node
 
@@ -3979,8 +3979,8 @@ class _Solver:
         # an access's keys and target are its own, and the tables it reaches mostly share their chains: gathered
         # for the access, each table along them joins its call once rather than again for every table whose chain
         # it is on
-        functions = self.nodes.access_chain_functions[name, key]
-        if self.once(("access chain functions", name, key)):
+        functions, fresh = self.nodes.access_chain_functions.made_now((name, key))
+        if fresh:
             # only once a function is there: most tables have none, and would build the call for nothing
             self.watch(functions, lambda _new: self.chain_call(name, key, functions, field_key, target))
         handlers = self.access_handlers(name)[key]
@@ -4058,15 +4058,15 @@ class _Solver:
     def chain_functions(self, site: int, name: bytes) -> NodeId:
         """The tables along site's chain of name tables (__index or __newindex), its own included, whose name can
         be a function."""
-        node = self.nodes.chain_functions[site, name]
-        if self.once(("chain functions", site, name)):
+        node, fresh = self.nodes.chain_functions.made_now((site, name))
+        if fresh:
             self.handled_tables(self.chain(site, name), name, node)
         return node
 
     def chain(self, site: int, name: bytes) -> NodeId:
         """The tables along site's chain of name tables (__index or __newindex), its own included."""
-        chain = self.nodes.chain[site, name]
-        if not self.once(("chain", site, name)):
+        chain, fresh = self.nodes.chain.made_now((site, name))
+        if not fresh:
             return chain
         self.add(chain, {Table(site)})
         self.each_batch(self.handlers(site, name), lambda handlers: self.edge(
@@ -4077,8 +4077,8 @@ class _Solver:
     def keyed_chain(self, site: int, name: bytes, k: Str) -> NodeId:
         """The tables along site's chain of name tables an access of k goes through: site's own once they can miss
         k, and from each of those on, those its metatables hold under name the same way."""
-        chain = self.nodes.keyed_chain[site, name, k]
-        if self.once(("keyed chain", site, name, k)):
+        chain, fresh = self.nodes.keyed_chain.made_now((site, name, k))
+        if fresh:
             self.when_missing(site, k, lambda: self.keyed_chain_step(site, name, k, chain))
         return chain
 
@@ -4132,8 +4132,8 @@ class _Solver:
 
     def escaped_handled(self, name: bytes) -> NodeId:
         """The escaped tables whose metatables can hold something under name."""
-        node = self.nodes.escaped_handled[name]
-        if self.once(("escaped handled", name)):
+        node, fresh = self.nodes.escaped_handled.made_now(name)
+        if fresh:
             def handled(batch: frozenset[int]) -> None:
                 for site in sorted(batch):
                     self.when_handled(site, name, lambda site=site: self.add(node, {Table(site)}))
@@ -4185,15 +4185,15 @@ class _Solver:
 
     def keyed_chain_functions(self, site: int, name: bytes, k: Str) -> NodeId:
         """The tables along keyed_chain whose name can be a function."""
-        node = self.nodes.keyed_chain_functions[site, name, k]
-        if self.once(("keyed chain functions", site, name, k)):
+        node, fresh = self.nodes.keyed_chain_functions.made_now((site, name, k))
+        if fresh:
             self.handled_tables(self.keyed_chain(site, name, k), name, node)
         return node
 
     def keyed_chain_handlers(self, site: int, name: bytes, k: Str) -> NodeId:
         """What the tables along keyed_chain hold under name in their metatables."""
-        node = self.nodes.keyed_chain_handlers[site, name, k]
-        if self.once(("keyed chain handlers", site, name, k)):
+        node, fresh = self.nodes.keyed_chain_handlers.made_now((site, name, k))
+        if fresh:
             self.when_missing(site, k, lambda: self.keyed_handlers_step(site, name, k, node))
         return node
 
@@ -4209,16 +4209,16 @@ class _Solver:
     def misses(self, site: int, k: Str) -> NodeId:
         """Whether site's tables can miss k, gained once: every read and write of k along a chain through them waits
         on it, and what they hold under k can gain many values."""
-        node = self.nodes.misses[site, k]
-        if self.once(("misses", site, k)):
+        node, fresh = self.nodes.misses.made_now((site, k))
+        if fresh:
             self.watch(self.site_slots(site, k), _Nil(lambda: self.add(node, {Primitive.TRUE})))
         return node
 
     def chain_handlers(self, site: int, name: bytes) -> NodeId:
         """Every value the tables along site's chain of name tables hold under name in their metatables, which an
         access calls those of that are functions with."""
-        node = self.nodes.chain_handlers[site, name]
-        if not self.once(("chain handlers", site, name)):
+        node, fresh = self.nodes.chain_handlers.made_now((site, name))
+        if not fresh:
             return node
         handlers = self.handlers(site, name)
         self.edge(handlers, node)
@@ -4274,8 +4274,8 @@ class _Solver:
 
     def site_lookup(self, site: int, k: Keyed, mode: ir.IndexMode) -> NodeId:
         """What reading k from site's tables gives at any access but a bounded one, following __index tables."""
-        node = self.nodes.site_lookup[site, k, mode]
-        if not self.once(("site lookup", site, k, mode)):
+        node, fresh = self.nodes.site_lookup.made_now((site, k, mode))
+        if not fresh:
             return node
         self.edge(node, self.nodes.lookup[site, k, mode])
         if mode != ir.IndexMode.LUA:
@@ -4328,8 +4328,8 @@ class _Solver:
         """What a read of k going along a chain of __index tables finds at site's tables: what they hold but nil, and
         nil where the chain can end at them. It's the same whichever read's chain they are on, and a cart whose
         every table's __index can be every other has as many reads on each table's chain as it has tables."""
-        node = self.nodes.chain_member[site, k]
-        if self.once(("chain member", site, k)):
+        node, fresh = self.nodes.chain_member.made_now((site, k))
+        if fresh:
             self.edge_without(self.site_slots(site, k), node, NIL_VALUE)
             self.missing_ends(site, k, node)
         return node
@@ -4347,8 +4347,8 @@ class _Solver:
     def chain_end(self, site: int) -> NodeId:
         """Nil once a read missing its key in site's tables can stop there (missing_ends). It's the same for every
         key, so each key's read joins it rather than watching site's metatables on its own."""
-        node = self.nodes.chain_end[site]
-        if not self.once(("chain end", site)):
+        node, fresh = self.nodes.chain_end.made_now(site)
+        if not fresh:
             return node
         self.edge(self.absence.unmetatabled(site), node)
 
@@ -4363,15 +4363,15 @@ class _Solver:
 
     def unhandled(self, meta: int) -> NodeId:
         """Nil once the __index of meta's tables, as metatables, can be nil."""
-        node = self.nodes.unhandled[meta]
-        if self.once(("unhandled", meta)):
+        node, fresh = self.nodes.unhandled.made_now(meta)
+        if fresh:
             self.watch(self.site_slots(meta, Str(b"__index")), _Nil(lambda: self.add(node, NIL_VALUE)))
         return node
 
     def merged_lookup(self, k: Keyed, mode: ir.IndexMode) -> NodeId:
         """What reading k from the tables of every merged chain of __index tables (follow_chain) gives."""
-        node = self.nodes.merged_lookup[k, mode]
-        if self.once(("merged lookup", k, mode)):
+        node, fresh = self.nodes.merged_lookup.made_now((k, mode))
+        if fresh:
             self.each_table(self.nodes.merged_chain[b"__index"], lambda c: (
                 self.edge(self.site_slots(c, k), node), self.site_lookup(c, k, mode)))
         return node
@@ -4434,8 +4434,8 @@ class _Solver:
 
     def site_slots(self, site: int, k: Keyed) -> NodeId:
         """What reading k from site's tables finds in them, a missing element's nil included."""
-        node = self.nodes.site_slots[site, k]
-        if self.once(("site slots", site, k)):
+        node, fresh = self.nodes.site_slots.made_now((site, k))
+        if fresh:
             self.slots_read(node, site, k)
             if _numbered(k):
                 self.add(node, NIL_VALUE)
@@ -4495,8 +4495,8 @@ class _Solver:
         read_keys = self.nodes.read_keys[key]
         self.add(read_keys, {Primitive.NUMBER if isinstance(k, Positions) else k})
         functions = self.nodes.bounded_chain_functions[key]
-        asked = self.nodes.bounded_asking_functions[key]
-        if self.once(("bounded read", key)):
+        asked, fresh = self.nodes.bounded_asking_functions.made_now(key)
+        if fresh:
             # the access calls the __index functions along the chains, though only a miss of every table up to one
             # gives what it gives; only once a function is there: most tables have none, and would build the call
             # for nothing
@@ -4514,8 +4514,8 @@ class _Solver:
     def asking_functions(self, bound: Range, site: int) -> NodeId:
         """The tables a read of an element bound holds for asks __index of (asking) whose __index can be a
         function, which every access of the same range from site's tables shares."""
-        node = self.nodes.asking_functions[bound, site]
-        if self.once(("asking functions", bound, site)):
+        node, fresh = self.nodes.asking_functions.made_now((bound, site))
+        if fresh:
             self.handled_tables(self.asking(bound, site), b"__index", node)
         return node
 
@@ -4523,8 +4523,8 @@ class _Solver:
         """What a read of an element bound holds for finds from site's tables, following __index tables, but for
         what __index functions give. Every access of the same range shares it: told apart, each would follow the
         chains again, which become one cycle when every table's __index can be every other table."""
-        node = self.nodes.bounded_lookup[bound, site, k, mode]
-        if not self.once(("bounded lookup", bound, site, k, mode)):
+        node, fresh = self.nodes.bounded_lookup.made_now((bound, site, k, mode))
+        if not fresh:
             return node
         self.edge(node, self.nodes.lookup[site, k, mode])
         self.slots_read(node, site, k)
@@ -4543,8 +4543,8 @@ class _Solver:
     def asking(self, bound: Range, site: int) -> NodeId:
         """The tables a read of an element bound holds for asks __index of, from site's tables on: those it misses
         an element of, after missing one in each table before them along the chain."""
-        node = self.nodes.asking[bound, site]
-        if not self.once(("asking", bound, site)):
+        node, fresh = self.nodes.asking.made_now((bound, site))
+        if not fresh:
             return node
 
         def missed(_new):
@@ -4572,8 +4572,8 @@ class _Solver:
     def missing(self, bound: Range, site: int) -> NodeId:
         """Whether a read the bound holds for can miss an element of site's tables, as soon as within() no longer
         holds; it only ever stops holding, as what it asks of only grows."""
-        node = self.nodes.missing[bound, site]
-        if not self.once(("missing", bound, site)):
+        node, fresh = self.nodes.missing.made_now((bound, site))
+        if not fresh:
             return node
 
         def check(_new):
@@ -4980,8 +4980,8 @@ class _Solver:
 
     def site_stored(self, site: int, k: AbstractValue, mode: ir.IndexMode) -> NodeId:
         """What writes with k other than a number store in site's tables, following __newindex tables."""
-        node = self.nodes.site_stored[site, k, mode]
-        if not self.once(("site stored", site, k, mode)):
+        node, fresh = self.nodes.site_stored.made_now((site, k, mode))
+        if not fresh:
             return node
         if mode != ir.IndexMode.LUA:
             self.edge(node, self.slot_written(site, k))
@@ -5034,16 +5034,16 @@ class _Solver:
 
     def merged_stored(self, k: AbstractValue) -> NodeId:
         """What writes with k other than a number store in the tables of every merged chain of __newindex tables."""
-        node = self.nodes.merged_stored[k]
-        if self.once(("merged stored", k)):
+        node, fresh = self.nodes.merged_stored.made_now(k)
+        if fresh:
             self.each_table(self.nodes.merged_chain[b"__newindex"],
                             lambda c: self.edge(node, self.slot_written(c, k)))
         return node
 
     def slot_written(self, site: int, k: AbstractValue) -> NodeId:
         """What writes with k other than a number store in site's tables themselves."""
-        node = self.nodes.slot_written[site, k]
-        if not self.once(("slot written", site, k)):
+        node, fresh = self.nodes.slot_written.made_now((site, k))
+        if not fresh:
             return node
         match k:
             case Str(name):
