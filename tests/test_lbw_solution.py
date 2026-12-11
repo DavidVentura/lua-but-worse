@@ -43,6 +43,31 @@ def test_what_the_solve_finds_is_the_same_in_any_order_it_takes_its_work_in(cart
         assert to_json(other) == to_json(queued), order
 
 
+# each holds foreach alone until the concatenation naming the field the other function is stored under gives its
+# text, once the solve rests; walk holds foreach alone throughout
+LATE_CALLEE = '''
+g = {}
+function h(x) end
+function name(n) g["f"..n] = h end
+function _update()
+    name(1)
+end
+function _init()
+    local each = g.f1 or foreach
+    each({1, 2}, h)
+    local walk = foreach
+    walk({1, 2}, h)
+end
+'''
+
+
+def test_a_loop_is_a_builtins_once_its_values_can_gain_nothing_more_before_the_solve_rests():
+    for order in (Worklist.QUEUED, Worklist.REVERSED, Shuffled(1), Shuffled(2)):
+        found = dump(EVALUATOR, LATE_CALLEE, "late", [], order)
+        assert sorted(found.sets["walk"].values(), key=sorted) == [frozenset({"walk:ALL"}),
+                                                                   frozenset({"walk:calling"})], order
+
+
 # names and the nil a miss gives fill an access's keys up to MEGAMORPHIC, and a number takes them past it
 NAMES = ",".join(f'"k{i}"' for i in range(MEGAMORPHIC - 1))
 PAST_MEGAMORPHIC = f'''

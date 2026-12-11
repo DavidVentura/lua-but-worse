@@ -1972,6 +1972,9 @@ class _Solver:
         # what is decided once the solve has nothing else to do (run), each deciding from the sets as they are then
         # what it does, which runs once every one has decided
         self.at_rest: list[Callable[[], Optional[Callable[[], None]]]] = []
+        # the generic fors found to be a builtin's loop from what values can still gain, whose loop is decided once
+        # nothing else is left to decide (start_iteration), every one from the same sets
+        self.loops_at_rest: list[Callable[[], Optional[Callable[[], None]]]] = []
         # what the evaluator gave each builtin call it folded, and those that took the builtin's own model too
         self.builtin_folds: dict[tuple[object, ...], Evaluation] = {}
         self.generic_builtins: set[tuple[object, ...]] = set()
@@ -2808,7 +2811,7 @@ class _Solver:
         effects = self.effect_graph.graph
         ran = False
         while (self.pending or self.reactions or self.count_pending or self.top_pending or self.apart or self.at_rest
-               or self.growing or self.absence.busy() or effects.busy()):
+               or self.growing or self.loops_at_rest or self.absence.busy() or effects.busy()):
             ran = True
             if not (self.pending or self.reactions or self.count_pending):
                 if self.top_pending:
@@ -2837,6 +2840,9 @@ class _Solver:
                     continue
                 if self.apart:
                     self.make_apart()
+                    continue
+                if self.loops_at_rest:
+                    self.decide_loops()
                     continue
                 # last: what the effects pass on doesn't change what the solve holds, and passing it on once the rest
                 # is at rest passes each item along each edge once
@@ -5942,32 +5948,64 @@ class _Solver:
                 return self.constant_node(frozenset({Fn(callee)}))
         raise AssertionError(call.target)
 
+    def decide_loops(self) -> None:
+        """The loops of the generic fors waiting for the solve to rest (start_iteration), each from what its values
+        hold now, before any of them is taken."""
+        deciding, self.loops_at_rest = self.loops_at_rest, []
+        decided = [decide() for decide in deciding]
+        for take in decided:
+            if take is not None:
+                take()
+
     def start_iteration(self, function: Context, op: ir.IterationStart[ir.Solved]):
         """Finds in this context which loop the generic for is, from what its values can be (walk_of), and gives its
-        start the table such a loop walks."""
+        start the table such a loop walks. A builtin's loop found from values that can still gain is only taken once
+        nothing else is left to decide: those values holding the builtin alone part way, a loop taken then would stay
+        that builtin's beside the call it is once they gain, as the solve can't undo what the loop found, and whether
+        it took it would hang on the order the solve takes its work in. A call of a function or builtin by name holds
+        what it calls from the start, and calling is no builtin's loop whatever the values gain."""
         lowered = self.functions[function]
         walking = self.nodes.loop_walks[function, op.loop]
         self.edge(walking, self.nodes.loop_walks[function.function, op.loop])
-        made = self.made.get(lowered.index)
-        if made is None:
-            made = self.made[lowered.index] = {o.result: o for block in lowered.blocks for o in block.operations
-                                               if isinstance(o, ir.Call)}
-        call = made[op.call] if op.call is not None else None
+        call = self.iteration_call(function, op)
         callee = self.callee_node(function, call) if call is not None else None
         callee_value = call is not None and isinstance(call.target, ir.Indirect)
         functions, controls = self.v(function, op.function), self.v(function, op.control)
         zero = lowered.constants.get(op.control)
         starts_first = type(zero) is int and zero == 0
 
-        def classify(_new):
+        def found_now() -> Optional[Walking]:
             if op.origin == ir.IterationOrigin.CALL:
                 assert callee is not None, "a call's loop is of the call"
-                found = call_walk_of(self.held(callee), callee_value)
-            else:
-                found = walk_of(self.held(callee) if callee is not None else None, callee_value, self.held(functions),
-                                self.held(controls), starts_first)
-            if found is not None:
-                self.add(walking, {found})
+                return call_walk_of(self.held(callee), callee_value)
+            return walk_of(self.held(callee) if callee is not None else None, callee_value, self.held(functions),
+                           self.held(controls), starts_first)
+        named = call is not None and not isinstance(call.target, (ir.Indirect, ir.Method))
+        waiting = False
+
+        def take(found: Walking) -> None:
+            self.add(walking, {found})
+
+        def decide() -> Optional[Callable[[], None]]:
+            nonlocal waiting
+            waiting = False
+            # a context retired meanwhile finds nothing more: the context its calls left it for finds it
+            if function in self.retired:
+                return None
+            found = found_now()
+            return None if found is None else partial(take, found)
+
+        def classify(_new):
+            nonlocal waiting
+            found = found_now()
+            if found is None:
+                return
+            if found == CALLING or named and found.kind is not None and found.kind.called:
+                take(found)
+                return
+            if not waiting:
+                waiting = True
+                self.loops_at_rest.append(decide)
         # a call's loop is decided by what it calls alone
         deciding: tuple[NodeId, ...]
         if op.origin == ir.IterationOrigin.CALL:
@@ -5988,6 +6026,17 @@ class _Solver:
                     self.add(controls, NUMBER | NIL_VALUE)
         self.watch(walking, walked)
 
+    def iteration_call(self, function: Context, op: ir.IterationStart[ir.Solved]) -> Optional[ir.Call[ir.Solved]]:
+        """The call whose results a generic for's expressions are, if they are one call's."""
+        if op.call is None:
+            return None
+        lowered = self.functions[function]
+        made = self.made.get(lowered.index)
+        if made is None:
+            made = self.made[lowered.index] = {o.result: o for block in lowered.blocks for o in block.operations
+                                               if isinstance(o, ir.Call)}
+        return made[op.call]
+
     def step_iteration(self, function: Context, op: ir.IterationStep[ir.Solved]):
         """A generic for's step: the loop of each builtin it was found to be in this context, and the call of its
         function in every context once it was found to be anything else anywhere."""
@@ -6001,15 +6050,20 @@ class _Solver:
                     self.iterate(function, op.result, walk.kind, start.result, op.control)
         self.watch(walking, walked)
         if start.origin == ir.IterationOrigin.CALL:
-            def ended(new):
-                # a call that is no loop here made all of its call already: its loop ends before it starts
-                if CALLING in new and self.once(("ended step", function, op.result)):
+            call = self.iteration_call(function, start)
+            assert call is not None, "a call's loop is of the call"
+
+            def ended(_new):
+                # a call that is no loop here made all of its call already, and its loop ends before it starts; as
+                # foreach's, it ends once it walked every element. Either way what follows runs once it calls
+                # anything, rather than waiting for which it is to be decided (start_iteration)
+                if self.once(("ended step", function, op.result)):
                     bundle = ("b", function, op.result)
                     self.add_count(bundle, VARYING)
                     for target in self.positions(bundle):
                         self.add(target, NIL_VALUE)
                     self.add(self.nodes.normal[bundle], {Primitive.TRUE})
-            self.watch(walking, ended)
+            self.watch(self.callee_node(function, call), ended)
             return
 
         def calling(_new):
