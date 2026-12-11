@@ -263,6 +263,10 @@ METAMETHODS_MEGAMORPHIC = 8
 # than a constant for each piece: lowering still builds it of its constants, which the fixpoint has no use for; a
 # call folding to more results than this keeps their count and kinds and stays a call
 FOLDED_PIECES = 64
+# how many texts a concatenation of operands holding only constants gives before it gives any string: carts build
+# records from tables of many constant texts, each concatenated with a constant naming the fields, and texts
+# concatenated by a loop that no concatenation's own texts tell apart (concat_at_rest) stop here
+CONCATENATED_TEXTS = 256
 # the tables, functions and strings a call's key can name before the call runs in a context of its call site: as
 # its arguments gain values one at a time, each key it passes through on the way is a context of its own, and the
 # calls passing many are the ones a context per key would follow over and over
@@ -1981,6 +1985,10 @@ class _Solver:
         # the texts the cart's code makes as it runs that the solve holds as constants: what concatenations and the
         # split calls it doesn't fold give (ValueFlow.made_texts)
         self.made_texts: set[bytes] = set()
+        # the concatenations waiting for the solve to come to rest to give what their operands hold (concat_at_rest)
+        self.concats_waiting: set[tuple[Context, ir.Value, int]] = set()
+        # the concatenations, by context, value and step, each text one of them made was made from
+        self.text_origins: dict[bytes, frozenset[tuple[Context, ir.Value, int]]] = {}
         # what split gives each text by each separator, its pieces where they are constants (split_shape)
         self.split_shapes: dict[tuple[AbstractValue, AbstractValue, bool], Optional[tuple[AbstractValue, ...]]] = {}
         # by function, and by each context of one as well
@@ -5856,12 +5864,12 @@ class _Solver:
             # # of a table is its length unless __len answers
             if gave or equality or not (operator == "#" or all(untabled)):
                 return
-            # the operator's own operands, which its metamethod can be passed the other way round or twice
-            constants = self.constants_held(inputs if operator == ".." else
-                                            [self.v(function, value) for value in op.inputs])
-            if constants is not None and operator == "..":
+            if operator == ".." and self.constants_each(inputs) is not None:
                 self.concat_at_rest(function, op, inputs, result, step)
                 return
+            # the operator's own operands, which its metamethod can be passed the other way round or twice
+            constants = None if operator == ".." else self.constants_held(
+                [self.v(function, value) for value in op.inputs])
             found = None if constants is None else folded_operator(operator, constants)
             if found is not None:
                 self.add(result, {found})
@@ -5877,27 +5885,45 @@ class _Solver:
 
     def concat_at_rest(self, function: int, op: ir.Compute[ir.Solved], inputs: list[NodeId], result: NodeId,
                        step: int) -> None:
-        """A concatenation of two constants gives the text pico-8 makes of them, once the solve has nothing else to
-        do and they are still the same (fold_builtin): STRING takes the place of no text, which would stay once an
-        operand widened."""
-        if not self.once(("concat at rest", function, op.result, step)):
-            return
+        """A concatenation of operands holding only constants gives each text pico-8 makes of a pair of them, once the
+        solve has nothing else to do, from what they hold then (fold_builtin), and again each time they gain more:
+        STRING takes the place of no text at all, which would stay once an operand widened, of more texts than
+        CONCATENATED_TEXTS, and of the texts of an operand holding one this concatenation made itself, as a loop
+        concatenating onto its own result makes a longer text each time round, without end."""
         # it runs no metamethod, so what follows it runs on meanwhile; an earlier step of a chain gives only the next
         # step's operand, and the chain still stops at a later step no value of whose operands it can take
-        if step == len(op.inputs) - 1:
+        if step == len(op.inputs) - 1 and self.once(("concat at rest", function, op.result, step)):
             self.add(self.nodes.normal_operation[function, op.result], {Primitive.TRUE})
+        assert isinstance(function, Context)
+        # told apart by context, as a call in one context can pass a text the same concatenation made in another
+        waiting = (function, op.result, step)
+        if waiting in self.concats_waiting:
+            return
+        self.concats_waiting.add(waiting)
 
         def decided() -> Optional[Callable[[], None]]:
-            constants = self.constants_held(inputs)
-            if constants is None:
+            self.concats_waiting.discard(waiting)
+            held = self.constants_each(inputs)
+            if held is None:
                 return None
-            text = self.concatenated(*constants)
-            if text is None:
+            left, right = held
+            if len(left) * len(right) > CONCATENATED_TEXTS:
+                return lambda: self.add(result, STRING)
+            origins = {value: self.text_origins.get(value.value, frozenset()) if isinstance(value, Str) else frozenset()
+                       for value in left + right}
+            if any(waiting in made for made in origins.values()):
+                return lambda: self.add(result, STRING)
+            # a pair one of which is neither text nor a number raises, and gives nothing
+            texts = [(text, origins[first] | origins[second] | {waiting}) for first in left for second in right
+                     if (text := self.concatenated(first, second)) is not None]
+            if not texts:
                 return lambda: self.add(result, STRING)
 
             def concatenated() -> None:
-                self.made_texts.add(text)
-                self.add(result, {Str(text)})
+                for text, made in texts:
+                    self.made_texts.add(text)
+                    self.text_origins[text] = self.text_origins.get(text, frozenset()) | made
+                self.add(result, [Str(text) for text, _ in texts])
             return concatenated
         self.at_rest.append(decided)
 
@@ -7312,6 +7338,20 @@ class _Solver:
     def met_order(self, values: Iterable[AbstractValue]) -> list[AbstractValue]:
         """Values the solve holds, in the order it first met them, which no hash seed changes."""
         return sorted(values, key=self.index.__getitem__)
+
+    def constants_each(self, nodes: Iterable[NodeId]) -> Optional[list[list[AbstractValue]]]:
+        """The constants each node holds, in the order the solve met them, if each holds only constants and no more
+        than CONCATENATED_TEXTS of them."""
+        found = []
+        for node in nodes:
+            bits = self.bits_held(node)
+            if not bits or bits.bit_count() > CONCATENATED_TEXTS:
+                return None
+            values = self.met_order(self.decode_bits(bits))
+            if any(one_constant(frozenset({value})) is None for value in values):
+                return None
+            found.append(values)
+        return found
 
     def constants_held(self, nodes: Iterable[NodeId]) -> Optional[tuple[AbstractValue, ...]]:
         """The constant each node holds, if each holds one and nothing else."""

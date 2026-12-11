@@ -32,8 +32,9 @@ print(x)
 def test_the_table_a_declaring_helper_stores_under_a_name_is_never_the_global_table():
     found = dump(EVALUATOR, DECLARE, "declare", [])
     # d is _ENV only where e is nil, and e is a name or "out" in the arms storing or returning d
-    assert "t:G" not in found.sets["escaped values"]["table"]
-    assert "t:G" not in found.sets["strings"]["G"]
+    # the concatenation's texts are known, so no table need escape at all
+    assert "t:G" not in found.sets["escaped values"].get("table", [])
+    assert "t:G" not in found.sets["strings"].get("G", [])
     assert not any("t:G" in values for key, values in found.sets["result"].items() if key.startswith("f2 "))
 
 

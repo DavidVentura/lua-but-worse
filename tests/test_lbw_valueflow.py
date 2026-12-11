@@ -733,6 +733,30 @@ def test_a_call_reaching_many_values_that_run_nothing_is_not_merged():
     assert flow.variable(variable(infos, "f", "x")) == {ONE}
 
 
+def test_a_concatenation_of_operands_holding_several_constants_gives_each_text():
+    flow, infos = solved('''
+    function update_a() return 1 end
+    function update_b() return "b" end
+    function update_c() return {} end
+    function main()
+      local mode = rnd() < 0.5 and "a" or "b"
+      local name = "update_"..mode
+      local got = _ENV[name]()
+      local s = ""
+      for i = 1, 100 do s = s.."x" end
+      return 0
+    end
+    ''')
+    def held(name):
+        return flow.variable(variable(infos, "main", name))
+    assert held("name") == {Str(b"update_a"), Str(b"update_b")}
+    # the call reaches only the functions the texts name
+    assert held("got") == {ONE, Str(b"b")}
+    assert {b"update_a", b"update_b"} <= flow.made_texts
+    # a text made longer each time round is any string once there are more than are told apart
+    assert Primitive.STRING in held("s")
+
+
 def test_nonreturning_metamethod_does_not_activate_continuation():
     flow, _ = solved('''
     function forever() forever() end
