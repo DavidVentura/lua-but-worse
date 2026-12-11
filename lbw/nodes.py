@@ -564,7 +564,7 @@ class FunctionsHandled(NodeKey):
 
 @node_key
 class MetatablesHandlers(NodeKey):
-    sites: frozenset[int]
+    sites: Batch
     name: bytes
 
 
@@ -639,12 +639,6 @@ class EscapedSlots(NodeKey):
 
 
 # ---- reads of elements within a bound ----
-
-@node_key
-class Asking(NodeKey):
-    bound: Range
-    site: int
-
 
 @node_key
 class AskingFunctions(NodeKey):
@@ -799,6 +793,11 @@ class MergedReached(NodeKey):
 
 
 @node_key
+class EscapedMetatables(NodeKey):
+    """What every escaped table's metatables hold: what the calls of setmetatable given every escaped table install."""
+
+
+@node_key
 class MergedCallees(NodeKey):
     pass
 
@@ -921,9 +920,8 @@ class MetatablesShown(NodeKey):
 
 
 @node_key
-class Askings(NodeKey):
-    bound: Range
-    sites: Batch
+class Unhandleds(NodeKey):
+    metas: Batch
 
 
 @node_key
@@ -1044,7 +1042,6 @@ class Nodes:
         self.escaped_lookup = Family(EscapedLookup, graph)
         self.escaped_strings = Family1(EscapedStrings, graph)
         self.escaped_slots = Family(EscapedSlots, graph)
-        self.asking = Family(Asking, graph)
         self.asking_functions = Family(AskingFunctions, graph)
         self.missing = Family(Missing, graph)
         self.bounded_lookup = Family(BoundedLookup, graph)
@@ -1072,6 +1069,7 @@ class Nodes:
         self.unpacked = Family1(Unpacked, graph)
         self.suspended_or_finished = Family1(SuspendedOrFinished, graph)
         self.merged_reached = Single(MergedReached(), graph)
+        self.escaped_metatables = Single(EscapedMetatables(), graph)
         self.merged_callees = Single(MergedCallees(), graph)
         self.site_stored = Family(SiteStored, graph)
         self.slot_written = Family(SlotWritten, graph)
@@ -1090,7 +1088,7 @@ class Nodes:
         self.escaped_handlers = Family(EscapedHandlers, graph)
         self.tables_handlers = Family(TablesHandlers, graph)
         self.metatables_shown = Family(MetatablesShown, graph)
-        self.askings = Family(Askings, graph)
+        self.unhandleds = Family(Unhandleds, graph)
         self.askings_functions = Family(AskingsFunctions, graph)
         self.sites_stored = Family(SitesStored, graph)
         self.numbers_stored = Family(NumbersStored, graph)

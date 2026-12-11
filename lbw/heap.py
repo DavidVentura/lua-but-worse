@@ -5,11 +5,11 @@ every binding a function stores to (whether what it stores outlasts the frame)."
 from typing import AbstractSet
 
 from .ir import Cell
-from .nodes import Asking, Askings, BindingAt, Chain, Chained, Chains, Correlated, CorrelatedOrigins, CustomTables, \
+from .nodes import BindingAt, Chain, Chained, Chains, Correlated, CorrelatedOrigins, CustomTables, \
     EscapedHandled, EscapedHandledChain, EscapedKeyedChain, EscapedStored, EscapedWritten, IndexTables, KeyedChain, \
     KeyedChains, MergedChain, MergedStored, NewindexTables, NodeKey, Normal, NormalAccess, NormalOperation, \
-    NormalReturn, NumberChained, NumbersChained, NumberStored, NumbersStored, Param, Position, SiteStored, \
-    SitesStored, SlotWritten, TablesKeys, V, Variable
+    NormalReturn, NumberChained, NumbersChained, NumberStored, NumbersStored, Param, Position, SetMetatables, SetTables, \
+    SiteStored, SitesStored, SlotWritten, TablesKeys, V, Variable
 from .resolve import LocalRef
 
 # the nodes a call's run keeps to itself, through which a table it made can't be reached once it has returned: one
@@ -18,12 +18,15 @@ from .resolve import LocalRef
 CALL_NODES = (V, Param, Normal, NormalAccess, NormalOperation, NormalReturn)
 # the tables along a site's chains of __index or __newindex tables, its own included, any other held by a metatable
 # already; and the tables an access or operator calls a metamethod with, as a call's arguments are
-CHAIN_NODES = (Chain, Chains, KeyedChain, KeyedChains, MergedChain, Chained, Asking, Askings, CustomTables, IndexTables,
+CHAIN_NODES = (Chain, Chains, KeyedChain, KeyedChains, MergedChain, Chained, CustomTables, IndexTables,
                NewindexTables, EscapedKeyedChain, EscapedHandledChain, EscapedHandled)
 # what a write stores on its way into the tables it writes, each of which looks at what it gains for itself
 STORE_NODES = (SiteStored, SitesStored, SlotWritten, MergedStored, NumberStored, NumbersStored, NumberChained,
                NumbersChained, TablesKeys, EscapedStored, EscapedWritten)
-_KEPT_BY_RUNS = CALL_NODES + CHAIN_NODES + STORE_NODES
+# the tables a call of setmetatable is given, which only its result hands back, and the metatables it installs on
+# their way into those tables' metatables, each of which looks at what it gains for itself
+SET_METATABLE_NODES = (SetTables, SetMetatables)
+_KEPT_BY_RUNS = CALL_NODES + CHAIN_NODES + STORE_NODES + SET_METATABLE_NODES
 CALL_BUNDLES = frozenset({"b", "va", "ret", "args", "call args", "context args", "invoke args", "vals", "shift",
                           "prepend", "receiver", "merged args", "merged params", "merged result", "each"})
 

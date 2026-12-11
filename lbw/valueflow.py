@@ -846,6 +846,7 @@ class ValueFlow:
         self.decoded_bits: dict[int, frozenset] = {}
         self.handler_sets: dict[tuple[frozenset[int], tuple[str, ...]], frozenset] = {}
         self.site_handler_sets: dict[tuple[int, str], frozenset] = {}
+        self.metatables_handler_sets: dict[tuple[int, str], frozenset[AbstractValue]] = {}
         # each set of handlers once: most sites' metatables hold the same handlers, which a copy for each site and
         # name would hold again
         self.handler_values: dict[frozenset[AbstractValue], frozenset[AbstractValue]] = {}
@@ -1165,9 +1166,19 @@ class ValueFlow:
         key = (site, name)
         found = self.site_handler_sets.get(key)
         if found is None:
+            found = self.site_handler_sets[key] = self.metatables_handlers(
+                self.sets.site_sets.get((SiteSet.METATABLES, site), 0), name)
+        return found
+
+    def metatables_handlers(self, metatables: int, name: str) -> frozenset[AbstractValue]:
+        """What the metatables of the bits metatables hold under name, found once for every site whose tables can
+        have the same metatables: those of every table that can have any escaped table as its metatable."""
+        key = (metatables, name)
+        found = self.metatables_handler_sets.get(key)
+        if found is None:
             k = name.encode('latin1')
-            found = self.site_handler_sets[key] = self.joined(
-                held for meta in self.metatable(site) if isinstance(meta, Table)
+            found = self.metatables_handler_sets[key] = self.joined(
+                held for meta in self._decode(metatables) if isinstance(meta, Table)
                 for held in (self.field(meta.site, k), self.string_writes(meta.site)))
         return found
 
@@ -2552,6 +2563,10 @@ class _Solver:
         if not bits:
             return
         if node == self.top_root:
+            # the root holds each escaped value itself, and an edge from it passes their bits on as from any other
+            # node: what it reaches through edges leaving out some values would hold each of them otherwise, or the
+            # bits, depending on whether it was linked to the root or to a node that merged with the root later
+            self.pass_tops(react, bits & self.top_bits)
             bits &= ~self.top_bits
         if bits & self.top_bits:
             bits = self.past_tops(react, self.pooled(node, bits), node)
@@ -2909,6 +2924,10 @@ class _Solver:
                 self.propagated += gained
             if node == self.top_root:
                 self.top_pending |= new & ~self.top_bits
+                watching = self.watchers[node]
+                if new & self.top_bits and watching is not None:
+                    for react in self.watchers_in_order(watching):
+                        self.pass_tops(react, new & self.top_bits)
                 new &= ~self.top_bits
             elif self.watchers[node] is None:
                 continue
@@ -3003,27 +3022,7 @@ class _Solver:
             return bits & ~self.top_bits | tops & self.escaped_tables_bit
         if type(react) is _Nil:
             return bits & ~self.top_bits
-        if type(react) is _Without or type(react) is _Kinds:
-            passing = 0
-            if isinstance(react, _Without):
-                excluded = self.excluded_kinds.get(react.excluded)
-                if excluded is None:
-                    excluded = self.excluded_kinds[react.excluded] = kinds(self.decode(react.excluded))
-            else:
-                excluded = ~react.kinds
-            for escaping, bit in self.top_bit.items():
-                if tops & bit and not escaping & excluded:
-                    passing |= bit
-            if passing:
-                self.add_bits(react.target, passing)
-            tops &= ~passing
-        elif type(react) is _Meet:
-            # the escaped values of a kind both nodes hold as its bit are the bit's in what both hold
-            other = react.other if self.representative[react.other] == react.other else self.find(react.other)
-            passing = tops & self.sets[other]
-            if passing:
-                self.add_bits(react.target, passing)
-            tops &= ~passing
+        tops &= ~self.pass_tops(react, tops)
         bits &= ~self.top_bits
         if tops:
             key = id(react)
@@ -3037,6 +3036,30 @@ class _Solver:
             root = self.top_root
             bits |= self.sets[root] & ~self.delta[root] & ~self.top_pending & self.kinds_mask(tops & ~told)
         return bits
+
+    def pass_tops(self, react: _Watcher, tops: int) -> int:
+        """Passes on as they are the bits of escaped values among tops that react, an edge leaving out some values,
+        lets all of their kind through, and tells which."""
+        passing = 0
+        if type(react) is _Without or type(react) is _Kinds:
+            if isinstance(react, _Without):
+                excluded = self.excluded_kinds.get(react.excluded)
+                if excluded is None:
+                    excluded = self.excluded_kinds[react.excluded] = kinds(self.decode(react.excluded))
+            else:
+                excluded = ~react.kinds
+            for escaping, bit in self.top_bit.items():
+                if tops & bit and not escaping & excluded:
+                    passing |= bit
+        elif type(react) is _Meet:
+            # the escaped values of a kind both nodes hold as its bit are the bit's in what both hold
+            other = react.other if self.representative[react.other] == react.other else self.find(react.other)
+            passing = tops & self.sets[other]
+        else:
+            return 0
+        if passing:
+            self.add_bits(react.target, passing)
+        return passing
 
     def unfollow(self, watcher: int) -> None:
         """The watcher of id watcher is told no more escaped values as the root gains them, as it has no use for them:
@@ -3171,9 +3194,8 @@ class _Solver:
         if missed:
             for target in tuple(targets):
                 self.add_bits(target, missed)
-            if missed & told:
-                for react in watchers:
-                    self.queue_reaction(react, missed & told, head)
+            for react in watchers:
+                self.tell_merged(react, missed, told, head)
         for node, before in zip(component[1:], passed[1:]):
             missed = merged & ~before
             for target in _targets(self.edges[node], self.find):
@@ -3184,8 +3206,7 @@ class _Solver:
                     self.add_bits(target, missed)
             for react in self.watchers[node] or ():
                 watchers.append(react)
-                if missed & told:
-                    self.queue_reaction(react, missed & told, head)
+                self.tell_merged(react, missed, told, head)
             self.delta[node] = 0
             self.sets[node] = 0
             self.edges[node] = None
@@ -3197,6 +3218,15 @@ class _Solver:
             self.escape_bits(merged & self.guarded)
         self.edges[head] = targets or None
         self.watchers[head] = watchers or None
+
+    def tell_merged(self, react: _Watcher, missed: int, told: int, head: NodeId) -> None:
+        """Tells react, a watcher of a node merged into head, what head holds that its node didn't, told being what
+        of it a watcher of head is told: the bits of escaped values are passed on by an edge from the root as they
+        are (watch)."""
+        if head == self.top_root and missed & self.top_bits:
+            self.pass_tops(react, missed & self.top_bits)
+        if missed & told:
+            self.queue_reaction(react, missed & told, head)
 
     def add_count(self, key: tuple, count: ResultCount):
         previous = self.counts.get(key)
@@ -3356,6 +3386,32 @@ class _Solver:
             node = self.nodes.meta[site]
             self.metatable_nodes.append(node)
         return node
+
+    def set_metatable(self, key: OpKey, tables: NodeId, metatables: NodeId) -> tuple[NodeId, NodeId]:
+        """Installs what of metatables is a table or nil as a metatable of each table among tables, at the call of
+        setmetatable of key, and gives the tables it is given and the metatables it installs: pico-8 raises for a first
+        argument that isn't a table and a second that is neither nil nor a table, so a call through a value reaching
+        it with anything else installs and gives nothing."""
+        given = self.nodes.set_tables[key]
+        installing = self.nodes.set_metatables[key]
+        # the escaped tables go on as their bit, which every escaped table's metatable then holds rather than each
+        # of them: a call given every escaped table and installing every escaped table would otherwise give each of
+        # them a node holding all of them, and each node along their chains its own copy
+        self.watch(tables, _Kinds(given, TAB))
+        self.watch(metatables, _Kinds(installing, TAB | NIL))
+
+        def install(batch: frozenset[int]) -> None:
+            for site in sorted(batch):
+                self.edge(installing, self.metatable(site))
+
+        def given_batch(batch: Batch) -> None:
+            if isinstance(batch, EscapedTables):
+                self.edge(installing, self.nodes.escaped_metatables())
+                self.each_escaped(install)
+                return
+            install(batch)
+        self.each_batch(given, given_batch)
+        return given, installing
 
     def access_handlers(self, name: bytes) -> Family1[OpKey, IndexHandlers] | Family1[OpKey, NewindexHandlers]:
         """The nodes of what the __index or __newindex calls of each access can call."""
@@ -4151,14 +4207,12 @@ class _Solver:
         if not fresh:
             return node
         self.edge(self.absence.unmetatabled(site), node)
-
-        def metatables(new):
-            self.add(node, {value for value in new if not isinstance(value, Table)})
-            # the metatables a site's tables gain come in the same batches for the many sites their values reach
-            metas = self.table_sites(new)
-            if metas:
-                self.edge(self.batch_union(Batched(self.nodes.metatables_shown), metas, self.shows), node)
-        self.watch(self.metatable(site), metatables)
+        metatables = self.metatable(site)
+        # a metatable is a table or nil
+        self.watch(metatables, _Nil(lambda: self.add(node, NIL_VALUE)))
+        # the metatables a site's tables gain come in the same batches for the many sites their values reach
+        self.each_batch(metatables, lambda metas: self.edge(
+            self.batch_union(Batched(self.nodes.metatables_shown), metas, self.shows), node))
         return node
 
     def shows(self, meta: int) -> NodeId:
@@ -4182,23 +4236,25 @@ class _Solver:
         """Every value site's metatables hold under name, gathered once for all who look it up."""
         node, fresh = self.nodes.handlers.made_now((site, name))
         if fresh:
-            self.watch(self.metatable(site), lambda new: self.metatables_handlers(new, name, node))
+            self.each_batch(self.metatable(site), lambda metatables: self.edge(
+                self.metatables_handlers(metatables, name), node))
         return node
 
-    def metatables_handlers(self, metatables: frozenset, name: bytes, target: NodeId):
-        """What the tables among metatables hold under name, into target: the metatables a site's tables gain come
-        in the same batches for the many sites their values reach, so each batch's handlers are gathered once and
-        joined by every site gaining it, rather than each site joining each metatable's on its own."""
-        sites = frozenset(m.site for m in metatables if isinstance(m, Table))
-        if not sites:
-            return
-        node = self.nodes.metatables_handlers.get((sites, name))
-        if node is None:
-            node = self.nodes.metatables_handlers[sites, name]
-            for meta in sorted(sites):
-                self.edge(self.field(meta, name), node)
-                self.edge(self.strings(meta), node)
-        self.edge(node, target)
+    def metatables_handlers(self, metatables: Batch, name: bytes) -> NodeId:
+        """What the tables of metatables hold under name: the metatables a site's tables gain come in the same
+        batches for the many sites their values reach, so each batch's handlers are gathered once and joined by every
+        site gaining it, rather than each site joining each metatable's on its own; and every site whose metatables
+        can be every escaped table joins one node of what all of them hold."""
+        node, fresh = self.nodes.metatables_handlers.made_now((metatables, name))
+        if not fresh:
+            return node
+        if isinstance(metatables, EscapedTables):
+            self.each_escaped(lambda batch: self.edge(self.metatables_handlers(batch, name), node))
+            return node
+        for meta in sorted(metatables):
+            self.edge(self.field(meta, name), node)
+            self.edge(self.strings(meta), node)
+        return node
 
     def table_global_reads(self, reach: _GlobalsReach) -> Callable[[int, ir.Operation[ir.Solved]], GlobalReads]:
         """What each operation of a function reads of the globals through the global table held as a value: a
@@ -4520,10 +4576,16 @@ class _Solver:
         if not fresh:
             return chain
         self.add(chain, {Table(site)})
-        self.each_batch(self.handlers(site, name), lambda handlers: self.edge(
-            self.batch_union(Batched(self.nodes.chains, name), handlers, lambda handler: self.chain(handler, name)),
-            chain))
+        self.each_batch(self.handlers(site, name), lambda handlers: self.edge(self.chains(name, handlers), chain))
         return chain
+
+    def chains(self, name: bytes, sites: Batch) -> NodeId:
+        """chain of each of sites, gathered once for the batch. Each escaped table's chain holds it, so theirs
+        together hold every escaped table, as the bit of them."""
+        node = self.batch_union(Batched(self.nodes.chains, name), sites, lambda site: self.chain(site, name))
+        if isinstance(sites, EscapedTables):
+            self.add_bits(node, self.escaped_tables_bit)
+        return node
 
     def keyed_chain(self, site: int, name: bytes, k: Str) -> NodeId:
         """The tables along site's chain of name tables an access of k goes through: site's own once they can miss
@@ -4688,7 +4750,14 @@ class _Solver:
         if self.once(("chained", name)):
             self.each_table(chained, lambda site: self.watch(self.handlers(site, name), lambda new: self.add(
                 handled, {Table(site)}) if any(_functions(f) for f in new) else None))
-        self.edge_within(tables, handled, target)
+            # every escaped table's metatables hold what the calls of setmetatable given all of them install, so
+            # once one of those can hold a function under name, every escaped table is handled, which the bit of
+            # escaped tables says for all of them: what meets it along a chain holding the bit is the bit, rather
+            # than each chain's own copy of every escaped table
+            self.each_batch(self.nodes.escaped_metatables(), lambda metatables: self.watch(
+                self.metatables_handlers(metatables, name), lambda new: self.add_bits(
+                    handled, self.escaped_tables_bit) if any(_functions(f) for f in new) else None))
+        self.edge_meet(tables, handled, target)
 
     def index_call(self, key: tuple, tables: NodeId, keys: NodeId) -> NodeId:
         """What the __index functions of the tables an access reads give it, called with tables, those along the
@@ -4800,14 +4869,10 @@ class _Solver:
         if not fresh:
             return node
         self.edge(self.absence.unmetatabled(site), node)
-
-        def metatables(found):
-            for meta in found:
-                if meta == Primitive.NIL:
-                    self.add(node, NIL_VALUE)
-                elif isinstance(meta, Table):
-                    self.edge(self.unhandled(meta.site), node)
-        self.watch(self.metatable(site), metatables)
+        metatables = self.metatable(site)
+        self.watch(metatables, _Nil(lambda: self.add(node, NIL_VALUE)))
+        self.each_batch(metatables, lambda metas: self.edge(
+            self.batch_union(Batched(self.nodes.unhandleds), metas, self.unhandled), node))
         return node
 
     def unhandled(self, meta: int) -> NodeId:
@@ -4874,9 +4939,18 @@ class _Solver:
                 merge()
             return True
 
-        def tables(new):
+        def escaped(batch: frozenset[int]) -> None:
             if not following.merged:
-                counted(t.site for t in new if isinstance(t, Table))
+                counted(batch)
+
+        def tables(batch: Batch) -> None:
+            if following.merged:
+                return
+            # a chain holding the bit of escaped tables has each of them along it, those to escape too
+            if isinstance(batch, EscapedTables):
+                self.each_escaped(escaped)
+                return
+            counted(batch)
 
         def handlers(batch: Batch) -> None:
             if following.merged:
@@ -4890,7 +4964,7 @@ class _Solver:
             following.seen.append(batch)
             for go_on, _ in tuple(following.followers):
                 go_on(batch)
-        self.watch(chain, tables)
+        self.each_batch(chain, tables)
         self.each_batch(self.handlers(site, name), handlers)
 
     def site_slots(self, site: int, k: Keyed) -> NodeId:
@@ -4977,11 +5051,27 @@ class _Solver:
                                    lambda site: self.asking_functions(bound, site)), asked)
 
     def asking_functions(self, bound: Range, site: int) -> NodeId:
-        """The tables a read of an element bound holds for asks __index of (asking) whose __index can be a
-        function, which every access of the same range from site's tables shares."""
+        """True once a read of an element bound holds for can ask __index of a table whose __index can be a
+        function, from site's tables on: a table it misses an element of, after missing one in each table before it
+        along the chain. Every access of the same range from site's tables shares it. The access only asks whether
+        there is one, so that is all the node holds rather than those tables, which are every escaped table for each
+        site and range once every escaped table's __index can be every other."""
         node, fresh = self.nodes.asking_functions.made_now((bound, site))
-        if fresh:
-            self.handled_tables(self.asking(bound, site), b"__index", node)
+        if not fresh:
+            return node
+
+        def functions(new: int) -> None:
+            # the bit of escaped functions stands for at least one
+            if new & (self.kind_bits[FUN] | self.top_bit.get(FUN, 0)):
+                self.add(node, {Primitive.TRUE})
+
+        def missed(_new: frozenset[AbstractValue]) -> None:
+            handlers = self.handlers(site, b"__index")
+            self.watch(handlers, _Tops(functions))
+            self.each_batch(handlers, lambda tables: self.edge(self.batch_union(
+                Batched(self.nodes.askings_functions, bound), tables, lambda table: self.asking_functions(bound, table)),
+                node))
+        self.watch(self.missing(bound, site), missed)
         return node
 
     def bounded_lookup(self, bound: Range, site: int, k: Keyed, mode: ir.IndexMode) -> NodeId:
@@ -5003,21 +5093,6 @@ class _Solver:
             self.each_batch(self.handlers(site, b"__index"), lambda handlers: self.edge(self.batch_union(
                 Batched(self.nodes.bounded_lookups, bound, k, mode), handlers,
                 lambda handler: self.bounded_lookup(bound, handler, k, mode)), asked))
-        return node
-
-    def asking(self, bound: Range, site: int) -> NodeId:
-        """The tables a read of an element bound holds for asks __index of, from site's tables on: those it misses
-        an element of, after missing one in each table before them along the chain."""
-        node, fresh = self.nodes.asking.made_now((bound, site))
-        if not fresh:
-            return node
-
-        def missed(_new):
-            self.add(node, {Table(site)})
-            self.each_batch(self.handlers(site, b"__index"), lambda handlers: self.edge(
-                self.batch_union(Batched(self.nodes.askings, bound), handlers,
-                                 lambda handler: self.asking(bound, handler)), node))
-        self.watch(self.missing(bound, site), missed)
         return node
 
     def within(self, site: int, bound: Range) -> bool:
@@ -5049,13 +5124,15 @@ class _Solver:
         if not fresh:
             return node
 
-        def check(_new):
+        def check(_new: int) -> None:
             if not self.bits_held(node) and not self.within(site, bound):
                 self.add(node, {Primitive.TRUE})
+        # within asks of the escaped values a node holds no more than the bit of their kind tells, so the watchers
+        # aren't told each of them, as every site and range the escaped tables are read with would be
         for watched in (self.resized(site), self.handlers(site, b"__len"), self.nodes.lengths[site],
                         self.elements(site)):
-            self.watch(watched, check)
-        check(frozenset())
+            self.watch(watched, _Tops(check))
+        check(0)
         return node
 
     def take_bound(self, function: Context, at: ir.Value | int, key: tuple, lapse: Callable[[], None]):
@@ -6258,19 +6335,9 @@ class _Solver:
                             self.add_count(("b", function, result), ResultCount(1))
                 self.watch(self.v(function, owner), picks)
             case ir.SetMetatable(result, owner, metatable):
-                owners = self.v(function, owner)
-                metas = self.v(function, metatable)
-                def assign_metatable(_values):
-                    valid = frozenset(value for value in self.held(metas)
-                                      if isinstance(value, Table) or value == Primitive.NIL)
-                    if not valid:
-                        return
-                    for value in self.held(owners):
-                        if isinstance(value, Table):
-                            self.add(self.metatable(value.site), valid)
-                            self.add(self.v(function, result), {value})
-                self.watch(owners, assign_metatable)
-                self.watch(metas, assign_metatable)
+                given, installing = self.set_metatable(("setmetatable", function, result), self.v(function, owner),
+                                                       self.v(function, metatable))
+                self.watch(installing, _Tops(lambda _new: self.edge(given, self.v(function, result))))
             case ir.IterationPick(result, bundle, 0):
                 # the loop's body only runs once a step's first value isn't the nil that ends it; the step's other
                 # values can still be nil
@@ -6984,20 +7051,14 @@ class _Solver:
                 self.watch(args[named], self.cart_named)
             match name:
                 case "setmetatable":
-                    # pico-8 raises for a first argument that isn't a table and a second that is neither nil nor a
-                    # table, so a call through a value reaching it with anything else installs and gives nothing
-                    given = self.nodes.set_tables[key]
-                    installing = self.nodes.set_metatables[key]
-                    self.watch(args[0], _Bits(lambda new: self.add_bits(given, new & self.table_bits)))
-                    self.watch(args[1], _Bits(lambda new: self.add_bits(installing, new & (self.table_bits | self.nil_bit))))
-                    self.each_table(given, lambda s: self.edge(installing, self.metatable(s)))
+                    given, installing = self.set_metatable(key, args[0], args[1])
 
                     def installed(_new: int) -> None:
                         if self.bits_held(given) and self.bits_held(installing) and self.once(("set result", key)):
                             self.edge(given, out[0])
                             self.add(normal, {Primitive.TRUE})
-                    self.watch(given, _Bits(installed))
-                    self.watch(installing, _Bits(installed))
+                    self.watch(given, _Tops(installed))
+                    self.watch(installing, _Tops(installed))
                     nil_after(1)
                 case "getmetatable":
                     def unset(new):

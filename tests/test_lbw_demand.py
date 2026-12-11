@@ -294,3 +294,19 @@ def test_a_table_a_factory_context_made_passed_back_into_that_context_is_one_wit
                if any(Table(site) in solver.held(node) for node in solver.positions(("context args", context)))]
     assert entered
     assert all(site in solver.escaped for site in entered)
+
+
+@pytest.mark.parametrize("order", ORDERS)
+def test_a_factory_table_given_to_setmetatable_is_each_call_sites_own(order):
+    flow, infos = solved_in('''
+    mt={}
+    function new(x) return setmetatable({x=x}, mt) end
+    function main()
+      local p=new(1)
+      p.k="s"
+      local q=new(1)
+      local v=q.k
+      return p, v
+    end
+    ''', order)
+    assert flow.variable(variable(infos, "main", "v")) == {Primitive.NIL}

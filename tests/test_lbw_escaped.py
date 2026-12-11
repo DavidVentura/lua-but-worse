@@ -563,3 +563,75 @@ def test_reads_through_escaped_tables_are_the_same_in_any_order_the_solve_takes_
         other = dump(EVALUATOR, source, "reads", [], order)
         assert compare(queued, other) == [], order
         assert to_json(other) == to_json(queued), order
+
+
+# every escaped table can have every escaped table as its metatable: a call of setmetatable given what any global can
+# hold, as a cart running code by computed names does through the merged call
+METATABLES = '''
+mt={__index=function(t, k) asked = k return 7 end}
+proto={greet=function(s) return 1 end, __index={far=2}}
+function _init()
+    local k = sub("efgh", rnd(4))
+    for i=1,3 do _ENV[k..i] = {n=i} end
+    _ENV[k] = mt
+    _ENV[k.."p"] = proto
+    setmetatable(_ENV[k.."1"], _ENV[k])
+    _ENV[k.."3"].__index = _ENV[k.."2"]
+    local t = _ENV[k.."2"]
+    for i=1,2 do printh(t[i]) end
+    printh(t.x)
+    printh(t:greet())
+    printh(getmetatable(t))
+end
+'''
+
+
+def per_metatable(monkeypatch):
+    """Has every table given to setmetatable take each of the metatables it installs by itself, the escaped tables
+    too, rather than the bit standing for them."""
+    def set_metatable(self, key, tables, metatables):
+        given = self.nodes.set_tables[key]
+        installing = self.nodes.set_metatables[key]
+        self.watch(tables, valueflow._Bits(lambda new: self.add_bits(given, new & self.table_bits)))
+        self.watch(metatables, valueflow._Bits(lambda new: self.add_bits(
+            installing, new & (self.table_bits | self.nil_bit))))
+        self.each_table(given, lambda site: self.edge(installing, self.metatable(site)))
+        return given, installing
+    monkeypatch.setattr(valueflow._Solver, "set_metatable", set_metatable)
+
+
+def test_the_metatables_and_chains_of_tables_whose_metatable_can_be_any_escaped_table_hold_the_bit(monkeypatch):
+    flow, _, solver = solved_with_solver(monkeypatch, METATABLES)
+    bit = solver.escaped_tables_bit
+    escaped = {table.site for table in solver.decode_bits(solver.escaped_values(bit))}
+    assert escaped
+    # each escaped table's metatables, and the tables along its chains, are the bit rather than each escaped table
+    for site in escaped:
+        assert solver.sets[solver.find(solver.nodes.meta[site])] & bit
+        assert not solver.sets[solver.find(solver.nodes.meta[site])] & solver.escaped_values(bit)
+    assert solver.sets[solver.find(solver.nodes.chains.get((b"__index", EscapedTables.ALL)))] & bit
+    assert solver.sets[solver.find(solver.nodes.functions_handled.get(b"__index"))] & bit
+    # a bounded read only asks whether some table along its chain has an __index function
+    assert solver.nodes.asking_functions
+    assert all(solver.held(node) <= {Primitive.TRUE} for node in solver.nodes.asking_functions.values())
+    # the published facts are every escaped table all the same
+    published = flow.global_("mt") | flow.global_("proto")
+    for table in published:
+        assert published <= flow.metatable(table.site)
+
+
+def test_the_facts_of_tables_whose_metatable_can_be_any_escaped_table_are_those_of_taking_each(monkeypatch):
+    shared = dump(EVALUATOR, METATABLES, "metatables", [])
+    with monkeypatch.context() as each:
+        per_metatable(each)
+        joined = dump(EVALUATOR, METATABLES, "metatables", [])
+    assert compare(joined, shared) == [] and compare(shared, joined) == []
+    assert to_json(joined) == to_json(shared)
+
+
+def test_tables_whose_metatable_can_be_any_escaped_table_are_the_same_in_any_order_the_solve_takes_its_work_in():
+    queued = dump(EVALUATOR, METATABLES, "metatables", [], Worklist.QUEUED)
+    for order in (Worklist.REVERSED, Shuffled(1), Shuffled(2), Shuffled(3)):
+        other = dump(EVALUATOR, METATABLES, "metatables", [], order)
+        assert compare(queued, other) == [], order
+        assert to_json(other) == to_json(queued), order
