@@ -18,7 +18,7 @@ from . import ir, p8scii
 from .flow_facts import OperationKey, operation_key
 from .function_index import FunctionIndex
 from .calls import Callees, Invocation, known_passed
-from .effect_facts import Key as Key, KeyClass as KeyClass, Parameter, WriteItem, overlaps as overlaps
+from .effect_facts import EscapedTables, Key as Key, KeyClass as KeyClass, Parameter, WriteItem, overlaps as overlaps
 from .effect_facts import Effects, folded_keys
 from .effects import EffectSummaries
 from .resolve import GlobalRef
@@ -170,11 +170,21 @@ class TableWrites:
         if found is not None:
             return found
         by_site: dict[int, set[Key]] = {}
+        through: set[Key] = set()
         for item in self.solved_flow.members(bits):
             assert isinstance(item, WriteItem)
-            by_site.setdefault(item.site, set()).add(item.key)
-        found = self.decoded[bits] = {site: ANY_KEY if KeyClass.ANY in keys else frozenset(keys)
-                                      for site, keys in by_site.items()}
+            if isinstance(item.site, EscapedTables):
+                through.add(item.key)
+            else:
+                by_site.setdefault(item.site, set()).add(item.key)
+        found = self.decoded[bits] = {site: _keys(keys) for site, keys in by_site.items()}
+        if not through:
+            return found
+        # a write through the escaped tables' bit is one to each of them, which most share
+        escaped = _keys(through)
+        for site in self.solved_flow.escaped:
+            own = by_site.get(site)
+            found[site] = escaped if own is None else _keys(own | through)
         return found
 
     def reaching(self, bits: int) -> tuple[bool, SiteKeys]:
@@ -255,6 +265,10 @@ class TableWrites:
         passed = {index: sites for index in range(len(self.functions[fid].params))
                   if (sites := _beyond(self.solved(self.solved_flow.get("passed writes", fid, index)), older))}
         return Summary(anything, older, passed)
+
+
+def _keys(keys: set[Key]) -> Keys:
+    return ANY_KEY if KeyClass.ANY in keys else frozenset(keys)
 
 
 def _beyond(sites: SiteKeys, older: SiteKeys) -> dict[int, Keys]:

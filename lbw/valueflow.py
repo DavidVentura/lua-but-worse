@@ -30,7 +30,7 @@ from .fix32 import ARITHMETIC as FIX32_ARITHMETIC, BITWISE as FIX32_BITWISE, COM
 from .evaluate import Evaluation, Folded, FoldedTable
 from .builtin_facts import NUMERIC, Builtin, Calls
 from .results import ResultCount, VARYING
-from .effect_facts import Key as WriteKey, KeyClass
+from .effect_facts import EscapedTables as EscapedTables, Key as WriteKey, KeyClass
 from .effect_flow import EffectFlow, EffectGraph, OwnCall
 from .forwarding import FieldForwarding, ForwardedRead, Forwarding
 from .lattice import ANY, ARITHMETIC, BITWISE, BOOL, COMPARISON, FALSE, FUN, METAMETHODS, NIL, NONE, \
@@ -161,13 +161,6 @@ class Escaped:
     it holds this instead of each of them, and only the node they escape into (_Solver.top_root) holds each by
     itself. Never in a published set: bits_held gives each escaped value in its place."""
     kind: int
-
-
-class EscapedTables(Enum):
-    """The tables that escaped (Escaped) as one batch of sites, for what a node holding the bit of escaped tables
-    does with each of them: what it does with each is the same for every such node, so it is done once for all of them
-    as they escape, and each node takes that."""
-    ALL = "escaped tables"
 
 
 # the sites of some tables a node gained together, or every escaped table
@@ -2050,9 +2043,10 @@ class _Solver:
         # the bits of the tables met so far, and of nil once met
         self.table_bits = 0
         self.nil_bit = 0
-        # by the bits of some tables, their sites (table_sites) and their constructors, as a watcher asked for them
+        # by the bits of some tables, their sites (table_sites), and by some sites, their constructors, as a watcher
+        # asked for them
         self.bits_sites: dict[int, frozenset[int]] = {}
-        self.bits_constructors: dict[int, frozenset[int]] = {}
+        self.sites_constructors: dict[frozenset[int], frozenset[int]] = {}
         # by kind that can escape, the bits of its values met so far
         self.kind_bits: dict[int, int] = {kind: 0 for kind in ESCAPING_KINDS}
         # by lattice kind, the bits of its values met so far; and by kinds, theirs together, until a value is met
@@ -5784,22 +5778,25 @@ class _Solver:
                 react(sites)
         self.watch(self.top_root, _Bits(tables))
 
-    def each_constructor_batch(self, node: NodeId, react: Callable[[frozenset[int]], None]) -> None:
+    def each_constructor_batch(self, node: NodeId, react: Callable[[Batch], None]) -> None:
         """Calls react with the constructors of the tables node gains, a clone's as the table it clones, as they
-        come in together."""
-        def gained(new: int) -> None:
-            tables = new & self.table_bits
-            if not tables:
-                return
-            found = self.bits_constructors.get(tables)
-            if found is None:
-                if len(self.bits_constructors) >= DECODE_CACHE:
-                    self.bits_constructors.clear()
-                constructors = self.constructors
-                found = self.bits_constructors[tables] = frozenset(
-                    constructors.get(table.site, table.site) for table in self.decode_bits(tables))
-            react(found)
-        self.watch(node, _Bits(gained))
+        come in together, and with the escaped tables as one batch once it gains their bit."""
+        def gained(batch: Batch) -> None:
+            react(batch if isinstance(batch, EscapedTables) else self.constructor_sites(batch))
+        self.watch(node, _Sites(gained))
+
+    def each_escaped_constructor(self, react: Callable[[frozenset[int]], None]) -> None:
+        """Calls react with the constructors of the escaped tables, as they escape together."""
+        self.each_escaped(lambda sites: react(self.constructor_sites(sites)))
+
+    def constructor_sites(self, sites: frozenset[int]) -> frozenset[int]:
+        found = self.sites_constructors.get(sites)
+        if found is None:
+            if len(self.sites_constructors) >= DECODE_CACHE:
+                self.sites_constructors.clear()
+            constructors = self.constructors
+            found = self.sites_constructors[sites] = frozenset(constructors.get(site, site) for site in sites)
+        return found
 
     def batch_spread(self, family: BatchFamily, sites: Batch, member: Callable[[int], NodeId]) -> NodeId:
         """A node whose values go to member's node of each of sites, made once for the batch (batch_union)."""
@@ -8712,8 +8709,11 @@ def _finish(solver: _Solver) -> ValueFlow:
     values = [Table(constructors[value.site]) if isinstance(value, Table) and value.site in constructors else value
               for value in solver.values]
     # a write's site is its constructor's already, but for the builtin calls folded into constructors of their own
+    escaped_sites = solver.bits_table_sites(solver.escaped_values(solver.escaped_tables_bit)) \
+        if solver.escaped_tables_bit else frozenset()
     effect_flow = solver.effect_graph.flow(lambda context: context not in retired,
-                                           lambda site: folded_sites.get(site, site))
+                                           lambda site: folded_sites.get(site, site),
+                                           frozenset(constructors.get(site, site) for site in escaped_sites))
     flow = ValueFlow(sets, values, frozenset(solver.through_values),
                      solver.absence.finished(folded_sites), frozenset(solver.initialized),
                      frozenset(solver.invoked), CartNames(frozenset(solver.cart_names), solver.cart_names_unknown),

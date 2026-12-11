@@ -11,7 +11,10 @@ from lbw.solution import compare, dump, main, to_json
 from lbw import ir, valueflow
 from lbw.nodes import Batched
 from lbw.valueflow import EscapedTables, Num, Primitive, Shuffled, Str, Table, Worklist
-from test_lbw_valueflow import solved, solved_with_solver
+from lbw.forwarding import Forwarding
+from lbw.parser import parse
+from lbw.resolve import resolve
+from test_lbw_valueflow import solved, solved_with_solver, solving
 
 ESCAPING = '''
 function one() return 1 end
@@ -276,6 +279,108 @@ def test_the_writes_to_the_same_tables_under_the_same_keys_are_found_once():
     assert graph.write_bits(frozenset({1, 2, 3}), frozenset({b"b", b"a"})) == first
     assert len(graph.asked_writes) == 1
     assert first == graph.pairs_bits([1, 2, 3], [b"a", b"b"])
+
+
+def test_a_write_through_the_escaped_tables_bit_is_one_to_each_escaped_table_a_mask_holds_whenever_it_escapes():
+    from lbw.effect_flow import _ItemGraph
+    graph = _ItemGraph()
+    source, early, late, through, apart = (graph.node((name, None)) for name in ("source", "early", "late", "through",
+                                                                                  "apart"))
+    graph.add_bits(source, graph.write_bits({EscapedTables.ALL}, {b"x"}) | graph.write_bits({7}, {b"y"}))
+    # 3's tables escape after early holds them and before late does, and 7's once through holds the bit
+    graph.mask_sites(graph.masked(source, early), {3})
+    graph.escape(frozenset({3}))
+    graph.mask_sites(graph.masked(source, late), {3})
+    graph.mask_sites(graph.masked(source, through), {EscapedTables.ALL})
+    graph.mask_sites(graph.masked(source, apart), {5})
+    graph.escape(frozenset({7}))
+    graph.run()
+    assert graph.held(early) == graph.held(late) == {WriteItem(3, b"x")}
+    assert graph.held(through) == {WriteItem(EscapedTables.ALL, b"x"), WriteItem(7, b"y")}
+    assert not graph.held(apart)
+
+
+# writes through the bit of escaped tables, by the cart's own code, through a parameter and by a function the merged
+# call reaches, which pass's call writes to the escaped table it passes
+WRITES = '''
+function fill(t, v) t.x = v end
+function set_any(k) _ENV[k].y = 3 end
+function pass(t, k) _ENV[k](t, 7) end
+function _init()
+    local k = sub("efgh", rnd(4))
+    local a = {x = 1, y = 1}
+    local b = {x = 1}
+    _ENV[k.."a"] = a
+    _ENV[k.."b"] = b
+    local h = _ENV[k]
+    h.x = 2
+    fill(h, 4)
+    fill(b, 5)
+    set_any(k)
+    _ENV[k.."f"] = fill
+    _ENV[k]({}, 6)
+    pass(b, k)
+    got_ax, got_ay, got_bx = a.x, a.y, b.x
+end
+'''
+
+
+def per_site_writes(monkeypatch):
+    """Has a write through the bit of escaped tables be one to each escaped table, as they escape."""
+    def each_constructor_batch(self, node, react):
+        def gained(new):
+            tables = new & self.table_bits
+            if tables:
+                react(self.constructor_sites(self.bits_table_sites(tables)))
+        self.watch(node, valueflow._Bits(gained))
+    monkeypatch.setattr(valueflow._Solver, "each_constructor_batch", each_constructor_batch)
+
+
+def test_a_write_through_escaped_tables_is_one_write_for_each_key_which_each_escaped_table_sees(monkeypatch):
+    (shared,) = effect_flows(monkeypatch, WRITES, "writes")
+    written = {item for items in shared.values() for item in items if isinstance(item, WriteItem)}
+    assert {WriteItem(EscapedTables.ALL, b"x"), WriteItem(EscapedTables.ALL, b"y")} <= written
+    # set_any writes y only through the bit, which stands for every escaped table
+    assert not any(item.key == b"y" and item.site is not EscapedTables.ALL for item in written)
+
+
+@pytest.mark.parametrize("call", ["set(_ENV[k])", "set_any(k)"])
+def test_a_read_of_a_field_of_an_escaped_table_is_not_forwarded_past_a_call_writing_it_through_their_bit(call):
+    source = f'''
+function set(t) t.x = 2 end
+function set_any(k) _ENV[k].x = 3 end
+function _init()
+    local k = "g"..flr(rnd(2))
+    local a = {{}}
+    a.x = 1
+    _ENV[k] = a
+    {call}
+    got = a.x
+end
+'''
+    tree = parse(source)
+    *arguments, _ = solving(tree, resolve(tree), ())
+    flow = valueflow.solve(*arguments, Forwarding.FIELDS)
+    # a's field holds 1 and what the call wrote, which a read forwarded from a.x = 1 would miss
+    assert flow.global_("got") == {Primitive.NUMBER}
+    assert not any(flow.forwarded.values())
+
+
+def test_the_facts_of_writes_through_escaped_tables_are_those_of_writing_each(monkeypatch):
+    shared = dump(EVALUATOR, WRITES, "writes", [])
+    with monkeypatch.context() as each:
+        per_site_writes(each)
+        joined = dump(EVALUATOR, WRITES, "writes", [])
+    assert compare(joined, shared) == [] and compare(shared, joined) == []
+    assert to_json(joined) == to_json(shared)
+
+
+def test_writes_through_escaped_tables_are_the_same_in_any_order_the_solve_takes_its_work_in():
+    queued = dump(EVALUATOR, WRITES, "writes", [], Worklist.QUEUED)
+    for order in (Worklist.REVERSED, Shuffled(1), Shuffled(2), Shuffled(3)):
+        other = dump(EVALUATOR, WRITES, "writes", [], order)
+        assert compare(queued, other) == [], order
+        assert to_json(other) == to_json(queued), order
 
 
 def test_the_handlers_of_tables_are_the_union_of_their_metatables_fields_joined_once():

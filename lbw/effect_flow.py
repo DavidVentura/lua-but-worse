@@ -5,19 +5,22 @@ enters: the forwarding of fields in the solve asks what each call can write as t
 Each context's own items come from the operations the solve runs in it, on the tables the solve finds there. A call's
 callees pass theirs on to it. What a callee writes through a parameter is joined over the contexts its calls entered,
 and each call takes only the writes to the sites of the tables it passes there."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
-from typing import TYPE_CHECKING, Callable, Collection, Iterable, Optional
+from typing import TYPE_CHECKING, AbstractSet, Callable, Collection, Iterable, Optional
 
 from . import ir, p8scii
-from .effect_facts import (UNKNOWN_TABLE, CapturedTable, EffectItem, EffectKind, FreshTable, GlobalTable, Key, KeyClass,
-                           Origins, Parameter, Reached, TableOrigin, WriteItem, builtin_tables, folded_keys, is_origin,
-                           reached_origin)
+from .effect_facts import (UNKNOWN_TABLE, CapturedTable, EffectItem, EffectKind, EscapedTables, FreshTable, GlobalTable,
+                           Key, KeyClass, Origins, Parameter, Reached, TableOrigin, WriteItem, builtin_tables,
+                           folded_keys, is_origin, reached_origin)
 from .resolve import GlobalRef, LocalRef, UpvalueRef, Var
 
 if TYPE_CHECKING:
     from .nodes import Context, NodeId
-    from .valueflow import AbstractValue, _Solver
+    from .valueflow import AbstractValue, Batch, _Solver
+
+# the site of a write: a table's constructor, or every escaped table at once
+WrittenSite = int | EscapedTables
 
 
 @dataclass(frozen=True)
@@ -58,6 +61,8 @@ class EffectFlow:
     """The effect graph's items by function, by call and by a call's argument, each the bits of items."""
     items: list[GraphItem]
     bits: dict[tuple[object, ...], int]
+    # the sites of the escaped tables, which a write to EscapedTables.ALL writes each of
+    escaped: frozenset[int] = frozenset()
 
     def get(self, *key: object) -> int:
         return self.bits.get(key, 0)
@@ -90,6 +95,17 @@ class _Passed:
 
 
 
+@dataclass(eq=False)
+class _Mask:
+    """What target takes of the writes source holds: those to the sites of the tables a value holds, which grow,
+    and once the value holds the bit of the escaped tables, those to any escaped table. A write through the bit is
+    one to each escaped table among the sites, as a write to each of them was."""
+    source: int
+    target: int
+    sites: set[int] = field(default_factory=set)
+    escaped: bool = False
+
+
 class _ItemGraph:
     """Nodes holding sets of items, as bits of an index of their own, which pass what they gain along their edges and
     tell their watchers of it. The items are apart from the solve's values: a set of items numbered among the values
@@ -104,16 +120,24 @@ class _ItemGraph:
         self.representative: list[int] = []
         self.edges: list[Optional[set[int]]] = []
         self.watchers: list[Optional[list[Callable[[frozenset[object]], None]]]] = []
-        # by node, the nodes that take what it gains of the writes to sites, by the sites they hold
-        self.masks: list[Optional[list[tuple[int, set[int]]]]] = []
+        # by node, what takes what it gains of the writes to some sites
+        self.masks: list[Optional[list[_Mask]]] = []
         self.index: dict[object, int] = {}
         self.items: list[GraphItem] = []
         # by site, the bits of the writes to it
-        self.site_writes: dict[int, int] = {}
+        self.site_writes: dict[WrittenSite, int] = {}
         # by site and key, the index of the write to it
-        self.write_index: dict[int, dict[Key, int]] = {}
+        self.write_index: dict[WrittenSite, dict[Key, int]] = {}
         # by the sites and keys write_bits was asked, what it gave
-        self.asked_writes: dict[tuple[frozenset[int], frozenset[Key]], int] = {}
+        self.asked_writes: dict[tuple[frozenset[WrittenSite], frozenset[Key]], int] = {}
+        # the constructors of the escaped tables, as the solve tells them once a write is through their bit, and the
+        # bits of the writes to them
+        self.escaped: set[int] = set()
+        self.escaped_writes = 0
+        # by site, the masks whose value holds its tables, and the masks whose value holds the escaped tables' bit:
+        # what a site escaping changes of what they take
+        self.site_masks: dict[int, list[_Mask]] = {}
+        self.escaped_masks: list[_Mask] = []
         self.pending: list[int] = []
         self.reactions: list[tuple[Callable[[frozenset[object]], None], int]] = []
         # by what a node's key names second, its context where it has one, the nodes to clear when it retires
@@ -155,9 +179,11 @@ class _ItemGraph:
             self.items.append(item)
             if isinstance(item, WriteItem):
                 self.site_writes[item.site] = self.site_writes.get(item.site, 0) | 1 << index
+                if item.site in self.escaped:
+                    self.escaped_writes |= 1 << index
         return index
 
-    def write_bits(self, sites: Collection[int], keys: Collection[Key]) -> int:
+    def write_bits(self, sites: Collection[WrittenSite], keys: Collection[Key]) -> int:
         """The bits of the writes to each of sites under each of keys, found by site and key rather than by a
         WriteItem made and hashed for each pair, as a node can gain one for each pair of many sites and keys at once.
         Each is found once: the writes of many operations to the escaped tables ask the same sites and keys."""
@@ -168,7 +194,7 @@ class _ItemGraph:
             found = self.asked_writes[asked] = self.pairs_bits(sites, keys)
         return found
 
-    def pairs_bits(self, sites: Iterable[int], keys: Collection[Key]) -> int:
+    def pairs_bits(self, sites: Iterable[WrittenSite], keys: Collection[Key]) -> int:
         """write_bits, found pair by pair."""
         indices: list[int] = []
         for site in sites:
@@ -232,14 +258,67 @@ class _ItemGraph:
         if self.sets[node]:
             self.reactions.append((react, self.sets[node]))
 
-    def masked(self, source: int, target: int, sites: set[int]) -> None:
-        """target takes what source holds of the writes to sites, which can grow."""
+    def masked(self, source: int, target: int) -> _Mask:
+        """target takes what source holds of the writes to the sites mask_sites tells the mask, none at first."""
+        mask = _Mask(source, target)
         source = self.find(source)
         masks = self.masks[source]
         if masks is None:
             masks = self.masks[source] = []
-        masks.append((target, sites))
-        self.add_bits(target, self.sets[source] & self.mask(sites))
+        masks.append(mask)
+        return mask
+
+    def mask_sites(self, mask: _Mask, sites: Collection[WrittenSite]) -> None:
+        """mask's value holds the tables of sites as well, or the escaped tables' bit if they hold EscapedTables.ALL."""
+        held = self.sets[self.find(mask.source)]
+        if EscapedTables.ALL in sites and not mask.escaped:
+            mask.escaped = True
+            self.escaped_masks.append(mask)
+            self.add_bits(mask.target, held & (self.site_writes.get(EscapedTables.ALL, 0) | self.escaped_writes))
+        new = {site for site in sites if not isinstance(site, EscapedTables) and site not in mask.sites}
+        if not new:
+            return
+        mask.sites.update(new)
+        for site in new:
+            self.site_masks.setdefault(site, []).append(mask)
+        self.add_bits(mask.target, held & self.mask(new) | self.escaped_through(held, new & self.escaped))
+
+    def through(self, mask: _Mask, bits: int) -> int:
+        """What mask's target takes of bits."""
+        found = bits & self.mask(mask.sites)
+        if mask.escaped:
+            found |= bits & (self.site_writes.get(EscapedTables.ALL, 0) | self.escaped_writes)
+        if bits & self.site_writes.get(EscapedTables.ALL, 0):
+            found |= self.escaped_through(bits, mask.sites & self.escaped)
+        return found
+
+    def escaped_through(self, bits: int, sites: set[int]) -> int:
+        """The writes to each of sites, escaped ones, that the writes among bits through the escaped tables' bit
+        are."""
+        through = bits & self.site_writes.get(EscapedTables.ALL, 0)
+        if not through or not sites:
+            return 0
+        keys = frozenset(item.key for index in bit_indices(through)
+                         if isinstance(item := self.items[index], WriteItem))
+        return self.write_bits(sites, keys)
+
+    def escape(self, sites: frozenset[int]) -> None:
+        """The tables of sites escaped: a write through the escaped tables' bit is one to them too, and a write to
+        them one to what holds the bit."""
+        new = sites - self.escaped
+        if not new:
+            return
+        self.escaped.update(new)
+        gained = self.mask(new)
+        self.escaped_writes |= gained
+        if gained:
+            for mask in self.escaped_masks:
+                self.add_bits(mask.target, self.sets[self.find(mask.source)] & gained)
+        if not self.site_writes.get(EscapedTables.ALL, 0):
+            return
+        for site in new:
+            for mask in self.site_masks.get(site, ()):
+                self.add_bits(mask.target, self.escaped_through(self.sets[self.find(mask.source)], {site}))
 
     def mask(self, sites: Iterable[int]) -> int:
         found = 0
@@ -293,8 +372,8 @@ class _ItemGraph:
     def pass_on(self, node: int, new: int) -> None:
         for target in self.edges[node] or ():
             self.add_bits(target, new)
-        for target, sites in self.masks[node] or ():
-            self.add_bits(target, new & self.mask(sites))
+        for mask in self.masks[node] or ():
+            self.add_bits(mask.target, self.through(mask, new))
         for react in self.watchers[node] or ():
             self.reactions.append((react, new))
 
@@ -306,7 +385,7 @@ class _ItemGraph:
         head = min(component)
         members = set(component)
         edges: set[int] = set()
-        masks: list[tuple[int, set[int]]] = []
+        masks: list[_Mask] = []
         watchers: list[Callable[[frozenset[object]], None]] = []
         for node in component:
             # what the others held, which node's edges and watchers haven't passed on
@@ -316,9 +395,9 @@ class _ItemGraph:
                 if target not in members:
                     edges.add(target)
                     self.add_bits(target, unseen)
-            for target, sites in self.masks[node] or ():
-                if self.find(target) not in members:
-                    self.add_bits(target, unseen & self.mask(sites))
+            for mask in self.masks[node] or ():
+                if self.find(mask.target) not in members:
+                    self.add_bits(mask.target, self.through(mask, unseen))
             masks.extend(self.masks[node] or ())
             for react in self.watchers[node] or ():
                 if unseen:
@@ -338,7 +417,7 @@ class _ItemGraph:
         return [self.find(target) for target in self.edges[node] or ()]
 
     def targets(self, node: int) -> list[int]:
-        return [*self.plain_targets(node), *(self.find(target) for target, _ in self.masks[node] or ())]
+        return [*self.plain_targets(node), *(self.find(mask.target) for mask in self.masks[node] or ())]
 
     def components(self, roots: list[int], targets: Callable[[int], list[int]]) -> list[list[int]]:
         """The strongly connected components of the nodes roots reach along targets, each after every one with an
@@ -490,6 +569,8 @@ class EffectGraph:
         self.waiting: dict["NodeId", Optional[list[Callable[[], None]]]] = {}
         self.writes_of: dict[str, _BuiltinWrites] = {}
         self.escaped = _EscapedCall(self)
+        # whether the graph is told the escaped tables, which it is once a write is through their bit
+        self.escapes_followed = False
 
     def node(self, family: str, *rest: object) -> int:
         return self.graph.node((family, *rest))
@@ -625,16 +706,33 @@ class EffectGraph:
                 each()
         self.solver.watch(node, gained)
 
-    def sites(self, node: "NodeId", react: Callable[[frozenset[int]], None]) -> None:
-        """Tells react of the sites of the tables node holds, as it gains them."""
-        found: set[int] = set()
+    def sites(self, node: "NodeId", react: Callable[[frozenset[WrittenSite]], None]) -> None:
+        """Tells react of the sites of the tables node holds, as it gains them, and of EscapedTables.ALL once it
+        holds the bit of the escaped tables, which stands for each of them."""
+        found: set[WrittenSite] = set()
 
-        def gained(sites: frozenset[int]) -> None:
+        def gained(batch: "Batch") -> None:
+            sites: frozenset[WrittenSite] = frozenset({batch}) if isinstance(batch, EscapedTables) else batch
             new = sites - found
-            if new:
-                found.update(new)
-                react(new)
+            if not new:
+                return
+            if EscapedTables.ALL in new:
+                self.follow_escapes()
+            found.update(new)
+            react(new)
         self.solver.each_constructor_batch(node, gained)
+
+    def escaped_sites(self) -> AbstractSet[int]:
+        """The constructors of the escaped tables, as far as a write through their bit is told them: all of them once
+        there is such a write."""
+        return self.graph.escaped
+
+    def follow_escapes(self) -> None:
+        """Tells the graph each table that escapes, which a write through the escaped tables' bit writes."""
+        if self.escapes_followed:
+            return
+        self.escapes_followed = True
+        self.solver.each_escaped_constructor(self.graph.escape)
 
     def written(self, function: int, marker: object, table: ir.Value, keys: ir.Value | frozenset[Key]) -> int:
         """The node of the writes of function's operation of marker to the tables of table under keys, or the keys a
@@ -646,13 +744,13 @@ class EffectGraph:
             constant = self.solver.functions[function].constants.get(keys)
             if isinstance(constant, (bytes, int)) and not isinstance(constant, bool):
                 keys = frozenset({constant})
-        sites: set[int] = set()
+        sites: set[WrittenSite] = set()
         found_keys: set[Key] = set()
 
-        def add(new_sites: Collection[int], new_keys: Collection[Key]) -> None:
+        def add(new_sites: Collection[WrittenSite], new_keys: Collection[Key]) -> None:
             self.graph.add_bits(node, self.graph.write_bits(new_sites, new_keys))
 
-        def gained_sites(new: frozenset[int]) -> None:
+        def gained_sites(new: frozenset[WrittenSite]) -> None:
             sites.update(new)
             add(new, found_keys)
         if isinstance(keys, frozenset):
@@ -992,21 +1090,18 @@ class EffectGraph:
 
     def masked(self, writes: int, table: "NodeId", target: int) -> None:
         """target gets the writes of writes to the sites of the tables table holds."""
-        sites: set[int] = set()
-        self.graph.masked(writes, target, sites)
-
-        def gained_sites(new: frozenset[int]) -> None:
-            sites.update(new)
-            self.graph.add_bits(target, self.graph.held_bits(writes) & self.graph.mask(new))
-        self.sites(table, gained_sites)
+        mask = self.graph.masked(writes, target)
+        self.sites(table, lambda new: self.graph.mask_sites(mask, new))
 
     def release(self) -> None:
         vars(self.graph).clear()
         vars(self).clear()
 
-    def flow(self, live: Callable[["Context"], bool], site: Callable[[int], int]) -> EffectFlow:
+    def flow(self, live: Callable[["Context"], bool], site: Callable[[int], int],
+             escaped: frozenset[int]) -> EffectFlow:
         """What the passes after the solve read: each context family joined over the function's contexts that live,
-        and each call's, the sites of writes as site gives them."""
+        and each call's, the sites of writes as site gives them, and escaped the sites of the escaped tables as
+        site gives them."""
         graph = self.graph
         kinds: dict[str, int] = {}
         for index, item in enumerate(graph.items):
@@ -1035,6 +1130,8 @@ class EffectGraph:
                     put(("call " + name, owner, *rest), held & mask)
             elif family in CALL_FAMILIES:
                 put(key, held)
-        items: list[GraphItem] = [WriteItem(site(item.site), item.key) if isinstance(item, WriteItem) else item
-                                 for item in graph.items]
-        return EffectFlow(items, bits)
+        items: list[GraphItem] = [
+            WriteItem(site(item.site), item.key)
+            if isinstance(item, WriteItem) and not isinstance(item.site, EscapedTables) else item
+            for item in graph.items]
+        return EffectFlow(items, bits, escaped)

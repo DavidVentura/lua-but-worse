@@ -171,11 +171,20 @@ def folded_keys(contents: ir.Contents) -> frozenset[Key]:
     return frozenset(found)
 
 
+class EscapedTables(Enum):
+    """The tables that escaped (Escaped) as one batch of sites, for what a node holding the bit of escaped tables
+    does with each of them: what it does with each is the same for every such node, so it is done once for all of them
+    as they escape, and each node takes that."""
+    ALL = "escaped tables"
+
+
 @dataclass(frozen=True)
 class WriteItem:
     """A write by a context to the tables of an allocation site under a key, which the solve passes on to the
-    contexts calling it (table_writes.py)."""
-    site: int
+    contexts calling it (table_writes.py). A write through the bit of escaped tables is one to EscapedTables.ALL,
+    which stands for a write to each escaped table: once for all of them rather than once for each, as a cart whose
+    tables all escape writes most keys through it."""
+    site: int | EscapedTables
     key: Key
 
 

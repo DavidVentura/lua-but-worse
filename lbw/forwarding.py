@@ -11,10 +11,10 @@ metatables let both accesses reach the table's own field, is the solve's to find
 import heapq
 from dataclasses import dataclass
 from enum import Enum
-from typing import TYPE_CHECKING, Callable, Iterable, Mapping, Optional, TypeGuard
+from typing import TYPE_CHECKING, AbstractSet, Callable, Collection, Iterable, Mapping, Optional, TypeGuard
 
 from . import ir, p8scii
-from .effect_facts import Key, KeyClass, WriteItem, builtin_tables, overlaps
+from .effect_facts import EscapedTables, Key, KeyClass, WriteItem, builtin_tables, overlaps
 from .effect_flow import CALL_OUTWARD, Running
 from .builtin_facts import Calls
 from .nodes import NodeId
@@ -542,13 +542,14 @@ def _nearest(blocks: Mapping[int, ir.Block[ir.Solved]], constants: Mapping[ir.Va
 
 
 class _Written:
-    """What an operation may write: anything, after code the solve doesn't follow, or the keys of tables of sites."""
+    """What an operation may write: anything, after code the solve doesn't follow, or the keys of tables of sites,
+    EscapedTables.ALL among them for every escaped table."""
 
     def __init__(self) -> None:
         self.anything = False
-        self.writes: dict[int, set[Key]] = {}
+        self.writes: dict[int | EscapedTables, set[Key]] = {}
 
-    def write(self, sites: Iterable[int], keys: Iterable[Key]) -> None:
+    def write(self, sites: Iterable[int | EscapedTables], keys: Iterable[Key]) -> None:
         keys = frozenset(keys)
         for site in sites:
             self.writes.setdefault(site, set()).update(keys)
@@ -558,10 +559,14 @@ class _Written:
         for site, keys in other.writes.items():
             self.writes.setdefault(site, set()).update(keys)
 
-    def hits(self, sites: Iterable[int], key: bytes | int) -> bool:
+    def hits(self, sites: Collection[int], key: bytes | int, escaped: AbstractSet[int]) -> bool:
+        """Whether a write can be to the tables of sites under key, escaped the sites of the escaped tables."""
         if self.anything:
             return True
         single = frozenset({key})
+        through = self.writes.get(EscapedTables.ALL)
+        if through is not None and overlaps(frozenset(through), single) and not escaped.isdisjoint(sites):
+            return True
         return any(overlaps(frozenset(written), single) for site in sites
                    if (written := self.writes.get(site)) is not None)
 
@@ -758,11 +763,12 @@ class _Round:
             if load.mode == ir.IndexMode.LUA and vf.Primitive.NIL in self.value(function, forward.value):
                 return False
         sites = self.sites(self.value(function, forward.root))
+        escaped = self.solver.effect_graph.escaped_sites()
         # what the solve never ran writes nothing
         ran = self.forwarding.ran.get(function, {})
         private: Optional[frozenset[ir.Value]] = None
         for op in forward.between:
-            if id(op) not in ran or not self.kill(function, op).hits(sites, forward.key):
+            if id(op) not in ran or not self.kill(function, op).hits(sites, forward.key, escaped):
                 continue
             if private is None:
                 private = privacy.private(function, forward.root)
