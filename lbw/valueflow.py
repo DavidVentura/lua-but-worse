@@ -688,16 +688,6 @@ def folded_operator(operator: str, operands: tuple[AbstractValue, ...]) -> Optio
     return None
 
 
-def piece_kind(value: AbstractValue) -> AbstractValue:
-    """The kind of a constant: any string or any number for one of those, itself for nil and the booleans."""
-    match value:
-        case Str():
-            return Primitive.STRING
-        case Num():
-            return Primitive.NUMBER
-    return value
-
-
 def constant(value: bytes | int | bool | None) -> AbstractValue:
     if value is None:
         return Primitive.NIL
@@ -7449,14 +7439,16 @@ class _Solver:
             self.add(out[index], NIL_VALUE)
 
     def give_shaped(self, result: tuple[object, ...], evaluation: Evaluation) -> None:
-        """What the evaluator gave a call of more results than FOLDED_PIECES, as their count and kinds: the call stays
-        one the cart makes, as a constant for each result would only be code."""
+        """What the evaluator gave a call of more results than FOLDED_PIECES, as their count and each result, but any
+        number for a number, as folded_value has a folded table's: the call stays one the cart makes, as a constant
+        for each result would only be code."""
         out = self.positions(result)
         self.add(self.nodes.normal[result], {Primitive.TRUE})
         self.add_count(result, ResultCount(len(evaluation.results)))
         for index, item in enumerate(evaluation.results):
             assert not isinstance(item, FoldedTable), "a call of that many results giving a table takes its model"
-            self.add(out[min(index, REST)], {piece_kind(constant(item))})
+            given = constant(item)
+            self.add(out[min(index, REST)], {Primitive.NUMBER if isinstance(given, Num) else given})
         for index in range(len(evaluation.results), REST + 1):
             self.add(out[index], NIL_VALUE)
 

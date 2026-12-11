@@ -513,6 +513,21 @@ def test_split_of_more_pieces_than_are_folded_one_by_one_keeps_its_strings():
     assert flow.variable(variable(infos, "main", "piece")) == {Str(b"a"), Str(b"b"), Primitive.NUMBER, Primitive.NIL}
 
 
+def test_a_call_folding_to_more_results_than_are_folded_one_by_one_keeps_its_strings():
+    text = ",".join(["a", "1", "b", "2"] * 20)
+    flow, infos = solved(f'''
+    function main()
+      local first, second, third = unpack(split("{text}"))
+      return 0
+    end
+    ''')
+    def held(name):
+        return flow.variable(variable(infos, "main", name))
+    assert held("first") == {Str(b"a")}
+    assert held("second") == {Primitive.NUMBER}
+    assert held("third") == {Str(b"b")}
+
+
 def test_split_of_an_unknown_string_can_give_either():
     flow, infos = solved('''
     function main()
