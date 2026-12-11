@@ -40,12 +40,14 @@ from .absence import Absence, Observed, MISSING_ALL
 from .correlation import Arm, Narrowed, Origin, Parameter, Unset, arm_narrowings
 from .demand import relevance
 from .heap import node_lasts
-from .nodes import (AccessHandlers, AtPosition, BatchFamily, Batched, BundleKey, ClonedNode, Const, Context, CoroutineBody,
-                    Coroutines, Elem, EntryMode, EscapedGroup, EscapedLookup, Family1, Field, Fields, IndexHandlers, Keys, Lengths, Lookup, LoopWalks,
+from .nodes import (AccessHandlers, AtPosition, BatchFamily, Batched, Beyond, BundleKey, ClonedNode, Const, Context, CoroutineBody,
+                    Coroutines, Elem, EntryMode, EscapedGroup, EscapedLookup, Family1, Field, Fields, IndexHandlers, Iteration,
+                    Keys, Lengths, Lookup, LoopWalks,
                     Meta, Method, NewindexHandlers, NodeId, NodeKey, Nodes, OpKey, Operator, Others, Param, Position,
                     Resized, Scattered, Strings, Unpositioned, V, Variable)
 from .resolve import EnvRef, FunctionInfo, GlobalRef, HeaderRef, LocalRef, Resolution, UpvalueRef, Var
 from .lexer import GLYPH_GLOBALS, GLYPH_KEYS
+from .unrolling import AtEntry, Counted, Environment, LoopShape, Outside, Walked, loop_shapes
 
 if TYPE_CHECKING:
     from .folding import Folder
@@ -276,6 +278,8 @@ KEY_VALUES = 8
 KEY_DEPTH = 2
 # coroutines one cocreate makes, one per context it runs in, before the rest share one (_Solver.builtin)
 COROUTINE_CONTEXTS = 16
+# the loops whose runs are solved apart (_Solver.enter_loop): those walking a table by its positions
+UNROLLED_WALKS = frozenset({ir.IteratorKind.ALL, ir.IteratorKind.IPAIRS, ir.IteratorKind.INEXT})
 # the families of nodes _finish takes facts from, but for the bundles of values and results
 _PUBLISHED = frozenset({V, Field, Lookup, EscapedLookup, Param, Variable, Method, Operator, LoopWalks, Coroutines,
                         IndexHandlers, NewindexHandlers, Elem, Strings, Others, Keys, Meta, Lengths, Resized, Scattered,
@@ -1304,7 +1308,7 @@ def _fact_context(key: tuple[object, ...]) -> Optional["Context"]:
     """The context keyed by facts an operation's key runs in, if it runs in one."""
     for part in key:
         if isinstance(part, Context):
-            return part if part.site[0] == "facts" else None
+            return part.root if part.site[0] == "facts" else None
         if type(part) is tuple:
             found = _fact_context(part)
             if found is not None:
@@ -1992,6 +1996,9 @@ class _Solver:
         # what is decided once the solve has nothing else to do (run), each deciding from the sets as they are then
         # what it does, which runs once every one has decided
         self.at_rest: list[Callable[[], Optional[Callable[[], None]]]] = []
+        # the loops whose runs can be solved apart waiting to be decided (enter_loop) once nothing else is left to
+        # decide
+        self.unrolls_at_rest: list[Callable[[], Optional[Callable[[], None]]]] = []
         # what the evaluator gave each builtin call it folded, and those that took the builtin's own model too
         self.builtin_folds: dict[tuple[object, ...], Evaluation] = {}
         self.generic_builtins: set[tuple[object, ...]] = set()
@@ -2153,7 +2160,7 @@ class _Solver:
         self.value_contexts: dict[tuple[int, ir.Value], list[tuple[Context, NodeId]]] = {}
         self.value_joins: dict[tuple[int, ir.Value], NodeId] = {}
         # (FunctionInfo.index, Value) of the values that are several values at once
-        self.bundles: set[tuple[int, ir.Value]] = set()
+        self.bundles: set[tuple[Context, ir.Value]] = set()
         # (context, result) of the generic for steps, and by function and result their starts
         self.steps: set[tuple[Context, ir.Value]] = set()
         # the node of each key and value a generic for's step picks, by the step and which of them it is: a write of
@@ -2169,7 +2176,7 @@ class _Solver:
         # by function and result, the calls made where the IR has them, which a generic for's start looks up
         self.made: dict[int, dict[ir.Value, ir.Call[ir.Solved]]] = {}
         self.block_definitions: dict[tuple[Context, int], ir.Block[ir.Solved]] = {}
-        self.block_bindings: dict[tuple[int, int], dict] = {}
+        self.block_bindings: dict[tuple[Context, int], dict] = {}
         self.exit_bindings: dict[tuple[int, int], dict] = {}
         self.load_bindings: dict[tuple[Context, ir.Value], tuple] = {}
         # the reads of a constant name by context and result, which a call of what they read with their owner first
@@ -2239,6 +2246,23 @@ class _Solver:
         # those nodes nothing has read yet, which the next such operation in the same block can add to
         self.unread_globals: set[NodeId] = set()
         self.layouts: dict[int, tuple[dict, dict, dict]] = {}
+        # by lowered function, the loops whose runs can be solved apart by header block and by loop
+        # (unrolling.loop_shapes), and the block each loop starts in
+        self.shapes: dict[int, tuple[dict[int, LoopShape], dict[int, LoopShape], dict[int, int]]] = {}
+        # by lowered function, the variables and cells its blocks carry from one to the next
+        self.function_bindings: dict[int, frozenset] = {}
+        # by context, the frames of it that follow runs of its loops apart (enter_loop), which retire with it
+        self.context_frames: dict[Context, list[Context]] = defaultdict(list)
+        # by frame, loop and index, the frame of that run of the loop entered in the frame (loop_frame); by frame
+        # and loop, how many runs of the loop entered in the frame are solved apart, past which the rest are one
+        # (enter_loop); and by frame, those of each loop around it, multiplied
+        self.frames: dict[tuple[Context, int, int], Context] = {}
+        self.loop_runs: dict[tuple[Context, int], int] = {}
+        self.frame_weights: dict[Context, int] = {}
+        # by context and value, a node of what the value holds in the context and each of its frames
+        self.root_joins: dict[tuple[Context, ir.Value], NodeId] = {}
+        # by context and value, the nodes of what the value holds in each frame of the context
+        self.frame_values: dict[tuple[Context, ir.Value], list[NodeId]] = {}
         # by lowered function, what each arm of its branches leaves the locals other branches on the tested value
         # decided (correlation.py)
         self.correlations: dict[int, dict[Arm, Narrowed]] = {}
@@ -2511,6 +2535,14 @@ class _Solver:
         self.delta[node] &= ~self.num_bits
         return new & ~self.num_bits | self.number_bit
 
+    def joined(self, held: int, other: int) -> int:
+        """Two sets of values joined as one node holding both would hold them: two numbers are any number."""
+        both = held | other
+        numbers = both & (self.num_bits | self.number_bit)
+        if numbers & (numbers - 1):
+            return both & ~self.num_bits | self.number_bit
+        return both
+
     def met(self, bits: int, other: NodeId) -> int:
         """What of bits, none of them the bit of escaped values, other holds too: a number other holds as
         Primitive.NUMBER, as it can be any, and so a string as Primitive.STRING; and the numbers or strings other holds
@@ -2685,6 +2717,8 @@ class _Solver:
                 return self.position(site, position)
             case Unpositioned(site):
                 return self.unpositioned(site)
+            case Beyond(site):
+                return self.beyond(site)
             case Fields(site):
                 return nodes.fields[site]
             case Elem(site):
@@ -2715,6 +2749,8 @@ class _Solver:
                 return nodes.at_position.get((site, position))
             case Unpositioned(site):
                 return nodes.unpositioned.get(site)
+            case Beyond(site):
+                return nodes.beyond.get(site)
             case Fields(site):
                 return nodes.fields.get(site)
             case Elem(site):
@@ -2840,7 +2876,7 @@ class _Solver:
         effects = self.effect_graph.graph
         ran = False
         while (self.pending or self.reactions or self.count_pending or self.top_pending or self.apart or self.at_rest
-               or self.growing or self.absence.busy() or effects.busy()):
+               or self.growing or self.absence.busy() or self.unrolls_at_rest or effects.busy()):
             ran = True
             if not (self.pending or self.reactions or self.count_pending):
                 if self.top_pending:
@@ -2869,6 +2905,12 @@ class _Solver:
                     continue
                 if self.apart:
                     self.make_apart()
+                    continue
+                if self.unrolls_at_rest:
+                    deciding, self.unrolls_at_rest = self.unrolls_at_rest, []
+                    for act in [decide() for decide in deciding]:
+                        if act is not None:
+                            act()
                     continue
                 # last: what the effects pass on doesn't change what the solve holds, and passing it on once the rest
                 # is at rest passes each item along each edge once
@@ -3255,6 +3297,8 @@ class _Solver:
             self.count_pending.append((react, self.counts[key]))
 
     def spread_count(self, function: Context, args: ir.Arguments, target: tuple):
+        if args.tail is not None and function.unrolled:
+            function = self.value_frame(function, args.tail)
         if args.tail is None:
             self.add_count(target, ResultCount(len(args.prefix)))
         elif (function, args.tail) in self.bundles:
@@ -3275,13 +3319,36 @@ class _Solver:
         if node is not None:
             return node
         assert isinstance(function, Context), "a function's own node of a value is a join of its contexts'"
+        if function.unrolled:
+            # a value the code before the loop made is the frame's around it
+            made = self.value_frame(function, value)
+            if made != function:
+                return self.v(made, value)
         node = self.nodes.v[function, value]
         joined = (function.function, value)
         self.value_contexts.setdefault(joined, []).append((function, node))
         join = self.value_joins.get(joined)
         if join is not None:
             self.edge(node, join)
+        if function.unrolled:
+            rooted = (function.root, value)
+            self.frame_values.setdefault(rooted, []).append(node)
+            root_join = self.root_joins.get(rooted)
+            if root_join is not None:
+                self.edge(node, root_join)
         return node
+
+    def root_value(self, context: Context, value: ir.Value) -> NodeId:
+        """A node of what the value holds in the context and in each of its frames."""
+        context = context.root
+        join = self.root_joins.get((context, value))
+        if join is not None:
+            return join
+        join = self.root_joins[context, value] = self.nodes.root_value[context, value]
+        self.edge(self.v(context, value), join)
+        for node in self.frame_values.get((context, value), ()):
+            self.edge(node, join)
+        return join
 
     def function_value(self, function: int, value: ir.Value) -> NodeId:
         """A node of what the value holds in any of the function's contexts, for what watches it as the solve runs."""
@@ -3344,6 +3411,16 @@ class _Solver:
         if node is None:
             node = self.nodes.unpositioned[site]
             self.edge(node, self.elements(site))
+        return node
+
+    def beyond(self, site: int) -> NodeId:
+        """What a table can hold past the positions told apart: what writes at keys not known put there, and the
+        elements a folded table has there."""
+        node = self.nodes.beyond.get(site)
+        if node is None:
+            node = self.nodes.beyond[site]
+            self.edge(node, self.elements(site))
+            self.edge(self.unpositioned(site), node)
         return node
 
     def position(self, site: int, position: int) -> NodeId:
@@ -3468,9 +3545,11 @@ class _Solver:
         self.add(targets[REST], NIL_VALUE)
         return targets
 
-    def bundled(self, function: int, value: ir.Value, position: int) -> NodeId:
+    def bundled(self, function: Context, value: ir.Value, position: int) -> NodeId:
         """A position of value as a bundle: only calls, varargs and iterator steps give several values, and anything
         else given where several could be is one value and then nils."""
+        if function.unrolled:
+            function = self.value_frame(function, value)
         if (function, value) in self.bundles:
             return self.pos(("b", function, value), position)
         return self.v(function, value) if position == 0 else self.constant_node(NIL_VALUE)
@@ -3545,6 +3624,8 @@ class _Solver:
         call = self.own_calls[caller, result]
         if call.builtin is not None:
             return
+        # the effects of a frame's call are its context's
+        caller = caller.root
         if call.callees is None:
             assert isinstance(callee, Context), "a direct call is never merged"
             self.effect_graph.entered(caller, result, call.arguments, callee)
@@ -3909,6 +3990,7 @@ class _Solver:
         for admitted in self.context_admitted.pop(context).values():
             admitted.retired = True
         self.retired.add(context)
+        self.retired.update(self.context_frames.get(context, ()))
         self.effect_graph.graph.retire(context)
         del self.context_sources[context]
         for node in self.context_nodes[context]:
@@ -5175,7 +5257,7 @@ class _Solver:
         found = self.bounds.get((function.function, at))
         if found is None:
             return
-        walks = [(self.nodes.loop_walks[function, loop], frozenset({Walking(kind)}))
+        walks = [(self.loop_walks(function, loop), frozenset({Walking(kind)}))
                  for loop, kind in self.bound_conditions.get((function.function, at), ())]
         if any(self.held(node) != walk for node, walk in walks):
             return
@@ -5252,7 +5334,7 @@ class _Solver:
             return None
         return found.step
 
-    def copy_entries(self, key: tuple[object, ...], function: int, step: ir.Value, owner: NodeId, field_key: NodeId,
+    def copy_entries(self, key: tuple[object, ...], function: Context, step: ir.Value, owner: NodeId, field_key: NodeId,
                      value: NodeId, mode: ir.IndexMode) -> None:
         """A write of a key with its value, both of the entry a pairs or next walk gives at one step, which copies
         the walked tables' entries into those it writes: each name gets what the walked tables hold under it, rather
@@ -5283,8 +5365,9 @@ class _Solver:
         def custom(new: frozenset[AbstractValue]) -> None:
             if any(map(_callable, new)):
                 uncorrelated()
-        self.watch(self.nodes.loop_walks[function, ops[step].loop], walks)
-        self.watch(self.nodes.custom_handlers[("custom", function, step)], custom)
+        self.watch(self.loop_walks(function, ops[step].loop), walks)
+        stepped = self.ran_in(function, self.function_layout(lowered)[1][step])
+        self.watch(self.nodes.custom_handlers[("custom", stepped, step)], custom)
 
         # the access's own call of __newindex takes any of its keys with any of its values, as a write's does
         def keyed(sites: Batch, keys: frozenset[Keyed]) -> None:
@@ -5831,7 +5914,7 @@ class _Solver:
             case ir.Direct():
                 own = _OwnCall(op.arguments, None, None, 0)
             case ir.Indirect(called):
-                own = _OwnCall(op.arguments, self.nodes.v[function, called], None, 0)
+                own = _OwnCall(op.arguments, self.v(function, called), None, 0)
             case ir.Method():
                 own = _OwnCall(op.arguments, self.nodes.method[function, op.result], None, 0)
             case ir.Builtin(builtin):
@@ -5839,7 +5922,7 @@ class _Solver:
             case _:
                 raise AssertionError(op.target)
         self.own_calls[function, op.result] = own
-        self.effect_graph.own_call(function, op.result, op.arguments, own.builtin, own.callees)
+        self.effect_graph.own_call(function.root, op.result, op.arguments, own.builtin, own.callees)
         # how the call is made decides the loops of the generic for or foreach it starts (start_iteration)
         made = _Made(self.nodes.called_apart[function, op.result], self.nodes.call_merged[function, op.result]) \
             if (function.function, op.result) in self.loop_calls else None
@@ -5913,7 +5996,7 @@ class _Solver:
                 assert isinstance(function, Context)
                 handlers = self.nodes.operator_handlers[("operator", function, op.result, 1)]
                 self.own_calls[function, op.result] = _OwnCall(ir.Arguments(op.inputs), handlers, None, 1)
-                self.effect_graph.own_call(function, op.result, ir.Arguments(op.inputs), None, handlers)
+                self.effect_graph.own_call(function.root, op.result, ir.Arguments(op.inputs), None, handlers)
             left = inputs[0]
             for step, right in enumerate(inputs[1:], 1):
                 target = result if step == len(inputs) - 1 else self.nodes.concat[function, op.result, step]
@@ -5925,7 +6008,7 @@ class _Solver:
         assert isinstance(function, Context)
         handlers = self.nodes.operator_handlers[("operator", function, op.result, 0)]
         self.own_calls[function, op.result] = _OwnCall(arguments, handlers, None, 0)
-        self.effect_graph.own_call(function, op.result, arguments, None, handlers)
+        self.effect_graph.own_call(function.root, op.result, arguments, None, handlers)
         self.compute_operands(function, op, [self.v(function, value) for value in arguments.prefix], result, 0)
 
     def compute_operands(self, function: int, op: ir.Compute[ir.Solved], inputs: list[NodeId], result: NodeId,
@@ -6169,6 +6252,9 @@ class _Solver:
     def step_iteration(self, function: Context, op: ir.IterationStep[ir.Solved]):
         """A generic for's step: the loop of each builtin it was found to be in this context, and the call of its
         function in every context once it was found to be anything else anywhere."""
+        if function.unrolled and function.unrolled[-1].loop == op.loop:
+            self.run_step(function, op)
+            return
         start = self.starts[self.functions[function].index, op.start]
         walking = self.nodes.loop_walks[function, op.loop]
         everywhere = self.nodes.loop_walks[function.function, op.loop]
@@ -6268,9 +6354,10 @@ class _Solver:
             case ir.Store():
                 self.store(function, op)
             case ir.Variadic(result):
-                self.watch_count(("va", function), lambda count: self.add_count(("b", function, result), count))
+                varargs = ("va", function.root)
+                self.watch_count(varargs, lambda count: self.add_count(("b", function, result), count))
                 for j in range(REST + 1):
-                    self.edge(self.pos(("va", function), j), self.pos(("b", function, result), j))
+                    self.edge(self.pos(varargs, j), self.pos(("b", function, result), j))
                 self.edge(self.pos(("b", function, result), 0), self.v(function, result))
             case ir.FoldedAllocate(result, source, _):
                 self.allocate(function, op)
@@ -6381,7 +6468,10 @@ class _Solver:
                 self.start_iteration(function, op)
             case ir.IterationStep():
                 self.step_iteration(function, op)
-            case ir.NumericNext(_, value, valid):
+            case ir.NumericNext(_, value, valid, loop):
+                if function.unrolled and function.unrolled[-1].loop == loop:
+                    self.counted_run(function, op)
+                    return
                 self.add(self.v(function, value), NUMBER)
                 self.add(self.v(function, valid), BOOLEAN)
             case ir.CallsSelf(result, _):
@@ -6391,44 +6481,22 @@ class _Solver:
             case _:
                 raise AssertionError(op)
 
-    def function(self, function: int):
+    def function(self, function: Context) -> None:
         if not self.once(("function", function)):
             return
         lowered = self.functions[function]
         if isinstance(function, Context):
             self.effect_graph.running(function)
             self.field_forwarding.running(function)
-        self.bundles |= {(function, op.result) for block in lowered.blocks for op in block.operations
-                         if isinstance(op, (ir.Call, ir.Variadic, ir.IterationStep))}
-        self.steps |= {(function, op.result) for block in lowered.blocks for op in block.operations
-                       if isinstance(op, ir.IterationStep)}
-        for call in lowered.calls.values():
-            if isinstance(call.target, ir.Builtin) and (function, call.result) not in self.bundles:
-                arity = ResultCount(len(call.arguments.prefix)) if call.arguments.tail is None else VARYING
-                count = self.facts[call.target.name].results_for(arity, len(call.arguments.prefix))
-                if count != VARYING:
-                    self.watch(self.v(function, call.result),
-                               lambda _new, result=call.result, known=count:
-                               self.add_count(("b", function, result), known))
-        bindings = {binding for binding in lowered.params if not binding.var.boxed}
-        for block in lowered.blocks:
-            for op in block.operations:
-                if isinstance(op, (ir.Load, ir.Store)):
-                    binding = op.binding
-                    if isinstance(binding, GlobalRef) and binding.name != "_ENV" or isinstance(binding, ir.Cell) or isinstance(binding, LocalRef) and not binding.var.boxed:
-                        bindings.add(binding)
-                    if isinstance(binding, EnvRef) and isinstance(binding.env, LocalRef) and not binding.env.var.boxed:
-                        bindings.add(binding.env)
-        predecessors = defaultdict(int)
-        for block in lowered.blocks:
-            for successor in set(ir.successors(block.end)):
-                predecessors[successor] += 1
+        self.operations_run(function, lowered.blocks)
+        bindings = self.carried(lowered)
+        _definitions, _origins, predecessors = self.function_layout(lowered)
         entry_index = lowered.blocks[0].index
         for block in lowered.blocks:
             self.block_definitions[function, block.index] = block
             # a block one other block leads to starts with what that one's variables held when it ended, which
             # activate_edge hands it, so only blocks where paths meet need nodes of their own for every variable
-            if block.index != entry_index and predecessors[block.index] == 1:
+            if block.index != entry_index and len(set(predecessors[block.index])) == 1:
                 continue
             self.block_bindings[function, block.index] = {
                 binding: self.nodes.binding_at[function, block.index, binding] for binding in bindings}
@@ -6441,6 +6509,43 @@ class _Solver:
             else:
                 self.add(entry[binding], NIL_VALUE)
         self.activate(function, lowered.blocks[0].index)
+
+    def operations_run(self, function: Context, blocks: Iterable[ir.Block[ir.Solved]]) -> None:
+        """What the code of blocks, which function runs, gives several values at, the steps of its generic fors,
+        and how many results each builtin call there whose count doesn't vary gives."""
+        blocks = tuple(blocks)
+        self.bundles |= {(function, op.result) for block in blocks for op in block.operations
+                         if isinstance(op, (ir.Call, ir.Variadic, ir.IterationStep))}
+        self.steps |= {(function, op.result) for block in blocks for op in block.operations
+                       if isinstance(op, ir.IterationStep)}
+        made = {result for block in blocks for op in block.operations for result in ir.results(op)}
+        lowered = self.functions[function]
+        for call in lowered.calls.values():
+            if isinstance(call.target, ir.Builtin) and (function, call.result) not in self.bundles \
+                    and (not function.unrolled or call.result in made):
+                arity = ResultCount(len(call.arguments.prefix)) if call.arguments.tail is None else VARYING
+                count = self.facts[call.target.name].results_for(arity, len(call.arguments.prefix))
+                if count != VARYING:
+                    self.watch(self.v(function, call.result),
+                               lambda _new, result=call.result, known=count:
+                               self.add_count(("b", function, result), known))
+
+    def carried(self, lowered: ir.Function[ir.Solved]) -> frozenset:
+        """The variables and cells the function's blocks carry from one to the next."""
+        found = self.function_bindings.get(lowered.index)
+        if found is not None:
+            return found
+        bindings = {binding for binding in lowered.params if not binding.var.boxed}
+        for block in lowered.blocks:
+            for op in block.operations:
+                if isinstance(op, (ir.Load, ir.Store)):
+                    binding = op.binding
+                    if isinstance(binding, GlobalRef) and binding.name != "_ENV" or isinstance(binding, ir.Cell) or isinstance(binding, LocalRef) and not binding.var.boxed:
+                        bindings.add(binding)
+                    if isinstance(binding, EnvRef) and isinstance(binding.env, LocalRef) and not binding.env.var.boxed:
+                        bindings.add(binding.env)
+        found = self.function_bindings[lowered.index] = frozenset(bindings)
+        return found
 
     def globals_written(self, written: frozenset, after: dict[Str, NodeId]):
         """An operation wrote the globals named in written, so each node after it in after can be what was written."""
@@ -6455,19 +6560,419 @@ class _Solver:
                 self.edge(self.field(GLOBALS, name.value), written_to)
 
     def activate_edge(self, function: Context, predecessor: int, target: int):
-        if not self.once(("cfg edge", function, predecessor, target)):
+        """The edge from predecessor, which ran in function, to target, in the frame target runs in: the frame of
+        the loop a run of which it starts next, the loop's first frames where it enters one whose runs are solved
+        apart, or else the frame of the loops target is in."""
+        if not self.once(("edge", function, predecessor, target)):
             return
+        lowered = self.functions[function]
+        by_header, by_loop, _starts = self.loop_layout(lowered)
+        frame = function
+        while frame.unrolled and target not in by_loop[frame.unrolled[-1].loop].blocks:
+            frame = frame.parent
+        if frame.unrolled and target == by_loop[frame.unrolled[-1].loop].header:
+            self.next_run(function, predecessor, frame)
+            return
+        shape = by_header.get(target)
+        if shape is not None and predecessor == shape.preheader:
+            assert frame == function, "a loop is entered from the frame its preheader ran in"
+            self.enter_loop(frame, shape)
+            return
+        self.take_edge(function, predecessor, frame, target)
+
+    # ---- loops solved a run at a time ----
+
+    def loop_layout(self, lowered: ir.Function[ir.Solved]) \
+            -> tuple[dict[int, LoopShape], dict[int, LoopShape], dict[int, int]]:
+        """The function's loops whose runs can be solved apart, by header block and by loop, and the block each
+        generic for starts in."""
+        found = self.shapes.get(lowered.index)
+        if found is None:
+            by_header = loop_shapes(lowered)
+            starts = {op.loop: block.index for block in lowered.blocks for op in block.operations
+                      if isinstance(op, ir.IterationStart)}
+            found = self.shapes[lowered.index] = (by_header, {shape.loop: shape for shape in by_header.values()},
+                                                  starts)
+        return found
+
+    def loop_walks(self, frame: Context, loop: int) -> NodeId:
+        """What the generic for loop was found to be in the frame that started it where frame runs."""
+        return self.nodes.loop_walks[self.ran_in(frame, self.loop_layout(self.functions[frame])[2][loop]), loop]
+
+    def ran_in(self, frame: Context, block: int) -> Context:
+        """The frame that runs block where frame runs: frame, or the one around it whose loop block is in."""
+        if not frame.unrolled:
+            return frame
+        _by_header, by_loop, _starts = self.loop_layout(self.functions[frame])
+        while frame.unrolled and block not in by_loop[frame.unrolled[-1].loop].blocks:
+            frame = frame.parent
+        return frame
+
+    def value_frame(self, frame: Context, value: ir.Value) -> Context:
+        """The frame whose node of value a frame's code reads: the frame that ran the code making it."""
+        made = self.function_layout(self.functions[frame])[1].get(value)
+        return frame.root if made is None else self.ran_in(frame, made)
+
+    def frame_block(self, frame: Context, block: int) -> None:
+        """A block a frame runs: with nodes of its own for each variable where paths meet."""
+        lowered = self.functions[frame]
+        predecessors = self.function_layout(lowered)[2]
+        self.block_definitions[frame, block] = self.block_definitions[frame.root, block]
+        if len(set(predecessors[block])) != 1:
+            self.block_bindings[frame, block] = {
+                binding: self.nodes.binding_at[frame, block, binding] for binding in self.carried(lowered)}
+
+    def loop_frame(self, frame: Context, shape: LoopShape, index: int) -> Context:
+        """The frame of the index-th run of the loop entered in frame, or of every run from there on for the last
+        one solved apart."""
+        made = self.frames.get((frame, shape.loop, index))
+        if made is not None:
+            return made
+        found = self.frames[frame, shape.loop, index] = frame.run(shape.loop, index)
+        self.frame_weights[found] = self.frame_weights.get(frame, 1) * max(1, self.loop_runs[frame, shape.loop])
+        lowered = self.functions[frame]
+        self.functions[found] = lowered
+        self.infos[found] = self.infos[frame]
+        self.context_frames[frame.root].append(found)
+        if frame.root in self.retired:
+            self.retired.add(found)
+        self.operations_run(found, (self.block_definitions[frame.root, block] for block in sorted(shape.blocks)))
+        # what the run's code calls yields to the coroutines the loop's frame runs in, and writes its globals
+        self.edge(self.nodes.coroutines[frame], self.nodes.coroutines[found])
+        self.edge(self.nodes.global_writes[found], self.nodes.global_writes[frame])
+        self.field_forwarding.running(found)
+        return found
+
+    def run_counts(self, shape: LoopShape, site: int) -> list[int]:
+        """How many runs the loop makes over a table of site at each length known for it."""
+        if site not in self.dense_sites:
+            return []
+        lengths = [length.n for length in self.held(self.nodes.lengths[site]) if length.n is not None]
+        if isinstance(shape.walk, Walked):
+            return lengths
+        first, stride = shape.walk.first, shape.walk.stride
+        return [0 if n << 16 < first else ((n << 16) - first) // stride + 1 for n in lengths]
+
+    def unknown_length(self, site: int) -> bool:
+        """Whether a table of site can be of a length the solve doesn't know: not built at a known one, or resized
+        since."""
+        return site not in self.dense_sites or Length(None) in self.held(self.nodes.lengths[site]) \
+            or bool(self.bits_held(self.resized(site)))
+
+    def loop_tables(self, frame: Context, shape: LoopShape) -> NodeId:
+        """What the loop entered in frame walks, or measures the length of."""
+        if isinstance(shape.walk, Walked):
+            return self.v(frame, shape.walk.start.result)
+        return self.v(frame, shape.walk.measured)
+
+    def enter_loop(self, frame: Context, shape: LoopShape) -> None:
+        """The loop entered in frame runs as its own code in frame, or a run at a time in frames of its own
+        (loop_frame), each taking the element at its position of each table it walks. Which of them is decided once
+        the solve has nothing else to do, from what it holds then:
+        the runs are solved apart where the body names something of `_ENV` or of a table that escaped
+        (unrolling._named_owners), whose names the rest of the cart reads by. As many runs are solved apart as, those
+        of the loops around it multiplied in, an access keeps the names of apart (MEGAMORPHIC), and the runs past
+        them as one, whose names would merge anyway. A table
+        escapes and a table's length grows as the solve goes on, and neither way of running the loop can be undone,
+        so decided as they came, the loop would run as it does by the order the solve took its work in. A table of a
+        length not known, or which a metamethod, holes or the characters of a string could give the loop other
+        elements than its positions', is walked by the loop's own code in frame whatever was decided, as is
+        everything for a loop that is no builtin's. A generic for is each loop it was found to be (walks_of), so its
+        runs are solved apart for the builtins' that walk positions, and its own code walks it for any other."""
+        if not self.once(("loop", frame, shape.loop)):
+            return
+        # the header runs up to its step even where the loop never finds what it walks, which then never gives
+        # anything: as far as the solve of the loop's own code reaches it
+        header = self.block_definitions[frame.root, shape.header]
+        steps = [offset for offset, op in enumerate(header.operations) if isinstance(op, ir.IterationStep)]
+        for offset in range(steps[0] + 1 if steps else len(header.operations) + 1):
+            self.points.add((frame, shape.header, offset))
+        weight = self.frame_weights.get(frame, 1)
+        # whether the loop's own code walks it, whether its runs are solved apart, and whether a decision between
+        # them waits for the solve to rest
+        generic_entered = unrolled_entered = False
+        waiting = False
+
+        def generic() -> None:
+            nonlocal generic_entered
+            if generic_entered:
+                return
+            generic_entered = True
+            self.take_edge(frame, shape.preheader, frame, shape.header)
+
+        def unrolled(runs: int) -> None:
+            nonlocal unrolled_entered
+            unrolled_entered = True
+            self.loop_runs[frame, shape.loop] = runs
+            # the blocks the loop leaves to are entered from every run
+            for block in shape.blocks:
+                for successor in ir.successors(self.block_definitions[frame.root, block].end):
+                    if successor in shape.blocks:
+                        continue
+                    leaving = self.ran_in(frame, successor)
+                    if (leaving, successor) not in self.block_definitions:
+                        self.block_definitions[leaving, successor] = self.block_definitions[frame.root, successor]
+                    if (leaving, successor) not in self.block_bindings:
+                        self.block_bindings[leaving, successor] = {
+                            binding: self.nodes.binding_at[leaving, successor, binding]
+                            for binding in self.carried(self.functions[frame])}
+            self.take_edge(frame, shape.preheader, self.loop_frame(frame, shape, 1), shape.header)
+        tables = self.loop_tables(frame, shape)
+        sites: list[int] = []
+        walks = self.nodes.loop_walks[frame, shape.loop] if isinstance(shape.walk, Walked) else None
+
+        def walked_kinds() -> frozenset[ir.IteratorKind]:
+            if walks is None:
+                return frozenset()
+            return frozenset(walk.kind for walk in self.held(walks)
+                             if isinstance(walk, Walking) and walk.kind in UNROLLED_WALKS)
+
+        def decide() -> Optional[Callable[[], None]]:
+            nonlocal waiting
+            waiting = False
+            # a context retired meanwhile runs nothing more: the context its calls left it for runs the loop
+            if generic_entered or unrolled_entered or frame.root in self.retired:
+                return None
+            # a generic for waits for a builtin's loop that walks positions, and is decided as the solve next rests
+            if walks is not None and not walked_kinds():
+                return None
+            if not self.held(tables) or any(not self.held(self.nodes.lengths[site]) for site in sites):
+                return None
+            counts = [count for site in sites for count in self.run_counts(shape, site)]
+            if not counts or not self.named_outside(frame, shape):
+                # only what no run of the loop walks, or nothing a run names apart
+                return generic
+            # past the runs an access keeps the names of apart (MEGAMORPHIC), those of the loops around it
+            # multiplied in, the rest of the runs are solved as one, whose names merge as they would anyway
+            return partial(unrolled, min(max(counts), MEGAMORPHIC // weight))
+
+        def wanted(_new: object = None) -> None:
+            nonlocal waiting
+            if waiting or generic_entered or unrolled_entered:
+                return
+            waiting = True
+            self.unrolls_at_rest.append(decide)
+        if isinstance(shape.walk, Counted):
+            def counted(new: frozenset[AbstractValue]) -> None:
+                if any(not isinstance(value, Table) for value in new):
+                    generic()
+                wanted()
+            self.watch(tables, counted)
+
+            def measured(site: int) -> None:
+                sites.append(site)
+
+                def check(_new: frozenset[AbstractValue]) -> None:
+                    if self.unknown_length(site) or self.bits_held(self.handlers(site, b"__len")):
+                        generic()
+                    wanted()
+                for node in (self.nodes.lengths[site], self.resized(site), self.handlers(site, b"__len")):
+                    self.watch(node, check)
+                check(frozenset())
+            self.each_table(tables, measured)
+            return
+        assert walks is not None
+
+        def check(site: int) -> None:
+            found = walked_kinds()
+            if not found:
+                return
+            if self.unknown_length(site):
+                generic()
+            elif any(kind.visit == ir.Visit.ELEMENTS for kind in found) and (
+                    self.bits_held(self.scattered(site)) or self.bits_held(self.elements(site)) & self.nil_bit):
+                # all() steps past a nil, so an element can be any later position's
+                generic()
+            elif any(kind.metamethod is not None
+                     and kinds(self.held(self.handlers(site, kind.metamethod))) & (FUN | TAB) for kind in found):
+                # __ipairs takes the loop over with what it gives
+                generic()
+            wanted()
+
+        def values(held: frozenset[AbstractValue]) -> None:
+            found = walked_kinds()
+            if not found:
+                return
+            if any(kind.visit == ir.Visit.ELEMENTS for kind in found) and any(map(walks_characters, held)):
+                generic()
+            wanted()
+
+        def walked(new: frozenset[AbstractValue]) -> None:
+            # the loops of anything else it was found to be are walked by its own code, beside the runs
+            if any(not isinstance(walk, Walking) or walk.kind not in UNROLLED_WALKS for walk in new):
+                generic()
+            values(self.held(tables))
+            for site in sites:
+                check(site)
+        self.watch(walks, walked)
+        # a table the loop walks is checked as it comes (table), and when what walks it is found (walked)
+        self.watch(tables, values)
+
+        def table(site: int) -> None:
+            sites.append(site)
+            for node in (self.nodes.lengths[site], self.resized(site), self.scattered(site), self.elements(site),
+                         self.handlers(site, b"__ipairs")):
+                self.watch(node, lambda _new, site=site: check(site))
+            check(site)
+        self.each_table(tables, table)
+
+    def named_outside(self, frame: Context, shape: LoopShape) -> bool:
+        """Whether a table the loop entered in frame names something of by what a run takes is `_ENV` or one that
+        escaped (a table the root holds), as the solve has them now."""
+        globals_bit = self.bits({Table(GLOBALS)})
+        escaped = self.bits_held(self.top_root) & self.table_bits if self.top_root is not None else 0
+        for owner in shape.owners:
+            match owner:
+                case Environment():
+                    return True
+                case Outside(value):
+                    node = self.v(frame, value)
+                case AtEntry(binding):
+                    bound = self.exit_bindings[frame, shape.preheader].get(binding)
+                    node = bound if bound is not None else self.binding_node(frame, binding)
+                    assert node is not None, "a variable the body reads is held where the loop is entered"
+            if self.bits_held(node) & (globals_bit | escaped):
+                return True
+        return False
+
+    def next_run(self, source: Context, predecessor: int, frame: Context) -> None:
+        """The edge from predecessor, which ran in source, back to the header of the loop of frame's run: to the
+        next run's frame while a table it walks can reach this run's position, the frame of the rest past the last run solved
+        apart, which goes on in its own."""
+        iteration = frame.unrolled[-1]
+        outer = frame.parent
+        _by_header, by_loop, _starts = self.loop_layout(self.functions[frame])
+        shape = by_loop[iteration.loop]
+        runs = self.loop_runs[outer, shape.loop]
+        if iteration.index > runs:
+            self.take_edge(source, predecessor, frame, shape.header)
+            return
+
+        def onward(site: int) -> None:
+            def check(_new: frozenset[AbstractValue]) -> None:
+                # the run past a table's last element is the one that finds it ended
+                if any(count >= iteration.index for count in self.run_counts(shape, site)):
+                    following = self.loop_frame(outer, shape, iteration.index + 1)
+                    self.take_edge(source, predecessor, following, shape.header)
+            self.watch(self.nodes.lengths[site], check)
+            check(frozenset())
+        self.each_table(self.loop_tables(outer, shape), onward)
+
+    def run_step(self, frame: Context, op: ir.IterationStep[ir.Solved]) -> None:
+        """The step of a run of a generic for solved apart: the element at the run's position of each table the
+        loop walks whose length is known, or nil where the tables can end before it."""
+        bundle = ("b", frame, op.result)
+        self.add_count(bundle, VARYING)
+        self.edge(self.pos(bundle, 0), self.v(frame, op.result))
+        _by_header, by_loop, _starts = self.loop_layout(self.functions[frame])
+        shape = by_loop[op.loop]
+
+        def walked(new: frozenset[AbstractValue]) -> None:
+            for walk in new:
+                if isinstance(walk, Walking) and walk.kind in UNROLLED_WALKS \
+                        and self.once(("run walk", frame, op.result, walk.kind)):
+                    self.walk_run(frame, op, shape, walk.kind)
+        self.watch(self.nodes.loop_walks[frame.parent, op.loop], walked)
+
+    def walk_run(self, frame: Context, op: ir.IterationStep[ir.Solved], shape: LoopShape,
+                 kind: ir.IteratorKind) -> None:
+        outer = frame.parent
+        index = frame.unrolled[-1].index
+        runs = self.loop_runs[outer, shape.loop]
+        rest = index > runs
+        bundle = ("b", frame, op.result)
+        targets = self.positions(bundle)
+        valid_second = self.nodes.iteration_value[frame, op.result, 1]
+        normal = self.nodes.normal[bundle]
+        if kind.visit == ir.Visit.ELEMENTS:
+            self.add(valid_second, NIL_VALUE)
+
+        def ended() -> None:
+            if self.once(("run ended", frame, op.result)):
+                for target in targets:
+                    self.add(target, NIL_VALUE)
+        tables = self.loop_tables(outer, shape)
+
+        def states(values: frozenset[AbstractValue]) -> None:
+            if any(isinstance(value, Table) for value in values) or Primitive.NIL in values and kind.walks_nil:
+                self.add(normal, {Primitive.TRUE})
+            if Primitive.NIL in values and kind.walks_nil:
+                ended()
+        self.watch(tables, states)
+
+        def walked(site: int) -> None:
+            if site not in self.dense_sites:
+                return
+            # the rest past the last run solved apart take what positions past it hold, and what the table's
+            # elements at no known position do
+            elements = [self.position(site, index)] if not rest else \
+                [self.position(site, at) for at in range(runs + 1, POSITION_KEYS + 1)] + [self.beyond(site)]
+
+            def check(_new: frozenset[AbstractValue]) -> None:
+                counts = self.run_counts(shape, site)
+                if any(count >= index for count in counts) and self.once(("run element", frame, op.result, site)):
+                    for element in elements:
+                        if kind.visit == ir.Visit.SEQUENCE:
+                            self.edge(element, targets[1])
+                            self.edge_without(element, valid_second, NIL_VALUE)
+                        else:
+                            self.edge_without(element, targets[0], NIL_VALUE)
+                    if kind.visit == ir.Visit.SEQUENCE:
+                        self.add(targets[0], {Num(index << 16)} if not rest else NUMBER)
+                    else:
+                        self.stepped(site, ("iterator", frame, op.result))
+                if rest or any(count < index for count in counts) or \
+                        kind.visit == ir.Visit.SEQUENCE and self.bits_held(elements[0]) & self.nil_bit:
+                    ended()
+            self.watch(self.nodes.lengths[site], check)
+            if kind.visit == ir.Visit.SEQUENCE and not rest:
+                self.watch(elements[0], check)
+            check(frozenset())
+        self.each_table(tables, walked)
+
+    def counted_run(self, frame: Context, op: ir.NumericNext[ir.Solved]) -> None:
+        """The step of a run of a numeric for solved apart: its variable's value in that run, while a table whose
+        length the loop counts to can be that long."""
+        outer = frame.parent
+        index = frame.unrolled[-1].index
+        _by_header, by_loop, _starts = self.loop_layout(self.functions[frame])
+        shape = by_loop[op.loop]
+        walk = shape.walk
+        assert isinstance(walk, Counted)
+        runs = self.loop_runs[outer, shape.loop]
+        rest = index > runs
+        value, valid = self.v(frame, op.value), self.v(frame, op.valid)
+        counter = NUMBER if rest else {Num(Fix32.wrapping(walk.first + (index - 1) * walk.stride).bits)}
+
+        def measured(site: int) -> None:
+            def check(_new: frozenset[AbstractValue]) -> None:
+                counts = self.run_counts(shape, site)
+                if any(count >= index for count in counts):
+                    self.add(value, counter)
+                    self.add(valid, {Primitive.TRUE})
+                if rest or any(count < index for count in counts):
+                    self.add(valid, {Primitive.FALSE})
+            self.watch(self.nodes.lengths[site], check)
+            check(frozenset())
+        self.each_table(self.loop_tables(outer, shape), measured)
+
+    def take_edge(self, leaving: Context, predecessor: int, function: Context, target: int):
+        """The edge from predecessor, which ran in the frame leaving, to target in the frame function."""
+        if not self.once(("cfg edge", leaving, predecessor, function, target)):
+            return
+        if function.unrolled and (function, target) not in self.block_definitions:
+            self.frame_block(function, target)
         block = self.block_definitions[function, target]
-        previous = self.exit_bindings[function, predecessor]
+        previous = self.exit_bindings[leaving, predecessor]
         # a block only this edge leads to takes the predecessor's nodes, and a node of its own only where the
         # branch narrows a variable
         shared = (function, target) not in self.block_bindings
         if shared:
             self.block_bindings[function, target] = {}
         incoming = self.block_bindings[function, target]
-        restrictions = self.branch_restriction(function, predecessor, target)
+        restrictions = self.branch_restriction(leaving, predecessor, target)
         correlated: dict[LocalRef, tuple[Origin, ...]] = {}
-        branch = self.block_definitions[function, predecessor].end
+        branch = self.block_definitions[leaving, predecessor].end
         if isinstance(branch, ir.Branch) and branch.yes != branch.no:
             lowered = self.functions[function]
             correlations = self.correlations.get(lowered.index)
@@ -6482,7 +6987,7 @@ class _Solver:
         for binding, origins in correlated.items():
             # a branch narrows only the variable it tests, never one the arm's correlations are of
             assert binding not in restrictions
-            met = self.correlated(function, predecessor, target, binding, previous[binding], origins)
+            met = self.correlated(leaving, predecessor, target, binding, previous[binding], origins)
             if shared:
                 incoming[binding] = met
             else:
@@ -6525,19 +7030,19 @@ class _Solver:
                                self.edge(self.strings(GLOBALS), dest) if Primitive.STRING in new else None)
         for op in block.operations:
             if isinstance(op, ir.Phi):
-                for source, value in op.incoming:
-                    if source != predecessor:
+                for incoming_block, value in op.incoming:
+                    if incoming_block != predecessor:
                         continue
-                    branch = self.block_definitions[function, predecessor].end
+                    branch = self.block_definitions[leaving, predecessor].end
                     if isinstance(branch, ir.Branch) and branch.value == value and branch.yes != branch.no:
                         falsy = NIL_VALUE if branch.condition == ir.Condition.NON_NIL else NIL_VALUE | {Primitive.FALSE}
-                        self.watch(self.v(function, value),
+                        self.watch(self.v(leaving, value),
                                    lambda new, dest=self.v(function, op.result), allowed=target == branch.yes, excluded=falsy:
                                    self.add(dest, new - excluded if allowed else new & excluded))
                     else:
-                        self.edge(self.v(function, value), self.v(function, op.result))
+                        self.edge(self.v(leaving, value), self.v(function, op.result))
         def taken():
-            self.done.add(("taken edge", function, predecessor, target))
+            self.done.add(("taken edge", leaving, predecessor, target))
             self.effect_graph.edge_taken(function.function, predecessor, block)
             taken = self.taken.setdefault(function.function, set())
             if (predecessor, target) not in taken:
@@ -6568,8 +7073,10 @@ class _Solver:
             if isinstance(origin.source, Unset):
                 self.add(given, NIL_VALUE)
                 continue
-            node = self.nodes.param[function, origin.source.index] if isinstance(origin.source, Parameter) \
-                else self.v(function, origin.source)
+            # the store the correlation found can be in any run of a loop solved apart, whose frames each hold
+            # their own run's
+            node = self.nodes.param[function.root, origin.source.index] if isinstance(origin.source, Parameter) \
+                else self.root_value(function, origin.source)
             if origin.kinds == ANY:
                 self.edge(node, given)
             else:
@@ -6706,7 +7213,7 @@ class _Solver:
 
         candidates = []
         for source, value in op.incoming:
-            incoming_end = self.block_definitions[function, source].end
+            incoming_end = self.block_definitions[function.root, source].end
             if isinstance(incoming_end, ir.Branch) and incoming_end.value == value and incoming_end.yes != incoming_end.no:
                 taken = incoming_end.yes == predecessor
                 known = taken if incoming_end.condition == end.condition else (
@@ -6725,7 +7232,7 @@ class _Solver:
             prior = predecessors[source][0]
             if prior in seen:
                 break
-            prior_end = self.block_definitions[function, prior].end
+            prior_end = self.block_definitions[function.root, prior].end
             if isinstance(prior_end, ir.Branch) and prior_end.yes != prior_end.no:
                 found.append(predicate(prior_end.value, prior_end.yes == source, prior_end.condition))
             path.append(prior)
@@ -6740,7 +7247,8 @@ class _Solver:
             if origin not in path or self.exit_bindings.get((function, origin), {}).get(binding) != original:
                 continue
             later = path[path.index(origin) + 1:]
-            if any(self.exit_bindings.get((function, block), {}).get(binding) !=
+            # a block of the path another frame ran has no nodes of its own here
+            if any((function, block) not in self.block_bindings or self.exit_bindings.get((function, block), {}).get(binding) !=
                    self.block_bindings[function, block].get(binding) for block in later):
                 continue
             current = self.exit_bindings[function, predecessor][binding]
@@ -6764,7 +7272,7 @@ class _Solver:
                 self.watch(signal, resume)
 
             self.points.add((function, index, offset))
-            self.effect_graph.operation(function, op)
+            self.effect_graph.operation(function.root, op)
             ran = self.ran.setdefault(function.function, {})
             if id(op) not in ran:
                 ran[id(op)] = op
@@ -6858,8 +7366,9 @@ class _Solver:
                         self.activate_edge(function, index, no)
                 self.watch(self.v(function, value), branch)
             case ir.Return(values, _):
-                self.spread(function, values, ("ret", function))
-                self.add(self.nodes.normal_return[function], {Primitive.TRUE})
+                # a frame's return is its context's
+                self.spread(function, values, ("ret", function.root))
+                self.add(self.nodes.normal_return[function.root], {Primitive.TRUE})
 
     # ---- builtins ----
 
@@ -6969,6 +7478,9 @@ class _Solver:
         return value
 
     def context_site(self, constructor: int, context: Context) -> int:
+        # the runs of a loop solved apart build their tables at one site, as the loop does: a table each run built
+        # apart would be as many tables to everything the loop hands them to
+        context = context.root
         found = self.context_sites.get((constructor, context))
         if found is not None:
             return found
@@ -6985,6 +7497,7 @@ class _Solver:
         return found
 
     def builtin_site(self, key: tuple) -> int:
+        key = tuple(part.root if isinstance(part, Context) else part for part in key)
         found = self.builtin_sites.get(key)
         if found is None:
             found = self.builtin_sites[key] = self.first_builtin_site - len(self.builtin_sites)
@@ -7559,7 +8072,10 @@ class _Solver:
                 case int() if not isinstance(k, bool):
                     self.add(self.table_keys(site), NUMBER)
                     position = _position(Num(k))
-                    self.add(self.elements(site) if position is None else self.position(site, position), held)
+                    if position is not None:
+                        self.add(self.position(site, position), held)
+                    else:
+                        self.add(self.beyond(site) if k > POSITION_KEYS << 16 else self.elements(site), held)
                 case _:
                     self.add(self.table_keys(site), {constant(k)})
                     self.add(self.others(site), held)
@@ -7917,7 +8433,9 @@ def _published(solver: _Solver, constructors: Mapping[int, int], retired: Set[Co
             if type(context) is not Context:
                 continue
             if bundle[0] == "b":
-                sets.bundle_positions[context, bundle[2], key.position] = held
+                # a frame's facts are its context's
+                at = (context.root, bundle[2], key.position)
+                sets.bundle_positions[at] = solver.joined(sets.bundle_positions.get(at, 0), held)
             else:
                 sets.context_results[context, key.position] = held
             if escaping and (tops := _escaped_kinds(solver, held)):
@@ -7938,7 +8456,8 @@ def _published(solver: _Solver, constructors: Mapping[int, int], retired: Set[Co
             # a function's values are joined from its contexts' (_finish), as only some are joined as the solve runs
             case V(function, value):
                 if type(function) is Context:
-                    sets.context_values[function, value] = held
+                    found = (function.root, value)
+                    sets.context_values[found] = solver.joined(sets.context_values.get(found, 0), held)
             case Field(site, name):
                 published = (constructors.get(site, site), name)
                 sets.fields[published] = sets.fields.get(published, 0) | held
@@ -7962,10 +8481,11 @@ def _published(solver: _Solver, constructors: Mapping[int, int], retired: Set[Co
                 if isinstance(function, int):
                     sets.walks[function, loop] = held
             case Coroutines(Context() as frame):
-                sets.coroutine_contexts.add(frame)
+                sets.coroutine_contexts.add(frame.root)
             case AccessHandlers((access, context, at)):
                 name = b"__index" if isinstance(key, IndexHandlers) else b"__newindex"
-                sets.access_handlers[name, access, context, at] = held
+                handled = (name, access, context.root if type(context) is Context else context, at)
+                sets.access_handlers[handled] = solver.joined(sets.access_handlers.get(handled, 0), held)
             case Elem(site) | Strings(site) | Others(site) | Keys(site) | Meta(site) | Lengths(site) | Resized(site) \
                     | Scattered(site) | CoroutineBody(site):
                 family = (_SITE_SETS[type(key)], constructors.get(site, site))
@@ -7974,7 +8494,9 @@ def _published(solver: _Solver, constructors: Mapping[int, int], retired: Set[Co
         if bundle[0] == "ret" and type(bundle[1]) is Context and bundle[1] not in retired:
             sets.return_counts[bundle[1]] = count
         elif bundle[0] == "b" and type(bundle[1]) is Context and bundle[1] not in retired:
-            sets.call_counts[bundle[1], bundle[2]] = count
+            counted = (bundle[1].root, bundle[2])
+            joined = sets.call_counts.get(counted)
+            sets.call_counts[counted] = count if joined is None else joined.join(count)
     return sets
 
 
@@ -8121,7 +8643,12 @@ def _finish(solver: _Solver) -> ValueFlow:
         sets.lookups[key] = sets.lookups.get(key, 0) | gave
     for k, gave in escaped_found.items():
         sets.escaped_lookups[k, ir.IndexMode.LUA] = sets.escaped_lookups.get((k, ir.IndexMode.LUA), 0) | gave
-    sets.context_values.update(folded_values)
+    # a call folded the same in every frame of a context, as in every context: the tables it makes, each the
+    # frame's own site, are its constructor's
+    folded_roots: dict[tuple[Context, ir.Value], int] = {}
+    for (context, value), held in folded_values.items():
+        folded_roots[context.root, value] = folded_roots.get((context.root, value), 0) | held
+    sets.context_values.update(folded_roots)
     for (context, value), held in sets.context_values.items():
         joined = (context.function, value)
         sets.function_values[joined] = sets.function_values.get(joined, 0) | held
@@ -8139,10 +8666,10 @@ def _finish(solver: _Solver) -> ValueFlow:
                      solver.absence.finished(folded_sites), frozenset(solver.initialized),
                      frozenset(solver.invoked), CartNames(frozenset(solver.cart_names), solver.cart_names_unknown),
                      frozenset(key[1] for key in solver.done if key[0] == "function" and key[1] not in retired),
-                     frozenset((key[1], key[2], key[3]) for key in solver.done
+                     frozenset((key[1].root, key[2], key[3]) for key in solver.done
                                if key[0] == "taken edge" and key[1] not in retired),
-                     frozenset(point for point in solver.points if point[0] not in retired),
-                     frozenset(solver.bundles),
+                     frozenset((point[0].root, point[1], point[2]) for point in solver.points if point[0] not in retired),
+                     frozenset((function.root, value) for function, value in solver.bundles),
                      frozenset(constructors.get(site, site) for site in solver.dense_sites),
                      frozenset(constructors.get(site, site) for site in solver.keyed_sites),
                      {site: tuple(part.function if isinstance(part, Context) else part for part in key)
@@ -8202,8 +8729,21 @@ def _own_calls(solver: _Solver) -> tuple[dict[tuple[Context, ir.Value], OwnCall]
             reached = frozenset(called.functions)
             found = callees[bits] = (shared_functions.setdefault(reached, reached), tuple(sorted(called.natives)))
         calls[key] = OwnCall(call.arguments, found[0], found[1])
+    # a frame's calls are its context's, calling all that each frame's calls
+    for (frame, result), own in [(key, own) for key, own in calls.items() if key[0].unrolled]:
+        del calls[frame, result]
+        joined = calls.get((frame.root, result))
+        if joined is not None:
+            functions = own.functions
+            if functions is not None:
+                assert joined.functions is not None, "an operation calls through a value in every frame alike"
+                union = joined.functions | functions
+                functions = shared_functions.setdefault(union, union)
+            own = OwnCall(own.arguments, functions, tuple(sorted(set(joined.builtins) | set(own.builtins))))
+        calls[frame.root, result] = own
     entered: dict[tuple[Context, ir.Value], set[Context]] = {}
-    for caller, result, callee in solver.links:
+    for frame, result, callee in solver.links:
+        caller = frame.root
         functions = calls[caller, result].functions
         if callee == MERGED:
             # a merged call reaches each function in the one context of its own (megamorphic), whose effects are

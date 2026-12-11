@@ -6,7 +6,7 @@ import weakref
 
 import pytest
 
-from lbw import ir, valueflow
+from lbw import ir, unrolling, valueflow
 from lbw.nodes import Context, FunctionsHandled, Lookup, Param
 from lbw.cartfold import Folding
 from lbw.codegen import CartGen
@@ -345,6 +345,133 @@ def test_foreach_callbacks_get_the_elements():
     ''')
     callback = next(info for info in infos.values() if info.node is not None and info.node.name is None)
     assert valueflow.kinds(flow.parameter(callback, 0)) == TAB
+
+
+def named(infos, name) -> valueflow.Fn:
+    return valueflow.Fn(function(infos, name).index)
+
+
+def test_a_loop_over_a_split_list_of_names_gives_each_name_its_own_element():
+    flow, infos = solved('''
+    function en(n,d) for n,o in ipairs(split(n)) do _ENV[o]=d[n] end end
+    function fa() return 1 end
+    function fb() return "x" end
+    en("aa,bb",{fa,fb})
+    ''')
+    assert flow.global_("aa") == {named(infos, "fa"), Primitive.NIL}
+    assert flow.global_("bb") == {named(infos, "fb"), Primitive.NIL}
+
+
+def test_a_loop_calling_the_functions_a_text_names_passes_each_its_own_arguments():
+    flow, infos = solved('''
+    function fa(x) end
+    function fb(x) end
+    function call(n) for e,n in inext,split(n,")") do local n,e=unpack(split(n,"(",false)) _ENV[n](e) end end
+    call("fa(1)fb(2")
+    ''')
+    assert flow.parameter(function(infos, "fa"), 0) == {Str(b"1")}
+    assert flow.parameter(function(infos, "fb"), 0) == {Str(b"2")}
+
+
+def test_a_numeric_loop_to_a_lists_length_reads_each_position_apart():
+    flow, infos = solved('''
+    function en(s,d) local t=split(s) for i=1,#t do _ENV[t[i]]=d[i] end end
+    function fa() return 1 end
+    function fb() return "x" end
+    en("aa,bb",{fa,fb})
+    ''')
+    assert flow.global_("aa") == {named(infos, "fa"), Primitive.NIL}
+    assert flow.global_("bb") == {named(infos, "fb"), Primitive.NIL}
+
+
+def test_a_loop_left_by_a_break_runs_no_later_run():
+    flow, _infos = solved('''
+    function en(s) for i,k in ipairs(split(s)) do if k=="bb" then break end _ENV[k]=i end end
+    en("aa,bb,cc")
+    ''')
+    assert flow.global_("aa") == {ONE}
+    assert flow.global_("cc") == frozenset()
+
+
+def test_a_loop_writing_the_list_it_walks_reads_what_it_wrote():
+    flow, infos = solved('''
+    function en(s) local t=split(s) for i,k in ipairs(t) do t[i+1]="zz" end end
+    en("aa,bb,cc")
+    ''')
+    assert Str(b"zz") in flow.variable(variable(infos, "en", "k"))
+
+
+def test_a_loop_of_as_many_runs_as_an_access_keeps_names_apart_is_solved_a_run_at_a_time():
+    names = ",".join(f"n{i}" for i in range(valueflow.MEGAMORPHIC))
+    flow, infos = solved(f'''
+    function en(s) for i,k in ipairs(split(s)) do _ENV[k]=i end end
+    en("{names}")
+    function _update() local first = n0 end
+    ''')
+    assert flow.variable(variable(infos, "_update", "first")) == {ONE, Primitive.NIL}
+
+
+def test_a_loop_of_more_runs_than_an_access_keeps_names_apart_solves_the_rest_past_those_as_one():
+    names = ",".join(f"n{i}" for i in range(valueflow.MEGAMORPHIC + 2))
+    flow, infos = solved(f'''
+    function en(s) for i,k in ipairs(split(s)) do _ENV[k]=i end end
+    en("{names}")
+    function _update() local first, last = n0, n{valueflow.MEGAMORPHIC + 1} end
+    ''')
+    assert flow.variable(variable(infos, "_update", "first")) == {ONE, Primitive.NIL}
+    assert Primitive.NUMBER in flow.variable(variable(infos, "_update", "last"))
+
+
+def test_a_loop_naming_keys_of_a_table_no_other_code_can_see_is_solved_as_one():
+    flow, infos = solved('''
+    function made(s) local t={} for i,k in ipairs(split(s)) do t[k]=i end local y=t.aa return t end
+    made("aa,bb")
+    ''')
+    assert ONE not in flow.variable(variable(infos, "made", "y"))
+
+
+def test_a_loop_naming_keys_of_a_table_that_escaped_is_solved_a_run_at_a_time():
+    flow, infos = solved('''
+    function made(s) local t={} _ENV[tostr(rnd())]=t for i,k in ipairs(split(s)) do t[k]=i end local y=t.aa end
+    made("aa,bb")
+    ''')
+    assert flow.variable(variable(infos, "made", "y")) == {ONE, Primitive.NIL}
+
+
+def test_a_loop_over_a_list_of_unknown_length_is_solved_as_one():
+    flow, infos = solved('''
+    function en(t) for i,k in ipairs(t) do _ENV[k]=i end end
+    local t = {} t[rnd(3)] = "aa" en(t)
+    ''')
+    assert flow.global_("aa") == {Primitive.NUMBER}
+
+
+def unrolled_loops(src: str) -> dict[str, int]:
+    """By function name, how many of its loops the solve follows a run at a time (unrolling.loop_shapes)."""
+    tree = parse(src)
+    res = resolve(tree)
+    functions = solving(tree, res)[1]
+    infos = valueflow._infos(res)
+    found = {infos[index].node.name: len(unrolling.loop_shapes(lowered)) for index, lowered in functions.items()
+             if infos[index].node is not None}
+    return {name: count for name, count in found.items() if count}
+
+
+def test_only_loops_naming_something_by_their_element_can_be_solved_a_run_at_a_time():
+    assert unrolled_loops('''
+    function names(n,d) for n,o in ipairs(split(n)) do _ENV[o]=d[n] end end
+    function calls(s) for n in all(split(s)) do _ENV[n]() end end
+    function elements(l) for f in all(l) do f() end end
+    function reads(s) local t={} for k in all(split(s)) do add(t,_ENV[k]) end return t end
+    function made(s) local t={} for i,k in ipairs(split(s)) do t[k]=i end return t end
+    function nested(s) for row in all(split(s,"|",false)) do for k in all(split(row)) do _ENV[k]=row end end end
+    function positions(s) local t={} for i,k in ipairs(split(s)) do t[i]=k end return t end
+    function fields(l) for o in all(l) do o.x+=1 end end
+    function methods(l) for o in all(l) do o.update(o) end end
+    function closures(l) for o in all(l) do local f=function() return o end f() end end
+    function kept(s) local t={} for k in all(split(s)) do t[k]=true end return t.aa end
+    function keys(t,o) for k,v in pairs(t) do o[k]=v end end
+    ''') == {"names": 1, "calls": 1, "reads": 1, "made": 1, "nested": 1}
 
 
 def test_each_result_of_a_call_is_told_apart():

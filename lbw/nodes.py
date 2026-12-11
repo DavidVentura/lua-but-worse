@@ -23,19 +23,48 @@ class EntryMode(Enum):
 
 
 @dataclass(frozen=True)
+class Iteration:
+    """One run of a loop's body the solve follows apart (unrolled): the index-th, or for the loop's last index
+    every run from that one on."""
+    loop: int
+    index: int
+
+
+@dataclass(frozen=True)
 class Context:
     function: int
     site: tuple[object, ...]
     entry: EntryMode
+    # the runs of the loops, outermost first, this frame of the context follows apart (Context.run): a frame runs
+    # only those loops' blocks, and is one with its context everywhere the solve's facts leave it
+    unrolled: tuple[Iteration, ...] = ()
     # nearly every solver node is keyed by a context, and a dataclass would hash its fields, the call site's
     # nested tuple and the enum included, on every lookup
     hashed: int = field(init=False, repr=False, compare=False)
+    # the context itself, which a frame of it is one with, and the frame whose loop runs a frame's run
+    root: Context = field(init=False, repr=False, compare=False)
+    outer: Optional[Context] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "hashed", hash((self.function, self.site, self.entry)))
+        object.__setattr__(self, "hashed", hash((self.function, self.site, self.entry, self.unrolled)))
+        object.__setattr__(self, "root", self)
+        object.__setattr__(self, "outer", None)
 
     def __hash__(self) -> int:
         return self.hashed
+
+    def run(self, loop: int, index: int) -> Context:
+        """This frame's frame of the index-th run of a loop it enters."""
+        found = Context(self.function, self.site, self.entry, self.unrolled + (Iteration(loop, index),))
+        object.__setattr__(found, "root", self.root)
+        object.__setattr__(found, "outer", self)
+        return found
+
+    @property
+    def parent(self) -> Context:
+        """The frame whose loop runs this frame's run."""
+        assert self.outer is not None, "a context runs no loop's run apart"
+        return self.outer
 
 
 # a call's or an operation's key, which a node of what it gives or calls is keyed by
@@ -47,7 +76,7 @@ MergedFrame = tuple[str]
 
 
 def _facts_context(part: object) -> Optional[Context]:
-    return part if isinstance(part, Context) and part.site[0] == "facts" else None
+    return part.root if isinstance(part, Context) and part.site[0] == "facts" else None
 
 
 # a key is the tuple of its parts, so that the family finds it by the parts' tuple and holds no other copy of them
@@ -195,7 +224,7 @@ class InFunction(NodeKey):
 
     def owner(self) -> Optional[Context]:
         function = self.function
-        return function if type(function) is Context and function.site[0] == "facts" else None
+        return function.root if type(function) is Context and function.site[0] == "facts" else None
 
 
 @node_key
@@ -322,6 +351,12 @@ class IterationValue(InFunction):
 
 
 @node_key
+class RootValue(InFunction):
+    """What a value holds in a context and in each frame of it that follows runs of a loop apart."""
+    value: ir.Value
+
+
+@node_key
 class Concat(InFunction):
     result: ir.Value
     step: int
@@ -384,6 +419,11 @@ class AtPosition(ClonedNode):
 
 @node_key
 class Unpositioned(ClonedNode):
+    pass
+
+
+@node_key
+class Beyond(ClonedNode):
     pass
 
 
@@ -1000,6 +1040,7 @@ class Nodes:
         self.called_apart = Family(CalledApart, graph)
         self.call_merged = Family(CallMerged, graph)
         self.iteration_value = Family(IterationValue, graph)
+        self.root_value = Family(RootValue, graph)
         self.concat = Family(Concat, graph)
         self.forwarded = Family(Forwarded, graph)
         self.folded_stored = Family(FoldedStored, graph)
@@ -1009,6 +1050,7 @@ class Nodes:
         self.elem = Family1(Elem, graph)
         self.at_position = Family(AtPosition, graph)
         self.unpositioned = Family1(Unpositioned, graph)
+        self.beyond = Family1(Beyond, graph)
         self.strings = Family1(Strings, graph)
         self.others = Family1(Others, graph)
         self.keys = Family1(Keys, graph)
