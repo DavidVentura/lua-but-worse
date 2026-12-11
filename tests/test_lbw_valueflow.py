@@ -1521,19 +1521,24 @@ def test_calls_of_a_table_made_before_it_has_a_call_handler_reach_the_handler_on
     assert len(flow.parameter(handler, 1)) == 2, flow.parameter(handler, 1)
 
 
-def test_unpack_gives_every_element_of_every_table_it_can_unpack_at_each_position():
+def test_unpack_gives_at_each_position_what_every_table_it_can_unpack_holds_there():
     flow, infos = solved('''
     function main()
       local t=rnd(1)<0.5 and {1,2} or {"a","b","c"}
       local a,b,c,d=unpack(t)
-      return a,b,c,d
+      local e,f=unpack(t, 2)
+      return a,b,c,d,e,f
     end
     ''')
-    for name in "abcd":
-        held = flow.variable(variable(infos, "main", name))
-        assert Primitive.NUMBER in held and (Primitive.STRING in held or Str(b"a") in held), held
-        # both tables have a first and a second element
-        assert (Primitive.NIL in held) == (name in "cd"), held
+    def held(name):
+        return flow.variable(variable(infos, "main", name))
+    # both tables have a first and a second element
+    assert held("a") == {ONE, Str(b"a")}
+    assert held("b") == {Num(2 << 16), Str(b"b")}
+    assert held("c") == {Str(b"c"), Primitive.NIL}
+    assert held("d") == {Primitive.NIL}
+    # started elsewhere, each result can be any element
+    assert held("e") == held("f") == {Primitive.NUMBER, Str(b"a"), Str(b"b"), Str(b"c"), Primitive.NIL}
 
 
 def test_every_key_read_along_a_chain_finds_what_its_tables_hold_whether_or_not_the_chain_merges():

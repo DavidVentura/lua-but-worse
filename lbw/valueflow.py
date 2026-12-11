@@ -5040,6 +5040,14 @@ class _Solver:
                           bool(self.bits_held(self.elements(site)) & self.bits(NIL_VALUE)),
                           self.held(self.nodes.lengths[site])).within(bound)
 
+    def unpacked_at_positions(self, out: list[NodeId], unpacked: NodeId, site: int) -> None:
+        """unpack(t) gives each of out's first positions what site's tables hold at it, and its last every element:
+        gathered first, as every other table's are."""
+        for j in range(REST):
+            self.edge(self.position(site, j + 1), out[j])
+        self.edge(self.elements(site), unpacked)
+        self.edge(unpacked, out[REST])
+
     def unpacked_missing(self, position: Range, target: NodeId, site: int) -> None:
         """target is nil once site's tables can miss the element at position."""
         self.watch(self.missing(position, site), _Bits(lambda _new: self.add_bits(target, self.nil_bit or self.bits(NIL_VALUE))))
@@ -7026,12 +7034,7 @@ class _Solver:
                     self.each_table(args[0], tables)
                     gives(NIL_VALUE)
                 case "unpack":
-                    # every element can be at any position: gathered first, a table's elements are one edge rather than
-                    # one for each position
                     unpacked = self.nodes.unpacked[result]
-                    for j in range(REST + 1):
-                        self.edge(unpacked, out[j])
-                    self.each_table(args[0], lambda s: self.edge(self.elements(s), unpacked))
                     # unpack(t) gives t[1] to t[#t], so a position is nil only where a table can miss that element;
                     # given more arguments, it can start or end anywhere
                     for j in range(REST):
@@ -7040,8 +7043,18 @@ class _Solver:
                     gives(NIL_VALUE, REST)
 
                     def bounded(count: ResultCount) -> None:
-                        if count != ResultCount(1):
-                            gives(NIL_VALUE)
+                        # each of the first results of unpack(t) is what t can hold at its position
+                        if count == ResultCount(1):
+                            if self.once(("unpacked at positions", result)):
+                                self.each_table(args[0], partial(self.unpacked_at_positions, out, unpacked))
+                            return
+                        gives(NIL_VALUE)
+                        # started anywhere, every element can be at any position: gathered first, a table's elements
+                        # are one edge rather than one for each position
+                        if self.once(("unpacked anywhere", result)):
+                            for j in range(REST + 1):
+                                self.edge(unpacked, out[j])
+                            self.each_table(args[0], lambda s: self.edge(self.elements(s), unpacked))
                     self.watch_count(self.bundle_of(args[0]), bounded)
                 case "select":
                     for j in range(REST + 1):
