@@ -553,51 +553,61 @@ _CALLED_WALKS = {kind.builtin: kind for kind in ir.IteratorKind if kind.called}
 _STEP_WALKS = {kind.builtin: kind for kind in ir.IteratorKind if not kind.called}
 
 
-def _called_walk(callee: frozenset, callee_value: bool, walks: dict[str, ir.IteratorKind]) -> Optional[ir.IteratorKind]:
-    """The loop of walks a call whose callee can be what callee holds is, if it can only reach one such builtin, or
-    that and nil through a value: calling nil errors, which the loop then does before it starts."""
-    named = callee - NIL_VALUE if callee_value else callee
-    if len(named) != 1:
-        return None
-    (only,) = named
-    return walks.get(only.name) if isinstance(only, Native) else None
+@dataclass(frozen=True)
+class CallsMade:
+    """How a call was made in one context: the values it called each on its own (_Solver.dispatch), and whether it
+    was merged with the other megamorphic calls, which then made the rest of its calls."""
+    apart: frozenset[AbstractValue]
+    merged: bool
 
 
-def call_walk_of(callee: frozenset, callee_value: bool) -> Optional[Walking]:
-    """The loop a call whose results nothing reads is (IterationOrigin.CALL): foreach's, or the call alone. None
-    while what it calls isn't known yet."""
-    if not callee:
-        return None
-    kind = _called_walk(callee, callee_value, ir.EACH_WALKS)
-    return Walking(kind) if kind is not None else CALLING
+def call_walks(made: CallsMade) -> frozenset[Walking]:
+    """The loops a call whose results nothing reads is (IterationOrigin.CALL), one for each value it calls on its own:
+    foreach's, or the call alone; merged, it is the merged call alone, as that makes its calls of foreach. Calling
+    anything else errors before any loop starts, so it is none."""
+    walks = {Walking(ir.EACH_WALKS.get(value.name) if isinstance(value, Native) else None)
+             for value in made.apart if _callable(value)}
+    if made.merged:
+        walks.add(CALLING)
+    return frozenset(walks)
 
 
-def walk_of(callee: Optional[frozenset], callee_value: bool, function: frozenset, control: frozenset,
-            starts_first: bool) -> Optional[Walking]:
-    """The loop a generic for is from what its values can be: callee, what the call its expressions are the results
-    of can call, or None when they aren't one call's, and callee_value whether that call is through a value of the
-    function's; function and control, the first and third of those values. starts_first is whether the control
-    value is the constant 0, the key before inext's first. None while what decides it isn't known yet. A builtin
-    that is called or stepped with through a value that may be nil is still its loop: the loop starts by testing
-    that value, as calling nil errors."""
-    if callee is not None:
-        if not callee:
-            return None
-        kind = _called_walk(callee, callee_value, _CALLED_WALKS)
-        if kind is not None:
-            return Walking(kind)
-    named = function - NIL_VALUE
-    # a loop of only nil so far calls nothing yet: taken as a call of whatever it holds, it would stay one once next
-    # came after the nil a lookup of it gives, and not had next come first
-    if not named or not control:
-        return None
-    if len(named) == 1:
-        (only,) = named
-        kind = _STEP_WALKS.get(only.name) if isinstance(only, Native) else None
+def walks_of(callee: Optional[CallsMade], function: CallsMade, control: frozenset[AbstractValue],
+             starts_first: bool) -> frozenset[Walking]:
+    """The loops a generic for is, one for each value it can be: callee, how the call its expressions are the results
+    of was made, or None when they aren't one call's; function, how a call of the first of those values would be
+    made, and control, what the third can be. starts_first is whether the control value is the constant 0, the key
+    before inext's first. Each value adds its own loop, so a value gained later adds to the loops rather than
+    changing what one already found: a builtin the call makes on its own is its loop, and anything else called gives
+    the function and control the loop steps with, each function a builtin's step from where that builtin starts and
+    a call of it from anywhere else. A call merged with the megamorphic calls makes its calls through the merged
+    call, so it is no builtin's loop, as the walks' calls are each the builtin's own. What can't be called is no
+    loop, as calling it errors."""
+    walks: set[Walking] = set()
+    stepped = callee is None or callee.merged
+    for value in filter(_callable, callee.apart if callee is not None else frozenset()):
+        kind = _CALLED_WALKS.get(value.name) if isinstance(value, Native) else None
+        if kind is None:
+            stepped = True
+        else:
+            walks.add(Walking(kind))
+    # a function stepped with from no control value yet has nowhere to start
+    if not stepped or not control:
+        return frozenset(walks)
+    if function.merged:
+        walks.add(CALLING)
+    for value in filter(_callable, function.apart):
+        kind = _STEP_WALKS.get(value.name) if isinstance(value, Native) else None
+        if kind is None:
+            walks.add(CALLING)
+            continue
         # next and inext start from the first key given nil, and inext from 0 too
-        if kind is not None and (control == NIL_VALUE or kind == ir.IteratorKind.INEXT and starts_first):
-            return Walking(kind)
-    return CALLING
+        first = kind == ir.IteratorKind.INEXT and starts_first
+        if first or Primitive.NIL in control:
+            walks.add(Walking(kind))
+        if not first and control - NIL_VALUE:
+            walks.add(CALLING)
+    return frozenset(walks)
 
 
 def raw_equality(left: frozenset, right: frozenset, single_sites: set[int]) -> frozenset:
@@ -1862,13 +1872,18 @@ def _schedule(order: WorklistOrder, pending: deque[NodeId], reactions: deque[_Re
 
 
 @dataclass(frozen=True)
+class _Made:
+    """The nodes a call records how it is made in (CallsMade): the values it calls on its own, and TRUE once merged."""
+    apart: NodeId
+    merged: NodeId
+
+
+@dataclass(frozen=True)
 class _CallsApart:
-    """The calls of callees a call reached, each on its own, made once the solve has nothing else to do if still_apart
-    holds then: past it the call is merged, and the merged call makes them."""
+    """The calls of callees a call reached, each on its own, which make makes once the solve has nothing else to do if
+    still_apart holds then: past it the call is merged, and the merged call makes them."""
     key: tuple[object, ...]
-    callees: tuple[AbstractValue, ...]
-    args: list[NodeId]
-    result: tuple[object, ...]
+    make: Callable[[], None]
     still_apart: Callable[[], bool]
 
 
@@ -1977,9 +1992,6 @@ class _Solver:
         # what is decided once the solve has nothing else to do (run), each deciding from the sets as they are then
         # what it does, which runs once every one has decided
         self.at_rest: list[Callable[[], Optional[Callable[[], None]]]] = []
-        # the generic fors found to be a builtin's loop from what values can still gain, whose loop is decided once
-        # nothing else is left to decide (start_iteration), every one from the same sets
-        self.loops_at_rest: list[Callable[[], Optional[Callable[[], None]]]] = []
         # what the evaluator gave each builtin call it folded, and those that took the builtin's own model too
         self.builtin_folds: dict[tuple[object, ...], Evaluation] = {}
         self.generic_builtins: set[tuple[object, ...]] = set()
@@ -2151,6 +2163,9 @@ class _Solver:
         self.starts: dict[tuple[int, ir.Value], ir.IterationStart[ir.Solved]] = {
             (index, op.result): op for index, lowered in functions.items() for block in lowered.blocks
             for op in block.operations if isinstance(op, ir.IterationStart)}
+        # by function and result, the calls a generic for's values or foreach's loop come from, whose loops are those of
+        # how the call is made (start_iteration)
+        self.loop_calls = frozenset((index, op.call) for (index, _), op in self.starts.items() if op.call is not None)
         # by function and result, the calls made where the IR has them, which a generic for's start looks up
         self.made: dict[int, dict[ir.Value, ir.Call[ir.Solved]]] = {}
         self.block_definitions: dict[tuple[Context, int], ir.Block[ir.Solved]] = {}
@@ -2825,7 +2840,7 @@ class _Solver:
         effects = self.effect_graph.graph
         ran = False
         while (self.pending or self.reactions or self.count_pending or self.top_pending or self.apart or self.at_rest
-               or self.growing or self.loops_at_rest or self.absence.busy() or effects.busy()):
+               or self.growing or self.absence.busy() or effects.busy()):
             ran = True
             if not (self.pending or self.reactions or self.count_pending):
                 if self.top_pending:
@@ -2854,9 +2869,6 @@ class _Solver:
                     continue
                 if self.apart:
                     self.make_apart()
-                    continue
-                if self.loops_at_rest:
-                    self.decide_loops()
                     continue
                 # last: what the effects pass on doesn't change what the solve holds, and passing it on once the rest
                 # is at rest passes each item along each edge once
@@ -4021,8 +4033,7 @@ class _Solver:
         rank = heapq.heappop(self.apart_ranks)
         waiting = [calls for calls in self.apart.pop(rank) if calls.still_apart()]
         for calls in waiting:
-            for callee in calls.callees:
-                self.invoke(calls.key, callee, calls.args, calls.result)
+            calls.make()
 
     @classmethod
     def apart_rank(cls, key: tuple[object, ...]) -> tuple[int, str, int, int]:
@@ -4045,7 +4056,7 @@ class _Solver:
         return self.handled[function, operation]
 
     def method_call(self, key: tuple, access: tuple, receivers: NodeId, name: bytes, method: NodeId, args: list[NodeId],
-                    result: tuple):
+                    result: tuple, made: Optional[_Made] = None):
         """Calls what method holds, which the access of key access read under name from receivers, with the receiver
         first. What a site's tables hold under name, themselves or along their __index tables, is called with only
         that site's tables first: called with every table receivers can hold, each object's own method, called over
@@ -4064,9 +4075,12 @@ class _Solver:
                 merged = True
                 # only whether it merged matters from here, and the watchers keep the set for the rest of the solve
                 callees.clear()
+                if made is not None:
+                    self.add(made.merged, {Primitive.TRUE})
                 self.megamorphic(key, method, args, result, ANY)
                 return
-            self.keep_apart(_CallsApart(key, tuple(new), given, result, lambda: not merged))
+            self.keep_apart(_CallsApart(key, partial(self.invoke_all, key, tuple(new), given, result, made),
+                                        lambda: not merged))
         self.watch(self.nodes.index_results[access], lambda new: call(new, args))
 
         def sites(new):
@@ -4099,9 +4113,28 @@ class _Solver:
         return loaded is not None and other is not None and loaded[1] == other[1]
 
     def invoke_each(self, key: tuple, callee: NodeId, args: list[NodeId], result: tuple,
-                    accept: int = ANY, megamorphic: int = MEGAMORPHIC):
+                    accept: int = ANY, megamorphic: int = MEGAMORPHIC, made: Optional[_Made] = None):
         """Calls each value callee holds of the lattice kinds accept holds, merged with the other megamorphic calls
-        past megamorphic of them."""
+        past megamorphic of them. made gets how the call was made."""
+        def merge() -> None:
+            if made is not None:
+                self.add(made.merged, {Primitive.TRUE})
+            self.megamorphic(key, callee, args, result, accept)
+        self.dispatch(key, callee, accept, megamorphic,
+                      lambda callees: self.invoke_all(key, callees, args, result, made), merge)
+
+    def invoke_all(self, key: tuple[object, ...], callees: tuple[AbstractValue, ...], args: list[NodeId],
+                   result: tuple[object, ...], made: Optional[_Made]) -> None:
+        if made is not None:
+            self.add(made.apart, frozenset(callees))
+        for callee in callees:
+            self.invoke(key, callee, args, result)
+
+    def dispatch(self, key: tuple[object, ...], callee: NodeId, accept: int, megamorphic: int,
+                 apart: Callable[[tuple[AbstractValue, ...]], None], merge: Callable[[], None]) -> None:
+        """How a call of what callee holds is made: apart gets the values of the lattice kinds accept holds it calls
+        each on its own, once the solve rests and only while the call is still apart, and merge runs once, when it
+        reaches more than megamorphic functions and tables, past which the call is merged instead."""
         # what callee holds that can't be called, the tables an __index holds say, doesn't make a call megamorphic
         reached: set[AbstractValue] = set()
         merged = False
@@ -4129,9 +4162,9 @@ class _Solver:
                 # only whether it merged matters from here, and the watcher keeps the set for the rest of the solve
                 reached.clear()
                 self.unfollow(watcher)
-                self.megamorphic(key, callee, args, result, accept)
+                merge()
                 return
-            self.keep_apart(_CallsApart(key, tuple(accepted), args, result, lambda: not merged))
+            self.keep_apart(_CallsApart(key, partial(apart, tuple(accepted)), lambda: not merged))
         watcher = id(react)
         self.watch(callee, react)
 
@@ -5807,8 +5840,13 @@ class _Solver:
                 raise AssertionError(op.target)
         self.own_calls[function, op.result] = own
         self.effect_graph.own_call(function, op.result, op.arguments, own.builtin, own.callees)
+        # how the call is made decides the loops of the generic for or foreach it starts (start_iteration)
+        made = _Made(self.nodes.called_apart[function, op.result], self.nodes.call_merged[function, op.result]) \
+            if (function.function, op.result) in self.loop_calls else None
         match op.target:
             case ir.Direct(callee):
+                if made is not None:
+                    self.add(made.apart, {Fn(callee)})
                 self.invoke(key, Fn(callee), args, result, through_value=False)
             case ir.Indirect(callee):
                 # o.m(o, ...) is o:m(...) when both are the same value
@@ -5816,17 +5854,19 @@ class _Solver:
                 if looked_up is not None and op.arguments.prefix \
                         and self.same_value(function, looked_up.owner, op.arguments.prefix[0]):
                     self.method_call(key, ("load", function, callee), self.v(function, op.arguments.prefix[0]),
-                                     looked_up.name, self.v(function, callee), args, result)
+                                     looked_up.name, self.v(function, callee), args, result, made)
                 else:
-                    self.invoke_each(key, self.v(function, callee), args, result)
+                    self.invoke_each(key, self.v(function, callee), args, result, made=made)
             case ir.Method(name):
                 method = self.nodes.method[function, op.result]
                 if isinstance(function, Context):
                     self.edge(method, self.nodes.method[function.function, op.result])
                 receivers = self.v(function, op.arguments.prefix[0])
                 self.read(key, receivers, self.constant_node(frozenset({Str(name)})), method, ir.IndexMode.LUA)
-                self.method_call(key, key, receivers, name, method, args, result)
+                self.method_call(key, key, receivers, name, method, args, result, made)
             case ir.Builtin(name):
+                if made is not None:
+                    self.add(made.apart, {Native(name)})
                 arity = ResultCount(len(op.arguments.prefix)) if op.arguments.tail is None else VARYING
                 if op.arguments.tail is not None and op.arguments.tail in self.handed_calls(function.function):
                     self.handed[key] = ("call", function, op.arguments.tail)
@@ -6062,71 +6102,46 @@ class _Solver:
                 return self.constant_node(frozenset({Fn(callee)}))
         raise AssertionError(call.target)
 
-    def decide_loops(self) -> None:
-        """The loops of the generic fors waiting for the solve to rest (start_iteration), each from what its values
-        hold now, before any of them is taken."""
-        deciding, self.loops_at_rest = self.loops_at_rest, []
-        decided = [decide() for decide in deciding]
-        for take in decided:
-            if take is not None:
-                take()
-
     def start_iteration(self, function: Context, op: ir.IterationStart[ir.Solved]):
-        """Finds in this context which loop the generic for is, from what its values can be (walk_of), and gives its
-        start the table such a loop walks. A builtin's loop found from values that can still gain is only taken once
-        nothing else is left to decide: those values holding the builtin alone part way, a loop taken then would stay
-        that builtin's beside the call it is once they gain, as the solve can't undo what the loop found, and whether
-        it took it would hang on the order the solve takes its work in. A call of a function or builtin by name holds
-        what it calls from the start, and calling is no builtin's loop whatever the values gain."""
+        """Finds in this context which loops the generic for is, one for each value its call and step function are
+        made with on their own (walks_of), and gives its start the table such a loop walks. A builtin's loop is that
+        builtin called on its own, so the loops follow how the calls are made: those the solve keeps apart are made
+        once it rests, and a call merged with the megamorphic calls makes them through the merged call instead. A
+        value gained later only adds its loop, so what was found stands whichever order the solve takes its work
+        in."""
         lowered = self.functions[function]
         walking = self.nodes.loop_walks[function, op.loop]
         self.edge(walking, self.nodes.loop_walks[function.function, op.loop])
         call = self.iteration_call(function, op)
-        callee = self.callee_node(function, call) if call is not None else None
-        callee_value = call is not None and isinstance(call.target, ir.Indirect)
-        functions, controls = self.v(function, op.function), self.v(function, op.control)
+        called = _Made(self.nodes.called_apart[function, call.result], self.nodes.call_merged[function, call.result]) \
+            if call is not None else None
+        controls = self.v(function, op.control)
+        # the step is a call of the function with the state and control (step_iteration), made as any call of it is
+        stepping = _Made(self.nodes.called_apart[function, op.result], self.nodes.call_merged[function, op.result])
+        if op.origin == ir.IterationOrigin.FOR:
+            self.dispatch(("step", function, op.result), self.v(function, op.function), ANY, MEGAMORPHIC,
+                          lambda callees: self.add(stepping.apart, frozenset(callees)),
+                          lambda: self.add(stepping.merged, {Primitive.TRUE}))
         zero = lowered.constants.get(op.control)
         starts_first = type(zero) is int and zero == 0
 
-        def found_now() -> Optional[Walking]:
-            if op.origin == ir.IterationOrigin.CALL:
-                assert callee is not None, "a call's loop is of the call"
-                return call_walk_of(self.held(callee), callee_value)
-            return walk_of(self.held(callee) if callee is not None else None, callee_value, self.held(functions),
-                           self.held(controls), starts_first)
-        named = call is not None and not isinstance(call.target, (ir.Indirect, ir.Method))
-        waiting = False
-
-        def take(found: Walking) -> None:
-            self.add(walking, {found})
-
-        def decide() -> Optional[Callable[[], None]]:
-            nonlocal waiting
-            waiting = False
-            # a context retired meanwhile finds nothing more: the context its calls left it for finds it
-            if function in self.retired:
-                return None
-            found = found_now()
-            return None if found is None else partial(take, found)
+        def made(nodes: _Made) -> CallsMade:
+            return CallsMade(self.held(nodes.apart), bool(self.held(nodes.merged)))
 
         def classify(_new):
-            nonlocal waiting
-            found = found_now()
-            if found is None:
+            if op.origin == ir.IterationOrigin.CALL:
+                assert called is not None, "a call's loop is of the call"
+                self.add(walking, call_walks(made(called)))
                 return
-            if found == CALLING or named and found.kind is not None and found.kind.called:
-                take(found)
-                return
-            if not waiting:
-                waiting = True
-                self.loops_at_rest.append(decide)
-        # a call's loop is decided by what it calls alone
+            self.add(walking, walks_of(made(called) if called is not None else None, made(stepping),
+                                       self.held(controls), starts_first))
+        # a call's loop is decided by how the call is made alone
         deciding: tuple[NodeId, ...]
         if op.origin == ir.IterationOrigin.CALL:
-            assert callee is not None, "a call's loop is of the call"
-            deciding = (callee,)
+            assert called is not None, "a call's loop is of the call"
+            deciding = (called.apart, called.merged)
         else:
-            deciding = (functions, controls) if callee is None else (functions, controls, callee)
+            deciding = (stepping.apart, stepping.merged, controls) + ((called.apart, called.merged) if called else ())
         for node in deciding:
             self.watch(node, classify)
 

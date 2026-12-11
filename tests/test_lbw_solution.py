@@ -43,12 +43,15 @@ def test_what_the_solve_finds_is_the_same_in_any_order_it_takes_its_work_in(cart
         assert to_json(other) == to_json(queued), order
 
 
-# each holds foreach alone until the concatenation naming the field the other function is stored under gives its
-# text, once the solve rests; walk holds foreach alone throughout
+# each holds foreach alone and it pairs alone until the concatenation naming the field the other function is stored
+# under gives its text, once the solve rests; walk holds foreach alone throughout, and odd pairs and a number, which
+# can't be called
 LATE_CALLEE = '''
 g = {}
 function h(x) end
-function name(n) g["f"..n] = h end
+function step(t, k) return nil end
+function iter(t) return step, t, nil end
+function name(n) g["f"..n] = h g["i"..n] = iter end
 function _update()
     name(1)
 end
@@ -57,15 +60,40 @@ function _init()
     each({1, 2}, h)
     local walk = foreach
     walk({1, 2}, h)
+    local it = g.i1 or pairs
+    for k, v in it({1, 2}) do h(v) end
+    local odd = rnd() < 0.5 and 1 or pairs
+    for k, v in odd({1, 2}) do h(v) end
 end
 '''
 
 
-def test_a_loop_is_a_builtins_once_its_values_can_gain_nothing_more_before_the_solve_rests():
+def test_a_loop_is_the_loop_of_each_value_its_callee_holds_whichever_order_the_solve_takes_its_work_in():
     for order in (Worklist.QUEUED, Worklist.REVERSED, Shuffled(1), Shuffled(2)):
         found = dump(EVALUATOR, LATE_CALLEE, "late", [], order)
-        assert sorted(found.sets["walk"].values(), key=sorted) == [frozenset({"walk:ALL"}),
-                                                                   frozenset({"walk:calling"})], order
+        assert sorted(found.sets["walk"].values(), key=sorted) == [
+            frozenset({"walk:ALL"}), frozenset({"walk:ALL", "walk:calling"}),
+            frozenset({"walk:NEXT", "walk:PAIRS", "walk:calling"}), frozenset({"walk:PAIRS"})], order
+
+
+# each holds foreach and next among more than MEGAMORPHIC functions, so the statement's call and the loop's step are
+# merged with the other megamorphic calls, which make their calls of foreach and next
+MANY = [f"f{i}" for i in range(MEGAMORPHIC + 1)]
+MERGED_CALLEE = "\n".join(f"function {name}() end" for name in MANY) + f'''
+fs = {{foreach, next, {", ".join(MANY)}}}
+function h(x) end
+function _init()
+    local each = fs[flr(rnd(#fs)) + 1]
+    each({{1, 2}}, h)
+    for k, v in each, {{1, 2}} do h(v) end
+end
+'''
+
+
+def test_a_loop_whose_call_is_merged_is_the_merged_call_alone_whichever_order_the_solve_takes_its_work_in():
+    for order in (Worklist.QUEUED, Worklist.REVERSED, Shuffled(1), Shuffled(2)):
+        found = dump(EVALUATOR, MERGED_CALLEE, "merged", [], order)
+        assert sorted(found.sets["walk"].values(), key=sorted) == [frozenset({"walk:calling"})] * 2, order
 
 
 # names and the nil a miss gives fill an access's keys up to MEGAMORPHIC, and a number takes them past it

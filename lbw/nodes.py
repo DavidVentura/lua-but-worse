@@ -306,6 +306,16 @@ class LoopWalks(InFunction):
 
 
 @node_key
+class CalledApart(InFunction):
+    call: ir.Value
+
+
+@node_key
+class CallMerged(InFunction):
+    call: ir.Value
+
+
+@node_key
 class IterationValue(InFunction):
     result: ir.Value
     position: int
@@ -987,6 +997,8 @@ class Nodes:
         self.method = Family(Method, graph)
         self.operator = Family(Operator, graph)
         self.loop_walks = Family(LoopWalks, graph)
+        self.called_apart = Family(CalledApart, graph)
+        self.call_merged = Family(CallMerged, graph)
         self.iteration_value = Family(IterationValue, graph)
         self.concat = Family(Concat, graph)
         self.forwarded = Family(Forwarded, graph)
