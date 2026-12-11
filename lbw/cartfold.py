@@ -19,7 +19,8 @@ from typing import Callable, Optional, Sequence, Union
 
 from . import ast
 from .builtin_facts import BUILTINS
-from .evaluate import COMPILE, Evaluation, Evaluator, Folded, FoldedTable, Globals, constructor_sizes, item_key
+from .evaluate import COMPILE, Build, Evaluation, Evaluator, Folded, FoldedTable, Handles, StartReply, StartRequest, \
+    constructor_sizes, item_key, same, tables_within
 from .resolve import EnvRef, FunctionInfo, GlobalRef, LocalRef, Resolution, UpvalueRef, is_constant_glyph
 
 # builtins with their own state or whose values can't be read back as constants: coroutines and metatables
@@ -413,7 +414,19 @@ def literal_node(value: Folded, line: int) -> ast.Expr:
         return ast.String(line, value)
     assert isinstance(value, FoldedTable), value
     return ast.Table(line, tuple(ast.TableField(None, literal_node(item, line)) for item in value.array)
-                     + tuple(ast.TableField(literal_node(key, line), literal_node(item, line)) for key, item in value.hash))
+                     + tuple(ast.TableField(literal_node(key, line), literal_node(item, line)) for key, item in value.hash),
+                     value.sizes)
+
+
+def seed_builder(index: int) -> str:
+    """The global of the folding cart's function assigning the seed at `index` its value: no cart's name, as no
+    name has a space."""
+    return f"lbw seed {index}"
+
+
+def has_table_keys(table: FoldedTable) -> bool:
+    """Whether a table within `table` has a table as a key: one only its own constructor's lookups would find."""
+    return any(isinstance(key, FoldedTable) for inner in tables_within((table,)) for key, _ in inner.hash)
 
 
 @dataclass
@@ -439,6 +452,8 @@ class CartFolder:
     anywhere: frozenset[str] = frozenset()
     library: Optional[tuple[Path, dict[str, int]]] = None
     child: Optional[_Child] = None
+    # the tables the child keeps for calls at the start, which die with it
+    kept: Handles = field(default_factory=Handles)
     folded: dict[tuple[str, tuple[tuple[type, Folded], ...]], Optional[Evaluation]] = field(default_factory=dict)
 
     def folds(self, name: str) -> bool:
@@ -456,7 +471,7 @@ class CartFolder:
 
     def ask(self, name: str, args: tuple[Folded, ...]) -> Optional[Evaluation]:
         _, globals_at = self.built()
-        match self.request((globals_at[name], args, None), ()):
+        match self.request((globals_at[name], args, None)):
             case None:
                 return None
             case Evaluation() as evaluation:
@@ -469,30 +484,53 @@ class CartFolder:
         """A call at the start of the cart with each of the cart's `data_globals` the folding cart has given its
         value in `values`, nil where it has none: what it gives and does, and the globals it changed with what it
         left there. Tables given stay the very objects they were where the call left them as they were; only the
-        values of globals in `changing` may change."""
+        values of globals in `changing` may change. Each table given is one the folding cart's code made: a seed's,
+        built by its constructor there, or one an earlier call left, which the child kept."""
+        # the evaluator calls the folding cart's functions with scalars, which is all its analysis sees them given
+        if any(isinstance(arg, FoldedTable) for arg in args):
+            return None
         _, globals_at = self.built()
-        # every one, so what an earlier call left is gone
-        indices = {index: values.get(global_name) for global_name, index in globals_at.items()
-                   if global_name in data_globals}
-        reply = self.request((globals_at[name], args, (indices, frozenset(globals_at[n] for n in changing
-                                                                          if n in globals_at))),
-                             tables_within(tuple(value for _, value in sorted(indices.items()))))
-        match reply:
-            case None:
+        # what the child keeps is gone with a child that died, so it starts first
+        if self.child is None:
+            self.spawn()
+        builds: dict[int, Build] = {}
+        for global_name, value in sorted(values.items(), key=lambda item: item[0]):
+            if not isinstance(value, FoldedTable) or id(value) in self.kept.handles or id(value) in builds:
+                continue
+            seed = next((index for index, (seeded, seed_value) in enumerate(self.seeds)
+                         if seeded == global_name and same(seed_value, value)), None)
+            # a table an earlier call left, which a child that died kept
+            if seed is None or has_table_keys(value):
                 return None
-            case (Evaluation() as evaluation, Globals() as written):
-                pass
-            case _:
-                raise AssertionError(f"the folding cart replied {reply!r} to a call at the start")
+            builds[id(value)] = Build(globals_at[seed_builder(seed)], globals_at[global_name], value)
+        # every one, so what an earlier call left is gone
+        given = {index: values.get(global_name) for global_name, index in globals_at.items()
+                 if global_name in data_globals}
+        request = StartRequest(tuple(builds.values()), given,
+                               frozenset(globals_at[n] for n in changing if n in globals_at))
+        reply = self.request((globals_at[name], args, request))
+        if reply is None:
+            return None
+        assert isinstance(reply, StartReply), f"the folding cart replied {reply!r} to a call at the start"
+        for build, handles in zip(request.builds, reply.built):
+            for table, handle in zip(tables_within((build.table,)), handles, strict=True):
+                self.kept.name(handle, table)
+        for handle, table in reply.kept.items():
+            self.kept.name(handle, table)
+        if reply.outcome is None:
+            return None
+        evaluation, written = reply.outcome
         names = {index: name for name, index in globals_at.items()}
         return evaluation, {names[index]: value for index, value in written.written.items()}
 
-    def request(self, request: "_Request", given_tables: Sequence[FoldedTable]) -> object:
+    def request(self, request: "_Request") -> object:
         """What the child replies, unpickled: what serve() sends back."""
         self.built()
         child = self.child or self.spawn()
+        sent = io.BytesIO()
+        _KnownPickler(sent, self.kept, frozenset(), []).dump(request)
         try:
-            write_message(child.requests, pickle.dumps(request))
+            write_message(child.requests, sent.getvalue())
             reply = read_message(child.replies)
         except BrokenPipeError:
             reply = None
@@ -501,7 +539,7 @@ class CartFolder:
             self.evaluator.unanswered_folds += 1
             self.close()
             return None
-        return _GivenUnpickler(io.BytesIO(reply), given_tables).load()
+        return _KnownUnpickler(io.BytesIO(reply), self.kept, built_tables(request[2])).load()
 
     def built(self) -> tuple[Path, dict[str, int]]:
         if self.library is None:
@@ -509,8 +547,14 @@ class CartFolder:
         return self.library
 
     def build(self) -> tuple[Path, dict[str, int]]:
-        seeds = tuple(ast.Assign(0, (ast.Name(0, name),), (literal_node(value, 0),)) for name, value in self.seeds)
-        chunk = ast.Block(seeds + tuple(copy.deepcopy(self.statements[n]) for n in sorted(self.statements)))
+        # each seed assigned by a function of its own, which the main chunk calls in order and the child calls
+        # again to build a seed's table afresh for a call at the start
+        builders = tuple(ast.Assign(0, (ast.Name(0, seed_builder(index)),), (ast.Function(
+            0, (), False, ast.Block((ast.Assign(0, (ast.Name(0, name),), (literal_node(value, 0),)),)),
+            seed_builder(index)),)) for index, (name, value) in enumerate(self.seeds))
+        seeding = tuple(ast.CallStmt(0, ast.Call(0, ast.Name(0, seed_builder(index)), ()))
+                        for index in range(len(self.seeds)))
+        chunk = ast.Block(builders + seeding + tuple(copy.deepcopy(self.statements[n]) for n in sorted(self.statements)))
         c, globals_at = self.compile_chunk(chunk)
         c += f"\nrt_value* {GLOBALS_ACCESSOR}(void) {{ return G; }}\nvoid {START}(void) {{ run_main(); }}\n"
         digest = hashlib.sha256(" ".join(COMPILE).encode() + self.evaluator.lib._name.encode() + c.encode())
@@ -556,6 +600,7 @@ class CartFolder:
         os.kill(self.child.pid, signal.SIGKILL)
         os.waitpid(self.child.pid, 0)
         self.child = None
+        self.kept = Handles()
 
 
 def read_message(fd: int) -> Optional[bytes]:
@@ -581,71 +626,74 @@ def write_message(fd: int, data: bytes) -> None:
 
 
 # what the compiler asks the child: the index in G of the function to call, its arguments, and for a call at the
-# start the value of each global by its index there, with the indices of those whose tables may change
-_Request = tuple[int, tuple[Folded, ...], Optional[tuple[dict[int, Folded], frozenset[int]]]]
+# start what it is given
+_Request = tuple[int, tuple[Folded, ...], Optional[StartRequest]]
 
 
-class _GivenPickler(pickle.Pickler):
-    """Pickles each of the tables a call was given as where it is among them."""
+class _Known(Enum):
+    # a table both ends know by its handle
+    HANDLE = auto()
+    # a table within the builds of the request the reply is for, by where tables_within finds it among them
+    BUILT = auto()
 
-    def __init__(self, file: io.BytesIO, given: list[FoldedTable]):
+
+class _KnownPickler(pickle.Pickler):
+    """Pickles each table both ends know as what names it, but the tables of handles in `fresh`, which the other
+    end learns of here."""
+
+    def __init__(self, file: io.BytesIO, known: Handles, fresh: frozenset[int], built: Sequence[FoldedTable]):
         super().__init__(file)
-        self.positions = {id(table): i for i, table in enumerate(given)}
+        self.known = known
+        self.fresh = fresh
+        self.built = {id(table): position for position, table in enumerate(built)}
 
-    def persistent_id(self, obj: object) -> Optional[int]:
-        return self.positions.get(id(obj)) if isinstance(obj, FoldedTable) else None
+    def persistent_id(self, obj: object) -> Optional[tuple[_Known, int]]:
+        if not isinstance(obj, FoldedTable):
+            return None
+        if id(obj) in self.built:
+            return _Known.BUILT, self.built[id(obj)]
+        handle = self.known.handles.get(id(obj))
+        return None if handle is None or handle in self.fresh else (_Known.HANDLE, handle)
 
 
-class _GivenUnpickler(pickle.Unpickler):
-    """Unpickles what _GivenPickler pickled as a given table as that table, the compiler's own."""
+class _KnownUnpickler(pickle.Unpickler):
+    """Unpickles what _KnownPickler pickled as a name as the table this end knows by it."""
 
-    def __init__(self, file: io.BytesIO, given: Sequence[FoldedTable]):
+    def __init__(self, file: io.BytesIO, known: Handles, built: Sequence[FoldedTable]):
         super().__init__(file)
-        self.given = given
+        self.known = known
+        self.built = built
 
     def persistent_load(self, pid: object) -> FoldedTable:
-        assert isinstance(pid, int), pid
-        return self.given[pid]
+        match pid:
+            case (_Known.HANDLE, int(handle)):
+                return self.known.tables[handle]
+            case (_Known.BUILT, int(position)):
+                return self.built[position]
+        raise AssertionError(pid)
+
+
+def built_tables(request: Optional[StartRequest]) -> list[FoldedTable]:
+    return [] if request is None else tables_within(tuple(build.table for build in request.builds))
 
 
 def serve(evaluator: Evaluator, library: Path, console: tuple[str, ...], requests: int, replies: int) -> None:
     cart = evaluator.load_cart(library, GLOBALS_ACCESSOR, START, console)
     write_message(replies, READY)
     while (request := read_message(requests)) is not None:
-        index, args, globals_ = pickle.loads(request)
+        index, args, start = _KnownUnpickler(io.BytesIO(request), cart.kept.names, []).load()
         # the process's own time, so a busy machine changes nothing that folds: SIGVTALRM ends the process
         signal.setitimer(signal.ITIMER_VIRTUAL, CPU_SECONDS)
         results: object
-        given: list[FoldedTable]
-        if globals_ is None:
-            results, given = cart.call(index, args), []
+        fresh: frozenset[int] = frozenset()
+        if start is None:
+            results = cart.call(index, args)
         else:
-            given_values, changing = globals_
-            results = cart.call_with_globals(index, args, given_values, changing)
-            given = tables_within(tuple(value for _, value in sorted(given_values.items())))
+            results = cart.call_at_start(index, args, start)
+            assert isinstance(results, StartReply)
+            fresh = frozenset(results.kept)
         signal.setitimer(signal.ITIMER_VIRTUAL, 0)
-        # the tables it was given go back as where they are among them, so the compiler finds its own
+        # the tables the compiler knows go back as their handles, so it finds its own
         reply = io.BytesIO()
-        _GivenPickler(reply, given).dump(results)
+        _KnownPickler(reply, cart.kept.names, fresh, built_tables(start)).dump(results)
         write_message(replies, reply.getvalue())
-
-
-def tables_within(values: tuple[Folded, ...]) -> list[FoldedTable]:
-    """Every table within `values`, each once, in an order that depends on nothing but what they hold."""
-    found: list[FoldedTable] = []
-    seen: set[int] = set()
-    for value in values:
-        _tables_within(value, seen, found)
-    return found
-
-
-def _tables_within(value: Folded, seen: set[int], found: list[FoldedTable]) -> None:
-    if not isinstance(value, FoldedTable) or id(value) in seen:
-        return
-    seen.add(id(value))
-    found.append(value)
-    for item in value.array:
-        _tables_within(item, seen, found)
-    for key, item in value.hash:
-        _tables_within(key, seen, found)
-        _tables_within(item, seen, found)

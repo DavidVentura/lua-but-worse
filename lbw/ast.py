@@ -4,6 +4,8 @@ assignment of a function with a `self` parameter, compound assignment keeps its 
 from dataclasses import dataclass, field
 from typing import Callable, Iterator, Optional, Union
 
+from .evaluate import LuaSizes
+
 
 @dataclass(frozen=True)
 class Node:
@@ -81,6 +83,9 @@ class TableField:
 @dataclass(frozen=True)
 class Table(Node):
     fields: tuple[TableField, ...]
+    # the sizes Lua gives its parts where they aren't a constructor's own: a table a folded call gave, built again
+    # by a folding cart
+    sizes: Optional[LuaSizes] = None
 
 
 @dataclass(frozen=True)

@@ -10,8 +10,8 @@ from typing import Callable, Optional, Union
 
 from . import ast
 from .cartfold import CartFolder, GlobalAssignment, GlobalUse, NOT_LITERAL, constant_expression, \
-    constant_values, global_assignment, literal, literals, tables_within
-from .evaluate import Evaluation, Folded, FoldedTable, Scalar, same
+    constant_values, global_assignment, literal, literals
+from .evaluate import Evaluation, Folded, FoldedTable, Scalar, same, tables_within
 from .resolve import EnvRef, FunctionInfo, GlobalRef, Resolution
 
 
@@ -183,7 +183,8 @@ def start_folds(start: Start, folder: CartFolder, seeds: tuple[tuple[str, Folded
             name = call.name
             args = literals(call.call.args)
             if all(covered(n) for n in start.uses[name].names):
-                values = {n: known(v) for n, v in env.items()}
+                # what the folding cart's analysis doesn't see a global hold is nil there: the call doesn't name it
+                values = {n: known(v) for n, v in env.items() if covered(n)}
                 done = folder.fold_start(name, args, values, data_globals, state)
                 # a table as a key is one only its own constructor's lookups would find
                 if done is not None and not keyed_by_table(done):

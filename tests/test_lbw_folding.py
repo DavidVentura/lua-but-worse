@@ -557,3 +557,34 @@ def test_the_tables_of_builtin_calls_are_sites_apart_from_the_constructors_folde
     assert any(site < 0 for site in constructors)
     assert solver.builtin_sites
     assert not constructors & set(solver.builtin_sites.values())
+
+
+def test_a_call_at_the_start_reads_the_tables_it_is_given_as_the_folding_cart_laid_them_out(tmp_path, run_cart):
+    # the folding cart keeps names' elements as string handles and steps' as numbers, and props has a hash part:
+    # given tables laid out otherwise would be read as garbage
+    src = '''
+    names = {"easy", "normal", "hard", "impossible"}
+    steps = {3, 1.5, -2, 0.25}
+    props = {x = 4, label = "hi", 7}
+    pick = 1
+    function title()
+      local s = ""
+      for i = 1, #names do
+        if names[i] == names[pick + 1] then s = s .. "*" end
+        s = s .. names[i] .. ","
+      end
+      shown = s .. steps[2] * steps[4] .. steps[3] .. props.x .. props.label .. props[1]
+    end
+    function _init() title() end
+    function main()
+      printh(shown)
+      title()
+      printh(shown)
+      return 0
+    end
+    '''
+    assert direct_calls(lowered(src, "_init")) == []
+    run = run_cart(src, tmp_path, Runner.INIT)
+    assert run.returncode == 0, run.stdout + run.stderr
+    folded, ran = run.stdout.splitlines()
+    assert folded == ran == "easy,*normal,hard,impossible,0.375-24hi7"

@@ -958,7 +958,7 @@ class Lowerer:
                 result = self.value()
                 self.emit(LoadIndex(result, obj, index, IndexMode.LUA))
                 return result
-            case ast.Table(_, fields):
+            case ast.Table(_, fields, given_sizes):
                 result = self.value()
                 keys = [f.key.value for f in fields if isinstance(f.key, ast.String)]
                 layout = keys and len(keys) == len(fields) and len(set(keys)) == len(keys) and len(keys) <= MAX_KEYS
@@ -971,7 +971,8 @@ class Lowerer:
                     and isinstance(fields[-1].value, (ast.Call, ast.MethodCall, ast.Vararg))
                 allocate = Allocate(result, self.source(e), slotted, keys=tuple(keys) if layout else (),
                                     array=0 if layout else positional, hash=0 if layout else len(fields) - positional,
-                                    sizes=constructor_sizes(positional - spreading, len(fields) - positional))
+                                    sizes=constructor_sizes(positional - spreading, len(fields) - positional)
+                                    if given_sizes is None else given_sizes)
                 allocated_in, allocated_at = self.current, len(self.current.operations)
                 self.emit(allocate)
                 position = 1

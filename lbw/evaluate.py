@@ -4,7 +4,7 @@ import ctypes
 import hashlib
 import os
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum, IntEnum, auto
 from pathlib import Path
 from typing import Callable, Optional, Union
@@ -113,14 +113,6 @@ class _Unreadable(Exception):
     within itself, or a table reached twice where the compiler would copy it."""
 
 
-@dataclass(frozen=True)
-class _Making:
-    """The tables made for FoldedTables reached twice, made once: each one's runtime value and what it was made
-    from, by the FoldedTable's id."""
-    values: dict[int, _Value]
-    tables: dict[int, FoldedTable]
-
-
 class Sharing(Enum):
     # a table reached twice is refused: what reads the results builds each place's table apart
     REFUSED = auto()
@@ -136,14 +128,68 @@ class _Reading:
         self.sharing = sharing
         self.done: dict[int, FoldedTable] = {}
         self.open: set[int] = set()
-        # a given table's handle -> what it was made from, and whether the call may change what it holds
+        # a given table's handle -> what the compiler knows it holds, and whether the call may change that
         self.given = given
+        # each table read, by its handle
+        self.values: dict[int, _Value] = {}
 
 
 @dataclass(frozen=True)
 class Globals:
     """The globals whose values a folded call changed: each one's index in G and what it left there."""
     written: dict[int, "Folded"]
+
+
+class Handles:
+    """Tables of a folding cart's runtime the compiler and the child running it both know, named by their handles:
+    what each holds as the compiler knows it, and the handle of each such FoldedTable by its id."""
+
+    def __init__(self) -> None:
+        self.tables: dict[int, FoldedTable] = {}
+        self.handles: dict[int, int] = {}
+
+    def name(self, handle: int, table: FoldedTable) -> None:
+        """`table` is what the table of `handle` holds from now on."""
+        if handle in self.tables:
+            del self.handles[id(self.tables[handle])]
+        self.tables[handle] = table
+        self.handles[id(table)] = handle
+
+
+@dataclass(frozen=True)
+class Build:
+    """A table a seed gives a global, which the folding cart's own constructor builds, laid out as its code reads
+    it: running the function in global `builder` assigns it to global `target`."""
+    builder: int
+    target: int
+    table: FoldedTable
+
+
+@dataclass(frozen=True)
+class StartRequest:
+    """What a call at the start is given: the seeds' tables to build first, then the value of each global by its
+    index in G, every table there one built or kept, and the globals whose tables the call may change."""
+    builds: tuple[Build, ...]
+    given: dict[int, Folded]
+    changing: frozenset[int]
+
+
+@dataclass(frozen=True)
+class StartReply:
+    """What a call at the start gave and left, None where it doesn't fold; the handles of each build's tables, as
+    tables_within orders them; and the tables it left that the child keeps from now on, by handle."""
+    outcome: Optional[tuple[Evaluation, Globals]]
+    built: tuple[tuple[int, ...], ...]
+    kept: dict[int, FoldedTable]
+
+
+class StartTables:
+    """The tables the calls at the start built or left, which later calls may be given: each held, so its handle
+    names it while the cart runs, with its value."""
+
+    def __init__(self) -> None:
+        self.names = Handles()
+        self.values: dict[int, _Value] = {}
 
 
 class Evaluator:
@@ -203,21 +249,19 @@ class Evaluator:
             return self.hold(results, given)
         return self.evaluation(run, args, console, _Reading(Sharing.REFUSED, {}))
 
-    def call_with_globals(self, function: _Value, args: tuple[Folded, ...], console: tuple[str, ...],
-                          globals_: "ctypes._Pointer[_Value]", given: dict[int, Folded],
-                          changing: frozenset[int]) -> tuple[Evaluation, Globals] | None:
-        """The same, with each global at an index in `given` first set to its value there, and what the call left
-        in them: the tables it was given may change only where they are the values of the globals in `changing`,
-        and a table reached from several places is one FoldedTable."""
-        making = _Making({}, {})
-        for index, value in given.items():
-            old = _Value()
-            ctypes.memmove(ctypes.byref(old), ctypes.byref(globals_[index]), ctypes.sizeof(_Value))
-            globals_[index] = self.make(value, making)
-            self.lib.lbw_drop(old)
-        changeable = {id(given[index]) for index in changing if isinstance(given.get(index), FoldedTable)}
-        reading = _Reading(Sharing.KEPT, {value_key(made): (making.tables[key], key in changeable)
-                                          for key, made in making.values.items()})
+    def call_at_start(self, function: _Value, args: tuple[Folded, ...], console: tuple[str, ...],
+                      globals_: "ctypes._Pointer[_Value]", request: StartRequest, kept: StartTables) -> StartReply:
+        """The same, with the request's tables built and each global it gives first set to its value there, and
+        what the call left in them: the tables it was given may change only where they are the values of the
+        globals in `changing`, and a table reached from several places is one FoldedTable. Every table given is
+        one the cart's own code made, so it is laid out as that code reads it."""
+        built = tuple(self.build(globals_, build, kept) for build in request.builds)
+        for index, value in request.given.items():
+            self.assign(globals_, index, self.given_value(value, kept))
+        changeable = {id(request.given[index]) for index in request.changing
+                      if isinstance(request.given.get(index), FoldedTable)}
+        reading = _Reading(Sharing.KEPT, {kept.names.handles[id(table)]: (table, id(table) in changeable)
+                                          for table in tables_within(tuple(request.given.values()))})
 
         def run(values: _Values, count: int) -> Optional[list[_Value]]:
             results, returned = ctypes.POINTER(_Value)(), ctypes.c_uint16()
@@ -226,16 +270,68 @@ class Evaluator:
             return self.hold(results, returned)
         evaluation = self.evaluation(run, args, console, reading)
         if evaluation is None:
-            return None
+            return StartReply(None, built, {})
         written: dict[int, Folded] = {}
         try:
-            for index, value in given.items():
+            for index, value in request.given.items():
                 left = self.read(globals_[index], reading)
                 if not same(left, value):
                     written[index] = left
         except _Unreadable:
-            return None
-        return evaluation, Globals(written)
+            return StartReply(None, built, {})
+        # what the call left in the globals, a later call may be given
+        read = {id(table): handle for handle, table in reading.done.items()}
+        left_tables = {}
+        for table in tables_within(tuple(written.values())):
+            handle = read[id(table)]
+            if kept.names.tables.get(handle) is not table:
+                left_tables[handle] = table
+                self.keep(kept, handle, table, reading.values[handle])
+        return StartReply((evaluation, Globals(written)), built, left_tables)
+
+    def build(self, globals_: "ctypes._Pointer[_Value]", build: Build, kept: StartTables) -> tuple[int, ...]:
+        """Builds a seed's table with its builder and keeps it: the handles of the tables within it, as
+        tables_within orders them."""
+        results, returned = ctypes.POINTER(_Value)(), ctypes.c_uint16()
+        if not self.lib.lbw_evaluate_function(globals_[build.builder], (_Value * 1)(), 0, ctypes.byref(results),
+                                              ctypes.byref(returned)):
+            raise RuntimeError("a folding cart's builder of a seed's constants failed")
+        self.lib.lbw_release(results, returned)
+        reading = _Reading(Sharing.KEPT, {})
+        found = self.read(globals_[build.target], reading)
+        assert isinstance(found, FoldedTable), f"a seed's builder assigned {found!r}"
+        read = {id(table): handle for handle, table in reading.done.items()}
+        handles = {}
+        for expected, table in paired(build.table, found):
+            handle = read[id(table)]
+            handles[id(expected)] = handle
+            self.keep(kept, handle, expected, reading.values[handle])
+        return tuple(handles[id(table)] for table in tables_within((build.table,)))
+
+    def given_value(self, value: Folded, kept: StartTables) -> _Value:
+        """An owned runtime value for what a call at the start is given: a table the cart keeps, or a scalar."""
+        if not isinstance(value, FoldedTable):
+            return self.make(value)
+        held = _Value()
+        ctypes.memmove(ctypes.byref(held), ctypes.byref(kept.values[kept.names.handles[id(value)]]),
+                       ctypes.sizeof(_Value))
+        self.lib.lbw_hold(held)
+        return held
+
+    def assign(self, globals_: "ctypes._Pointer[_Value]", index: int, value: _Value) -> None:
+        """Sets a global to an owned value, releasing what it held."""
+        old = _Value()
+        ctypes.memmove(ctypes.byref(old), ctypes.byref(globals_[index]), ctypes.sizeof(_Value))
+        globals_[index] = value
+        self.lib.lbw_drop(old)
+
+    def keep(self, kept: StartTables, handle: int, table: FoldedTable, value: _Value) -> None:
+        if handle not in kept.values:
+            held = _Value()
+            ctypes.memmove(ctypes.byref(held), ctypes.byref(value), ctypes.sizeof(_Value))
+            self.lib.lbw_hold(held)
+            kept.values[handle] = held
+        kept.names.name(handle, table)
 
     def evaluation(self, run: _Run, args: tuple[Folded, ...], console: tuple[str, ...],
                    reading: _Reading) -> Evaluation | None:
@@ -313,9 +409,8 @@ class Evaluator:
         self.lib.lbw_release(results, given)
         return held
 
-    def make(self, folded: Folded, making: Optional[_Making] = None) -> _Value:
-        """An owned runtime value for `folded`; with `making`, a FoldedTable reached twice is the one table, and
-        `making` keeps each table made and what it was made from."""
+    def make(self, folded: Folded) -> _Value:
+        """An owned runtime value for `folded`, a table laid out as the runtime's own builtins lay theirs out."""
         value = _Value()
         if folded is None:
             return value
@@ -329,22 +424,15 @@ class Evaluator:
             string: _Value = self.lib.rt_str_new(folded, len(folded))
             return string
         assert isinstance(folded, FoldedTable), folded
-        if making is not None and id(folded) in making.values:
-            ctypes.memmove(ctypes.byref(value), ctypes.byref(making.values[id(folded)]), ctypes.sizeof(_Value))
-            self.lib.lbw_hold(value)
-            return value
         boxed = Kept.of(SlotKind.BOXED)
         elements = self.lib.rt_array_new(len(folded.array), boxed.kind.facts.number, boxed.counting.number,
                                          ctypes.byref(value))
-        if making is not None:
-            making.values[id(folded)] = value
-            making.tables[id(folded)] = folded
         # the table takes the references made for its elements
         for i, element in enumerate(folded.array):
-            elements[i] = self.make(element, making)
+            elements[i] = self.make(element)
         self.lib.rt_keep_sizes(value, folded.sizes.array, folded.sizes.nodes)
         for key, item in folded.hash:
-            k, v = self.make(key, making), self.make(item, making)
+            k, v = self.make(key), self.make(item)
             self.lib.rt_setindex(value, k, v)
             self.lib.lbw_drop(k)
             self.lib.lbw_drop(v)
@@ -423,6 +511,9 @@ class Evaluator:
             elif not changes:
                 raise _Unreadable("a table the call was given, and something else may hold, changed")
         reading.done[handle] = found
+        held = _Value()
+        ctypes.memmove(ctypes.byref(held), ctypes.byref(table), ctypes.sizeof(_Value))
+        reading.values[handle] = held
         return found
 
 
@@ -431,15 +522,15 @@ class LoadedCart:
     evaluator: Evaluator
     globals: "ctypes._Pointer[_Value]"     # its G
     console: tuple[str, ...]    # the console functions it records calls of, by the index it records them with
+    kept: StartTables = field(default_factory=StartTables)
 
     def call(self, index: int, args: tuple[Folded, ...]) -> Evaluation | None:
         """Calling the function in global `index` on `args`, as Evaluator.call_function gives it."""
         return self.evaluator.call_function(self.globals[index], args, self.console)
 
-    def call_with_globals(self, index: int, args: tuple[Folded, ...], given: dict[int, Folded],
-                          changing: frozenset[int]) -> tuple[Evaluation, Globals] | None:
-        """The same with the globals `given`, as Evaluator.call_with_globals gives it."""
-        return self.evaluator.call_with_globals(self.globals[index], args, self.console, self.globals, given, changing)
+    def call_at_start(self, index: int, args: tuple[Folded, ...], request: StartRequest) -> StartReply:
+        """The same at the start, as Evaluator.call_at_start gives it."""
+        return self.evaluator.call_at_start(self.globals[index], args, self.console, self.globals, request, self.kept)
 
 
 def same(left: Folded, right: Folded) -> bool:
@@ -456,6 +547,46 @@ def same(left: Folded, right: Folded) -> bool:
     # a table made again from what was read may iterate its keys in another order
     entries = {item_key(k): v for k, v in right.hash}
     return all(item_key(k) in entries and same_item(v, entries[item_key(k)]) for k, v in left.hash)
+
+
+def paired(expected: FoldedTable, found: FoldedTable) -> list[tuple[FoldedTable, FoldedTable]]:
+    """Each table within `expected` with the table at its place in `found`, which holds the same."""
+    assert expected.sizes == found.sizes and len(expected.array) == len(found.array) \
+        and len(expected.hash) == len(found.hash), f"built {found!r} for {expected!r}"
+    entries = {item_key(key): item for key, item in found.hash}
+    places = list(zip(expected.array, found.array))
+    for key, item in expected.hash:
+        assert not isinstance(key, FoldedTable) and item_key(key) in entries, f"built {found!r} for {expected!r}"
+        places.append((item, entries[item_key(key)]))
+    pairs = [(expected, found)]
+    for item, other in places:
+        if isinstance(item, FoldedTable):
+            assert isinstance(other, FoldedTable), f"built {found!r} for {expected!r}"
+            pairs.extend(paired(item, other))
+        else:
+            assert same_item(item, other), f"built {found!r} for {expected!r}"
+    return pairs
+
+
+def tables_within(values: tuple[Folded, ...]) -> list[FoldedTable]:
+    """Every table within `values`, each once, in an order that depends on nothing but what they hold."""
+    found: list[FoldedTable] = []
+    seen: set[int] = set()
+    for value in values:
+        _tables_within(value, seen, found)
+    return found
+
+
+def _tables_within(value: Folded, seen: set[int], found: list[FoldedTable]) -> None:
+    if not isinstance(value, FoldedTable) or id(value) in seen:
+        return
+    seen.add(id(value))
+    found.append(value)
+    for item in value.array:
+        _tables_within(item, seen, found)
+    for key, item in value.hash:
+        _tables_within(key, seen, found)
+        _tables_within(item, seen, found)
 
 
 def item_key(item: Folded) -> tuple[object, object]:
