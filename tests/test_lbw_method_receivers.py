@@ -1,9 +1,14 @@
 from functools import partial
 import re
 
+import pytest
+
 from lbw.cartfold import Folding
 from lbw.compile import compile_source
+from lbw.solution import compare, dump, to_json
+from lbw.valueflow import Shuffled, Worklist
 from conftest import EVALUATOR
+from test_lbw_valueflow import function, sites, solved
 
 compile_source = partial(compile_source, folding=Folding.BUILTINS)
 
@@ -176,3 +181,52 @@ def test_a_method_in_a_field_of_computed_name_gets_its_objects(tmp_path, run_car
     run = run_cart(source, tmp_path)
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout.splitlines() == ['1 1 12 [nil]']
+
+
+ESCAPED_KINDS = '''
+function new_coin(x) return {x=x, spin=0, u=function(self) self.spin+=0.1 end} end
+function new_enemy(x) return {x=x, hp=3, vx=1, u=function(self) self.x+=self.vx end} end
+function main()
+    _ENV["c"..flr(rnd(2))] = new_coin(10)
+    _ENV["e"..flr(rnd(2))] = new_enemy(50)
+    local o = _ENV["x"..flr(rnd(2))]
+    o:u()
+    return 0
+end
+'''
+
+
+def test_each_escaped_object_s_method_gets_only_the_escaped_objects_holding_it():
+    flow, infos = solved(ESCAPED_KINDS)
+    coins, enemies = (sites(flow.result(function(infos, name).index, 0)) for name in ("new_coin", "new_enemy"))
+    assert len(coins) == 1 and len(enemies) == 1
+    methods = [info for info in infos.values() if info.node is not None and info.node.name is None]
+    assert sorted(sites(flow.parameter(method, 0)) == coins for method in methods) == [False, True]
+    assert sorted(sites(flow.parameter(method, 0)) == enemies for method in methods) == [False, True]
+
+
+# more kinds of objects than a call reaches methods of before it is merged, escaped and not
+MANY_KINDS = "".join(f"k{i}={{n={i},u=function(self) self.n+={i} end}}\n" for i in range(70)) + '''
+function main()
+    for i=0,69 do
+        local o = _ENV["k"..i]
+        o:u()
+        _ENV["e"..i] = o
+    end
+    local p = _ENV["e"..flr(rnd(70))]
+    p:u()
+    k1:u()
+    k2:u()
+    return 0
+end
+'''
+
+
+@pytest.mark.parametrize("source", [KINDS + "function main() for o in all(objs) do o:u() end return 0 end",
+                                    ESCAPED_KINDS, MANY_KINDS], ids=["kinds", "escaped", "merged"])
+def test_method_calls_are_the_same_in_any_order_the_solve_takes_its_work_in(source):
+    queued = dump(EVALUATOR, source, "methods", [], Worklist.QUEUED)
+    for order in (Worklist.REVERSED, Shuffled(1), Shuffled(2), Shuffled(3)):
+        other = dump(EVALUATOR, source, "methods", [], order)
+        assert compare(queued, other) == [], order
+        assert to_json(other) == to_json(queued), order

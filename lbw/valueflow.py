@@ -1887,6 +1887,16 @@ class _Made:
     merged: NodeId
 
 
+@final
+class _MethodHolders:
+    """The tables registered as receivers of method calls of a name, and the functions and tables some call apart
+    is made with under it, as bits: only of those is it gathered which of the tables hold them."""
+    def __init__(self) -> None:
+        self.sites: list[int] = []
+        self.wanted = 0
+
+
+@final
 @dataclass(frozen=True)
 class _CallsApart:
     """The calls of callees a call reached, each on its own, which make makes once the solve has nothing else to do if
@@ -2203,6 +2213,8 @@ class _Solver:
         # by the rank of the operation they are of (apart_rank), with the ranks waiting as a heap
         self.apart: dict[tuple[int, str, int, int], list[_CallsApart]] = {}
         self.apart_ranks: list[tuple[int, str, int, int]] = []
+        # by name, the tables method calls of it can be made on and the callees they are made with (method_call)
+        self.method_names: defaultdict[bytes, _MethodHolders] = defaultdict(_MethodHolders)
         schedule = _schedule(order, self.pending, self.reactions, self.count_pending)
         self.next_pending, self.next_reaction, self.next_count = schedule.pending, schedule.reaction, schedule.count
         self.relevance = relevance(functions)
@@ -4168,53 +4180,144 @@ class _Solver:
     def method_call(self, key: tuple, access: tuple, receivers: NodeId, name: bytes, method: NodeId, args: list[NodeId],
                     result: tuple, made: Optional[_Made] = None):
         """Calls what method holds, which the access of key access read under name from receivers, with the receiver
-        first. What a site's tables hold under name, themselves or along their __index tables, is called with only
-        that site's tables first: called with every table receivers can hold, each object's own method, called over
-        a list of several kinds of objects, would get the objects of every kind, and grow, read and type their keys.
-        A function several sites hold gets each of them. What __index functions give can be found from any receiver,
-        so it gets them all, as does every callee of a call that reaches more than MEGAMORPHIC (invoke_each)."""
+        first. What the receivers' tables hold under name, themselves or along their __index tables, is called with
+        only those receivers whose tables hold it first: called with every table receivers can hold, each object's
+        own method, called over a list of several kinds of objects, would get the objects of every kind, and grow,
+        read and type their keys. What __index functions give can be found from any receiver, so it gets them all,
+        as does every callee of a call that reaches more than MEGAMORPHIC (invoke_each).
+        Which tables hold a value under name is gathered once for every method call of name (method_holders), and
+        each callee's receivers are what of them the call's receivers hold: by receiver site, each call would keep a
+        receiver, a watcher and the arguments built on them for every table it can be made on. A callee's receivers
+        take what they hold only once the solve rests, as the calls apart are made, so that they hold what they held
+        then whenever the call merges."""
         callees: set[AbstractValue] = set()
         merged = False
+        refreshing = False
+        k = Str(name)
+        source = self.bundle_of(args[0])
+        # by callee a site holds under name, the arguments it is called with: its receivers first
+        givens: dict[AbstractValue, list[NodeId]] = {}
+        found = self.nodes.method_found[key]
 
-        def call(new, given):
+        def still_apart() -> bool:
+            return not merged
+
+        def reached(new: Iterable[AbstractValue]) -> bool:
             nonlocal merged
-            if merged:
-                return
             # a value that is neither a function nor a table runs nothing, which a call can reach as many of as the
             # cart has (invoke_each)
             callees.update(self.syntactic_value(c) for c in new if kind(c) & (FUN | TAB))
-            if len(callees) > MEGAMORPHIC:
-                merged = True
-                # only whether it merged matters from here, and the watchers keep the set for the rest of the solve
-                callees.clear()
-                if made is not None:
-                    self.add(made.merged, {Primitive.TRUE})
-                self.megamorphic(key, method, args, result, ANY)
-                return
-            self.keep_apart(_CallsApart(key, partial(self.invoke_all, key, tuple(new), given, result, made),
-                                        lambda: not merged))
-        self.watch(self.nodes.index_results[access], lambda new: call(new, args))
+            if len(callees) <= MEGAMORPHIC:
+                return True
+            merged = True
+            # only whether it merged matters from here, and the watchers keep the set for the rest of the solve
+            callees.clear()
+            self.unfollow(followed)
+            if made is not None:
+                self.add(made.merged, {Primitive.TRUE})
+            self.megamorphic(key, method, args, result, ANY)
+            return False
 
-        def sites(new):
+        def indexed(new: frozenset[AbstractValue]) -> None:
+            if merged or not reached(new):
+                return
+            self.keep_apart(_CallsApart(key, partial(self.invoke_all, key, tuple(new), args, result, made),
+                                        still_apart))
+        self.watch(self.nodes.index_results[access], indexed)
+
+        def refresh() -> None:
+            nonlocal refreshing
+            refreshing = False
+            held = self.bits_held(receivers) & self.table_bits
+            for callee, given in givens.items():
+                self.add_bits(given[0], held & self.bits_held(self.nodes.method_holders[name, callee]))
+
+        def changed(_bits: int = 0) -> None:
+            nonlocal refreshing
+            if merged or refreshing:
+                return
+            refreshing = True
+            self.keep_apart(_CallsApart(key, refresh, still_apart))
+
+        def given(callee: AbstractValue) -> list[NodeId]:
+            known = givens.get(callee)
+            if known is not None:
+                return known
+            bundle = ("receiver", source, callee)
+            known = givens[callee] = [self.pos(bundle, 0)] + args[1:]
+            self.method_wanted(name, callee)
+            self.watch_count(source, lambda count: self.add_count(bundle, count))
+            self.watch(self.nodes.method_holders[name, callee], _Bits(changed))
+            return known
+
+        def apart(new: tuple[AbstractValue, ...]) -> None:
+            if made is not None:
+                self.add(made.apart, frozenset(new))
+            calls = [(callee, given(callee) if kind(callee) & (FUN | TAB) else args) for callee in new]
+            refresh()
+            for callee, called in calls:
+                self.invoke(key, callee, called, result)
+
+        def gained(bits: int) -> None:
+            if merged:
+                return
+            new = self.decode(bits)
+            if reached(new):
+                self.keep_apart(_CallsApart(key, partial(apart, tuple(new)), still_apart))
+        lookups = _Bits(gained)
+        # by its id, as the watcher would hold itself in a cycle (unfollow)
+        followed = id(lookups)
+        self.watch(found, lookups)
+
+        def holders(batch: frozenset[int]) -> None:
+            for site in sorted(batch):
+                self.method_holders(site, name)
+
+        def sites(batch: Batch) -> None:
             # merged, the call takes every receiver at once, and a site's own is followed for nothing
             if merged:
                 return
-            for o in new:
-                if isinstance(o, Table):
-                    given = [self.receiver(args, o.site)] + args[1:]
-                    self.watch(self.site_lookup(o.site, Str(name), ir.IndexMode.LUA),
-                               lambda found, given=given: call(found, given))
-        self.watch(receivers, sites)
+            self.edge(self.batch_union(Batched(self.nodes.site_lookups, k, ir.IndexMode.LUA), batch,
+                                       lambda site: self.site_lookup(site, k, ir.IndexMode.LUA)), found)
+            if isinstance(batch, EscapedTables):
+                if self.once(("method holders", name)):
+                    self.each_escaped(holders)
+                # the receivers hold each table as it escapes
+                self.each_escaped(lambda _escaped: changed())
+            else:
+                holders(batch)
+            changed()
+        self.watch(receivers, _Sites(sites))
 
-    def receiver(self, args: list[NodeId], site: int) -> NodeId:
-        """The first position of the bundle args, as only site's tables, of a bundle as long as args."""
-        source = self.bundle_of(args[0])
-        bundle = ("receiver", source, site)
-        first = self.pos(bundle, 0)
-        if self.once(bundle):
-            self.add(first, {Table(site)})
-            self.watch_count(source, lambda count: self.add_count(bundle, count))
-        return first
+    def method_holders(self, site: int, name: bytes) -> None:
+        """site's tables are among the holders of each function or table they hold under name that a method call
+        apart is made with (method_call)."""
+        if not self.once(("method holder", site, name)):
+            return
+        holding = self.method_names[name]
+        holding.sites.append(site)
+        table = self.bits({Table(site)})
+
+        def holds(bits: int) -> None:
+            wanted = bits & holding.wanted
+            if wanted:
+                for callee in self.decode(wanted):
+                    self.add_bits(self.nodes.method_holders[name, callee], table)
+        self.watch(self.site_lookup(site, Str(name), ir.IndexMode.LUA), _Bits(holds))
+
+    def method_wanted(self, name: bytes, callee: AbstractValue) -> None:
+        """A method call apart is made with callee under name: which tables hold it is gathered from here on, and
+        of those that held it before."""
+        holding = self.method_names[name]
+        bit = self.bits({callee})
+        if holding.wanted & bit:
+            return
+        holding.wanted |= bit
+        holders = self.nodes.method_holders[name, callee]
+        k = Str(name)
+        for site in holding.sites:
+            if self.bits_held(self.site_lookup(site, k, ir.IndexMode.LUA)) & bit:
+                self.add(holders, {Table(site)})
 
     def same_value(self, function: Context, first: ir.Value, second: ir.Value) -> bool:
         """Whether two values of function are surely the same: loads of a variable read the node it holds, which a

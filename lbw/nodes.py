@@ -741,6 +741,17 @@ class IndexResults(NodeKey):
 
 
 @node_key
+class MethodFound(NodeKey):
+    call: OpKey
+
+
+@node_key
+class MethodHolders(NodeKey):
+    name: bytes
+    callee: AbstractValue
+
+
+@node_key
 class IndexTables(NodeKey):
     access: OpKey
 
@@ -1105,6 +1116,8 @@ class Nodes:
         self.read_keys = Family1(ReadKeys, graph)
         self.index_results = Family1(IndexResults, graph)
         self.index_tables = Family1(IndexTables, graph)
+        self.method_found = Family1(MethodFound, graph)
+        self.method_holders = Family(MethodHolders, graph)
         self.newindex_tables = Family1(NewindexTables, graph)
         self.written_keys = Family1(WrittenKeys, graph)
         self.access_chain_functions = Family(AccessChainFunctions, graph)
