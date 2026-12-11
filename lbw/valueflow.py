@@ -3744,7 +3744,7 @@ class _Solver:
         """The calls whose keys grew enter the contexts of what they hold now, each decided from what every call
         holds at once, so that which call goes first changes nothing: the calls of one key join its context, or grow
         the one context whose every call moved to that key alike, or else make a new one; and a context all of whose
-        calls moved away together is retired."""
+        calls moved away is retired."""
         moving: dict[tuple[int, EntryMode, Key], list[_KeyedCall]] = defaultdict(list)
         by_site: list[_KeyedCall] = []
         left: dict[Context, None] = {}
@@ -3778,11 +3778,11 @@ class _Solver:
             for call in calls:
                 if not call.entered_contexts or call.entered_contexts[-1] is not context:
                     self.join_context(call, context)
-        # a context keeps the calls that left it before, which still pass it what its key admits, until every call
-        # it has moves on at once
-        moved = {id(call) for calls in moving.values() for call in calls} | {id(call) for call in by_site}
+        # a context is retired once none of its calls is in it, whichever rounds they left in: kept, it would hold
+        # the join of all its calls ever passed it, and which contexts outlive their calls would hang on the order
+        # the calls' keys grew in
         for context in left:
-            if context not in self.retired and all(id(call) in moved and call.entered_contexts[-1] is not context
+            if context not in self.retired and all(call.entered_contexts[-1] is not context
                                                    for call in self.context_calls[context]):
                 self.retire(context)
 

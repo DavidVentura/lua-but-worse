@@ -2,7 +2,7 @@
 import pytest
 
 from lbw import valueflow
-from lbw.valueflow import Primitive, Str, Table
+from lbw.valueflow import Num, Primitive, Str, Table
 from lbw.demand import relevance
 from test_lbw_valueflow import function, solved, solving, parse, resolve, variable
 
@@ -127,6 +127,31 @@ def test_a_call_whose_key_would_name_too_many_values_runs_in_a_context_of_its_ca
                                                  *published.call_counts])
     assert not any(key[2] in retired for key in published.access_handlers)
     assert not set(retired) & (published.coroutine_contexts | set(published.return_counts))
+
+
+def test_a_context_whose_calls_leave_it_in_different_rounds_is_retired_once_the_last_leaves(monkeypatch):
+    # both calls of f share a context until each one's key grows: the first's once the loop comes round, the
+    # second's a round later, once g's call has entered a context of what a holds then; kept, the shared context
+    # would hold both numbers, which together are any number
+    monkeypatch.setattr(valueflow, "KEY_VALUES", 1)
+    flow, infos = solved('''
+    function f(t, o) sink[1] = o return t.n end
+    function g(t) return t end
+    function main()
+      sink = {}
+      local a = {n={}}
+      local b = a
+      for i=1,3 do
+        f(a, 0)
+        f(b, 1)
+        b = g(a)
+        a = a.n
+      end
+    end
+    ''')
+    contexts = flow.function_contexts[function(infos, "f").index]
+    assert [context.site[0] for context in contexts] == ["call", "call"]
+    assert {flow.context_parameter(context, 1) for context in contexts} == {frozenset({Num(0)}), frozenset({Num(1 << 16)})}
 
 
 def test_a_function_keyed_by_the_tables_its_own_contexts_make_has_few_contexts():
