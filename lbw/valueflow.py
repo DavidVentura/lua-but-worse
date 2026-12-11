@@ -286,9 +286,9 @@ _PUBLISHED = frozenset({V, Field, Lookup, EscapedLookup, Param, Variable, Method
                         CoroutineBody})
 # the key of the call every megamorphic call is merged into
 MERGED = ("megamorphic",)
-# how the keys of the calls builtins make start: what they compare by __eq, the coroutines they start, and the calls
-# of a builtin a builtin makes
-BUILTIN_CALLS = ("eq", "start", "native")
+# how the keys of the calls builtins make start: what they compare by __eq, the coroutines they start, the calls
+# of a builtin a builtin makes, and the __pairs and __ipairs pairs and ipairs call
+BUILTIN_CALLS = ("eq", "start", "native", "custom")
 # sets of at least this many values are decoded once while the cache holds them
 DECODE_CACHED = 32
 DECODE_CACHE = 4096
@@ -6234,8 +6234,9 @@ class _Solver:
                     continue
                 self.edge(self.v(function, op.argument if walk.kind.called else op.invariant), self.v(function, op.result))
                 if walk.kind.metamethod is not None:
-                    # where __pairs or __ipairs takes the loop over, it starts from the control value that gives
-                    self.add(controls, NUMBER | NIL_VALUE)
+                    # compiled, the loop of pairs or ipairs walks without the control value the call gave and starts
+                    # from nil, or from what __pairs or __ipairs gave where they take it over, which the call gives
+                    self.add(controls, NIL_VALUE)
         self.watch(walking, walked)
 
     def iteration_call(self, function: Context, op: ir.IterationStart[ir.Solved]) -> Optional[ir.Call[ir.Solved]]:
@@ -6310,7 +6311,6 @@ class _Solver:
         self.watch(self.v(function, state), states)
 
         def tables(site):
-            custom = kind.metamethod
             match kind.visit:
                 case ir.Visit.ELEMENTS:
                     self.edge(self.elements(site), targets[0])
@@ -6323,27 +6323,38 @@ class _Solver:
                     self.edge(self.table_keys(site), targets[0])
                     self.edge(self.entries(site), targets[1])
                     self.edge_without(self.entries(site), valid_second, NIL_VALUE)
-            if custom is None:
-                return
-            # __pairs gives the triple the loop then calls, as a generic for-in would; the handlers of every table
-            # the loop can walk are one call of it, which told apart by table would repeat each for every one
-            key = ("custom", function, result)
-            tables_node = self.nodes.custom_tables[key]
-            self.add(tables_node, {Table(site)})
-            handlers = self.nodes.custom_handlers[key]
-            self.edge(self.handlers(site, custom), handlers)
-            if not self.once(key):
-                return
-            triple = ("triple",) + key
-            self.invoke_each(key, handlers, self.values_bundle(key, [tables_node]), triple, FUN | TAB,
-                             METAMETHODS_MEGAMORPHIC)
-            step = self.values_bundle(("step",) + key, [self.pos(triple, 1), self.v(function, control)])
-            custom_bundle = ("custom step",) + key
-            self.invoke_each(("next",) + key, self.pos(triple, 0), step, custom_bundle)
-            for index in range(REST + 1):
-                self.edge(self.pos(custom_bundle, index), targets[index])
-            self.edge(self.pos(custom_bundle, 1), valid_second)
         self.each_table(self.v(function, state), tables)
+        custom = kind.metamethod
+        if custom is None:
+            return
+        # where __pairs or __ipairs takes the loop over, it calls the function of the triple that gives, as a generic
+        # for-in would; the loop starts from the control value of the same triple, which the call starting it gave
+        key = ("custom", function, result)
+        triple = self.iteration_triple(key, custom, self.v(function, state))
+        step = self.values_bundle(("step",) + key, [self.pos(triple, 1), self.v(function, control)])
+        custom_bundle = ("custom step",) + key
+        self.invoke_each(("next",) + key, self.pos(triple, 0), step, custom_bundle)
+        for index in range(REST + 1):
+            self.edge(self.pos(custom_bundle, index), targets[index])
+        self.edge(self.pos(custom_bundle, 1), valid_second)
+
+    def iteration_triple(self, key: tuple[object, ...], metamethod: bytes, iterated: NodeId) -> tuple[object, ...]:
+        """The bundle of what __pairs or __ipairs (metamethod) gives for the tables iterated holds that have one: what
+        pairs and ipairs give for those instead of their own triple, whether called or the loop they start. The
+        handlers of every table are one call of it, which told apart by table would repeat each for every one."""
+        triple = ("triple",) + key
+        if not self.once(triple):
+            return triple
+        tables_node = self.nodes.custom_tables[key]
+        handlers = self.nodes.custom_handlers[key]
+
+        def tables(site: int) -> None:
+            self.add(tables_node, {Table(site)})
+            self.edge(self.handlers(site, metamethod), handlers)
+        self.each_table(iterated, tables)
+        self.invoke_each(key, handlers, self.values_bundle(key, [tables_node]), triple, FUN | TAB,
+                         METAMETHODS_MEGAMORPHIC)
+        return triple
 
     def operation(self, function: Context, op):
         match op:
@@ -7692,6 +7703,11 @@ class _Solver:
                     self.add(out[0], {Native("next" if name == "pairs" else "inext")})
                     self.edge(args[0], out[1])
                     self.add(out[2], NIL_VALUE if name == "pairs" else NUMBER)
+                    metamethod = ir.IteratorKind[name.upper()].metamethod
+                    assert metamethod is not None, "pairs and ipairs can be taken over"
+                    triple = self.iteration_triple(("custom",) + key, metamethod, args[0])
+                    for index in range(3):
+                        self.edge(self.pos(triple, index), out[index])
                     nil_after(3)
                 case "foreach":
                     each = self.positions(("each",) + key)

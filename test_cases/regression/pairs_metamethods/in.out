@@ -1,0 +1,6 @@
+__pairs called
+pairs 1 x
+__ipairs called
+ipairs 1 y
+ipairs 2 y
+done

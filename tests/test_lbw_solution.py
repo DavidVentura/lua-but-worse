@@ -96,6 +96,27 @@ def test_a_loop_whose_call_is_merged_is_the_merged_call_alone_whichever_order_th
         assert sorted(found.sets["walk"].values(), key=sorted) == [frozenset({"walk:calling"})] * 2, order
 
 
+PAIRS_TRIPLE = '''
+function step(s, c) return nil end
+t = setmetatable({}, {__pairs=function(t) return step, t, 5 end})
+function g(f, s, c) end
+function _init()
+    g(pairs(t))
+    for k, v in pairs(t) do end
+end
+'''
+
+
+def test_pairs_gives_what_pairs_gives_called_or_walked():
+    found = dump(EVALUATOR, PAIRS_TRIPLE, "triple", [], Worklist.QUEUED)
+    step, g = (next(key for key, place in found.places.items() if place.startswith(f"{name} at"))
+               for name in ("step", "g"))
+    parameters = found.sets["parameter"]
+    assert parameters[f"{g} direct p0"] == {f"f:{step}", "n:next"}
+    assert parameters[f"{g} direct p2"] == {"nil", "num:0x50000"}
+    assert "num:0x50000" in parameters[f"{step} generic p1"]
+
+
 # names and the nil a miss gives fill an access's keys up to MEGAMORPHIC, and a number takes them past it
 NAMES = ",".join(f'"k{i}"' for i in range(MEGAMORPHIC - 1))
 PAST_MEGAMORPHIC = f'''
