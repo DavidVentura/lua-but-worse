@@ -5,7 +5,7 @@ import re
 import pytest
 from pathlib import Path
 
-from lbw.compile import compile_source
+from lbw.compile import compile_source, generated_cart
 from conftest import EVALUATOR
 from test_lbw_ownership import function_body
 from test_lbw_runtime_limits import run_c
@@ -119,6 +119,27 @@ def test_a_string_each_context_has_as_a_constant_counts_where_their_shared_code_
     end
     '''
     assert run_lua(source, tmp_path, run_cart) == ["abz", "2"]
+
+
+def test_a_made_string_with_a_constant_s_text_is_the_pinned_constant(tmp_path, run_cart):
+    # each call gives a constant of its own, so the split runs in the one body both share, which makes its pieces,
+    # and "ab" is a constant too
+    source = '''
+    names = {"ab", "cd"}
+    n=0
+    function first(s) n+=1 return split(s)[1] end
+    a, z = first("ab,x"), first("zz,y")
+    function main()
+        local t = {a, z}
+        names[1] = nil
+        t[1], t[2] = nil, nil
+        printh(a) printh(z) printh(names[2])
+        return 0
+    end
+    '''
+    cart, _ = generated_cart(EVALUATOR, source)
+    assert b"ab" in cart.type_summaries.flow.made_texts and b"ab" not in cart.counted_texts
+    assert run_lua(source, tmp_path, run_cart) == ["ab", "zz", "cd"]
 
 
 def test_runtime_names_and_made_strings_have_their_tags(tmp_path, runtime):

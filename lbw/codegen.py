@@ -385,6 +385,19 @@ def frame_built(functions: Iterable[tuple[int, ir.Function[ir.Lowered]]],
                                                          or isinstance(op.storage, ir.CallerStorage) and fid in framing))
 
 
+def constant_texts(functions: Iterable[ir.Function[ir.Lowered]]) -> frozenset[bytes]:
+    """The texts the functions hold as constants, in their code or in the tables folds gave."""
+    found: set[bytes] = set()
+    for function in functions:
+        for block in function.blocks:
+            for op in block.operations:
+                if isinstance(op, ir.Constant) and isinstance(op.value, bytes):
+                    found.add(op.value)
+                elif isinstance(op, ir.FoldedAllocate):
+                    found.update(part for entry in op.contents.entries() for part in entry if isinstance(part, bytes))
+    return frozenset(found)
+
+
 @dataclass(frozen=True)
 class Hosted:
     """How the compiler's evaluator runs a cart of a cart's functions to fold calls of them: it calls `functions`
@@ -873,7 +886,7 @@ class CartGen:
     def releases_nothing(self, value: valueflow.AbstractValue) -> bool:
         """Whether releasing a value does nothing: one never counted, or a table only ever built in its own frame's
         storage that holds nothing to release, whose tag has no counted bit."""
-        if immortal(value, self.captured_functions, self.pinned, self.flow.made_texts):
+        if immortal(value, self.captured_functions, self.pinned, self.counted_texts):
             return True
         if not isinstance(value, valueflow.Table) or value.site not in self.own_frame_sites:
             return False
@@ -949,10 +962,15 @@ class CartGen:
                                         and self.init_runs_once else [])
         pinned = pinned_sites(self.lowered_functions, once, self.flow, framed)
         self.pinned = {site: handle for handle, site in enumerate(pinned)}
-        self.lifetimes = Lifetimes(self.captured_functions, framed, self.pinned, self.flow.made_texts)
+        # a string the cart makes as it runs with the text of one of its constants is that constant, which the runtime
+        # pins, as it does every one-byte string (rt.c str_intern): only a made text no constant has is counted
+        constants = constant_texts(function for _, function, _ in emitted)
+        pinned_texts = sorted(text for text in self.flow.made_texts if len(text) != 1 and text in constants)
+        self.counted_texts = frozenset(text for text in self.flow.made_texts if len(text) != 1 and text not in constants)
+        self.lifetimes = Lifetimes(self.captured_functions, framed, self.pinned, self.counted_texts)
         # a table's site can build some in a frame's storage, but those never reach a table's slot or element but
         # in a frame holder, whose slots keep them boxed (codegen.frame_built)
-        self.slot_lifetimes = Lifetimes(self.captured_functions, frozenset(), self.pinned, self.flow.made_texts)
+        self.slot_lifetimes = Lifetimes(self.captured_functions, frozenset(), self.pinned, self.counted_texts)
         plans: dict[int, list[ir.Function[ir.Lowered]]] = {}
         for info, function, _ in emitted:
             plans.setdefault(info.index, []).append(function)
@@ -981,6 +999,9 @@ class CartGen:
         self.sites_elements: dict[frozenset[int], Elements] = {}
         bodies = [FunctionEmitter(self, info, self.function_name(info), function, role).generate()
                   for info, function, role in emitted]
+        # registered whether or not the code still loads them, as their strings were owned as pinned
+        for text in pinned_texts:
+            self.const_str(text)
         # before the constants are counted: the _ENV table names every global by a cart string
         env_lines = self.env_support() if self.uses_env else []
         # before the declarations are written: the entry code may need builtin wrappers too
