@@ -1477,6 +1477,11 @@ class Shuffled:
 WorklistOrder = Worklist | Shuffled
 
 
+# what waits for a site's metatables to hold something under a name (when_handled): a reaction, or a node joining what
+# a member function gives for the site, which one pair does for every site of a batch: most sites never get a
+# metatable, and a reaction of each site's own for each batch it is in would be held for the whole solve
+_Waiting = Callable[[], None] | tuple[Callable[[int], NodeId], NodeId]
+
 _Watcher = Callable[[frozenset[AbstractValue]], None] | _Without | _Kinds | _Within | _Admit | _Relabel | _Bits | _Sites \
     | _Tops | _Nil
 # the watchers told bits rather than values
@@ -1876,7 +1881,7 @@ class _Solver:
         self.chain_followers: dict[tuple[int, bytes], _ChainFollowers] = {}
         # by site and metamethod name, what waits for the site's metatables to hold something under it (when_handled),
         # or None once they can
-        self.handled_waiting: dict[tuple[int, bytes], Optional[list[Callable[[], None]]]] = {}
+        self.handled_waiting: dict[tuple[int, bytes], Optional[list[_Waiting]]] = {}
         # the writes into every escaped table under a constant string key, by key and mode (escaped_stored), and the
         # escaped tables whose chain of __newindex tables merged, which each of them writes as it would one table
         self.escaped_stores: list[tuple[Str, ir.IndexMode, NodeId]] = []
@@ -4017,22 +4022,21 @@ class _Solver:
             return
         if len(sites) == 1:
             (site,) = sites
-            self.when_handled(site, name, lambda: self.edge(member(site), target))
+            self.when_handled(site, name, (member, target))
             return
         node, fresh = family(sites)
         if fresh:
+            joining = (member, node)
             for site in sorted(sites):
-                def join(site: int = site) -> None:
-                    self.edge(member(site), node)
-                self.when_handled(site, name, join)
+                self.when_handled(site, name, joining)
         self.edge(node, target)
 
-    def when_handled(self, site: int, name: bytes, then: Callable[[], None]) -> None:
+    def when_handled(self, site: int, name: bytes, then: _Waiting) -> None:
         """Calls then once site's metatables can hold something under name, which the nodes of each key along its
         chain of name tables wait for, rather than each key building them for a site that never has a metatable."""
         waiting = self.handled_waiting.get((site, name), [])
         if waiting is None:
-            then()
+            self.now_handled(site, then)
             return
         waiting.append(then)
         if (site, name) in self.handled_waiting:
@@ -4045,8 +4049,15 @@ class _Solver:
                 return
             self.handled_waiting[site, name] = None
             for each in found:
-                each()
+                self.now_handled(site, each)
         self.watch(self.handlers(site, name), _Bits(gained))
+
+    def now_handled(self, site: int, then: _Waiting) -> None:
+        if isinstance(then, tuple):
+            member, node = then
+            self.edge(member(site), node)
+            return
+        then()
 
     def chain_call(self, name: bytes, key: tuple, functions: NodeId, field_key: NodeId, target: NodeId):
         if not self.once(("chain call", name, key)):
