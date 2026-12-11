@@ -33,9 +33,10 @@ from .table_writes import Key, KeyClass, Summary
 from .valueflow import GLOBALS, OTHER_KEYS, REST, AbstractValue, Coroutine, Fn, Iterator, Length, Native, Num, \
     Positions, Primitive, Shuffled, SiteSet, Str, Table, ValueFlow, Walking, Worklist, WorklistOrder
 
-FORMAT = 2
+FORMAT = 3
 # the families each format before FORMAT has no facts of, as they came later
-LATER_FAMILIES = {1: frozenset({"escaped", "escaped values", "escapes"})}
+LATER_FAMILIES = {1: frozenset({"escaped", "escaped values", "escapes", "escaped lookup"}),
+                  2: frozenset({"escaped lookup"})}
 
 
 class Order(Enum):
@@ -148,6 +149,9 @@ FAMILIES: dict[str, Family] = {
     "escaped values": Family(Order.MAY, Category.ESCAPED),
     "escapes": Family(Order.MAY, Category.ESCAPED),
     "escaped": Family(Order.MAY, Category.ESCAPED),
+    # by name and mode, what reading it from any escaped table gives, which a read through the bit of escaped tables
+    # takes rather than each escaped table's lookup: those hold only what reads naming the table take
+    "escaped lookup": Family(Order.VALUES, Category.ESCAPED),
 }
 
 SET_FAMILIES = [family for family, kind in FAMILIES.items() if kind.holds_sets]
@@ -415,6 +419,12 @@ def _escape_facts(facts: _Facts, names: _Names, flow: ValueFlow) -> None:
     for escaping in escapes.values:
         facts.may("escaped values", _KIND_NAMES[escaping], names.values(flow.escaped(escaping)))
     facts.may("escapes", "G", (f"f{function} line {line}" for function, line in escapes.sources))
+    for k, mode in flow.sets.escaped_lookups:
+        # as a lookup at known positions (_site_facts)
+        if isinstance(k, Positions):
+            continue
+        shown = "other" if k == OTHER_KEYS else names.value(k)
+        facts.may("escaped lookup", f"{shown} {mode.name}", names.values(flow.escaped_lookup(k, mode)))
     for (family, key), kinds in escapes.held.items():
         match family, key:
             case "function_values", (int(function), ir.Value() as value):
@@ -434,6 +444,11 @@ def _escape_facts(facts: _Facts, names: _Names, flow: ValueFlow) -> None:
                     continue
                 shown = "other" if looked == OTHER_KEYS else names.value(looked)
                 name = f"lookup {names.site(site)} {shown} {mode.name}"
+            case "escaped_lookups", (looked, ir.IndexMode() as mode):
+                if isinstance(looked, Positions):
+                    continue
+                shown = "other" if looked == OTHER_KEYS else names.value(looked)
+                name = f"escaped lookup {shown} {mode.name}"
             case "site_sets", (SiteSet() as site_family, int(site)):
                 name = f"{site_family.value} {names.site(site)}"
             case _:
@@ -825,6 +840,21 @@ def _seen_by_name(solution: Solution, family: str, key: str) -> Optional[frozens
     return found | anything
 
 
+def _read_by_escaped_lookup(solution: Solution, other: Solution, key: str) -> bool:
+    """Whether what other's lookup of key holds beyond solution's is within what solution's reads of the name from any
+    escaped table take (escaped lookup), the site being an escaped table's: such a read takes the name's escaped
+    lookup rather than each escaped table's own, which then holds only what reads naming the table take, if any."""
+    held = solution.sets["lookup"].get(key, frozenset())
+    beyond = [name for name in other.sets["lookup"].get(key, frozenset()) if name not in held and not _within(name, held)]
+    if not beyond:
+        return True
+    site, _, read = key.partition(" ")
+    if f"t:{site}" not in solution.sets["escaped values"].get(_KIND_NAMES[TAB], frozenset()):
+        return False
+    shared = solution.sets["escaped lookup"].get(read)
+    return shared is not None and all(name in shared or _within(name, shared) for name in beyond)
+
+
 def _value_place(key: str) -> Optional[str]:
     """The place of the value a fact's key names, as "f<function> v<value>", if it names one."""
     parts = key.split(" ")
@@ -898,6 +928,9 @@ def compare(old: Solution, new: Solution) -> list[Change]:
             else:
                 changed = _compare_ones(kind.order, old.ones[family].get(key), new.ones[family].get(key))
             if changed is None:
+                continue
+            # an escaped table's lookup that one solve reads by the name's escaped lookup holds less of its own
+            if family == "lookup" and _read_by_escaped_lookup(new, old, key) and _read_by_escaped_lookup(old, new, key):
                 continue
             direction, category, detail = changed
             if family in ("field", "lookup"):

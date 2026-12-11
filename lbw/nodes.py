@@ -613,6 +613,31 @@ class EscapedHandledChain(NodeKey):
     k: Str
 
 
+@node_key
+class EscapedLookup(NodeKey):
+    """What reading k from any escaped table gives (valueflow._EscapedReads)."""
+    k: Keyed
+    mode: ir.IndexMode
+
+
+class EscapedGroup(Enum):
+    """Some of the escaped tables, whose slots of a key are joined for all of them (valueflow._EscapedReads)."""
+    ALL = "every escaped table"
+    # those along the merged chains of __index tables, which a read along any of them reads (_Solver.merged_lookup)
+    MERGED = "escaped tables along merged chains"
+
+
+@node_key
+class EscapedStrings(NodeKey):
+    group: EscapedGroup
+
+
+@node_key
+class EscapedSlots(NodeKey):
+    group: EscapedGroup
+    k: Keyed
+
+
 # ---- reads of elements within a bound ----
 
 @node_key
@@ -1016,6 +1041,9 @@ class Nodes:
         self.escaped_keyed_chain_handlers = Family(EscapedKeyedChainHandlers, graph)
         self.escaped_keyed_chain_functions = Family(EscapedKeyedChainFunctions, graph)
         self.escaped_handled_chain = Family(EscapedHandledChain, graph)
+        self.escaped_lookup = Family(EscapedLookup, graph)
+        self.escaped_strings = Family1(EscapedStrings, graph)
+        self.escaped_slots = Family(EscapedSlots, graph)
         self.asking = Family(Asking, graph)
         self.asking_functions = Family(AskingFunctions, graph)
         self.missing = Family(Missing, graph)

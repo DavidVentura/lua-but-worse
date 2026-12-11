@@ -41,7 +41,7 @@ from .correlation import Arm, Narrowed, Origin, Parameter, Unset, arm_narrowings
 from .demand import relevance
 from .heap import node_lasts
 from .nodes import (AccessHandlers, AtPosition, BatchFamily, Batched, BundleKey, ClonedNode, Const, Context, CoroutineBody,
-                    Coroutines, Elem, EntryMode, Family1, Field, Fields, IndexHandlers, Keys, Lengths, Lookup, LoopWalks,
+                    Coroutines, Elem, EntryMode, EscapedGroup, EscapedLookup, Family1, Field, Fields, IndexHandlers, Keys, Lengths, Lookup, LoopWalks,
                     Meta, Method, NewindexHandlers, NodeId, NodeKey, Nodes, OpKey, Operator, Others, Param, Position,
                     Resized, Scattered, Strings, Unpositioned, V, Variable)
 from .resolve import EnvRef, FunctionInfo, GlobalRef, LocalRef, Resolution, UpvalueRef, Var
@@ -273,8 +273,9 @@ KEY_DEPTH = 2
 # coroutines one cocreate makes, one per context it runs in, before the rest share one (_Solver.builtin)
 COROUTINE_CONTEXTS = 16
 # the families of nodes _finish takes facts from, but for the bundles of values and results
-_PUBLISHED = frozenset({V, Field, Lookup, Param, Variable, Method, Operator, LoopWalks, Coroutines, IndexHandlers,
-                        NewindexHandlers, Elem, Strings, Others, Keys, Meta, Lengths, Resized, Scattered, CoroutineBody})
+_PUBLISHED = frozenset({V, Field, Lookup, EscapedLookup, Param, Variable, Method, Operator, LoopWalks, Coroutines,
+                        IndexHandlers, NewindexHandlers, Elem, Strings, Others, Keys, Meta, Lengths, Resized, Scattered,
+                        CoroutineBody})
 # the key of the call every megamorphic call is merged into
 MERGED = ("megamorphic",)
 # how the keys of the calls builtins make start: what they compare by __eq, the coroutines they start, and the calls
@@ -773,6 +774,9 @@ class SolvedSets:
     access_handlers: dict[tuple[bytes, str, Context, object], int] = field(default_factory=dict)
     fields: dict[tuple[int, bytes], int] = field(default_factory=dict)
     lookups: dict[tuple[int, Keyed | str, ir.IndexMode], int] = field(default_factory=dict)
+    # what reading a constant name from any escaped table gives, which the lookups of the escaped tables' own sites
+    # hold only of the reads that name them (_EscapedReads)
+    escaped_lookups: dict[tuple[Keyed | str, ir.IndexMode], int] = field(default_factory=dict)
     site_sets: dict[tuple[SiteSet, int], int] = field(default_factory=dict)
     return_counts: dict[Context, ResultCount] = field(default_factory=dict)
     call_counts: dict[tuple[Context, ir.Value], ResultCount] = field(default_factory=dict)
@@ -1022,6 +1026,9 @@ class ValueFlow:
 
     def lookup(self, site: int, k: Keyed | str, mode: ir.IndexMode) -> frozenset:
         return self._held("lookup", self.sets.lookups, (site, k, mode))
+
+    def escaped_lookup(self, k: Keyed | str, mode: ir.IndexMode) -> frozenset[AbstractValue]:
+        return self._held("escaped lookup", self.sets.escaped_lookups, (k, mode))
 
     def method(self, function: int, call: ir.Value) -> frozenset:
         """What a method call can find to call."""
@@ -1457,6 +1464,316 @@ class _ChainFollowers:
     constructors: set[int] = field(default_factory=set)
     seen: list[Batch] = field(default_factory=list)
     merged: bool = False
+
+
+@dataclass
+class _EscapedSite:
+    """An escaped table's site as the reads of every escaped table see it (_EscapedReads): what makes it miss the
+    names they read, and where a read missing one goes on from it."""
+    owner: int
+    # the names its own fields can hold nil under
+    nil_fields: set[bytes] = field(default_factory=set)
+    # its tables can miss every name, as a write with a computed string key can store nil in them
+    missing_all: bool = False
+    # a read missing a key can stop at its tables (chain_end), watched once one can miss a key
+    ended: bool = False
+    ends: bool = False
+    # its metatables hold something under __index, its chain of __index tables is followed, the batches of tables
+    # they hold there, and its chain merged
+    handled: bool = False
+    following: bool = False
+    batches: list[Batch] = field(default_factory=list)
+    merged: bool = False
+    # the groups it is in
+    groups: list["_EscapedSlots"] = field(default_factory=list)
+
+
+@dataclass
+class _EscapedSlots:
+    """A group of escaped tables (EscapedGroup), with what each key's slots of all of them hold."""
+    group: EscapedGroup
+    strings: NodeId
+    sites: list[int] = field(default_factory=list)
+    owners: set[int] = field(default_factory=set)
+    keys: dict[Keyed, NodeId] = field(default_factory=dict)
+
+
+class _EscapedReads:
+    """Every read of a key from the escaped tables, one node for each key and mode (_Solver.escaped_lookup) rather
+    than each escaped table's lookup of the key joined: every read through the bit of escaped tables would otherwise
+    make a lookup, its slots and their watchers for every escaped table and every key read so, though almost every
+    escaped table is read the same way as the others.
+    What the node takes of each escaped table is what its lookup (_Solver.site_lookup) would give: what the table
+    holds under the key but nil, and, once it can miss the key, nil where a read can stop at it and what reading the
+    key along its chain of __index tables gives. What escaped tables hold under a key is joined for all of them
+    (slots), and for those along the merged chains of __index tables, which a read along any merged chain reads
+    (_Solver.merged_lookup). A table can always miss a key that isn't a constant string, and misses a name once its
+    field holds nil, its computed-key writes store nil, or its constructor's tables can be found without it
+    (absence.py), which is the same for every escaped table of a constructor. A missing key goes on along the chain
+    by the batches of __index tables its metatables hold, which most escaped tables share."""
+
+    def __init__(self, solver: "_Solver"):
+        self.solver = solver
+        self.started = False
+        # by key, its nodes, one for each mode it is read in
+        self.reads: dict[Keyed, list[tuple[ir.IndexMode, NodeId]]] = {}
+        # whether some name is read in Lua's mode, which alone goes on along chains of __index tables, and some other
+        # key, which every table misses
+        self.chained = False
+        self.unnamed = False
+        self.sites: dict[int, _EscapedSite] = {}
+        self.owners: dict[int, list[int]] = {}
+        self.groups = {group: _EscapedSlots(group, solver.nodes.escaped_strings[group]) for group in EscapedGroup}
+        # the names whose absence each constructor's tables are watched for, and by constructor, the names its tables
+        # can be found without
+        self.watched: set[tuple[int, bytes]] = set()
+        self.absent: dict[int, set[bytes]] = {}
+        # by node of a key read in Lua's mode, the batches of __index tables it reads the key along, whether it
+        # reads it along the merged chains, and whether it has nil from a read stopping at a table missing it
+        self.followed: dict[NodeId, set[Batch]] = {}
+        self.merged: set[NodeId] = set()
+        self.ended: set[NodeId] = set()
+
+    def start(self) -> None:
+        if not self.started:
+            self.started = True
+            self.solver.each_escaped(self.escaped)
+
+    def read(self, k: Keyed, mode: ir.IndexMode, node: NodeId) -> None:
+        """node is what reading k in mode from any escaped table gives."""
+        solver = self.solver
+        self.start()
+        first = k not in self.reads
+        self.reads.setdefault(k, []).append((mode, node))
+        held = self.slots(EscapedGroup.ALL, k)
+        if mode != ir.IndexMode.LUA:
+            solver.edge(held, node)
+        else:
+            solver.edge_without(held, node, NIL_VALUE)
+            if isinstance(k, Str) and not self.chained:
+                self.chained = True
+                for site in self.sites:
+                    self.watch_handled(site)
+            if not isinstance(k, Str) and not self.unnamed:
+                self.unnamed = True
+                for site, state in self.sites.items():
+                    if not state.following:
+                        self.follow(site)
+        if isinstance(k, Str) and first:
+            for site in self.sites:
+                self.watch_field(site, k)
+        for site, state in self.sites.items():
+            if self.missing(state, k):
+                self.missed(site, k)
+
+    def slots(self, group: EscapedGroup, k: Keyed) -> NodeId:
+        """What every escaped table of group holds under k, nil included where one can miss it."""
+        found = self.groups[group]
+        node = found.keys.get(k)
+        if node is not None:
+            return node
+        node = found.keys[k] = self.solver.nodes.escaped_slots[group, k]
+        if isinstance(k, Str):
+            self.solver.edge(found.strings, node)
+            for owner in found.owners:
+                self.watch_absent(owner, k.value)
+        elif _numbered(k):
+            self.solver.add(node, NIL_VALUE)
+        for site in found.sites:
+            self.site_slots(site, k, node)
+        return node
+
+    def site_slots(self, site: int, k: Keyed, node: NodeId) -> None:
+        """node takes what site's tables hold under k but its constructor's missing names' nil (owner_missing)."""
+        solver = self.solver
+        if not isinstance(k, Str):
+            solver.slots_read(node, site, k)
+            return
+        if site == GLOBALS:
+            solver.add(node, solver.builtin_globals(k))
+        found = solver.nodes.field.get((site, k.value))
+        if found is not None:
+            solver.edge(found, node)
+
+    def escaped(self, batch: frozenset[int]) -> None:
+        for site in sorted(batch):
+            owner = self.solver.constructors.get(site, site)
+            state = self.sites[site] = _EscapedSite(owner)
+            self.owners.setdefault(owner, []).append(site)
+            self.join(EscapedGroup.ALL, site)
+            strings = self.solver.strings(site)
+            self.solver.watch(strings, _Nil(partial(self.strings_missing, site)))
+            if self.chained:
+                self.watch_handled(site)
+            if self.unnamed:
+                self.follow(site)
+            for k in self.reads:
+                if isinstance(k, Str):
+                    self.watch_field(site, k)
+                if self.missing(state, k):
+                    self.missed(site, k)
+
+    def join(self, group: EscapedGroup, site: int) -> None:
+        solver = self.solver
+        found = self.groups[group]
+        found.sites.append(site)
+        state = self.sites[site]
+        state.groups.append(found)
+        solver.edge(solver.strings(site), found.strings)
+        if state.owner not in found.owners:
+            found.owners.add(state.owner)
+            for k in found.keys:
+                if isinstance(k, Str):
+                    self.watch_absent(state.owner, k.value)
+        absent = self.absent.get(state.owner, ())
+        for k, node in found.keys.items():
+            self.site_slots(site, k, node)
+            if isinstance(k, Str) and k.value in absent:
+                solver.add(node, NIL_VALUE)
+
+    def merged_chain(self, site: int, k: Keyed) -> Optional[NodeId]:
+        """What the escaped tables along the merged chains hold under k, site's included, or None if site's tables
+        haven't escaped."""
+        state = self.sites.get(site)
+        if state is None:
+            return None
+        found = self.groups[EscapedGroup.MERGED]
+        if found not in state.groups:
+            self.join(EscapedGroup.MERGED, site)
+        return self.slots(EscapedGroup.MERGED, k)
+
+    def watch_handled(self, site: int) -> None:
+        self.solver.when_handled(site, b"__index", lambda: self.handled(site))
+
+    def watch_field(self, site: int, k: Str) -> None:
+        """Watches site's field of the name read k, if made, for nil."""
+        found = self.solver.nodes.field.get((site, k.value))
+        if found is not None:
+            self.solver.watch(found, _Nil(lambda: self.field_missing(site, k)))
+
+    def field_made(self, site: int, name: bytes, found: NodeId) -> None:
+        """site's field of name is made now."""
+        state = self.sites.get(site)
+        if state is None:
+            return
+        k = Str(name)
+        for group in state.groups:
+            node = group.keys.get(k)
+            if node is not None:
+                self.solver.edge(found, node)
+        if k in self.reads:
+            self.solver.watch(found, _Nil(lambda: self.field_missing(site, k)))
+
+    def watch_absent(self, owner: int, name: bytes) -> None:
+        """Watches for the tables of owner, a constructor some escaped table is of, to be found without name."""
+        solver = self.solver
+        # a builtin is in its global from the start, so the global is nil only where the cart puts nil
+        if owner == GLOBALS and solver.is_builtin(name.decode("latin1")) or (owner, name) in self.watched:
+            return
+        self.watched.add((owner, name))
+        solver.watch(solver.absence.absent(owner, name), _Nil(lambda: self.owner_missing(owner, name)))
+
+    def owner_missing(self, owner: int, name: bytes) -> None:
+        self.absent.setdefault(owner, set()).add(name)
+        k = Str(name)
+        for found in self.groups.values():
+            node = found.keys.get(k)
+            if node is not None and owner in found.owners:
+                self.solver.add(node, NIL_VALUE)
+        if k not in self.reads:
+            return
+        for site in self.owners[owner]:
+            state = self.sites[site]
+            if not state.missing_all and name not in state.nil_fields:
+                self.missed(site, k)
+
+    def field_missing(self, site: int, k: Str) -> None:
+        state = self.sites[site]
+        if k.value in state.nil_fields:
+            return
+        missing = self.missing(state, k)
+        state.nil_fields.add(k.value)
+        if not missing:
+            self.missed(site, k)
+
+    def strings_missing(self, site: int) -> None:
+        state = self.sites[site]
+        if state.missing_all:
+            return
+        missing = [k for k in self.reads if isinstance(k, Str) and not self.missing(state, k)]
+        state.missing_all = True
+        for k in missing:
+            self.missed(site, k)
+
+    def missing(self, state: _EscapedSite, k: Keyed) -> bool:
+        """Whether state's tables can miss k."""
+        if not isinstance(k, Str):
+            return True
+        return state.missing_all or k.value in state.nil_fields or k.value in self.absent.get(state.owner, ())
+
+    def missed(self, site: int, k: Keyed) -> None:
+        """site's tables can miss k, which a read of it in Lua's mode can stop at, or go on from along their
+        chain."""
+        state = self.sites[site]
+        reads = [node for mode, node in self.reads[k] if mode == ir.IndexMode.LUA]
+        if not reads:
+            return
+        if not state.ended:
+            state.ended = True
+            self.solver.watch(self.solver.chain_end(site), _Nil(lambda: self.ends(site)))
+        if state.handled and not state.following:
+            self.follow(site)
+        for node in reads:
+            self.go_on(state, k, node)
+
+    def go_on(self, state: _EscapedSite, k: Keyed, node: NodeId) -> None:
+        """node, a read of k in Lua's mode, takes where it goes on from state's tables missing k."""
+        solver = self.solver
+        if state.ends and node not in self.ended:
+            self.ended.add(node)
+            solver.add(node, NIL_VALUE)
+        followed = self.followed.setdefault(node, set())
+        for batch in state.batches:
+            if batch not in followed:
+                followed.add(batch)
+                found = solver.site_lookups(k, ir.IndexMode.LUA, batch)
+                if found != node:
+                    solver.edge(found, node)
+        if state.merged and node not in self.merged:
+            self.merged.add(node)
+            solver.edge(solver.merged_lookup(k, ir.IndexMode.LUA), node)
+
+    def chained_reads(self, state: _EscapedSite) -> list[tuple[Keyed, NodeId]]:
+        """The reads in Lua's mode of the keys state's tables can miss."""
+        return [(k, node) for k, nodes in self.reads.items() if self.missing(state, k)
+                for mode, node in nodes if mode == ir.IndexMode.LUA]
+
+    def ends(self, site: int) -> None:
+        state = self.sites[site]
+        state.ends = True
+        for k, node in self.chained_reads(state):
+            self.go_on(state, k, node)
+
+    def handled(self, site: int) -> None:
+        state = self.sites[site]
+        state.handled = True
+        if not state.following and self.chained_reads(state):
+            self.follow(site)
+
+    def follow(self, site: int) -> None:
+        state = self.sites[site]
+        state.following = True
+
+        def batch(found: Batch) -> None:
+            state.batches.append(found)
+            for k, node in self.chained_reads(state):
+                self.go_on(state, k, node)
+
+        def merged() -> None:
+            state.merged = True
+            for k, node in self.chained_reads(state):
+                self.go_on(state, k, node)
+        self.solver.follow_chain(site, b"__index", batch, merged)
 
 
 @dataclass(frozen=True)
@@ -1903,6 +2220,7 @@ class _Solver:
         # escaped tables whose chain of __newindex tables merged, which each of them writes as it would one table
         self.escaped_stores: list[tuple[Str, ir.IndexMode, NodeId]] = []
         self.escaped_merged_writes: list[int] = []
+        self.escaped_reads = _EscapedReads(self)
         # by access writing number keys, the value it writes (stored)
         self.number_writes: dict[tuple, NodeId] = {}
         # (FunctionInfo.index, the call's result) -> what the call reached, in any context
@@ -2933,6 +3251,7 @@ class _Solver:
         if node is None:
             node = self.nodes.field[site, name]
             self.edge(node, self.nodes.fields[site])
+            self.escaped_reads.field_made(site, name, node)
         return node
 
     def written_field(self, site: int, name: bytes) -> NodeId:
@@ -4037,8 +4356,22 @@ class _Solver:
             positions = self.bound_positions(key) if k == Primitive.NUMBER else None
             self.bounded_read(key, sites, k if positions is None else positions, result, mode)
             return
-        self.edge(self.batch_union(Batched(self.nodes.site_lookups, k, mode), sites,
-                                   lambda site: self.site_lookup(site, k, mode)), result)
+        self.edge(self.site_lookups(k, mode, sites), result)
+
+    def site_lookups(self, k: Keyed, mode: ir.IndexMode, sites: Batch) -> NodeId:
+        """What reading k from sites' tables gives, gathered once for the batch: from every escaped table, by name
+        rather than by table (_EscapedReads)."""
+        if isinstance(sites, EscapedTables):
+            return self.escaped_lookup(k, mode)
+        return self.batch_union(Batched(self.nodes.site_lookups, k, mode), sites,
+                                lambda site: self.site_lookup(site, k, mode))
+
+    def escaped_lookup(self, k: Keyed, mode: ir.IndexMode) -> NodeId:
+        """What reading k from any escaped table gives (_EscapedReads)."""
+        node, fresh = self.nodes.escaped_lookup.made_now((k, mode))
+        if fresh:
+            self.escaped_reads.read(k, mode, node)
+        return node
 
     def chain_calls(self, name: bytes, key: tuple, sites: Batch, k: Keyed, field_key: NodeId, target: NodeId):
         """Calls, for the read (__index) or write (__newindex) of key with sites' tables under k, the functions
@@ -4366,9 +4699,7 @@ class _Solver:
             self.edge(self.chain_member(site, k), node)
 
         def follow() -> None:
-            self.follow_chain(site, b"__index", lambda handlers: self.edge(self.batch_union(
-                Batched(self.nodes.site_lookups, k, mode), handlers, lambda handler: self.site_lookup(handler, k, mode)),
-                node),
+            self.follow_chain(site, b"__index", lambda handlers: self.edge(self.site_lookups(k, mode, handlers), node),
                               lambda: self.join(node, self.merged_lookup(k, mode), Flow.INTO))
         # a table holding a constant string key gives what it holds, and only one that can miss it asks __index
         if isinstance(k, Str):
@@ -4448,9 +4779,21 @@ class _Solver:
         """What reading k from the tables of every merged chain of __index tables (follow_chain) gives."""
         node, fresh = self.nodes.merged_lookup.made_now((k, mode))
         if fresh:
-            self.each_table(self.nodes.merged_chain[b"__index"], lambda c: (
-                self.edge(self.site_slots(c, k), node), self.site_lookup(c, k, mode)))
+            self.each_table(self.nodes.merged_chain[b"__index"], lambda c: self.merged_table(c, k, mode, node))
         return node
+
+    def merged_table(self, site: int, k: Keyed, mode: ir.IndexMode, node: NodeId) -> None:
+        """node, what reading k along the merged chains gives, takes what site's tables, along them, hold under k.
+        The escaped tables' are joined for all of them (_EscapedReads), and each table's own lookup is made for its
+        fact (_published), but an escaped table's that reads of every escaped table take."""
+        escaped = self.escaped_reads.merged_chain(site, k)
+        if escaped is None:
+            self.edge(self.site_slots(site, k), node)
+        else:
+            self.edge(escaped, node)
+            if (k, mode) in self.nodes.escaped_lookup:
+                return
+        self.site_lookup(site, k, mode)
 
     def follow_chain(self, site: int, name: bytes, follow: Callable[[Batch], None],
                      merged: Callable[[], None]):
@@ -4520,12 +4863,7 @@ class _Solver:
     def slots_read(self, node: NodeId, site: int, k: Keyed):
         """What reading k finds in site's tables themselves, but for a missing element's nil."""
         if site == GLOBALS:
-            # the builtins are globals too, though nothing in the cart assigns them
-            names = [k.value.decode("latin1")] if isinstance(k, Str) else self.facts if k == Primitive.STRING else []
-            self.add(node, {Native(name) for name in names if self.is_builtin(name)})
-            # and so are the glyphs, holding their buttons and patterns until the cart assigns them
-            glyphs = [k.value] if isinstance(k, Str) else list(GLYPH_KEYS) if k == Primitive.STRING else []
-            self.add(node, {constant(GLYPH_KEYS[key]) for key in glyphs if key in GLYPH_KEYS})
+            self.add(node, self.builtin_globals(k))
         match k:
             case Str(name):
                 self.edge(self.field(site, name), node)
@@ -4545,6 +4883,15 @@ class _Solver:
             case _:
                 self.edge(self.others(site), node)
                 self.add(node, NIL_VALUE)
+
+    def builtin_globals(self, k: Keyed) -> set[AbstractValue]:
+        """What the global table holds under k before the cart assigns it."""
+        # the builtins are globals too, though nothing in the cart assigns them
+        names = [k.value.decode("latin1")] if isinstance(k, Str) else self.facts if k == Primitive.STRING else []
+        # and so are the glyphs, holding their buttons and patterns until the cart assigns them
+        glyphs = [k.value] if isinstance(k, Str) else list(GLYPH_KEYS) if k == Primitive.STRING else []
+        return {Native(name) for name in names if self.is_builtin(name)} \
+            | {constant(GLYPH_KEYS[key]) for key in glyphs if key in GLYPH_KEYS}
 
     def bound_positions(self, key: tuple[object, ...]) -> Optional[Positions]:
         """The positions an access's bound holds its key to, if the bound is constant and every key it visits is
@@ -7300,7 +7647,10 @@ def _published(solver: _Solver, constructors: Mapping[int, int], retired: Set[Co
     escaping = bool(solver.top_bits)
     # a retired context is in no fact: what it found, the context its call left it for found as well
     retired_nodes = {node for context in retired for node in solver.context_nodes[context]}
+    read_escaped = _read_escaped(solver)
     for node, key in zip(cast("Iterable[NodeId]", range(len(solver.keys))), solver.keys):
+        if type(key) is Lookup and read_escaped(key.site, key.k, key.mode):
+            continue
         if type(key) is Position:
             bundle = key.bundle
             if bundle[0] != "b" and bundle[0] != "ret" or node in retired_nodes:
@@ -7340,6 +7690,8 @@ def _published(solver: _Solver, constructors: Mapping[int, int], retired: Set[Co
             case Lookup(site, k, mode):
                 looked_up = (constructors.get(site, site), k, mode)
                 sets.lookups[looked_up] = sets.lookups.get(looked_up, 0) | held
+            case EscapedLookup(k, mode):
+                sets.escaped_lookups[k, mode] = held
             case Param(function, parameter):
                 if type(function) is Context:
                     sets.parameters[function, parameter] = held
@@ -7387,6 +7739,8 @@ def _published_key(key: NodeKey, constructors: Mapping[int, int]) -> Optional[tu
             return "fields", (constructors.get(site, site), name)
         case Lookup(site, k, mode):
             return "lookups", (constructors.get(site, site), k, mode)
+        case EscapedLookup(k, mode):
+            return "escaped_lookups", (k, mode)
         case Param(Context() as context, index):
             return "parameters", (context.function, index)
         case Variable(variable):
@@ -7420,16 +7774,19 @@ def _escape_sources(solver: _Solver) -> frozenset[tuple[int, int]]:
     return frozenset(found)
 
 
-def _index_lookups(solver: _Solver) -> dict[tuple[int, bytes], int]:
-    """By site and name, what the __index calls of accesses give for its tables' field of that name (index_summaries)."""
-    fields: dict[int, list[bytes]] = defaultdict(list)
-    for site, name in solver.nodes.field:
-        fields[site].append(name)
-    # by site, its names by the bit of each name's string: each access's keys are matched with all of them at once
-    names: dict[int, tuple[int, dict[int, bytes]]] = {}
-    for site, held_names in fields.items():
-        named = {bit: name for name in held_names if (bit := solver.index.get(Str(name))) is not None}
-        names[site] = (sum(1 << bit for bit in named), named)
+def _read_escaped(solver: _Solver) -> Callable[[int, Keyed | str, ir.IndexMode], bool]:
+    """Whether a site's lookup of a key is one every read of the key from any escaped table takes (escaped_lookup):
+    only the reads naming the site's tables make its own, and whether one did before the site escaped hangs on the
+    order the solve takes its work in, so the escaped lookup is the fact of what reading the key gives."""
+    if solver.top_root is None:
+        return lambda _site, _k, _mode: False
+    escaped = solver.bits_table_sites(solver.escaped_values(solver.escaped_tables_bit))
+    read = solver.nodes.escaped_lookup
+    return lambda site, k, mode: site in escaped and (k, mode) in read
+
+
+def _index_asking(solver: _Solver) -> dict[tuple[int, int], int]:
+    """By the tables and keys of __index calls of accesses (index_summaries), what they give."""
     # the accesses asking the same tables for the same keys give their results together: once their tables can be
     # every escaped one, most of the cart's accesses do, and each would match every escaped table's names again
     asking: dict[tuple[int, int], int] = {}
@@ -7439,6 +7796,41 @@ def _index_lookups(solver: _Solver) -> dict[tuple[int, bytes], int]:
             continue
         held = solver.bits_held(tables)
         asking[held, asked] = asking.get((held, asked), 0) | gave
+    return asking
+
+
+def _escaped_index_lookups(solver: _Solver, asking: Mapping[tuple[int, int], int]) -> dict[Str, int]:
+    """By name read from any escaped table in Lua's mode, what the __index calls of accesses give for it from the
+    escaped tables, as _index_lookups gives a table's field."""
+    if solver.top_root is None:
+        return {}
+    escaped = solver.escaped_values(solver.escaped_tables_bit)
+    named = {bit: k for k, mode in solver.nodes.escaped_lookup
+             if mode == ir.IndexMode.LUA and isinstance(k, Str) and (bit := solver.index.get(k)) is not None}
+    mask = sum(1 << bit for bit in named)
+    found: dict[Str, int] = {}
+    for (held, asked), gave in asking.items():
+        if not held & escaped:
+            continue
+        matched = asked & mask
+        while matched:
+            low = matched & -matched
+            k = named[low.bit_length() - 1]
+            found[k] = found.get(k, 0) | gave
+            matched ^= low
+    return found
+
+
+def _index_lookups(solver: _Solver, asking: Mapping[tuple[int, int], int]) -> dict[tuple[int, bytes], int]:
+    """By site and name, what the __index calls of accesses give for its tables' field of that name (index_summaries)."""
+    fields: dict[int, list[bytes]] = defaultdict(list)
+    for site, name in solver.nodes.field:
+        fields[site].append(name)
+    # by site, its names by the bit of each name's string: each access's keys are matched with all of them at once
+    names: dict[int, tuple[int, dict[int, bytes]]] = {}
+    for site, held_names in fields.items():
+        named = {bit: name for name in held_names if (bit := solver.index.get(Str(name))) is not None}
+        names[site] = (sum(1 << bit for bit in named), named)
     found: dict[tuple[int, bytes], int] = {}
     for (held, asked), gave in asking.items():
         for table in solver.decode(held):
@@ -7457,16 +7849,23 @@ def _index_lookups(solver: _Solver) -> dict[tuple[int, bytes], int]:
 def _finish(solver: _Solver) -> ValueFlow:
     solver.run()
     folded_calls, folded_values, folded_sites = _folded_calls(solver)
-    found = _index_lookups(solver)
+    asking = _index_asking(solver)
+    found = _index_lookups(solver, asking)
+    escaped_found = _escaped_index_lookups(solver, asking)
     constructors = solver.constructors | folded_sites
     retired = solver.retired
     held_escaped: dict[tuple[str, object], int] = {}
     sets = _published(solver, constructors, retired, held_escaped)
     escapes = Escapes({escaping: solver.escaped_values(bit) for escaping, bit in solver.top_bit.items()},
                       _escape_sources(solver), held_escaped)
+    read_escaped = _read_escaped(solver)
     for (site, name), gave in found.items():
+        if read_escaped(site, Str(name), ir.IndexMode.LUA):
+            continue
         key = (constructors.get(site, site), Str(name), ir.IndexMode.LUA)
         sets.lookups[key] = sets.lookups.get(key, 0) | gave
+    for k, gave in escaped_found.items():
+        sets.escaped_lookups[k, ir.IndexMode.LUA] = sets.escaped_lookups.get((k, ir.IndexMode.LUA), 0) | gave
     sets.context_values.update(folded_values)
     for (context, value), held in sets.context_values.items():
         joined = (context.function, value)

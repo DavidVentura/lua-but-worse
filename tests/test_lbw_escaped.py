@@ -127,7 +127,7 @@ def table_of(flow, name):
 
 def test_accesses_of_escaped_tables_by_one_name_share_one_node_fed_as_tables_escape(monkeypatch):
     flow, _, solver = solved_with_solver(monkeypatch, TABLES)
-    shared = solver.nodes.site_lookups[Str(b"n"), ir.IndexMode.LUA, EscapedTables.ALL]
+    shared = solver.nodes.escaped_lookup[Str(b"n"), ir.IndexMode.LUA]
     assert {Num(1 << 16), Str(b"s")} <= solver.held(shared)
     # no access is told the escaped tables one by one
     assert not any(isinstance(react, valueflow._Sites) for react, _, _ in solver.top_watchers.values())
@@ -362,5 +362,171 @@ end
             for name in names[table.site]:
                 if keys & solver.bits((Str(name),)):
                     each[table.site, name] = each.get((table.site, name), 0) | results
-    found = valueflow._index_lookups(solver)
+    found = valueflow._index_lookups(solver, valueflow._index_asking(solver))
     assert found and found == each
+
+
+# reads through the bit of escaped tables: by names the tables hold, miss with no metatable, or miss along chains of
+# __index tables (escaped and not, a function's, the globals' builtins), with nil written into a field or under a
+# computed key; by any string and other keys; and raw
+READS = """
+base={k=1}
+proto=setmetatable({p="proto"}, {__index=base})
+a=setmetatable({}, {__index=proto})
+b=setmetatable({n=1}, {__index=function(t, k) return "fn" end})
+c={m=2}
+d={}
+function _init()
+    local k = sub("efgh", rnd(4))
+    _ENV[k] = a
+    _ENV[k.."b"] = b
+    _ENV[k.."c"] = c
+    _ENV[k.."d"] = d
+    local h = _ENV[k]
+    got_n = h.n
+    got_p = h.p
+    got_k = h.k
+    got_m = h.m
+    got_q = h.q
+    raw_p = rawget(h, "p")
+    raw_m = rawget(h, "m")
+    got_any = h[k]
+    got_other = h[true]
+    raw_any = rawget(h, k)
+    c.m = nil
+    d[k] = nil
+end
+function _update()
+    -- the globals escape after the reads above, which then read the builtins and the cart's globals by name too
+    _ENV[sub("ijkl", rnd(4))] = _ENV
+    got_sin = _ENV[sub("ijkl", rnd(4))].sin
+    got_base = _ENV[sub("ijkl", rnd(4))].base
+end
+"""
+
+
+# escaped tables missing a name each one way alone: never given it, given nil, a write of nil under a computed key,
+# and a field made only once the read has been made
+MISSES = """
+function later(t) t.p4 = "late" end
+function _init()
+    local a1 = setmetatable({}, {__index={p1="v1"}})
+    local a2 = setmetatable({p2=1}, {__index={p2="v2"}})
+    local a3 = setmetatable({p3=1}, {__index={p3="v3"}})
+    local a4 = {}
+    local k = sub("efgh", rnd(4))
+    _ENV[k.."1"] = a1
+    _ENV[k.."2"] = a2
+    _ENV[k.."3"] = a3
+    _ENV[k.."4"] = a4
+    local h = _ENV[k]
+    got1 = h.p1
+    got2 = h.p2
+    got3 = h.p3
+    got4 = h.p4
+    a2.p2 = nil
+    a3[k] = nil
+    later(a4)
+end
+"""
+
+
+# more tables along one chain of __index tables than a chain is followed for before it merges with the others, every
+# one of them escaped, and one escaped table missing the name off the chain
+CHAINED = 70
+MERGED = "\n".join(["t0 = {}"] + [f"t{i} = setmetatable({{f{i}={i}}}, {{__index=t{i - 1}}})" for i in range(1, CHAINED)]) \
+    + f"""
+function _init()
+    local k = sub("efgh", rnd(4))
+    for i = 0, {CHAINED - 1} do _ENV[k..i] = _ENV["t"..i] end
+    _ENV[k.."x"] = {{}}
+    local h = _ENV[k]
+    got1 = h.f1
+    got = h.f{CHAINED - 1}
+    raw = rawget(h, "f2")
+    none = h.g
+end
+"""
+
+
+def per_site_reads(monkeypatch):
+    """Has a read through the bit of escaped tables join each escaped table's own lookup of the key."""
+    monkeypatch.setattr(valueflow._Solver, "site_lookups", lambda self, k, mode, sites: self.batch_union(
+        Batched(self.nodes.site_lookups, k, mode), sites, lambda site: self.site_lookup(site, k, mode)))
+
+
+def escaped_reads(monkeypatch, source):
+    """By key and mode, what reading it through the bit of escaped tables gives, by the escaped lookups and by
+    joining each escaped table's lookup, and the flow of the first."""
+    flow, _, solver = solved_with_solver(monkeypatch, source)
+    shared = {(k, mode): solver.held(node) for (k, mode), node in solver.nodes.escaped_lookup.items()}
+    with monkeypatch.context() as each:
+        per_site_reads(each)
+        _, _, per_site = solved_with_solver(each, source)
+        joined = {(k, mode): per_site.held(node) for (k, mode, sites), node in per_site.nodes.site_lookups.items()
+                  if sites is EscapedTables.ALL}
+    return shared, joined, flow, solver
+
+
+def test_a_read_through_escaped_tables_gives_what_reading_each_escaped_table_gives(monkeypatch):
+    shared, joined, flow, solver = escaped_reads(monkeypatch, READS)
+    assert shared == joined
+    assert {(Str(name), ir.IndexMode.LUA) for name in (b"n", b"p", b"k", b"m", b"q", b"sin", b"base")} \
+        | {(Str(b"p"), ir.IndexMode.RAW), (Primitive.STRING, ir.IndexMode.LUA), (valueflow.OTHER_KEYS, ir.IndexMode.LUA),
+           (Primitive.STRING, ir.IndexMode.RAW)} <= shared.keys()
+    # the escaped tables' own lookups are made only for reads naming them
+    escaped = {table.site for table in flow.global_("a") | flow.global_("c") if isinstance(table, Table)}
+    assert not any((site, Str(b"q")) == (key[0], key[1]) for key in solver.nodes.site_lookup for site in escaped)
+    # along a's chain to proto and base, a function's __index answering b's, nil where c and d miss the name
+    assert Str(b"proto") in shared[Str(b"p"), ir.IndexMode.LUA]
+    assert Num(1 << 16) in shared[Str(b"k"), ir.IndexMode.LUA]
+    assert Primitive.NIL in shared[Str(b"m"), ir.IndexMode.LUA]
+    assert any(isinstance(value, valueflow.Native) for value in shared[Str(b"sin"), ir.IndexMode.LUA])
+    assert Str(b"fn") in flow.global_("got_q")
+    # a raw read doesn't follow a's chain
+    assert Str(b"proto") not in shared[Str(b"p"), ir.IndexMode.RAW]
+
+
+def test_a_read_through_escaped_tables_along_merged_chains_gives_what_reading_each_gives(monkeypatch):
+    shared, joined, flow, solver = escaped_reads(monkeypatch, MERGED)
+    assert shared == joined
+    assert solver.held(solver.nodes.merged_chain[b"__index"])
+    assert {Num(1 << 16), Primitive.NIL} <= shared[Str(b"f1"), ir.IndexMode.LUA]
+    assert Primitive.NIL in shared[Str(b"g"), ir.IndexMode.LUA]
+    # the merged chains' read joins what every escaped table along them holds rather than each one's slots
+    assert solver.nodes.escaped_slots.get((valueflow.EscapedGroup.MERGED, Str(b"f1"))) is not None
+    escaped = {table.site for table in flow.global_("t5") if isinstance(table, Table)}
+    assert not any(key[0] in escaped for key in solver.nodes.site_slots)
+
+
+def test_a_read_through_escaped_tables_goes_on_from_each_table_missing_its_name_however_it_misses_it(monkeypatch):
+    shared, joined, _, _ = escaped_reads(monkeypatch, MISSES)
+    assert shared == joined
+    for name, found in ((b"p1", b"v1"), (b"p2", b"v2"), (b"p3", b"v3"), (b"p4", b"late")):
+        assert Str(found) in shared[Str(name), ir.IndexMode.LUA], name
+    # a3's write of nil under a computed key makes it miss every name, but a1 holds no p2
+    assert Primitive.NIL in shared[Str(b"p2"), ir.IndexMode.LUA]
+
+
+@pytest.mark.parametrize("source", [READS, MISSES, MERGED])
+def test_the_facts_of_a_read_through_escaped_tables_are_those_of_reading_each(monkeypatch, source):
+    shared = dump(EVALUATOR, source, "reads", [])
+    with monkeypatch.context() as each:
+        per_site_reads(each)
+        joined = dump(EVALUATOR, source, "reads", [])
+    assert compare(joined, shared) == [] and compare(shared, joined) == []
+    # the escaped tables' lookups that only reads through the bit made are gone, and nothing else changed
+    assert shared.sets["lookup"].keys() < joined.sets["lookup"].keys()
+    for family in shared.sets:
+        if family not in ("lookup", "escaped", "escaped lookup"):
+            assert shared.sets[family] == joined.sets[family], family
+    assert shared.ones == joined.ones
+
+
+@pytest.mark.parametrize("source", [READS, MISSES, MERGED])
+def test_reads_through_escaped_tables_are_the_same_in_any_order_the_solve_takes_its_work_in(source):
+    queued = dump(EVALUATOR, source, "reads", [], Worklist.QUEUED)
+    for order in (Worklist.REVERSED, Shuffled(1), Shuffled(2), Shuffled(3)):
+        other = dump(EVALUATOR, source, "reads", [], order)
+        assert compare(queued, other) == [], order
+        assert to_json(other) == to_json(queued), order
