@@ -5961,10 +5961,12 @@ class _Solver:
     def concat_at_rest(self, function: int, op: ir.Compute[ir.Solved], inputs: list[NodeId], result: NodeId,
                        step: int) -> None:
         """A concatenation of operands holding only constants gives each text pico-8 makes of a pair of them, once the
-        solve has nothing else to do, from what they hold then (fold_builtin), and again each time they gain more:
-        STRING takes the place of no text at all, which would stay once an operand widened, of more texts than
-        CONCATENATED_TEXTS, and of the texts of an operand holding one this concatenation made itself, as a loop
-        concatenating onto its own result makes a longer text each time round, without end."""
+        solve has nothing else to do, from what they hold then (fold_builtin), and again each time they gain more.
+        While an operand holds no text or number yet it gives nothing, as it raises: what the operand gains later,
+        once code the solve reaches later writes it, decides what it gives then. STRING takes the place of texts no
+        number gives, which would stay once an operand widened, of more texts than CONCATENATED_TEXTS, and of the texts
+        of an operand holding one this concatenation made itself, as a loop concatenating onto its own result makes a
+        longer text each time round, without end."""
         # it runs no metamethod, so what follows it runs on meanwhile; an earlier step of a chain gives only the next
         # step's operand, and the chain still stops at a later step no value of whose operands it can take
         if step == len(op.inputs) - 1 and self.once(("concat at rest", function, op.result, step)):
@@ -5982,6 +5984,11 @@ class _Solver:
             if held is None:
                 return None
             left, right = held
+            # each decision stands, so one taken on what holds nothing to concatenate yet would stand on what was
+            # only the order the solve took its work in
+            if not any(isinstance(value, (Str, Num)) for value in left) \
+                    or not any(isinstance(value, (Str, Num)) for value in right):
+                return None
             if len(left) * len(right) > CONCATENATED_TEXTS:
                 return lambda: self.add(result, STRING)
             origins = {value: self.text_origins.get(value.value, frozenset()) if isinstance(value, Str) else frozenset()

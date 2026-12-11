@@ -730,6 +730,20 @@ def test_a_concatenation_of_constants_stops_at_a_later_operand_holding_nothing()
     assert flow.global_("reached") == frozenset()
 
 
+def test_a_concatenation_of_an_operand_holding_no_text_yet_waits_for_the_texts_code_reached_later_gives_it():
+    # the write of t.q is reached only once the loop before it is decided, after the concatenation first comes to
+    # rest with t.q nil
+    flow, infos = solved('''
+    t = {}
+    function f() local s = "a"..t.q return s end
+    f()
+    for i in inext,{1} do end
+    t.q = "b"
+    f()
+    ''')
+    assert flow.variable(variable(infos, "f", "s")) == {Str(b"ab")}
+
+
 def test_a_call_reaching_many_values_that_run_nothing_is_not_merged():
     names = ",".join(f"s{i}" for i in range(valueflow.MEGAMORPHIC + 6))
     flow, infos = solved(f'''
