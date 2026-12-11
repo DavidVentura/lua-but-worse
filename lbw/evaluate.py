@@ -167,10 +167,12 @@ class Build:
 
 @dataclass(frozen=True)
 class StartRequest:
-    """What a call at the start is given: the seeds' tables to build first, then the value of each global by its
-    index in G, every table there one built or kept, and the globals whose tables the call may change."""
+    """What a call at the start is given: the seeds' tables to build first, then the value of each global it names
+    by its index in G, every table there one built or kept; the other globals it is given nil, which it can't
+    change, as it doesn't name them; and the globals whose tables the call may change."""
     builds: tuple[Build, ...]
     given: dict[int, Folded]
+    cleared: frozenset[int]
     changing: frozenset[int]
 
 
@@ -258,6 +260,8 @@ class Evaluator:
         built = tuple(self.build(globals_, build, kept) for build in request.builds)
         for index, value in request.given.items():
             self.assign(globals_, index, self.given_value(value, kept))
+        for index in request.cleared:
+            self.assign(globals_, index, _Value())
         changeable = {id(request.given[index]) for index in request.changing
                       if isinstance(request.given.get(index), FoldedTable)}
         reading = _Reading(Sharing.KEPT, {kept.names.handles[id(table)]: (table, id(table) in changeable)

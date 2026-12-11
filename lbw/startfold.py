@@ -183,8 +183,7 @@ def start_folds(start: Start, folder: CartFolder, seeds: tuple[tuple[str, Folded
             name = call.name
             args = literals(call.call.args)
             if all(covered(n) for n in start.uses[name].names):
-                # what the folding cart's analysis doesn't see a global hold is nil there: the call doesn't name it
-                values = {n: known(v) for n, v in env.items() if covered(n)}
+                values = {n: known(env.get(n)) for n in start.uses[name].names}
                 done = folder.fold_start(name, args, values, data_globals, state)
                 # a table as a key is one only its own constructor's lookups would find
                 if done is not None and not keyed_by_table(done):

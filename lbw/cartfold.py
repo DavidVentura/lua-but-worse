@@ -481,11 +481,11 @@ class CartFolder:
 
     def fold_start(self, name: str, args: tuple[Folded, ...], values: dict[str, Folded], data_globals: frozenset[str],
                    changing: frozenset[str]) -> Optional[tuple[Evaluation, dict[str, Folded]]]:
-        """A call at the start of the cart with each of the cart's `data_globals` the folding cart has given its
-        value in `values`, nil where it has none: what it gives and does, and the globals it changed with what it
-        left there. Tables given stay the very objects they were where the call left them as they were; only the
-        values of globals in `changing` may change. Each table given is one the folding cart's code made: a seed's,
-        built by its constructor there, or one an earlier call left, which the child kept."""
+        """A call at the start of the cart given the value in `values` of each global it names, every other one of
+        the cart's `data_globals` nil: what it gives and does, and the globals it changed with what it left there.
+        Tables given stay the very objects they were where the call left them as they were; only the values of
+        globals in `changing` may change. Each table given is one the folding cart's code made: a seed's, built by
+        its constructor there, or one an earlier call left, which the child kept."""
         # the evaluator calls the folding cart's functions with scalars, which is all its analysis sees them given
         if any(isinstance(arg, FoldedTable) for arg in args):
             return None
@@ -503,10 +503,12 @@ class CartFolder:
             if seed is None or has_table_keys(value):
                 return None
             builds[id(value)] = Build(globals_at[seed_builder(seed)], globals_at[global_name], value)
-        # every one, so what an earlier call left is gone
-        given = {index: values.get(global_name) for global_name, index in globals_at.items()
-                 if global_name in data_globals}
-        request = StartRequest(tuple(builds.values()), given,
+        given = {index: values[global_name] for global_name, index in globals_at.items()
+                 if global_name in data_globals and global_name in values}
+        # every other one too, so what an earlier call left is gone
+        cleared = frozenset(index for global_name, index in globals_at.items()
+                            if global_name in data_globals and global_name not in values)
+        request = StartRequest(tuple(builds.values()), given, cleared,
                                frozenset(globals_at[n] for n in changing if n in globals_at))
         reply = self.request((globals_at[name], args, request))
         if reply is None:
