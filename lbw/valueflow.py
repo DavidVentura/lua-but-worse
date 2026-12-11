@@ -7307,9 +7307,8 @@ def _escape_sources(solver: _Solver) -> frozenset[tuple[int, int]]:
     return frozenset(found)
 
 
-def _finish(solver: _Solver) -> ValueFlow:
-    solver.run()
-    folded_calls, folded_values, folded_sites = _folded_calls(solver)
+def _index_lookups(solver: _Solver) -> dict[tuple[int, bytes], int]:
+    """By site and name, what the __index calls of accesses give for its tables' field of that name (index_summaries)."""
     fields: dict[int, list[bytes]] = defaultdict(list)
     for site, name in solver.nodes.field:
         fields[site].append(name)
@@ -7318,12 +7317,18 @@ def _finish(solver: _Solver) -> ValueFlow:
     for site, held_names in fields.items():
         named = {bit: name for name in held_names if (bit := solver.index.get(Str(name))) is not None}
         names[site] = (sum(1 << bit for bit in named), named)
-    found: dict[tuple[int, bytes], int] = {}
+    # the accesses asking the same tables for the same keys give their results together: once their tables can be
+    # every escaped one, most of the cart's accesses do, and each would match every escaped table's names again
+    asking: dict[tuple[int, int], int] = {}
     for tables, keys, results in solver.index_summaries:
         asked, gave = solver.bits_held(keys), solver.bits_held(results)
         if not asked or not gave:
             continue
-        for table in solver.held(tables):
+        held = solver.bits_held(tables)
+        asking[held, asked] = asking.get((held, asked), 0) | gave
+    found: dict[tuple[int, bytes], int] = {}
+    for (held, asked), gave in asking.items():
+        for table in solver.decode(held):
             if not isinstance(table, Table) or table.site not in names:
                 continue
             mask, named = names[table.site]
@@ -7333,6 +7338,13 @@ def _finish(solver: _Solver) -> ValueFlow:
                 name = named[low.bit_length() - 1]
                 found[table.site, name] = found.get((table.site, name), 0) | gave
                 matched ^= low
+    return found
+
+
+def _finish(solver: _Solver) -> ValueFlow:
+    solver.run()
+    folded_calls, folded_values, folded_sites = _folded_calls(solver)
+    found = _index_lookups(solver)
     constructors = solver.constructors | folded_sites
     retired = solver.retired
     held_escaped: dict[tuple[str, object], int] = {}

@@ -1,6 +1,8 @@
 """Values a cart stores into the global table under a computed string key have escaped: any read of a global can give
 them. A node they reach by edges letting all of a kind through holds one bit for the kind's escaped values rather than
 each (valueflow.Escaped), which every rule reading it sees as the values themselves."""
+from collections import defaultdict
+
 import pytest
 
 from conftest import EVALUATOR
@@ -319,3 +321,31 @@ def test_what_the_solve_gives_a_large_set_is_found_once_for_the_set():
     called = flow.called(values)
     assert called == valueflow._called(values) and called.other
     assert flow.called(frozenset(list(values))) is called
+
+
+def test_the_lookups_of_accesses_asking_the_same_tables_the_same_keys_are_matched_once(monkeypatch):
+    _, _, solver = solved_with_solver(monkeypatch, MISSING + '''
+function _update()
+    local k = sub("efgh", rnd(4))
+    for i = 1, 3 do got = _ENV[k][k] end
+    other = _ENV[k].q
+end
+''')
+    summaries = [(solver.bits_held(tables), solver.bits_held(keys), solver.bits_held(results))
+                 for tables, keys, results in solver.index_summaries]
+    assert len(summaries) > len({(tables, keys) for tables, keys, _ in summaries})
+    names = defaultdict(set)
+    for site, name in solver.nodes.field:
+        names[site].add(name)
+    each: dict[tuple[int, bytes], int] = {}
+    for tables, keys, results in summaries:
+        if not keys or not results:
+            continue
+        for table in solver.decode(tables):
+            if not isinstance(table, Table):
+                continue
+            for name in names[table.site]:
+                if keys & solver.bits((Str(name),)):
+                    each[table.site, name] = each.get((table.site, name), 0) | results
+    found = valueflow._index_lookups(solver)
+    assert found and found == each
