@@ -1408,6 +1408,20 @@ def test_a_builtin_comparing_with_itself_as_eq_settles():
     assert flow.invoked
 
 
+def test_builtins_coroutines_start_in_one_frame_with_different_arguments_are_one_call_of_it():
+    flow, infos = solved('''
+    a={} b={}
+    function main()
+      coresume(cocreate(rawset),a,1,"x")
+      coresume(cocreate(rawset),b,1,2)
+      local x,y=a[1],b[1]
+      return x,y
+    end
+    ''')
+    assert {Str(b"x"), Num(2 << 16)} <= flow.variable(variable(infos, "main", "x"))
+    assert {Str(b"x"), Num(2 << 16)} <= flow.variable(variable(infos, "main", "y"))
+
+
 def test_a_cocreate_running_in_many_contexts_starts_few_bodies():
     count = valueflow.COROUTINE_CONTEXTS + 8
     calls = "\n".join(f"      run(function(x) return x+{i} end)" for i in range(count))

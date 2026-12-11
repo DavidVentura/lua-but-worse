@@ -3787,7 +3787,8 @@ class _Solver:
                     # a builtin a builtin calls, through a metamethod or as a callback, would give the calls it
                     # makes keys longer still, without end once a value it calls can be itself (foreach as an __eq
                     # foreach compares with); such calls are one call of it in the context that started them
-                    key = ("native", name, self.frame(key))
+                    self.builtin_in_frame(name, key, args, result)
+                    return
                 self.builtin(name, args, result, key, VARYING, 0)
             case EmptyIterator():
                 self.add_count(result, ResultCount(0))
@@ -3807,6 +3808,22 @@ class _Solver:
                 self.watch(self.nodes.iterated[site], iterated)
                 for j in range(REST + 1):
                     self.add(self.pos(result, j), NIL_VALUE)
+
+    def builtin_in_frame(self, name: str, key: tuple[object, ...], args: list[NodeId],
+                         result: tuple[object, ...]) -> None:
+        """The call of builtin name that key, a builtin's own call of it, makes in key's frame: every such call there
+        is one, which takes the arguments of each and gives each its result. Each made apart under the one key would
+        share the nodes the builtin keeps by its key, its writes say, between several arguments."""
+        one = ("native", name, self.frame(key))
+        callee = Native(name)
+        given = self.shared_args(one, callee, args)
+        gives = ("native result",) + one
+        self.watch_count(gives, lambda count: self.add_count(result, count))
+        self.edge(self.nodes.normal[gives], self.nodes.normal[result])
+        for j in range(REST + 1):
+            self.edge(self.pos(gives, j), self.pos(result, j))
+        if self.once(("invoke", one, callee)):
+            self.builtin(name, given, gives, one, VARYING, 0)
 
     def invoke_function(self, key: tuple, callee: Fn, args: list[NodeId], result: tuple, through_value: bool):
         """A call of a cart function runs in the context of what it is called with (invoke_keyed), or, for a factory

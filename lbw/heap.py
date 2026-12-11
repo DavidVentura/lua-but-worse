@@ -28,7 +28,8 @@ STORE_NODES = (SiteStored, SitesStored, SlotWritten, MergedStored, NumberStored,
 SET_METATABLE_NODES = (SetTables, SetMetatables)
 _KEPT_BY_RUNS = CALL_NODES + CHAIN_NODES + STORE_NODES + SET_METATABLE_NODES
 CALL_BUNDLES = frozenset({"b", "va", "ret", "args", "call args", "context args", "invoke args", "vals", "shift",
-                          "prepend", "receiver", "merged args", "merged params", "merged result", "each"})
+                          "prepend", "receiver", "merged args", "merged params", "merged result", "native result",
+                          "each"})
 
 
 def binding_lasts(binding: object) -> bool:
