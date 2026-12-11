@@ -7,6 +7,7 @@ from conftest import EVALUATOR
 from lbw.effect_facts import WriteItem
 from lbw.solution import compare, dump, main, to_json
 from lbw import ir, valueflow
+from lbw.nodes import Batched
 from lbw.valueflow import EscapedTables, Num, Primitive, Shuffled, Str, Table, Worklist
 from test_lbw_valueflow import solved, solved_with_solver
 
@@ -111,7 +112,7 @@ def table_of(flow, name):
 
 def test_accesses_of_escaped_tables_by_one_name_share_one_node_fed_as_tables_escape(monkeypatch):
     flow, _, solver = solved_with_solver(monkeypatch, TABLES)
-    shared = solver.ids[("site lookups", Str(b"n"), ir.IndexMode.LUA, EscapedTables.ALL)]
+    shared = solver.nodes.site_lookups[Str(b"n"), ir.IndexMode.LUA, EscapedTables.ALL]
     assert {Num(1 << 16), Str(b"s")} <= solver.held(shared)
     # no access is told the escaped tables one by one
     assert not any(isinstance(react, valueflow._Sites) for react, _, _ in solver.top_watchers.values())
@@ -274,14 +275,14 @@ def per_table(monkeypatch):
             each()
     monkeypatch.setattr(valueflow._Solver, "when_escaped_miss", when_escaped_miss)
     monkeypatch.setattr(valueflow._Solver, "sites_stored", lambda self, k, mode, sites: self.batch_spread(
-        ("sites stored", k, mode), sites, lambda site: self.site_stored(site, k, mode)))
+        Batched(self.nodes.sites_stored, k, mode), sites, lambda site: self.site_stored(site, k, mode)))
 
 
 def test_chains_and_writes_through_every_escaped_table_are_followed_once_for_all_of_them(monkeypatch):
     flow, _, solver = solved_with_solver(monkeypatch, MISSING)
     assert solver.bits_held(solver.escaped_misses())
-    assert ("escaped keyed chain", b"__index", Str(b"q")) in solver.ids
-    assert ("escaped stored", Str(b"z"), ir.IndexMode.LUA) in solver.ids
+    assert (b"__index", Str(b"q")) in solver.nodes.escaped_keyed_chain
+    assert (Str(b"z"), ir.IndexMode.LUA) in solver.nodes.escaped_stored
     # b's __index table gives its q, and mt's __index function is asked it and gives a number
     assert {Str(b"s"), Primitive.NUMBER} <= flow.global_("got")
     assert Str(b"q") in flow.global_("asked")

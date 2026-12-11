@@ -16,7 +16,8 @@ from .effect_facts import (UNKNOWN_TABLE, CapturedTable, EffectItem, EffectKind,
 from .resolve import GlobalRef, LocalRef, UpvalueRef, Var
 
 if TYPE_CHECKING:
-    from .valueflow import AbstractValue, Context, _Solver
+    from .nodes import Context, NodeId
+    from .valueflow import AbstractValue, _Solver
 
 
 @dataclass(frozen=True)
@@ -486,14 +487,14 @@ class EffectGraph:
         self.routed: dict[tuple["Context", ir.Value], int] = {}
         self.number, self.builtin, self.function = number, builtin, function
         # by node of what a value holds, what waits for it to hold a table
-        self.waiting: dict[int, Optional[list[Callable[[], None]]]] = {}
+        self.waiting: dict["NodeId", Optional[list[Callable[[], None]]]] = {}
         self.writes_of: dict[str, _BuiltinWrites] = {}
         self.escaped = _EscapedCall(self)
 
     def node(self, family: str, *rest: object) -> int:
         return self.graph.node((family, *rest))
 
-    def value(self, function: int, value: ir.Value) -> int:
+    def value(self, function: int, value: ir.Value) -> "NodeId":
         return self.solver.function_value(function, value)
 
     def items(self, items: Iterable[GraphItem]) -> int:
@@ -624,7 +625,7 @@ class EffectGraph:
                 each()
         self.solver.watch(node, gained)
 
-    def sites(self, node: int, react: Callable[[frozenset[int]], None]) -> None:
+    def sites(self, node: "NodeId", react: Callable[[frozenset[int]], None]) -> None:
         """Tells react of the sites of the tables node holds, as it gains them."""
         found: set[int] = set()
 
@@ -777,7 +778,7 @@ class EffectGraph:
                 self.node("call other effects", function, result, source))
 
     def own_call(self, context: "Context", result: ir.Value, arguments: ir.Arguments, builtin: Optional[str],
-                 callees: Optional[int]) -> None:
+                 callees: Optional["NodeId"]) -> None:
         """context runs a call or operator of result passing arguments, which calls builtin, or what the node
         callees holds."""
         function = context.function
@@ -989,7 +990,7 @@ class EffectGraph:
             self.graph.watch(passed, self.passer(mapping, target))
         return _Call(self, function, result, arguments, self.node(CALL_OUTWARD, function, result), passed)
 
-    def masked(self, writes: int, table: int, target: int) -> None:
+    def masked(self, writes: int, table: "NodeId", target: int) -> None:
         """target gets the writes of writes to the sites of the tables table holds."""
         sites: set[int] = set()
         self.graph.masked(writes, target, sites)

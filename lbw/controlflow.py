@@ -7,7 +7,8 @@ from .builtin_facts import Builtin
 from .known import settle
 from .lattice import Body
 from .flow_facts import Ran, Reach, body_ran, operation_key
-from .valueflow import Context, Primitive, ValueFlow
+from .nodes import Context
+from .valueflow import Primitive, ValueFlow
 
 
 @dataclass(frozen=True)

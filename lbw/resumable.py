@@ -10,7 +10,8 @@ from typing import AbstractSet, Mapping
 from . import ir
 from .flow_facts import FunctionFacts, OperationKey, Reach, operation_key
 from .uses import UNUSED_SKIPPED, Uses
-from .valueflow import Context, ValueFlow
+from .nodes import Context
+from .valueflow import ValueFlow
 
 
 def resumable_functions(functions: Mapping[int, ir.Function[ir.Lowered]], reach: Mapping[int, Reach],

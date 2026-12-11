@@ -23,7 +23,8 @@ from .lattice import Body
 from .layout import MAX_KEYS
 from .resolve import Binding, LocalRef
 from .flow_facts import Reach
-from .valueflow import REST, Context, ValueFlow
+from .nodes import Context
+from .valueflow import REST, ValueFlow
 
 Region = tuple[int, ...]
 # by builtin whose results can be what it was handed, the first argument position they can be and the one past the

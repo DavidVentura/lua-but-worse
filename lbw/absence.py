@@ -25,6 +25,7 @@ from . import ir
 from .resolve import GlobalRef, LocalRef, Var
 
 if TYPE_CHECKING:
+    from .nodes import NodeId
     from .valueflow import _Solver
 
 
@@ -608,8 +609,8 @@ class Absence:
         self.observed: dict[int, Observed] = {}
         # the names a builtin's tables are made with
         self.made: dict[int, set[bytes]] = {}
-        self.nodes: dict[int, dict[bytes, int]] = {}
-        self.metatable_nodes: dict[int, int] = {}
+        self.nodes: dict[int, dict[bytes, "NodeId"]] = {}
+        self.metatable_nodes: dict[int, "NodeId"] = {}
 
     def owner(self, site: int) -> int:
         return self.solver.constructors.get(site, site)
@@ -623,23 +624,23 @@ class Absence:
         """A builtin's tables of site are made holding names."""
         self.made.setdefault(site, set()).update(names)
 
-    def absent(self, site: int, name: bytes) -> int:
+    def absent(self, site: int, name: bytes) -> "NodeId":
         """Nil once a read can find name missing in site's tables."""
         owner = self.owner(site)
         named = self.nodes.setdefault(owner, {})
         node = named.get(name)
         if node is None:
-            node = named[name] = self.solver.node(("absent", owner, name))
+            node = named[name] = self.solver.nodes.absent[owner, name]
             if self.of(owner).absent(name):
                 self.solver.add(node, self.vf.NIL_VALUE)
         return node
 
-    def unmetatabled(self, site: int) -> int:
+    def unmetatabled(self, site: int) -> "NodeId":
         """Nil once something can find one of site's tables with no metatable."""
         owner = self.owner(site)
         node = self.metatable_nodes.get(owner)
         if node is None:
-            node = self.metatable_nodes[owner] = self.solver.node(("unmetatabled", owner))
+            node = self.metatable_nodes[owner] = self.solver.nodes.unmetatabled[owner]
             if self.of(owner).unmetatabled:
                 self.solver.add(node, self.vf.NIL_VALUE)
         return node

@@ -17,10 +17,12 @@ from . import ir, p8scii
 from .effect_facts import Key, KeyClass, WriteItem, builtin_tables, overlaps
 from .effect_flow import CALL_OUTWARD, Running
 from .builtin_facts import Calls
+from .nodes import NodeId
 from .resolve import Binding, GlobalRef, LocalRef, Var
 
 if TYPE_CHECKING:
-    from .valueflow import AbstractValue, Context, _Solver
+    from .nodes import Context
+    from .valueflow import AbstractValue, _Solver
 
 Field = tuple[ir.Value, bytes | int]
 Access = ir.LoadIndex[ir.Solved] | ir.StoreIndex[ir.Solved]
@@ -584,7 +586,7 @@ class FieldForwarding:
         # the forwards found not to hold, by function and read
         self.dropped: set[tuple[int, ir.Value]] = set()
         # by function and read, each context's node of what reading the table finds and the read's own
-        self.reads: dict[tuple[int, ir.Value], list[tuple["Context", int, int]]] = {}
+        self.reads: dict[tuple[int, ir.Value], list[tuple["Context", NodeId, NodeId]]] = {}
         self.contexts: dict[int, list["Context"]] = {}
         # by function, the operations the solve ran in any of its contexts
         self.ran = solver.ran
@@ -614,7 +616,7 @@ class FieldForwarding:
                 analysis.take(source, target)
         return analysis.forward(op)
 
-    def target(self, context: "Context", op: ir.LoadIndex[ir.Solved]) -> int:
+    def target(self, context: "Context", op: ir.LoadIndex[ir.Solved]) -> NodeId:
         """The node a context's read puts what it finds in the table: its own, but for a forwarded read, whose own
         takes its definition's value."""
         solver = self.solver
@@ -632,7 +634,7 @@ class FieldForwarding:
                 return result
             self.loads[key] = op
             self.forwards[key] = forward
-        found = solver.node(("forwarded read", context, op.result))
+        found = solver.nodes.forwarded[context, op.result]
         solver.edge(solver.v(context, forward.value), result)
         self.reads.setdefault(key, []).append((context, found, result))
         return found
@@ -701,8 +703,7 @@ class _Round:
         self.call_loops: dict[int, dict[ir.Value, int]] = {}
         self.defined: Optional[frozenset[str]] = None
 
-    def held(self, key: tuple[object, ...]) -> frozenset["AbstractValue"]:
-        node = self.solver.ids.get(key)
+    def held(self, node: Optional[NodeId]) -> frozenset["AbstractValue"]:
         return self.solver.held(node) if node is not None else frozenset()
 
     def value(self, function: int, value: ir.Value) -> frozenset["AbstractValue"]:
@@ -729,11 +730,12 @@ class _Round:
         """Whether no metatable of site's tables can take an access past their own fields."""
         found = self.plain_sites.get(site)
         if found is None:
-            nil = self.vf.NIL_VALUE
+            nil, nodes = self.vf.NIL_VALUE, self.solver.nodes
             found = self.plain_sites[site] = all(
-                self.held(("field", meta.site, b"__index")) | self.held(("field", meta.site, b"__newindex"))
-                | self.held(("strings", meta.site)) <= nil
-                for meta in self.held(("meta", site)) if isinstance(meta, self.vf.Table))
+                self.held(nodes.field.get((meta.site, b"__index")))
+                | self.held(nodes.field.get((meta.site, b"__newindex")))
+                | self.held(nodes.strings.get(meta.site)) <= nil
+                for meta in self.held(nodes.meta.get(site)) if isinstance(meta, self.vf.Table))
         return found
 
     def holds(self, function: int, forward: Forward, privacy: "_Privacy") -> bool:
@@ -771,19 +773,21 @@ class _Round:
             return False
         return True
 
-    def handlers(self, function: int, family: str, access: tuple[str, int | ir.Value]) -> frozenset["AbstractValue"]:
-        """What the chains of an access's tables call or go on to under its metamethod, in the function's contexts."""
+    def handlers(self, function: int, name: bytes, access: tuple[str, int | ir.Value]) -> frozenset["AbstractValue"]:
+        """What the chains of an access's tables call or go on to under its metamethod name, in the function's
+        contexts."""
         found: frozenset["AbstractValue"] = frozenset()
+        family = self.solver.access_handlers(name)
         for context in self.contexts(function):
-            found |= self.held((family, (access[0], context, access[1])))
+            found |= self.held(family.get((access[0], context, access[1])))
         return found
 
     def redirects(self, function: int, op: ir.StoreIndex[ir.Solved]) -> bool:
         return any(self.vf._functions(handler) or isinstance(handler, self.vf.Table)
-                   for handler in self.handlers(function, "newindex handlers", ("store", id(op))))
+                   for handler in self.handlers(function, b"__newindex", ("store", id(op))))
 
-    def invokes(self, function: int, family: str, access: tuple[str, int | ir.Value]) -> bool:
-        return any(map(self.vf._functions, self.handlers(function, family, access)))
+    def invokes(self, function: int, name: bytes, access: tuple[str, int | ir.Value]) -> bool:
+        return any(map(self.vf._functions, self.handlers(function, name, access)))
 
     def keys(self, function: int, key: ir.Value) -> frozenset[Key]:
         """The keys a write by key writes, as TableWrites.keys tells them."""
@@ -867,12 +871,12 @@ class _Round:
             case ir.Call(_, ir.Indirect(value), arguments):
                 return self.value(function, value), arguments
             case ir.Call(result, ir.Method(), arguments):
-                return self.held(("method", function, result)), arguments
+                return self.held(self.solver.nodes.method.get((function, result))), arguments
             case ir.Compute(result):
-                return self.held(("operator", function, result)), op.handler_arguments()
+                return self.held(self.solver.nodes.operator.get((function, result))), op.handler_arguments()
             case ir.IterationStep():
                 # a step calls its function once the solve found its loop is no builtin's (step_iteration)
-                walks = self.held(("walking", function, op.loop))
+                walks = self.held(self.solver.nodes.loop_walks.get((function, op.loop)))
                 start = self.solver.starts[function, op.start]
                 # a call's loop that is no builtin's is the call itself, which makes all of it (walked)
                 if len(walks) <= 1 and vf.CALLING not in walks or start.origin == ir.IterationOrigin.CALL:
@@ -887,7 +891,7 @@ class _Round:
         written = _Written()
         match op:
             case ir.StoreIndex(_, key, _, _, slot):
-                for handler in self.handlers(function, "newindex handlers", ("store", id(op))):
+                for handler in self.handlers(function, b"__newindex", ("store", id(op))):
                     if vf._functions(handler):
                         written.anything = True
                     elif isinstance(handler, vf.Table):
@@ -896,7 +900,7 @@ class _Round:
                 if followed and slot is None:
                     self.written(written, ("op writes", function, id(op)))
             case ir.LoadIndex(result):
-                written.anything = self.invokes(function, "index handlers", ("load", result))
+                written.anything = self.invokes(function, b"__index", ("load", result))
             case ir.Store(GlobalRef(name)) if followed:
                 # the globals are the global table's fields, which a read through an __index chain can find
                 globals_site = self.solver.constructors.get(vf.GLOBALS, vf.GLOBALS)
@@ -908,7 +912,7 @@ class _Round:
             case ir.IterationStep():
                 written.anything = self.iteration_calls(function, op)
         if isinstance(op, ir.Call) and isinstance(op.target, ir.Method):
-            written.anything |= self.invokes(function, "index handlers", ("call", op.result))
+            written.anything |= self.invokes(function, b"__index", ("call", op.result))
         called = self.callees(function, op)
         if called is None:
             return written
@@ -935,13 +939,13 @@ class _Round:
         loop = loops.get(call)
         if loop is None:
             return False
-        walks = self.held(("walking", function, loop))
+        walks = self.held(self.solver.nodes.loop_walks.get((function, loop)))
         return len(walks) == 1 and all(isinstance(walk, self.vf.Walking) and walk.kind is not None for walk in walks)
 
     def each_equality(self, function: int, result: ir.Value) -> frozenset["AbstractValue"]:
         found: frozenset["AbstractValue"] = frozenset()
         for context in self.contexts(function):
-            found |= self.held(("eq handlers", "step", "call", context, result))
+            found |= self.held(self.solver.nodes.eq_handlers.get(("step", "call", context, result)))
         return found
 
     def iteration_calls(self, function: int, step: ir.IterationStep[ir.Solved]) -> bool:
@@ -949,11 +953,12 @@ class _Round:
         over, or the __eq all() compares elements with."""
         found: frozenset["AbstractValue"] = frozenset()
         # all() compares only where its step may find an element equal to the last one (IteratorNext)
-        equality = step.may_equal and self.vf.Walking(ir.IteratorKind.ALL) in self.held(("walking", function, step.loop))
+        walks = self.held(self.solver.nodes.loop_walks.get((function, step.loop)))
+        equality = step.may_equal and self.vf.Walking(ir.IteratorKind.ALL) in walks
         for context in self.contexts(function):
-            found |= self.held(("custom handlers", "custom", context, step.result))
+            found |= self.held(self.solver.nodes.custom_handlers.get(("custom", context, step.result)))
             if equality:
-                found |= self.held(("eq handlers", "step", "iterator", context, step.result))
+                found |= self.held(self.solver.nodes.eq_handlers.get(("step", "iterator", context, step.result)))
         return any(map(self.vf._callable, found))
 
     def steps(self, function: int, start: ir.Value) -> list[ir.IterationStep[ir.Solved]]:
@@ -1187,11 +1192,11 @@ class _Privacy:
             case ir.Store(LocalRef(var), _, _) if not var.boxed:
                 return code.loads.get(var, [])
             case ir.LoadIndex(result, _, key, _) if key not in held:
-                if round_.invokes(function, "index handlers", ("load", result)):
+                if round_.invokes(function, b"__index", ("load", result)):
                     return None
                 return ()
             case ir.StoreIndex(_, key, stored, _) if key not in held and stored not in held:
-                handlers = round_.handlers(function, "newindex handlers", ("store", id(op)))
+                handlers = round_.handlers(function, b"__newindex", ("store", id(op)))
                 if any(map(self.vf._functions, handlers)):
                     return None
                 return ()
@@ -1213,7 +1218,7 @@ class _Privacy:
             return None
         if isinstance(target, ir.Indirect) and target.value in held:
             return None
-        if isinstance(target, ir.Method) and round_.invokes(function, "index handlers", ("call", op.result)):
+        if isinstance(target, ir.Method) and round_.invokes(function, b"__index", ("call", op.result)):
             return None
         called = round_.callees(function, op)
         assert called is not None

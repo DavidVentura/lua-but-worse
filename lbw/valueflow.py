@@ -22,7 +22,7 @@ from collections.abc import Iterator as Iterating, Set
 from dataclasses import dataclass, field
 from enum import Enum, auto
 from functools import partial, reduce
-from typing import TYPE_CHECKING, Callable, Iterable, Mapping, Optional, TypeVar, final
+from typing import TYPE_CHECKING, Callable, Iterable, Mapping, Optional, Sequence, TypeVar, cast, final
 
 from . import ir, p8scii
 from .fix32 import ARITHMETIC as FIX32_ARITHMETIC, BITWISE as FIX32_BITWISE, COMPARISON as FIX32_COMPARISON, Fix32, \
@@ -39,6 +39,10 @@ from .bounds import Bound, Condition, Range, access_bounds
 from .absence import Absence, Observed, MISSING_ALL
 from .demand import relevance
 from .heap import node_lasts
+from .nodes import (AccessHandlers, AtPosition, BatchFamily, Batched, BundleKey, ClonedNode, Const, Context, CoroutineBody,
+                    Coroutines, Elem, EntryMode, Family1, Field, Fields, IndexHandlers, Keys, Lengths, Lookup, LoopWalks,
+                    Meta, Method, NewindexHandlers, NodeId, NodeKey, Nodes, OpKey, Operator, Others, Param, Position,
+                    Resized, Scattered, Strings, Unpositioned, V, Variable)
 from .resolve import EnvRef, FunctionInfo, GlobalRef, LocalRef, Resolution, UpvalueRef, Var
 from .lexer import GLYPH_GLOBALS, GLYPH_KEYS
 
@@ -157,27 +161,6 @@ class EscapedTables(Enum):
 Batch = frozenset[int] | EscapedTables
 
 
-class EntryMode(Enum):
-    DIRECT = "direct"
-    GENERIC = "generic"
-
-
-@dataclass(frozen=True)
-class Context:
-    function: int
-    site: tuple
-    entry: EntryMode
-    # nearly every solver node is keyed by a context, and a dataclass would hash its fields, the call site's
-    # nested tuple and the enum included, on every lookup
-    hashed: int = field(init=False, repr=False, compare=False)
-
-    def __post_init__(self):
-        object.__setattr__(self, "hashed", hash((self.function, self.site, self.entry)))
-
-    def __hash__(self) -> int:
-        return self.hashed
-
-
 @dataclass(frozen=True)
 class FieldLoad:
     owner: ir.Value
@@ -261,7 +244,7 @@ STRING = frozenset({Primitive.STRING})
 # the lattice kinds whose values can escape (Escaped), and the node they escape into: what writes store into the
 # global table under a computed string key, which every read of a global takes
 ESCAPING_KINDS = (TAB, FUN, STR, THREAD)
-ESCAPED_INTO = ("strings", GLOBALS)
+ESCAPED_INTO = Strings(GLOBALS)
 # the kind of each type of value of those kinds, but for Primitive.STRING
 _ESCAPING = {Table: TAB, Fn: FUN, Native: FUN, Iterator: FUN, Str: STR, Coroutine: THREAD}
 # calls whose callee can be more functions than this are merged with each other (_Solver.megamorphic)
@@ -285,17 +268,9 @@ KEY_VALUES = 8
 KEY_DEPTH = 2
 # coroutines one cocreate makes, one per context it runs in, before the rest share one (_Solver.builtin)
 COROUTINE_CONTEXTS = 16
-# the nodes of a table site's sets the solved flow keeps by site, which a context's site gives its constructor's
-SITE_NODES = frozenset({"field", "fields", "elem", "position", "unpositioned", "strings", "others", "keys", "entries",
-                        "meta", "resized", "lengths", "lookup", "scattered"})
-# the nodes of a site a clone of it (_Solver.clone) holds all of besides its own
-CLONED_NODES = SITE_NODES - {"entries", "lookup"}
-# the node of what an access's __index or __newindex calls can call
-ACCESS_HANDLERS = {b"__index": "index handlers", b"__newindex": "newindex handlers"}
 # the families of nodes _finish takes facts from, but for the bundles of values and results
-_PUBLISHED = frozenset({"v", "field", "lookup", "param", "var", "method", "operator", "walking", "coroutines",
-                        *ACCESS_HANDLERS.values(), "elem", "strings", "others", "keys", "meta", "lengths", "resized",
-                        "scattered", "body"})
+_PUBLISHED = frozenset({V, Field, Lookup, Param, Variable, Method, Operator, LoopWalks, Coroutines, IndexHandlers,
+                        NewindexHandlers, Elem, Strings, Others, Keys, Meta, Lengths, Resized, Scattered, CoroutineBody})
 # the key of the call every megamorphic call is merged into
 MERGED = ("megamorphic",)
 # how the keys of the calls builtins make start: what they compare by __eq, the coroutines they start, and the calls
@@ -436,7 +411,7 @@ def kinds(values: Iterable[AbstractValue]) -> int:
 class MetatableTest:
     """A branch on getmetatable(variable) == compared, the node of what it's compared with, or on ~= when equal is
     False."""
-    compared: int
+    compared: NodeId
     equal: bool
 
 
@@ -789,9 +764,9 @@ class SolvedSets:
     operators: dict[tuple[int, ir.Value], int] = field(default_factory=dict)
     walks: dict[tuple[int, int], int] = field(default_factory=dict)
     coroutine_contexts: set[Context] = field(default_factory=set)
-    # by ACCESS_HANDLERS' family, then the access: what it is ("load", "store" or "call"), its context, and its
-    # result or id(operation)
-    access_handlers: dict[tuple[str, str, Context, object], int] = field(default_factory=dict)
+    # by metamethod (__index or __newindex), then the access: what it is ("load", "store" or "call"), its context,
+    # and its result or id(operation)
+    access_handlers: dict[tuple[bytes, str, Context, object], int] = field(default_factory=dict)
     fields: dict[tuple[int, bytes], int] = field(default_factory=dict)
     lookups: dict[tuple[int, Keyed | str, ir.IndexMode], int] = field(default_factory=dict)
     site_sets: dict[tuple[SiteSet, int], int] = field(default_factory=dict)
@@ -1126,11 +1101,11 @@ class ValueFlow:
         access: tuple[str, ir.Value | int]
         match op:
             case ir.LoadIndex(result):
-                name, access = ACCESS_HANDLERS[b"__index"], ("load", result)
+                name, access = b"__index", ("load", result)
             case ir.StoreIndex():
-                name, access = ACCESS_HANDLERS[b"__newindex"], ("store", id(op))
+                name, access = b"__newindex", ("store", id(op))
             case ir.Call(result, ir.Method()):
-                name, access = ACCESS_HANDLERS[b"__index"], ("call", result)
+                name, access = b"__index", ("call", result)
             case _:
                 raise AssertionError(op)
         bits = 0
@@ -1252,7 +1227,7 @@ class _Without:
     """A watcher passing on what its node gains but the excluded values, as bits: one decoding them into values to
     take those out and encoding the rest again for its target costs as much as the values it passes on, at every
     step, and the reads of what a cart's every table can hold pass on very many."""
-    target: int
+    target: NodeId
     excluded: int
 
 
@@ -1261,7 +1236,7 @@ class _Without:
 class _Kinds:
     """A watcher passing on what its node gains of some lattice kinds, as bits: a test of a value's type, or what a call
     can call of what its callee holds. The escaped values of those kinds go on as the one bit standing for them."""
-    target: int
+    target: NodeId
     kinds: int
 
 
@@ -1271,8 +1246,8 @@ class _Within:
     """A watcher passing on what its node gains that other holds too. Two of them, one on each node, give target
     what both nodes hold: the tables of a chain that answer a name with a function, say, without a node or an edge
     for each table of each chain."""
-    target: int
-    other: int
+    target: NodeId
+    other: NodeId
 
 
 @dataclass(frozen=True)
@@ -1281,14 +1256,6 @@ class BuiltinMade:
     names of them, which the contexts the call runs in each make their own of."""
     made: type
     call: tuple[object, ...]
-
-
-def _node_context(key: tuple[object, ...]) -> Optional["Context"]:
-    """The fact-keyed context a node's key belongs to, by where keys name their context."""
-    for part in (key[1] if len(key) > 1 else None, key[0][1] if type(key[0]) is tuple and len(key[0]) > 1 else None):
-        if type(part) is Context and part.site[0] == "facts":
-            return part
-    return None
 
 
 def _fact_context(key: tuple[object, ...]) -> Optional["Context"]:
@@ -1314,9 +1281,8 @@ class _OwnCall:
     """What a call or an operator of a context passes what it calls, and what its code calls there, of which only
     those are its own callees whose effects are its own: a builtin it calls can call others with the same key."""
     arguments: ir.Arguments
-    # the key of the node of the values it calls, which the solve makes as it follows the call: recording one
-    # makes no node, so the solve numbers its nodes as it would without. None for a call of a function or builtin.
-    callees: Optional[tuple[object, ...]]
+    # the node of the values it calls. None for a call of a function or builtin.
+    callees: Optional[NodeId]
     # the builtin a call of one calls
     builtin: Optional[str]
     # an operator's call of its metamethods, by the step of a concatenation's chain (compute_operands)
@@ -1346,7 +1312,7 @@ class _Admitted:
 class _Admit:
     """A watcher passing on what its node gains that admitted takes: a call's argument into a context keyed by what
     that argument held, which takes from it only what its key names."""
-    target: int
+    target: NodeId
     admitted: _Admitted
 
 
@@ -1365,7 +1331,7 @@ class _Relabelled:
 @dataclass(frozen=True)
 class _Relabel:
     """A watcher passing on what a context's result gains to a call site's result, as relabelled names it there."""
-    target: int
+    target: NodeId
     relabelled: _Relabelled
 
 
@@ -1420,7 +1386,7 @@ class _KeyedCall:
     key: tuple[object, ...]
     callee: "Fn"
     entry: EntryMode
-    args: list[int]
+    args: list[NodeId]
     bundle: tuple[object, ...]
     relevant: tuple[int, ...]
     parts: tuple[_KeyPart, ...]
@@ -1482,7 +1448,7 @@ class _ChainFollowers:
 @dataclass(frozen=True)
 class _TableCall:
     key: tuple[object, ...]
-    args: list[int]
+    args: list[NodeId]
     result: tuple[object, ...]
 
 
@@ -1523,7 +1489,7 @@ _Queued = TypeVar("_Queued")
 @dataclass(frozen=True)
 class _Schedule:
     """How the solve takes the next item of each of its queues, and the watchers of a node, in a WorklistOrder."""
-    pending: Callable[[], int]
+    pending: Callable[[], NodeId]
     reaction: Callable[[], _Reaction]
     count: Callable[[], _CountReaction]
     watchers: Callable[[list[_Watcher]], Iterable[_Watcher]]
@@ -1533,7 +1499,7 @@ def _either_end(queue: deque[_Queued], choice: random.Random) -> Callable[[], _Q
     return lambda: queue.popleft() if choice.random() < 0.5 else queue.pop()
 
 
-def _schedule(order: WorklistOrder, pending: deque[int], reactions: deque[_Reaction], counts: deque[_CountReaction]
+def _schedule(order: WorklistOrder, pending: deque[NodeId], reactions: deque[_Reaction], counts: deque[_CountReaction]
               ) -> _Schedule:
     # reactions were always taken last queued first, and the other queues first queued first
     match order:
@@ -1554,7 +1520,7 @@ class _CallsApart:
     holds then: past it the call is merged, and the merged call makes them."""
     key: tuple[object, ...]
     callees: tuple[AbstractValue, ...]
-    args: list[int]
+    args: list[NodeId]
     result: tuple[object, ...]
     still_apart: Callable[[], bool]
 
@@ -1604,7 +1570,7 @@ class _GlobalsReach:
                 reached |= 1 << index
         self.values_seen = len(solver.values)
         for table in self.tables:
-            new = self.gained(self.metatables_seen, table, ("meta", self.sites[table])) & self.table_bits
+            new = self.gained(self.metatables_seen, table, solver.nodes.meta.get(self.sites[table])) & self.table_bits
             unseen = new & ~self.metatable_bits
             self.metatable_bits |= unseen
             while unseen:
@@ -1617,22 +1583,24 @@ class _GlobalsReach:
         led = 0
         for meta in self.metatables:
             site = self.sites[meta]
-            if self.gained(self.handlers_seen, meta, ("field", site, b"__index"), ("strings", site)) & self.reaching:
+            nodes = solver.nodes
+            if self.gained(self.handlers_seen, meta, nodes.field.get((site, b"__index")), nodes.strings.get(site)) \
+                    & self.reaching:
                 led |= 1 << meta
         self.reach(reached, led)
         own = solver.index.get(Table(GLOBALS))
         return 0 if own is None else 1 << own, self.reaching
 
-    def gained(self, seen: dict[int, int], index: int, *keys: tuple[object, ...]) -> int:
-        """What the nodes of keys hold that seen didn't have for index, which then has it."""
+    def gained(self, seen: dict[int, int], index: int, *nodes: Optional[NodeId]) -> int:
+        """What nodes hold, those made yet, that seen didn't have for index, which then has it."""
         held = 0
-        for key in keys:
-            node = self.solver.ids.get(key)
+        for node in nodes:
             if node is not None:
                 held |= self.solver.bits_held(node)
         before = seen.get(index, 0)
         # a number gives way to any number, which no table is
         if before & ~held & ~self.solver.num_bits:
+            keys = [self.solver.keys[node] for node in nodes if node is not None]
             raise AssertionError(f"{keys} lost values the reach to the global table followed")
         seen[index] = held
         return held & ~before
@@ -1673,15 +1641,16 @@ class _Solver:
         self.functions: dict[int | Context, ir.Function[ir.Solved]] = {index: function for index, function in functions.items()}
         self.infos: dict[int | Context, FunctionInfo] = {index: info for index, info in infos.items()}
         self.direct, self.facts, self.initialized = direct, facts, initialized
-        self.ids: dict[tuple, int] = {}
-        self.keys: list[tuple] = []
+        # by node, its key
+        self.keys: list[NodeKey] = []
+        self.nodes = Nodes(self)
         # each set is a bitset over the abstract values met so far, by their index here: unions and what's new are
         # then single integer operations, however many values a set holds
         self.sets: list[int] = []
         # nodes on a cycle of edges end up holding the same values, so each cycle found is merged into one node, its
         # representative, which holds, passes on and watches for all of them: a value then crosses the cycle once
         # rather than once per node. A node's own set, edges and watchers are its representative's
-        self.representative: list[int] = []
+        self.representative: list[NodeId] = []
         # how many times a node has gained values, and how many it will have when the solver looks for cycles
         # next: a search goes over every edge, so it waits for the solve to have done some multiple of that much work
         self.propagated = 0
@@ -1705,7 +1674,7 @@ class _Solver:
         self.lattice_masks: dict[int, int] = {}
         # the node values escape into once made, the bit of each kind's escaped values (Escaped) once one has, all
         # those bits, and by them the kinds' bits together
-        self.top_root: Optional[int] = None
+        self.top_root: Optional[NodeId] = None
         self.top_bit: dict[int, int] = {}
         self.top_bits = 0
         self.escaped_tables_bit = 0
@@ -1715,7 +1684,7 @@ class _Solver:
         # the watchers told the escaped values of some kinds as they come, with the bits of those kinds and the node
         # they watch: watching a node holding them, each is told them as the root gains them rather than the node
         # passing each on (by id, as a watcher can be a closure or hold one)
-        self.top_watchers: dict[int, tuple[_Watcher, int, int]] = {}
+        self.top_watchers: dict[int, tuple[_Watcher, int, NodeId]] = {}
         # those watchers by the bits they follow, which are told together
         self.top_groups: dict[int, dict[int, _Watcher]] = {}
         # by the bits an edge leaves out, their kinds
@@ -1729,11 +1698,11 @@ class _Solver:
         self.decoded: dict[int, frozenset] = {}
         # most nodes have no watcher and pass their values to one node, and a cart makes very many nodes: None
         # until a node has any, and a lone target as itself rather than in a set
-        self.edges: list[None | int | set[int]] = []
+        self.edges: list[None | NodeId | set[NodeId]] = []
         self.watchers: list[None | list[Callable]] = []
         # nodes whose new values haven't reached their edges and watchers yet, each queued once with everything it
         # gained meanwhile, so a node passes on many values in one step rather than one step each
-        self.pending: deque[int] = deque()
+        self.pending: deque[NodeId] = deque()
         self.delta: list[int] = []
         self.reactions: deque[_Reaction] = deque()
         self.done: set = set()
@@ -1814,15 +1783,15 @@ class _Solver:
         self.coroutine_sites: dict[tuple[int, ir.Value], set[int]] = {}
         # by function and value, each context's node of it; and a node joining them, made once something watches what
         # the value holds in any of the function's contexts as the solve runs
-        self.value_contexts: dict[tuple[int, ir.Value], list[tuple[Context, int]]] = {}
-        self.value_joins: dict[tuple[int, ir.Value], int] = {}
+        self.value_contexts: dict[tuple[int, ir.Value], list[tuple[Context, NodeId]]] = {}
+        self.value_joins: dict[tuple[int, ir.Value], NodeId] = {}
         # (FunctionInfo.index, Value) of the values that are several values at once
         self.bundles: set[tuple[int, ir.Value]] = set()
         # (context, result) of the generic for steps, and by function and result their starts
         self.steps: set[tuple[Context, ir.Value]] = set()
         # the node of each key and value a generic for's step picks, by the step and which of them it is: a write of
         # the one with the other, picked by the same step, copies an entry of the walked table (copy_entries)
-        self.entry_picks: dict[int, _EntryPick] = {}
+        self.entry_picks: dict[NodeId, _EntryPick] = {}
         self.step_ops: dict[int, dict[ir.Value, ir.IterationStep[ir.Solved]]] = {}
         self.starts: dict[tuple[int, ir.Value], ir.IterationStart[ir.Solved]] = {
             (index, op.result): op for index, lowered in functions.items() for block in lowered.blocks
@@ -1870,10 +1839,10 @@ class _Solver:
         # by clone, what the factory's context hands back to the call site it is that of
         self.clone_relabels: dict[int, _Relabelled] = {}
         # by clone, the keys of its nodes, which an escaped site's are made one with
-        self.clone_keys: dict[int, list[tuple[object, ...]]] = defaultdict(list)
+        self.clone_keys: dict[int, list[tuple[ClonedNode, NodeId]]] = defaultdict(list)
         self.relabels: dict[tuple[Context, tuple[object, ...]], _Relabelled] = {}
         # by node, whether a table it gains can be reached through it after the call that made the table returns
-        self.lasting: dict[int, bool] = {}
+        self.lasting: dict[NodeId, bool] = {}
         # the variables closures capture, which outlast the call that writes them
         self.captured_vars: set[int] = set()
         # by syntactic call site, callee and entry, the call every context of the caller makes there
@@ -1885,20 +1854,20 @@ class _Solver:
         self.keyed_contexts: dict[tuple[object, ...], Context] = {}
         self.context_facts: dict[Context, Key] = {}
         self.context_admitted: dict[Context, dict[int, _Admitted]] = {}
-        self.context_sources: dict[Context, list[tuple[int, int]]] = {}
+        self.context_sources: dict[Context, list[tuple[int, NodeId]]] = {}
         # the nodes of each fact-keyed context, and those no call is keyed by any more: a context's nodes are
-        # found by their keys (_node_context)
-        self.context_nodes: dict[Context, list[int]] = defaultdict(list)
-        self.metatable_nodes: list[int] = []
+        # found by their keys (NodeKey.owner)
+        self.context_nodes: dict[Context, list[NodeId]] = defaultdict(list)
+        self.metatable_nodes: list[NodeId] = []
         self.retired: set[Context] = set()
         # the representatives of merged cycles, which can hold the nodes of live contexts too
-        self.merged_heads: set[int] = set()
+        self.merged_heads: set[NodeId] = set()
         self.watchers_in_order = schedule.watchers
         self.operation_points: dict[tuple, tuple] = {}
         # a global's node after operations that can write it: the node before them, and what each wrote
-        self.global_previous: dict[int, tuple[int, list[int], GlobalRef]] = {}
+        self.global_previous: dict[NodeId, tuple[NodeId, list[NodeId], GlobalRef]] = {}
         # those nodes nothing has read yet, which the next such operation in the same block can add to
-        self.unread_globals: set[int] = set()
+        self.unread_globals: set[NodeId] = set()
         self.layouts: dict[int, tuple[dict, dict, dict]] = {}
         # by site, the calls of its tables, kept until a __call of them can be called: one watcher of the site's
         # handlers waits for all of them, as a call can reach most of a cart's tables and most never get a __call
@@ -1910,10 +1879,10 @@ class _Solver:
         self.handled_waiting: dict[tuple[int, bytes], Optional[list[Callable[[], None]]]] = {}
         # the writes into every escaped table under a constant string key, by key and mode (escaped_stored), and the
         # escaped tables whose chain of __newindex tables merged, which each of them writes as it would one table
-        self.escaped_stores: list[tuple[Str, ir.IndexMode, int]] = []
+        self.escaped_stores: list[tuple[Str, ir.IndexMode, NodeId]] = []
         self.escaped_merged_writes: list[int] = []
         # by access writing number keys, the value it writes (stored)
-        self.number_writes: dict[tuple, int] = {}
+        self.number_writes: dict[tuple, NodeId] = {}
         # (FunctionInfo.index, the call's result) -> what the call reached, in any context
         self.callees: dict[tuple[int, ir.Value], Reached] = defaultdict(Reached)
         # (FunctionInfo.index, operation_key) -> the metamethods an operator or index ran, in any context
@@ -1923,11 +1892,11 @@ class _Solver:
         # what the merged call reaches, which every merged operation's Reached shares
         self.merged_reach: set[AbstractValue] = set()
         # the reads of globals taken to be initialized, which gain nil if the start order finds they aren't
-        self.start_reads: dict[str, list[int]] = defaultdict(list)
+        self.start_reads: dict[str, list[NodeId]] = defaultdict(list)
         # the tables, keys and results of the __index calls of accesses, which the lookups of the tables' fields take
         # in once solved: as nothing in the solve reads a lookup, an edge for each key an access can read from each of
         # its tables would only cost their product while solving
-        self.index_summaries: list[tuple[int, int, int]] = []
+        self.index_summaries: list[tuple[NodeId, NodeId, NodeId]] = []
         # by function, its context of the merged call, which every call entering it shares
         self.merged_contexts: dict[int, Context] = {}
         # by function, the operations the solve ran in any of its contexts by id, and the edges they took
@@ -1958,25 +1927,24 @@ class _Solver:
 
     # ---- the graph ----
 
-    def node(self, key: tuple) -> int:
-        index = self.ids.get(key)
-        if index is None:
-            index = self.ids[key] = len(self.keys)
-            self.keys.append(key)
-            self.sets.append(0)
-            self.representative.append(index)
-            self.delta.append(0)
-            self.edges.append(None)
-            self.watchers.append(None)
-            owner = _node_context(key)
-            if owner is not None:
-                self.context_nodes[owner].append(index)
-            if key == ESCAPED_INTO:
-                self.top_root = index
-            if type(key[0]) is str and key[0] in CLONED_NODES and (key[1] in self.clone_parent
-                                                                   or key[1] in self.site_clones):
-                self.link_clone(key, index)
+    def new_node(self, key: NodeKey) -> NodeId:
+        index = NodeId(len(self.keys))
+        self.keys.append(key)
+        self.sets.append(0)
+        self.representative.append(index)
+        self.delta.append(0)
+        self.edges.append(None)
+        self.watchers.append(None)
         return index
+
+    def node_made(self, key: NodeKey, node: NodeId) -> None:
+        owner = key.owner()
+        if owner is not None:
+            self.context_nodes[owner].append(node)
+        if type(key) is Strings and key.site == ESCAPED_INTO.site:
+            self.top_root = node
+        if isinstance(key, ClonedNode) and (key.site in self.clone_parent or key.site in self.site_clones):
+            self.link_clone(key, node)
 
     def bits(self, values: Iterable[AbstractValue]) -> int:
         result = 0
@@ -2074,28 +2042,28 @@ class _Solver:
             bits ^= low
         return frozenset(found)
 
-    def find(self, node: int) -> int:
+    def find(self, node: NodeId) -> NodeId:
         representative = self.representative
         while (parent := representative[node]) != node:
             representative[node] = node = representative[parent]
         return node
 
-    def bits_held(self, node: int) -> int:
+    def bits_held(self, node: NodeId) -> int:
         if self.representative[node] != node:
             node = self.find(node)
         bits = self.sets[node]
         return self.full(bits) if bits & self.top_bits else bits
 
-    def held(self, node: int) -> frozenset:
+    def held(self, node: NodeId) -> frozenset:
         if self.representative[node] != node:
             node = self.find(node)
         bits = self.sets[node]
         return self.decode(self.full(bits) if bits & self.top_bits else bits)
 
-    def add(self, node: int, values: Iterable[AbstractValue]):
+    def add(self, node: NodeId, values: Iterable[AbstractValue]):
         self.add_bits(node, self.bits(values))
 
-    def add_bits(self, node: int, bits: int):
+    def add_bits(self, node: NodeId, bits: int):
         if self.representative[node] != node:
             node = self.find(node)
         new = bits & ~self.sets[node]
@@ -2117,7 +2085,7 @@ class _Solver:
                 self.pending.append(node)
             self.delta[node] |= new
 
-    def past_escaped(self, node: int, new: int) -> int:
+    def past_escaped(self, node: NodeId, new: int) -> int:
         """What of new a representative node gains, values escaping: the root takes the bit of a kind with its first
         escaped value of it, and a node holding the bit of a kind doesn't take its escaped values one by one."""
         if node == self.top_root:
@@ -2139,7 +2107,7 @@ class _Solver:
         escaped = self.escaped_cache.get(tops)
         return new ^ (new & (self.escaped_values(tops) if escaped is None else escaped))
 
-    def numbered(self, node: int, new: int) -> int:
+    def numbered(self, node: NodeId, new: int) -> int:
         """What of new a representative node gains, numbers met: a node holding one number holds Num, one holding two
         or Num and Primitive.NUMBER holds Primitive.NUMBER, and passes that on in place of the Num it held. What took
         the Num took a value the number covers, so every set only grows in the lattice."""
@@ -2153,11 +2121,11 @@ class _Solver:
         self.delta[node] &= ~self.num_bits
         return new & ~self.num_bits | self.number_bit
 
-    def edge_without(self, source: int, target: int, excluded: frozenset):
+    def edge_without(self, source: NodeId, target: NodeId, excluded: frozenset):
         if self.once(("without", source, target)):
             self.watch(source, _Without(target, self.bits(excluded)))
 
-    def edge(self, source: int, target: int):
+    def edge(self, source: NodeId, target: NodeId):
         representative = self.representative
         if representative[source] != source:
             source = self.find(source)
@@ -2178,12 +2146,12 @@ class _Solver:
             targets.add(target)
         self.add_bits(target, self.sets[source])
 
-    def edge_within(self, source: int, other: int, target: int) -> None:
+    def edge_within(self, source: NodeId, other: NodeId, target: NodeId) -> None:
         """target gets what source and other both hold."""
         self.watch(source, _Within(target, other))
         self.watch(other, _Within(target, source))
 
-    def watch(self, node: int, react: _Watcher) -> None:
+    def watch(self, node: NodeId, react: _Watcher) -> None:
         """Calls react with what node holds now, and again with every value it gains."""
         if self.representative[node] != node:
             node = self.find(node)
@@ -2204,7 +2172,7 @@ class _Solver:
         if bits:
             self.reactions.append((react, bits))
 
-    def queue_reaction(self, react: _Watcher, bits: int, node: int) -> None:
+    def queue_reaction(self, react: _Watcher, bits: int, node: NodeId) -> None:
         """Tells react through the worklist bits node gained, the escaped values in place of their bits."""
         if bits & self.top_bits:
             bits = self.past_tops(react, bits, node)
@@ -2267,42 +2235,91 @@ class _Solver:
                 sites.add(found)
         return found
 
-    def link_clone(self, key: tuple[object, ...], node: int) -> None:
+    def link_clone(self, key: ClonedNode, node: NodeId) -> None:
         """A clone's node holds its site's, with the tables the factory's context made as that call site's clones of
         them, and once the site escaped, the site's holds the clone's too."""
-        family, site, rest = key[0], key[1], key[2:]
-        assert isinstance(family, str) and isinstance(site, int)
+        site = key.site
         parent = self.clone_parent.get(site)
         if parent is not None:
-            self.clone_keys[site].append(key)
-            parent_key = (family, parent) + rest
+            self.clone_keys[site].append((key, node))
             if parent in self.escaped:
-                parent_node = self.site_node(family, parent, rest)
+                parent_node = self.site_node(key.at(parent))
                 self.watch(parent_node, _Relabel(node, self.clone_relabels[site]))
                 self.edge(node, parent_node)
-            elif parent_key in self.ids:
-                self.watch(self.ids[parent_key], _Relabel(node, self.clone_relabels[site]))
+            else:
+                found = self.site_found(key.at(parent))
+                if found is not None:
+                    self.watch(found, _Relabel(node, self.clone_relabels[site]))
         for clone in self.site_clones.get(site, ()):
-            clone_node = self.ids.get((family, clone) + rest)
+            clone_node = self.site_found(key.at(clone))
             if clone_node is None:
                 continue
             self.watch(node, _Relabel(clone_node, self.clone_relabels[clone]))
             if site in self.escaped:
                 self.edge(clone_node, node)
 
-    def site_node(self, family: str, site: int, rest: tuple[object, ...]) -> int:
-        """A site's node of family, made as the solve makes it: a field's makes the site's keys hold its name, and a
-        position's takes what the site's writes at any key put there."""
-        match family, rest:
-            case "field", (bytes(name),):
+    def site_node(self, key: ClonedNode) -> NodeId:
+        """A site's node of key's family, made as the solve makes it: a field's makes the site's keys hold its name,
+        and a position's takes what the site's writes at any key put there."""
+        nodes = self.nodes
+        match key:
+            case Field(site, name):
                 return self.field(site, name)
-            case "position", (int(position),):
+            case AtPosition(site, position):
                 return self.position(site, position)
-            case "unpositioned", ():
+            case Unpositioned(site):
                 return self.unpositioned(site)
-        return self.node((family, site) + rest)
+            case Fields(site):
+                return nodes.fields[site]
+            case Elem(site):
+                return nodes.elem[site]
+            case Strings(site):
+                return nodes.strings[site]
+            case Others(site):
+                return nodes.others[site]
+            case Keys(site):
+                return nodes.keys[site]
+            case Meta(site):
+                return nodes.meta[site]
+            case Resized(site):
+                return nodes.resized[site]
+            case Lengths(site):
+                return nodes.lengths[site]
+            case Scattered(site):
+                return nodes.scattered[site]
+        raise AssertionError(key)
 
-    def lasts(self, node: int) -> bool:
+    def site_found(self, key: ClonedNode) -> Optional[NodeId]:
+        """A site's node of key's family, if made."""
+        nodes = self.nodes
+        match key:
+            case Field(site, name):
+                return nodes.field.get((site, name))
+            case AtPosition(site, position):
+                return nodes.at_position.get((site, position))
+            case Unpositioned(site):
+                return nodes.unpositioned.get(site)
+            case Fields(site):
+                return nodes.fields.get(site)
+            case Elem(site):
+                return nodes.elem.get(site)
+            case Strings(site):
+                return nodes.strings.get(site)
+            case Others(site):
+                return nodes.others.get(site)
+            case Keys(site):
+                return nodes.keys.get(site)
+            case Meta(site):
+                return nodes.meta.get(site)
+            case Resized(site):
+                return nodes.resized.get(site)
+            case Lengths(site):
+                return nodes.lengths.get(site)
+            case Scattered(site):
+                return nodes.scattered.get(site)
+        raise AssertionError(key)
+
+    def lasts(self, node: NodeId) -> bool:
         """Whether a table the node gains can be reached through it once the call that made the table returned."""
         found = self.lasting.get(node)
         if found is not None:
@@ -2311,15 +2328,15 @@ class _Solver:
         self.lasting[node] = found
         return found
 
-    def entering(self, node: int) -> Optional[Context]:
+    def entering(self, node: NodeId) -> Optional[Context]:
         """The factory's context keyed by facts whose arguments the node is."""
-        bundle = self.keys[node][0]
-        if type(bundle) is not tuple or bundle[0] != "context args":
+        key = self.keys[node]
+        if not isinstance(key, Position) or key.bundle[0] != "context args":
             return None
-        context = bundle[1]
+        context = key.bundle[1]
         return context if isinstance(context, Context) and context in self.context_facts else None
 
-    def guard(self, node: int, bits: int) -> None:
+    def guard(self, node: NodeId, bits: int) -> None:
         if self.representative[node] != node:
             node = self.find(node)
         holder = self.holder(node)
@@ -2340,17 +2357,16 @@ class _Solver:
                 self.escape(value.site)
             bits ^= low
 
-    def holder(self, node: int) -> Optional[int]:
+    def holder(self, node: NodeId) -> Optional[int]:
         """The table a factory's context made, not escaped, whose own node this is: its call sites' clones of it hold
         their clones of what it holds (link_clone)."""
         if node in self.merged_heads:
             return None
         key = self.keys[node]
-        family = key[0]
-        if type(family) is not str or family not in CLONED_NODES or len(key) < 2:
+        if not isinstance(key, ClonedNode):
             return None
-        site = key[1]
-        if type(site) is not int or site not in self.made_sites or site in self.escaped:
+        site = key.site
+        if site not in self.made_sites or site in self.escaped:
             return None
         return site
 
@@ -2383,13 +2399,9 @@ class _Solver:
         self.escaped.add(site)
         self.guarded &= ~self.bits((Table(site),))
         for clone in self.site_clones.get(site, ()):
-            for key in list(self.clone_keys[clone]):
-                node = self.ids[key]
-                family = key[0]
-                assert isinstance(family, str)
+            for key, node in list(self.clone_keys[clone]):
                 # the site's node passes on to the clone's already, or does once made here (link_clone)
-                parent_node = self.site_node(family, site, key[2:])
-                self.edge(node, parent_node)
+                self.edge(node, self.site_node(key.at(site)))
 
     def once(self, key) -> bool:
         if key in self.done:
@@ -2579,7 +2591,7 @@ class _Solver:
         if bits & self.escaped_tables_bit:
             react.react(EscapedTables.ALL)
 
-    def past_tops(self, react: _Watcher, bits: int, node: int) -> int:
+    def past_tops(self, react: _Watcher, bits: int, node: NodeId) -> int:
         """What to tell react of bits node gained, some of them the bits of escaped values of some kinds, node being
         other than the root. An edge leaving out values of none of those kinds passes the bits on as they are; any
         other watcher is told the kinds' escaped values the root has passed on so far, and from then on those the
@@ -2662,20 +2674,20 @@ class _Solver:
                 count += 1
                 continue
             targets = {find(target) for target in targets}
-            targets.discard(node)
+            targets.discard(NodeId(node))
             edges[node] = targets or None
             count += len(targets)
         order = [0] * len(edges)
         low = [0] * len(edges)
         on_stack = [False] * len(edges)
-        stack: list[int] = []
+        stack: list[NodeId] = []
         counter = 0
         for root, root_targets in enumerate(edges):
             if order[root] or root_targets is None:
                 continue
             counter += 1
             order[root] = low[root] = counter
-            stack.append(root)
+            stack.append(NodeId(root))
             on_stack[root] = True
             work = [(root, iter((root_targets,) if isinstance(root_targets, int) else root_targets))]
             while work:
@@ -2712,7 +2724,7 @@ class _Solver:
                         self.merge(component)
         return count
 
-    def merge(self, component: list[int]):
+    def merge(self, component: list[NodeId]):
         """Makes the first of component, nodes that are their own representatives, the representative of all.
         What each has passed on so far, it passes on what the others hold besides, so every edge and watcher sees each
         value once as before."""
@@ -2741,7 +2753,7 @@ class _Solver:
         # the head keeps its own edges and watchers: joining a node to one that passes its values to many (join)
         # costs what the node has, rather than going over all the head's
         found = self.edges[head]
-        targets: set[int] = set() if found is None else {found} if isinstance(found, int) else found
+        targets: set[NodeId] = set() if found is None else {found} if isinstance(found, int) else found
         targets.difference_update(members)
         watchers: list[Callable] = self.watchers[head] or []
         self.sets[head] = merged
@@ -2800,20 +2812,19 @@ class _Solver:
         else:
             self.add_count(target, ResultCount(len(args.prefix) + 1))
 
-    def constant_node(self, values: frozenset) -> int:
-        node = self.node(("const", values))
+    def constant_node(self, values: frozenset) -> NodeId:
+        node = self.nodes.const[values]
         self.add(node, values)
         return node
 
     # ---- what holds values ----
 
-    def v(self, function: "int | Context", value: ir.Value) -> int:
-        key = ("v", function, value)
-        node = self.ids.get(key)
+    def v(self, function: "int | Context", value: ir.Value) -> NodeId:
+        node = self.nodes.v.get((function, value))
         if node is not None:
             return node
         assert isinstance(function, Context), "a function's own node of a value is a join of its contexts'"
-        node = self.node(key)
+        node = self.nodes.v[function, value]
         joined = (function.function, value)
         self.value_contexts.setdefault(joined, []).append((function, node))
         join = self.value_joins.get(joined)
@@ -2821,13 +2832,13 @@ class _Solver:
             self.edge(node, join)
         return node
 
-    def function_value(self, function: int, value: ir.Value) -> int:
+    def function_value(self, function: int, value: ir.Value) -> NodeId:
         """A node of what the value holds in any of the function's contexts, for what watches it as the solve runs."""
         joined = (function, value)
         join = self.value_joins.get(joined)
         if join is not None:
             return join
-        join = self.value_joins[joined] = self.node(("v", function, value))
+        join = self.value_joins[joined] = self.nodes.v[function, value]
         for context, node in self.value_contexts.get(joined, ()):
             if context not in self.retired:
                 self.edge(node, join)
@@ -2841,64 +2852,66 @@ class _Solver:
                 bits |= self.bits_held(node)
         return bits
 
-    def var(self, var: Var) -> int:
+    def var(self, var: Var) -> NodeId:
         if var.captured:
             self.captured_vars.add(id(var))
-        return self.node(("var", id(var)))
+        return self.nodes.variable[id(var)]
 
-    def pos(self, bundle: tuple, position: int) -> int:
-        return self.node((bundle, min(position, REST)))
+    def pos(self, bundle: tuple, position: int) -> NodeId:
+        return self.nodes.position[bundle, min(position, REST)]
 
-    def positions(self, bundle: tuple) -> list[int]:
+    def bundle_of(self, node: NodeId) -> BundleKey:
+        """The bundle whose position node is."""
+        key = self.keys[node]
+        assert isinstance(key, Position)
+        return key.bundle
+
+    def positions(self, bundle: tuple) -> list[NodeId]:
         return [self.pos(bundle, j) for j in range(REST + 1)]
 
-    def field(self, site: int, name: bytes) -> int:
-        key = ("field", site, name)
-        fresh = key not in self.ids
-        node = self.node(key)
-        if fresh:
-            self.edge(node, self.node(("fields", site)))
+    def field(self, site: int, name: bytes) -> NodeId:
+        node = self.nodes.field.get((site, name))
+        if node is None:
+            node = self.nodes.field[site, name]
+            self.edge(node, self.nodes.fields[site])
         return node
 
-    def written_field(self, site: int, name: bytes) -> int:
+    def written_field(self, site: int, name: bytes) -> NodeId:
         """The field a write puts values under, which makes its name one of the table's keys."""
         # a name only read is no key of the table: pairs never gives it, and a read of it finds nil
-        self.add(self.node(("keys", site)), {Str(name)})
+        self.add(self.nodes.keys[site], {Str(name)})
         return self.field(site, name)
 
-    def elements(self, site: int) -> int:
+    def elements(self, site: int) -> NodeId:
         """Every element a table can hold, at whichever key."""
-        return self.node(("elem", site))
+        return self.nodes.elem[site]
 
-    def unpositioned(self, site: int) -> int:
+    def unpositioned(self, site: int) -> NodeId:
         """What writes at number keys not known to be one position put in a table: every position can hold it."""
-        key = ("unpositioned", site)
-        fresh = key not in self.ids
-        node = self.node(key)
-        if fresh:
+        node = self.nodes.unpositioned.get(site)
+        if node is None:
+            node = self.nodes.unpositioned[site]
             self.edge(node, self.elements(site))
         return node
 
-    def position(self, site: int, position: int) -> int:
+    def position(self, site: int, position: int) -> NodeId:
         """What a table can hold at a position."""
-        key = ("position", site, position)
-        fresh = key not in self.ids
-        node = self.node(key)
-        if fresh:
+        node = self.nodes.at_position.get((site, position))
+        if node is None:
+            node = self.nodes.at_position[site, position]
             self.edge(node, self.elements(site))
             self.edge(self.unpositioned(site), node)
         return node
 
-    def stored_elements(self, site: int, where: Optional[Positions]) -> int:
+    def stored_elements(self, site: int, where: Optional[Positions]) -> NodeId:
         """Where writes at the positions where, or at any key when None, put elements in a table."""
         if where is None:
             return self.unpositioned(site)
         if len(where.keys) == 1:
             return self.position(site, where.keys[0])
-        key = ("positions stored", site, where)
-        fresh = key not in self.ids
-        node = self.node(key)
-        if fresh:
+        node = self.nodes.positions_stored.get((site, where))
+        if node is None:
+            node = self.nodes.positions_stored[site, where]
             for position in where.keys:
                 self.edge(node, self.position(site, position))
         return node
@@ -2908,32 +2921,35 @@ class _Solver:
         if self.once(("elements moved", site)):
             self.edge(self.elements(site), self.unpositioned(site))
 
-    def strings(self, site: int) -> int:
+    def strings(self, site: int) -> NodeId:
         """What writes with a key that is a string, but not a constant one, put in a table."""
-        return self.node(("strings", site))
+        return self.nodes.strings[site]
 
-    def others(self, site: int) -> int:
+    def others(self, site: int) -> NodeId:
         """What writes with a key that is neither a number nor a string put in a table."""
-        return self.node(("others", site))
+        return self.nodes.others[site]
 
-    def entries(self, site: int) -> int:
+    def entries(self, site: int) -> NodeId:
         """Every value a table can hold, whatever its key: what pairs gives."""
-        node = self.node(("entries", site))
+        node = self.nodes.entries[site]
         if self.once(("entries", site)):
-            for part in (self.node(("fields", site)), self.strings(site), self.elements(site), self.others(site)):
+            for part in (self.nodes.fields[site], self.strings(site), self.elements(site), self.others(site)):
                 self.edge(part, node)
         return node
 
-    def table_keys(self, site: int) -> int:
-        return self.node(("keys", site))
+    def table_keys(self, site: int) -> NodeId:
+        return self.nodes.keys[site]
 
-    def metatable(self, site: int) -> int:
-        key = ("meta", site)
-        node = self.ids.get(key)
+    def metatable(self, site: int) -> NodeId:
+        node = self.nodes.meta.get(site)
         if node is None:
-            node = self.node(key)
+            node = self.nodes.meta[site]
             self.metatable_nodes.append(node)
         return node
+
+    def access_handlers(self, name: bytes) -> Family1[OpKey, IndexHandlers] | Family1[OpKey, NewindexHandlers]:
+        """The nodes of what the __index or __newindex calls of each access can call."""
+        return self.nodes.index_handlers if name == b"__index" else self.nodes.newindex_handlers
 
     def defined_metamethods(self) -> frozenset[str]:
         """The metamethods some table's metatable can hold a function or table under, as the solve has it now."""
@@ -2942,19 +2958,18 @@ class _Solver:
             if _callable(value):
                 callable_ |= 1 << index
 
-        def defines(key: tuple[object, ...]) -> bool:
-            node = self.ids.get(key)
+        def defines(node: Optional[NodeId]) -> bool:
             return node is not None and bool(self.bits_held(node) & callable_)
         installed = 0
         for node in self.metatable_nodes:
             installed |= self.bits_held(node)
         metatables = {meta.site for meta in self.decode_bits(installed & self.table_bits)}
-        return defined_metamethods(metatables, lambda site, name: defines(("field", site, name)),
-                                   lambda site: defines(("strings", site)))
+        return defined_metamethods(metatables, lambda site, name: defines(self.nodes.field.get((site, name))),
+                                   lambda site: defines(self.nodes.strings.get(site)))
 
     # ---- multiple values ----
 
-    def spread(self, function: int, args: ir.Arguments, bundle: tuple) -> list[int]:
+    def spread(self, function: int, args: ir.Arguments, bundle: tuple) -> list[NodeId]:
         """args into bundle's positions; positions past the last value hold nil."""
         targets = self.positions(bundle)
         self.spread_count(function, args, bundle)
@@ -2970,14 +2985,14 @@ class _Solver:
         self.add(targets[REST], NIL_VALUE)
         return targets
 
-    def bundled(self, function: int, value: ir.Value, position: int) -> int:
+    def bundled(self, function: int, value: ir.Value, position: int) -> NodeId:
         """A position of value as a bundle: only calls, varargs and iterator steps give several values, and anything
         else given where several could be is one value and then nils."""
         if (function, value) in self.bundles:
             return self.pos(("b", function, value), position)
         return self.v(function, value) if position == 0 else self.constant_node(NIL_VALUE)
 
-    def values_bundle(self, key: tuple, values: list[frozenset | int]) -> list[int]:
+    def values_bundle(self, key: tuple, values: Sequence[frozenset | NodeId]) -> list[NodeId]:
         """A bundle of these values, each a node or a set, and nil after them."""
         targets = self.positions(("vals",) + key)
         self.add_count(("vals",) + key, ResultCount(len(values)))
@@ -2991,9 +3006,9 @@ class _Solver:
         self.add(targets[REST], NIL_VALUE)
         return targets
 
-    def shifted(self, key: tuple, args: list[int], drop: int) -> list[int]:
+    def shifted(self, key: tuple, args: list[NodeId], drop: int) -> list[NodeId]:
         targets = self.positions(("shift", drop) + key)
-        source_bundle = self.keys[args[0]][0]
+        source_bundle = self.bundle_of(args[0])
         self.watch_count(source_bundle, lambda count: self.add_count(
             ("shift", drop) + key, VARYING if count.value is None else ResultCount(max(0, count.value - drop))))
         if self.once(("shift", drop) + key):
@@ -3001,10 +3016,10 @@ class _Solver:
                 self.edge(args[REST if j + drop >= REST else j + drop], targets[j])
         return targets
 
-    def prepended(self, key: tuple, values: frozenset, args: list[int]) -> list[int]:
+    def prepended(self, key: tuple, values: frozenset, args: list[NodeId]) -> list[NodeId]:
         """values, then args; each bundle of args passed with the same key adds to the same positions."""
         targets = self.positions(("prepend",) + key)
-        source_bundle = self.keys[args[0]][0]
+        source_bundle = self.bundle_of(args[0])
         if self.once(("prepend count", key, source_bundle)):
             self.watch_count(source_bundle, lambda count: self.add_count(("prepend",) + key, count.with_prefix(1)))
         self.add(targets[0], values)
@@ -3031,11 +3046,11 @@ class _Solver:
 
     def link_frames(self, caller, callee, key: tuple):
         """What callee, called by the operation of key in caller, yields to and writes to globals."""
-        self.edge(self.node(("coroutines", caller)), self.node(("coroutines", callee)))
-        self.edge(self.node(("global writes", callee)), self.node(("global writes", caller)))
+        self.edge(self.nodes.coroutines[caller], self.nodes.coroutines[callee])
+        self.edge(self.nodes.global_writes[callee], self.nodes.global_writes[caller])
         point = self.write_point(key)
         if point is not None:
-            self.edge(self.node(("global writes", callee)), self.node(("operation writes", *point)))
+            self.edge(self.nodes.global_writes[callee], self.nodes.operation_writes[point])
         own = self.own_call(key)
         if own is not None:
             self.links.append((own[0], own[1], callee))
@@ -3057,7 +3072,7 @@ class _Solver:
                 for value in values:
                     if isinstance(value, Fn):
                         graph.entered(caller, result, arguments, self.merged_context(value.function))
-            self.watch_calls(self.node(call.callees), called,
+            self.watch_calls(call.callees, called,
                              lambda: graph.escaped_entered(caller, result, arguments))
             return
         assert isinstance(callee, Context)
@@ -3065,7 +3080,7 @@ class _Solver:
         def entered(values: frozenset[AbstractValue]) -> None:
             if Fn(callee.function) in values:
                 graph.entered(caller, result, arguments, callee)
-        self.watch(self.node(call.callees), entered)
+        self.watch(call.callees, entered)
 
     def merged_context(self, function: int) -> Context:
         """function's context of the merged call (megamorphic)."""
@@ -3074,7 +3089,7 @@ class _Solver:
             merged = self.merged_contexts[function] = Context(function, MERGED, EntryMode.GENERIC)
         return merged
 
-    def watch_calls(self, node: int, called: Callable[[frozenset[AbstractValue]], None],
+    def watch_calls(self, node: NodeId, called: Callable[[frozenset[AbstractValue]], None],
                     escaped: Callable[[], None]) -> None:
         """Tells called the functions and builtins node gains, but for the escaped ones (Escaped), and calls escaped
         once node holds the bit of those instead: what a call does for each escaped function is the same in every
@@ -3128,22 +3143,22 @@ class _Solver:
         point = self.write_point(key)
         if point is None:
             if self.frame(key) == MERGED:
-                self.add(self.node(("global writes", MERGED)), names)
+                self.add(self.nodes.global_writes[MERGED], names)
             return
-        self.add(self.node(("operation writes", *point)), names)
-        self.add(self.node(("global writes", point[0])), names)
+        self.add(self.nodes.operation_writes[point], names)
+        self.add(self.nodes.global_writes[point[0]], names)
 
-    def shared_args(self, key: tuple, callee: AbstractValue, args: list[int]) -> list[int]:
+    def shared_args(self, key: tuple, callee: AbstractValue, args: list[NodeId]) -> list[NodeId]:
         """The arguments of every call of callee by key, which can pass several bundles."""
         shared = self.positions(("invoke args", key, callee))
-        source_bundle = self.keys[args[0]][0]
+        source_bundle = self.bundle_of(args[0])
         if self.once(("invoke count", key, callee, source_bundle)):
             self.watch_count(source_bundle, lambda count: self.add_count(("invoke args", key, callee), count))
         for source, target in zip(args, shared):
             self.edge(source, target)
         return shared
 
-    def invoke_table(self, key: tuple, callee: Table, args: list[int], result: tuple):
+    def invoke_table(self, key: tuple, callee: Table, args: list[NodeId], result: tuple):
         """A table is called through its metatables' __call, with itself first. The handlers of every table a call
         reaches get the same arguments, as one call of each, which is how a function's arguments are merged too:
         a call can reach hundreds of tables. A table joins in once one of its handlers can be called."""
@@ -3172,12 +3187,12 @@ class _Solver:
                 self.absence.call_changed(function, call)
         # a table with __call is called with itself first, including through another table's __call
         prepended = self.prepended(key + ("__call",), frozenset({callee}), args)
-        handlers = self.node(("call handlers", key))
+        handlers = self.nodes.call_handlers[key]
         self.edge(self.handlers(callee.site, b"__call"), handlers)
         if self.once(("call handlers", key)):
             self.invoke_each(key, handlers, prepended, result, FUN | TAB, METAMETHODS_MEGAMORPHIC)
 
-    def invoke(self, key: tuple, callee: AbstractValue, args: list[int], result: tuple, through_value: bool = True):
+    def invoke(self, key: tuple, callee: AbstractValue, args: list[NodeId], result: tuple, through_value: bool = True):
         if isinstance(callee, Table):
             self.invoke_table(key, callee, args, result)
             return
@@ -3206,7 +3221,7 @@ class _Solver:
                 self.builtin(name, args, result, key, VARYING, 0)
             case Iterator(site):
                 self.add_count(result, VARYING)
-                self.add(self.node(("normal", result)), {Primitive.TRUE})
+                self.add(self.nodes.normal[result], {Primitive.TRUE})
                 def iterated(new):
                     for value in new:
                         if isinstance(value, Table):
@@ -3214,11 +3229,11 @@ class _Solver:
                             self.stepped(value.site, key)
                         elif walks_characters(value):
                             self.add(self.pos(result, 0), STRING)
-                self.watch(self.node(("iterated", site)), iterated)
+                self.watch(self.nodes.iterated[site], iterated)
                 for j in range(REST + 1):
                     self.add(self.pos(result, j), NIL_VALUE)
 
-    def invoke_function(self, key: tuple, callee: Fn, args: list[int], result: tuple, through_value: bool):
+    def invoke_function(self, key: tuple, callee: Fn, args: list[NodeId], result: tuple, through_value: bool):
         """A call of a cart function runs in the context of what it is called with (invoke_keyed), or, for a factory
         whose tables can be kept by another route than what it hands back, a coroutine's start or the merged call, of
         its syntactic call site, whichever context of the caller makes it:
@@ -3234,7 +3249,7 @@ class _Solver:
 
         context = Context(function, _syntactic(key), entry)
         given = self.positions(("context args", context))
-        source_bundle = self.keys[args[0]][0]
+        source_bundle = self.bundle_of(args[0])
         if self.once(("context count", context, source_bundle)):
             self.watch_count(source_bundle, lambda count: self.add_count(("context args", context), count))
         for source, target in zip(args, given):
@@ -3249,16 +3264,16 @@ class _Solver:
         if caller is not None:
             self.link_frames(caller, context, key)
         if key[0] == "start":
-            self.add(self.node(("coroutines", context)), {Coroutine(key[1])})
+            self.add(self.nodes.coroutines[context], {Coroutine(key[1])})
         self.enter(context, given)
         if through_value:
             self.through_values.add(function)
         for j in range(REST + 1):
             self.edge(self.pos(("ret", context), j), self.pos(result, j))
-        self.edge(self.node(("normal return", context)), self.node(("normal", result)))
+        self.edge(self.nodes.normal_return[context], self.nodes.normal[result])
         self.watch_count(("ret", context), lambda count: self.add_count(result, count))
 
-    def invoke_keyed(self, key: tuple[object, ...], callee: Fn, entry: EntryMode, args: list[int],
+    def invoke_keyed(self, key: tuple[object, ...], callee: Fn, entry: EntryMode, args: list[NodeId],
                      result: tuple[object, ...]) -> None:
         """A call of a cart function in the context of what it is called with at the positions it inspects: the
         calls passing the same source values there share one."""
@@ -3267,7 +3282,7 @@ class _Solver:
         bundle = ("call args", site, callee, entry)
         call = self.site_calls.get(bundle)
         joined = self.positions(bundle) if call is None else call.args
-        source_bundle = self.keys[args[0]][0]
+        source_bundle = self.bundle_of(args[0])
         if self.once(("call count", key, callee, source_bundle)):
             self.watch_count(source_bundle, lambda count: self.add_count(bundle, count))
         if self.once(("call edges", bundle, tuple(args))):
@@ -3473,17 +3488,17 @@ class _Solver:
         else:
             for j in range(REST + 1):
                 self.edge(self.pos(("ret", context), j), self.pos(result, j))
-        self.edge(self.node(("normal return", context)), self.node(("normal", result)))
+        self.edge(self.nodes.normal_return[context], self.nodes.normal[result])
         self.watch_count(("ret", context), lambda count: self.add_count(result, count))
 
-    def enter(self, context: Context, given: list[int]):
+    def enter(self, context: Context, given: list[NodeId]):
         """The context's parameters, varargs and results, from its own arguments, once for every call it runs."""
         if not self.once(("entered", context)):
             return
         self.function(context)
         params = self.infos[context.function].params
         for i, param in enumerate(params):
-            self.edge(given[min(i, REST)], self.node(("param", context, i)))
+            self.edge(given[min(i, REST)], self.nodes.param[context, i])
             self.edge(given[min(i, REST)], self.var(param))
         for j in range(REST + 1):
             self.edge(given[REST if j == REST else min(len(params) + j, REST)], self.pos(("va", context), j))
@@ -3493,7 +3508,7 @@ class _Solver:
     def reached(self, key: tuple, callee: AbstractValue):
         """Records that the call, operator or access of key can reach callee."""
         if key == MERGED:
-            self.add(self.node(("merged reached",)), {callee})
+            self.add(self.nodes.merged_reached(), {callee})
             return
         record = self.reach_record(key)
         if record is None:
@@ -3558,7 +3573,7 @@ class _Solver:
             return self.callees[function, operation]
         return self.handled[function, operation]
 
-    def method_call(self, key: tuple, access: tuple, receivers: int, name: bytes, method: int, args: list[int],
+    def method_call(self, key: tuple, access: tuple, receivers: NodeId, name: bytes, method: NodeId, args: list[NodeId],
                     result: tuple):
         """Calls what method holds, which the access of key access read under name from receivers, with the receiver
         first. What a site's tables hold under name, themselves or along their __index tables, is called with only
@@ -3581,7 +3596,7 @@ class _Solver:
                 self.megamorphic(key, method, args, result, ANY)
                 return
             self.keep_apart(_CallsApart(key, tuple(new), given, result, lambda: not merged))
-        self.watch(self.node(("index results", access)), lambda new: call(new, args))
+        self.watch(self.nodes.index_results[access], lambda new: call(new, args))
 
         def sites(new):
             # merged, the call takes every receiver at once, and a site's own is followed for nothing
@@ -3594,9 +3609,9 @@ class _Solver:
                                lambda found, given=given: call(found, given))
         self.watch(receivers, sites)
 
-    def receiver(self, args: list[int], site: int) -> int:
+    def receiver(self, args: list[NodeId], site: int) -> NodeId:
         """The first position of the bundle args, as only site's tables, of a bundle as long as args."""
-        source = self.keys[args[0]][0]
+        source = self.bundle_of(args[0])
         bundle = ("receiver", source, site)
         first = self.pos(bundle, 0)
         if self.once(bundle):
@@ -3612,7 +3627,7 @@ class _Solver:
         loaded, other = self.load_bindings.get((function, first)), self.load_bindings.get((function, second))
         return loaded is not None and other is not None and loaded[1] == other[1]
 
-    def invoke_each(self, key: tuple, callee: int, args: list[int], result: tuple,
+    def invoke_each(self, key: tuple, callee: NodeId, args: list[NodeId], result: tuple,
                     accept: int = ANY, megamorphic: int = MEGAMORPHIC):
         """Calls each value callee holds of the lattice kinds accept holds, merged with the other megamorphic calls
         past megamorphic of them."""
@@ -3644,7 +3659,7 @@ class _Solver:
         watcher = id(react)
         self.watch(callee, react)
 
-    def megamorphic(self, key: tuple, callee: int, args: list[int], result: tuple,
+    def megamorphic(self, key: tuple, callee: NodeId, args: list[NodeId], result: tuple,
                     accept: int):
         """A call that can reach more functions than MEGAMORPHIC is merged with every other such call of the cart:
         they pass their arguments to, and take their results from, one call of each function any of them reaches,
@@ -3655,13 +3670,13 @@ class _Solver:
         if not self.once(("megamorphic", key, callee)):
             return
         merged_args = self.positions(("merged args",))
-        self.watch_count(self.keys[args[0]][0], lambda count: self.add_count(("merged args",), count))
+        self.watch_count(self.bundle_of(args[0]), lambda count: self.add_count(("merged args",), count))
         self.watch_count(("merged result",), lambda count: self.add_count(result, count))
-        self.edge(self.node(("normal", ("merged result",))), self.node(("normal", result)))
+        self.edge(self.nodes.normal[("merged result",)], self.nodes.normal[result])
         for j in range(REST + 1):
             self.edge(args[j], merged_args[j])
             self.edge(self.pos(("merged result",), j), self.pos(result, j))
-        callees = self.node(("merged callees",))
+        callees = self.nodes.merged_callees()
         self.watch(callee, _Kinds(callees, accept))
         # what the merged call reaches is recorded once, for every operation, however many contexts it runs in
         record = self.reach_record(key)
@@ -3674,17 +3689,17 @@ class _Solver:
         if caller is not None:
             self.link_frames(caller, MERGED, key)
         if self.once(("merged callees",)):
-            self.watch(self.node(("merged reached",)), self.merged_reach.update)
+            self.watch(self.nodes.merged_reached(), self.merged_reach.update)
             self.watch(callees, lambda new: [self.invoke(MERGED, c, merged_args, ("merged result",)) for c in new])
 
-    def compared(self, key: tuple, values: int):
+    def compared(self, key: tuple, values: NodeId):
         """values are compared with each other by == inside a builtin (rt_eq), which calls the __eq of a table's
         metatable."""
         if not self.once(("compared", key)):
             return
         args = self.values_bundle(("eq",) + key, [values, values])
         # every table's __eq gets the same arguments, so one call of each handler, whichever tables it serves
-        handlers = self.node(("eq handlers",) + key)
+        handlers = self.nodes.eq_handlers[key]
         self.each_table(values, lambda site: self.edge(self.handlers(site, b"__eq"), handlers))
         self.invoke_each(("eq",) + key, handlers, args, ("eq result",) + key, FUN | TAB,
                          METAMETHODS_MEGAMORPHIC)
@@ -3694,14 +3709,14 @@ class _Solver:
         its position."""
         # one comparison for every table the step can walk: told apart, the calls of __eq would multiply with
         # the tables it walks and the tables their elements can be
-        elements = self.node(("stepped", key))
+        elements = self.nodes.stepped[key]
         self.edge(self.elements(site), elements)
         self.compared(("step",) + key, elements)
 
-    def shown(self, site: int) -> int:
+    def shown(self, site: int) -> NodeId:
         """What getmetatable gives for site's tables: nil where one can have no metatable yet, or was given nil, and a
         metatable holding __metatable gives that instead of itself."""
-        node = self.node(("shown", site))
+        node = self.nodes.shown[site]
         if not self.once(("shown", site)):
             return node
         self.edge(self.absence.unmetatabled(site), node)
@@ -3711,14 +3726,14 @@ class _Solver:
             # the metatables a site's tables gain come in the same batches for the many sites their values reach
             metas = self.table_sites(new)
             if metas:
-                self.edge(self.batch_union(("metatables shown",), metas, self.shows), node)
+                self.edge(self.batch_union(Batched(self.nodes.metatables_shown), metas, self.shows), node)
         self.watch(self.metatable(site), metatables)
         return node
 
-    def shows(self, meta: int) -> int:
+    def shows(self, meta: int) -> NodeId:
         """What getmetatable gives for a table whose metatable is one of meta's tables, the same for every table that
         has it."""
-        node = self.node(("shows", meta))
+        node = self.nodes.shows[meta]
         if not self.once(("shows", meta)):
             return node
         protection, strings = self.field(meta, b"__metatable"), self.strings(meta)
@@ -3732,23 +3747,23 @@ class _Solver:
         self.watch(strings, lambda new: self.add(node, itself))
         return node
 
-    def handlers(self, site: int, name: bytes) -> int:
+    def handlers(self, site: int, name: bytes) -> NodeId:
         """Every value site's metatables hold under name, gathered once for all who look it up."""
-        node = self.node(("handlers", site, name))
+        node = self.nodes.handlers[site, name]
         if self.once(("handlers", site, name)):
             self.watch(self.metatable(site), lambda new: self.metatables_handlers(new, name, node))
         return node
 
-    def metatables_handlers(self, metatables: frozenset, name: bytes, target: int):
+    def metatables_handlers(self, metatables: frozenset, name: bytes, target: NodeId):
         """What the tables among metatables hold under name, into target: the metatables a site's tables gain come
         in the same batches for the many sites their values reach, so each batch's handlers are gathered once and
         joined by every site gaining it, rather than each site joining each metatable's on its own."""
         sites = frozenset(m.site for m in metatables if isinstance(m, Table))
         if not sites:
             return
-        key = ("metatables handlers", sites, name)
-        node = self.node(key)
-        if self.once(key):
+        node = self.nodes.metatables_handlers.get((sites, name))
+        if node is None:
+            node = self.nodes.metatables_handlers[sites, name]
             for meta in sorted(sites):
                 self.edge(self.field(meta, name), node)
                 self.edge(self.strings(meta), node)
@@ -3765,8 +3780,7 @@ class _Solver:
         # the start order tracks the globals the cart assigns, which are all its keys can name
         names = {p8scii.encode(name): name for name in self.res.assigned_globals}
 
-        def held(key: tuple) -> frozenset:
-            node = self.ids.get(key)
+        def held(node: Optional[NodeId]) -> frozenset[AbstractValue]:
             return self.held(node) if node is not None else frozenset()
 
         def value(fid: int, at: ir.Value) -> frozenset[AbstractValue]:
@@ -3801,7 +3815,7 @@ class _Solver:
             return frozenset()
 
         def passed(fid: int, call: ir.Call[ir.Solved]) -> bool:
-            return any(Table(GLOBALS) in held(((("args", context, call.result)), j))
+            return any(Table(GLOBALS) in held(self.nodes.position.get((("args", context, call.result), j)))
                        for context in contexts[fid] for j in range(REST + 1))
 
         def call_reads(fid: int, op: ir.Call[ir.Solved]) -> GlobalReads:
@@ -3841,16 +3855,16 @@ class _Solver:
 
     # ---- reading and writing tables ----
 
-    def fixed_key(self, field_key: int) -> bool:
+    def fixed_key(self, field_key: NodeId) -> bool:
         """Whether field_key's node is a constant's, which holds that one key however the solve goes on."""
         match self.keys[field_key]:
-            case ("const", frozenset() as values):
+            case Const(values):
                 return len(values) <= MEGAMORPHIC
-            case ("v", function, ir.Value() as value):
+            case V(function, value):
                 return value in self.functions[function].constants
         return False
 
-    def tables_and_keys(self, owner: int, field_key: int, react: Callable[[Batch, frozenset], None],
+    def tables_and_keys(self, owner: NodeId, field_key: NodeId, react: Callable[[Batch, frozenset], None],
                         project: Callable[[AbstractValue], Keyed]):
         """Calls react with each batch of sites whose tables owner gains together and the keys field_key gains, as
         project tells them apart, once for each pair. An access can
@@ -3907,7 +3921,7 @@ class _Solver:
         self.watch(owner, _Sites(tables))
         self.watch(field_key, keys)
 
-    def read(self, key: tuple, owner: int, field_key: int, result: int, mode: ir.IndexMode):
+    def read(self, key: tuple, owner: NodeId, field_key: NodeId, result: NodeId, mode: ir.IndexMode):
         bounded = key in self.bounded
 
         def react(sites, keys):
@@ -3924,7 +3938,7 @@ class _Solver:
         bound = self.bounded.get(key)
 
         def characters(keys):
-            self.add(self.node(("normal access", key)), {Primitive.TRUE})
+            self.add(self.nodes.normal_access[key], {Primitive.TRUE})
             # a string spelling a number is a position too
             positions = [k for k in keys if k in (Primitive.NUMBER, Primitive.STRING) or isinstance(k, Num)
                          or isinstance(k, Str) and reads_as_number(k.value)]
@@ -3946,17 +3960,17 @@ class _Solver:
                 self.add(result, NIL_VALUE)
         self.watch(owner, strings)
 
-    def read_sites(self, key: tuple, sites: Batch, k: Keyed, result: int, mode: ir.IndexMode):
-        self.add(self.node(("normal access", key)), {Primitive.TRUE})
+    def read_sites(self, key: tuple, sites: Batch, k: Keyed, result: NodeId, mode: ir.IndexMode):
+        self.add(self.nodes.normal_access[key], {Primitive.TRUE})
         k = _layout_key(k)
         if _numbered(k) and key in self.bounded:
             positions = self.bound_positions(key) if k == Primitive.NUMBER else None
             self.bounded_read(key, sites, k if positions is None else positions, result, mode)
             return
-        self.edge(self.batch_union(("site lookups", k, mode), sites, lambda site: self.site_lookup(site, k, mode)),
-                  result)
+        self.edge(self.batch_union(Batched(self.nodes.site_lookups, k, mode), sites,
+                                   lambda site: self.site_lookup(site, k, mode)), result)
 
-    def chain_calls(self, name: bytes, key: tuple, sites: Batch, k: Keyed, field_key: int, target: int):
+    def chain_calls(self, name: bytes, key: tuple, sites: Batch, k: Keyed, field_key: NodeId, target: NodeId):
         """Calls, for the read (__index) or write (__newindex) of key with sites' tables under k, the functions
         name holds in the metatables along their chain of name tables, as far as those tables can miss k. Only these
         calls are the access's own: what the tables and those along their chain hold is read and written the same
@@ -3965,11 +3979,11 @@ class _Solver:
         # an access's keys and target are its own, and the tables it reaches mostly share their chains: gathered
         # for the access, each table along them joins its call once rather than again for every table whose chain
         # it is on
-        functions = self.node(("access chain functions", name, key))
+        functions = self.nodes.access_chain_functions[name, key]
         if self.once(("access chain functions", name, key)):
             # only once a function is there: most tables have none, and would build the call for nothing
             self.watch(functions, lambda _new: self.chain_call(name, key, functions, field_key, target))
-        handlers = self.node((ACCESS_HANDLERS[name], key))
+        handlers = self.access_handlers(name)[key]
         # a table holding a constant string key isn't asked past: only a key it can miss goes on along its chain.
         # Any other key can always be missing
         if isinstance(k, Str) and isinstance(sites, EscapedTables):
@@ -3977,25 +3991,23 @@ class _Solver:
             self.edge(self.escaped_chain_handlers(name, k), handlers)
             return
         if isinstance(k, Str):
-            self.handled_union(("keyed chains functions", name, k), sites, name,
+            self.handled_union(Batched(self.nodes.keyed_chains_functions, name, k), sites, name,
                                lambda site: self.keyed_chain_functions(site, name, k), functions)
-            self.handled_union(("keyed chains handlers", name, k), sites, name,
+            self.handled_union(Batched(self.nodes.keyed_chains_handlers, name, k), sites, name,
                                lambda site: self.keyed_chain_handlers(site, name, k), handlers)
             return
-        self.edge(self.batch_union(("chains functions", name), sites, lambda site: self.chain_functions(site, name)),
-                  functions)
-        self.edge(self.batch_union(("chains handlers", name), sites, lambda site: self.chain_handlers(site, name)),
-                  handlers)
+        self.edge(self.batch_union(Batched(self.nodes.chains_functions, name), sites,
+                                   lambda site: self.chain_functions(site, name)), functions)
+        self.edge(self.batch_union(Batched(self.nodes.chains_handlers, name), sites,
+                                   lambda site: self.chain_handlers(site, name)), handlers)
 
-    def handled_union(self, family: tuple[object, ...], sites: Batch, name: bytes,
-                      member: Callable[[int], int], target: int) -> None:
+    def handled_union(self, family: BatchFamily, sites: Batch, name: bytes,
+                      member: Callable[[int], NodeId], target: NodeId) -> None:
         """target takes what member's node of each of sites holds, as batch_union gathers it, each site's once its
         metatables can hold something under name (when_handled): member's node of a key along site's chain of name
         tables holds nothing until then, and most sites never have a metatable."""
         if isinstance(sites, EscapedTables):
-            key = family + (sites,)
-            fresh = key not in self.ids
-            node = self.node(key)
+            node, fresh = family(sites)
             if fresh:
                 self.each_escaped(lambda batch: self.handled_union(family, batch, name, member, node))
             self.edge(node, target)
@@ -4004,9 +4016,7 @@ class _Solver:
             (site,) = sites
             self.when_handled(site, name, lambda: self.edge(member(site), target))
             return
-        key = family + (sites,)
-        fresh = key not in self.ids
-        node = self.node(key)
+        node, fresh = family(sites)
         if fresh:
             for site in sorted(sites):
                 def join(site: int = site) -> None:
@@ -4035,64 +4045,66 @@ class _Solver:
                 each()
         self.watch(self.handlers(site, name), _Bits(gained))
 
-    def chain_call(self, name: bytes, key: tuple, functions: int, field_key: int, target: int):
+    def chain_call(self, name: bytes, key: tuple, functions: NodeId, field_key: NodeId, target: NodeId):
         if not self.once(("chain call", name, key)):
             return
         if name == b"__index":
             self.edge(self.index_call(key, functions, field_key), target)
             return
-        written = self.node(("written keys", key))
+        written = self.nodes.written_keys[key]
         self.edge_without(field_key, written, NIL_VALUE)
         self.newindex_call(key, functions, written, target)
 
-    def chain_functions(self, site: int, name: bytes) -> int:
+    def chain_functions(self, site: int, name: bytes) -> NodeId:
         """The tables along site's chain of name tables (__index or __newindex), its own included, whose name can
         be a function."""
-        node = self.node(("chain functions", site, name))
+        node = self.nodes.chain_functions[site, name]
         if self.once(("chain functions", site, name)):
             self.handled_tables(self.chain(site, name), name, node)
         return node
 
-    def chain(self, site: int, name: bytes) -> int:
+    def chain(self, site: int, name: bytes) -> NodeId:
         """The tables along site's chain of name tables (__index or __newindex), its own included."""
-        chain = self.node(("chain", site, name))
+        chain = self.nodes.chain[site, name]
         if not self.once(("chain", site, name)):
             return chain
         self.add(chain, {Table(site)})
         self.each_batch(self.handlers(site, name), lambda handlers: self.edge(
-            self.batch_union(("chains", name), handlers, lambda handler: self.chain(handler, name)), chain))
+            self.batch_union(Batched(self.nodes.chains, name), handlers, lambda handler: self.chain(handler, name)),
+            chain))
         return chain
 
-    def keyed_chain(self, site: int, name: bytes, k: Str) -> int:
+    def keyed_chain(self, site: int, name: bytes, k: Str) -> NodeId:
         """The tables along site's chain of name tables an access of k goes through: site's own once they can miss
         k, and from each of those on, those its metatables hold under name the same way."""
-        chain = self.node(("keyed chain", site, name, k))
+        chain = self.nodes.keyed_chain[site, name, k]
         if self.once(("keyed chain", site, name, k)):
             self.when_missing(site, k, lambda: self.keyed_chain_step(site, name, k, chain))
         return chain
 
-    def keyed_chain_step(self, site: int, name: bytes, k: Str, chain: int) -> None:
+    def keyed_chain_step(self, site: int, name: bytes, k: Str, chain: NodeId) -> None:
         self.add(chain, {Table(site)})
         self.each_batch(self.handlers(site, name), lambda handlers: self.edge(self.keyed_chains(name, k, handlers), chain))
 
-    def keyed_chains(self, name: bytes, k: Str, sites: Batch) -> int:
+    def keyed_chains(self, name: bytes, k: Str, sites: Batch) -> NodeId:
         """keyed_chain of each of sites, gathered once for the batch."""
         if isinstance(sites, EscapedTables):
             return self.escaped_keyed_chain(name, k)
-        return self.batch_union(("keyed chains", name, k), sites, lambda site: self.keyed_chain(site, name, k))
+        return self.batch_union(Batched(self.nodes.keyed_chains, name, k), sites,
+                                lambda site: self.keyed_chain(site, name, k))
 
-    def keyed_chains_handlers(self, name: bytes, k: Str, sites: Batch) -> int:
+    def keyed_chains_handlers(self, name: bytes, k: Str, sites: Batch) -> NodeId:
         """keyed_chain_handlers of each of sites, gathered once for the batch."""
         if isinstance(sites, EscapedTables):
             return self.escaped_chain_handlers(name, k)
-        return self.batch_union(("keyed chains handlers", name, k), sites,
+        return self.batch_union(Batched(self.nodes.keyed_chains_handlers, name, k), sites,
                                 lambda site: self.keyed_chain_handlers(site, name, k))
 
-    def escaped_misses(self) -> int:
+    def escaped_misses(self) -> NodeId:
         """True once every escaped table, and every one to escape, can miss every constant string key: a write
         into the escaped tables under a computed string key can store nil, which each of them holds under any string
         from then on."""
-        return self.node(("escaped misses",))
+        return self.nodes.escaped_misses()
 
     def when_escaped_miss(self, key: tuple[object, ...], shared: Callable[[], None],
                           each: Callable[[], None]) -> None:
@@ -4113,13 +4125,14 @@ class _Solver:
         self.watch(self.escaped_misses(), _Bits(lambda _new: decide(shared)))
         self.at_rest.append(lambda: None if decided else lambda: decide(each))
 
-    def escaped_handlers(self, name: bytes) -> int:
+    def escaped_handlers(self, name: bytes) -> NodeId:
         """What the metatables of every escaped table hold under name."""
-        return self.batch_union(("escaped handlers", name), EscapedTables.ALL, lambda site: self.handlers(site, name))
+        return self.batch_union(Batched(self.nodes.escaped_handlers, name), EscapedTables.ALL,
+                                lambda site: self.handlers(site, name))
 
-    def escaped_handled(self, name: bytes) -> int:
+    def escaped_handled(self, name: bytes) -> NodeId:
         """The escaped tables whose metatables can hold something under name."""
-        node = self.node(("escaped handled", name))
+        node = self.nodes.escaped_handled[name]
         if self.once(("escaped handled", name)):
             def handled(batch: frozenset[int]) -> None:
                 for site in sorted(batch):
@@ -4127,63 +4140,64 @@ class _Solver:
             self.each_escaped(handled)
         return node
 
-    def escaped_keyed_chain(self, name: bytes, k: Str) -> int:
+    def escaped_keyed_chain(self, name: bytes, k: Str) -> NodeId:
         """keyed_chain of every escaped table: once each can miss k, each is along it, and so is the keyed chain of
         every table their metatables hold under name."""
-        node = self.node(("escaped keyed chain", name, k))
+        node = self.nodes.escaped_keyed_chain[name, k]
 
         def shared() -> None:
             self.add_bits(node, self.escaped_tables_bit)
             self.each_batch(self.escaped_handlers(name), lambda handlers: self.edge(
                 self.keyed_chains(name, k, handlers), node))
         self.when_escaped_miss(("chain", name, k), shared, lambda: self.edge(self.batch_union(
-            ("keyed chains", name, k), EscapedTables.ALL, lambda site: self.keyed_chain(site, name, k)), node))
+            Batched(self.nodes.keyed_chains, name, k), EscapedTables.ALL, lambda site: self.keyed_chain(site, name, k)),
+            node))
         return node
 
-    def escaped_chain_handlers(self, name: bytes, k: Str) -> int:
+    def escaped_chain_handlers(self, name: bytes, k: Str) -> NodeId:
         """keyed_chain_handlers of every escaped table, as escaped_keyed_chain."""
-        node = self.node(("escaped keyed chain handlers", name, k))
+        node = self.nodes.escaped_keyed_chain_handlers[name, k]
 
         def shared() -> None:
             handlers = self.escaped_handlers(name)
             self.edge(handlers, node)
             self.each_batch(handlers, lambda tables: self.edge(self.keyed_chains_handlers(name, k, tables), node))
         self.when_escaped_miss(("handlers", name, k), shared, lambda: self.handled_union(
-            ("keyed chains handlers", name, k), EscapedTables.ALL, name,
+            Batched(self.nodes.keyed_chains_handlers, name, k), EscapedTables.ALL, name,
             lambda site: self.keyed_chain_handlers(site, name, k), node))
         return node
 
-    def escaped_chain_functions(self, name: bytes, k: Str) -> int:
+    def escaped_chain_functions(self, name: bytes, k: Str) -> NodeId:
         """keyed_chain_functions of every escaped table whose metatables can hold something under name, as
         escaped_keyed_chain."""
-        node = self.node(("escaped keyed chain functions", name, k))
+        node = self.nodes.escaped_keyed_chain_functions[name, k]
 
         def shared() -> None:
-            chain = self.node(("escaped handled chain", name, k))
+            chain = self.nodes.escaped_handled_chain[name, k]
             self.edge(self.escaped_handled(name), chain)
             self.each_batch(self.escaped_handlers(name), lambda handlers: self.edge(
                 self.keyed_chains(name, k, handlers), chain))
             self.handled_tables(chain, name, node)
         self.when_escaped_miss(("functions", name, k), shared, lambda: self.handled_union(
-            ("keyed chains functions", name, k), EscapedTables.ALL, name,
+            Batched(self.nodes.keyed_chains_functions, name, k), EscapedTables.ALL, name,
             lambda site: self.keyed_chain_functions(site, name, k), node))
         return node
 
-    def keyed_chain_functions(self, site: int, name: bytes, k: Str) -> int:
+    def keyed_chain_functions(self, site: int, name: bytes, k: Str) -> NodeId:
         """The tables along keyed_chain whose name can be a function."""
-        node = self.node(("keyed chain functions", site, name, k))
+        node = self.nodes.keyed_chain_functions[site, name, k]
         if self.once(("keyed chain functions", site, name, k)):
             self.handled_tables(self.keyed_chain(site, name, k), name, node)
         return node
 
-    def keyed_chain_handlers(self, site: int, name: bytes, k: Str) -> int:
+    def keyed_chain_handlers(self, site: int, name: bytes, k: Str) -> NodeId:
         """What the tables along keyed_chain hold under name in their metatables."""
-        node = self.node(("keyed chain handlers", site, name, k))
+        node = self.nodes.keyed_chain_handlers[site, name, k]
         if self.once(("keyed chain handlers", site, name, k)):
             self.when_missing(site, k, lambda: self.keyed_handlers_step(site, name, k, node))
         return node
 
-    def keyed_handlers_step(self, site: int, name: bytes, k: Str, node: int) -> None:
+    def keyed_handlers_step(self, site: int, name: bytes, k: Str, node: NodeId) -> None:
         handlers = self.handlers(site, name)
         self.edge(handlers, node)
         self.each_batch(handlers, lambda tables: self.edge(self.keyed_chains_handlers(name, k, tables), node))
@@ -4192,77 +4206,78 @@ class _Solver:
         """Calls then once site's tables can miss k, when what reading k from them finds can be nil."""
         self.watch(self.misses(site, k), lambda _new: then())
 
-    def misses(self, site: int, k: Str) -> int:
+    def misses(self, site: int, k: Str) -> NodeId:
         """Whether site's tables can miss k, gained once: every read and write of k along a chain through them waits
         on it, and what they hold under k can gain many values."""
-        node = self.node(("misses", site, k))
+        node = self.nodes.misses[site, k]
         if self.once(("misses", site, k)):
             self.watch(self.site_slots(site, k), _Nil(lambda: self.add(node, {Primitive.TRUE})))
         return node
 
-    def chain_handlers(self, site: int, name: bytes) -> int:
+    def chain_handlers(self, site: int, name: bytes) -> NodeId:
         """Every value the tables along site's chain of name tables hold under name in their metatables, which an
         access calls those of that are functions with."""
-        node = self.node(("chain handlers", site, name))
+        node = self.nodes.chain_handlers[site, name]
         if not self.once(("chain handlers", site, name)):
             return node
         handlers = self.handlers(site, name)
         self.edge(handlers, node)
         self.each_batch(handlers, lambda tables: self.edge(
-            self.batch_union(("chains handlers", name), tables, lambda handler: self.chain_handlers(handler, name)), node))
+            self.batch_union(Batched(self.nodes.chains_handlers, name), tables,
+                             lambda handler: self.chain_handlers(handler, name)), node))
         return node
 
-    def handled_tables(self, tables: int, name: bytes, target: int) -> None:
+    def handled_tables(self, tables: NodeId, name: bytes, target: NodeId) -> None:
         """target gets the tables among tables, which hold tables along chains of name tables, whose name can be a
         function. Which tables those are is found once for every chain: most chains share most of their tables with
         many others, and a node of each chain's own for each batch of tables it gains is rarely another chain's."""
-        chained = self.node(("chained", name))
-        handled = self.node(("functions handled", name))
+        chained = self.nodes.chained[name]
+        handled = self.nodes.functions_handled[name]
         self.edge(tables, chained)
         if self.once(("chained", name)):
             self.each_table(chained, lambda site: self.watch(self.handlers(site, name), lambda new: self.add(
                 handled, {Table(site)}) if any(_functions(f) for f in new) else None))
         self.edge_within(tables, handled, target)
 
-    def index_call(self, key: tuple, tables: int, keys: int) -> int:
+    def index_call(self, key: tuple, tables: NodeId, keys: NodeId) -> NodeId:
         """What the __index functions of the tables an access reads give it, called with tables, those along the
         chains of the tables it reads whose __index can be a function, and any of keys. They are one call of the
         access, as a call site is of its callees, whose functions those of every table join (chain_handlers): told
         apart by table as well, an access that can read many tables would call each function once for every one."""
         bundle = ("index", key)
-        results = self.node(("index results", key))
+        results = self.nodes.index_results[key]
         if not self.once(("index call", key, tables, keys)):
             return results
-        called = self.node(("index tables", key))
+        called = self.nodes.index_tables[key]
         self.edge(tables, called)
         self.values_bundle(bundle, [called, keys])
         if self.once(("index call", key)):
-            self.invoke_each(bundle, self.node((ACCESS_HANDLERS[b"__index"], key)),
+            self.invoke_each(bundle, self.nodes.index_handlers[key],
                              self.positions(("vals",) + bundle), bundle, FUN, METAMETHODS_MEGAMORPHIC)
             self.edge(self.pos(bundle, 0), results)
         # what reading each key gives from the tables, gathered for the type summaries, includes it (_finish)
         self.index_summaries.append((tables, keys, results))
         return results
 
-    def newindex_call(self, key: tuple, tables: int, keys: int, values: int):
+    def newindex_call(self, key: tuple, tables: NodeId, keys: NodeId, values: NodeId):
         """Passes what an access writes with keys to the __newindex functions of tables, those it writes whose
         __newindex can be a function, as one call of the access (index_call)."""
         if not self.once(("newindex call", key, tables, keys, values)):
             return
         bundle = ("newindex", key)
-        called = self.node(("newindex tables", key))
+        called = self.nodes.newindex_tables[key]
         self.edge(tables, called)
         self.values_bundle(bundle, [called, keys, values])
         if self.once(("newindex call", key)):
-            self.invoke_each(bundle, self.node((ACCESS_HANDLERS[b"__newindex"], key)),
+            self.invoke_each(bundle, self.nodes.newindex_handlers[key],
                              self.positions(("vals",) + bundle), bundle, FUN, METAMETHODS_MEGAMORPHIC)
 
-    def site_lookup(self, site: int, k: Keyed, mode: ir.IndexMode) -> int:
+    def site_lookup(self, site: int, k: Keyed, mode: ir.IndexMode) -> NodeId:
         """What reading k from site's tables gives at any access but a bounded one, following __index tables."""
-        node = self.node(("site lookup", site, k, mode))
+        node = self.nodes.site_lookup[site, k, mode]
         if not self.once(("site lookup", site, k, mode)):
             return node
-        self.edge(node, self.node(("lookup", site, k, mode)))
+        self.edge(node, self.nodes.lookup[site, k, mode])
         if mode != ir.IndexMode.LUA:
             self.edge(self.site_slots(site, k), node)
             return node
@@ -4276,7 +4291,8 @@ class _Solver:
 
         def follow() -> None:
             self.follow_chain(site, b"__index", lambda handlers: self.edge(self.batch_union(
-                ("site lookups", k, mode), handlers, lambda handler: self.site_lookup(handler, k, mode)), node),
+                Batched(self.nodes.site_lookups, k, mode), handlers, lambda handler: self.site_lookup(handler, k, mode)),
+                node),
                               lambda: self.join(node, self.merged_lookup(k, mode), Flow.INTO))
         # a table holding a constant string key gives what it holds, and only one that can miss it asks __index
         if isinstance(k, Str):
@@ -4291,7 +4307,7 @@ class _Solver:
         following = self.chain_followers.get((site, name))
         return following is not None and following.merged
 
-    def join(self, node: int, merged: int, flow: Flow):
+    def join(self, node: NodeId, merged: NodeId, flow: Flow):
         """Makes node, a read or write along a chain that merged, one with what reading or writing the key along
         every merged chain does: it gains all that does, and holds and gives no more, as every table along its chain
         is along theirs. Each table along a merged chain would otherwise hold a node of every value the cart has for
@@ -4308,17 +4324,17 @@ class _Solver:
         if node != merged:
             self.merge([merged, node])
 
-    def chain_member(self, site: int, k: Keyed) -> int:
+    def chain_member(self, site: int, k: Keyed) -> NodeId:
         """What a read of k going along a chain of __index tables finds at site's tables: what they hold but nil, and
         nil where the chain can end at them. It's the same whichever read's chain they are on, and a cart whose
         every table's __index can be every other has as many reads on each table's chain as it has tables."""
-        node = self.node(("chain member", site, k))
+        node = self.nodes.chain_member[site, k]
         if self.once(("chain member", site, k)):
             self.edge_without(self.site_slots(site, k), node, NIL_VALUE)
             self.missing_ends(site, k, node)
         return node
 
-    def missing_ends(self, site: int, k: Keyed, node: int):
+    def missing_ends(self, site: int, k: Keyed, node: NodeId):
         """Adds nil to node once site's tables can miss k and a read of them can stop there: when a table can be
         without a metatable, or have one whose __index is nil. An __index function gives what the access calls it
         for, and an __index table is read on along the chain."""
@@ -4328,10 +4344,10 @@ class _Solver:
         if self.once(("missing", site, k, node)):
             self.watch(self.site_slots(site, k), _Nil(missed))
 
-    def chain_end(self, site: int) -> int:
+    def chain_end(self, site: int) -> NodeId:
         """Nil once a read missing its key in site's tables can stop there (missing_ends). It's the same for every
         key, so each key's read joins it rather than watching site's metatables on its own."""
-        node = self.node(("chain end", site))
+        node = self.nodes.chain_end[site]
         if not self.once(("chain end", site)):
             return node
         self.edge(self.absence.unmetatabled(site), node)
@@ -4345,18 +4361,18 @@ class _Solver:
         self.watch(self.metatable(site), metatables)
         return node
 
-    def unhandled(self, meta: int) -> int:
+    def unhandled(self, meta: int) -> NodeId:
         """Nil once the __index of meta's tables, as metatables, can be nil."""
-        node = self.node(("unhandled", meta))
+        node = self.nodes.unhandled[meta]
         if self.once(("unhandled", meta)):
             self.watch(self.site_slots(meta, Str(b"__index")), _Nil(lambda: self.add(node, NIL_VALUE)))
         return node
 
-    def merged_lookup(self, k: Keyed, mode: ir.IndexMode) -> int:
+    def merged_lookup(self, k: Keyed, mode: ir.IndexMode) -> NodeId:
         """What reading k from the tables of every merged chain of __index tables (follow_chain) gives."""
-        node = self.node(("merged lookup", k, mode))
+        node = self.nodes.merged_lookup[k, mode]
         if self.once(("merged lookup", k, mode)):
-            self.each_table(self.node(("merged chain", b"__index")), lambda c: (
+            self.each_table(self.nodes.merged_chain[b"__index"], lambda c: (
                 self.edge(self.site_slots(c, k), node), self.site_lookup(c, k, mode)))
         return node
 
@@ -4392,7 +4408,7 @@ class _Solver:
             if len(following.constructors) <= MEGAMORPHIC:
                 return False
             following.merged = True
-            self.edge(chain, self.node(("merged chain", name)))
+            self.edge(chain, self.nodes.merged_chain[name])
             for _, merge in tuple(following.followers):
                 merge()
             return True
@@ -4416,16 +4432,16 @@ class _Solver:
         self.watch(chain, tables)
         self.each_batch(self.handlers(site, name), handlers)
 
-    def site_slots(self, site: int, k: Keyed) -> int:
+    def site_slots(self, site: int, k: Keyed) -> NodeId:
         """What reading k from site's tables finds in them, a missing element's nil included."""
-        node = self.node(("site slots", site, k))
+        node = self.nodes.site_slots[site, k]
         if self.once(("site slots", site, k)):
             self.slots_read(node, site, k)
             if _numbered(k):
                 self.add(node, NIL_VALUE)
         return node
 
-    def slots_read(self, node: int, site: int, k: Keyed):
+    def slots_read(self, node: NodeId, site: int, k: Keyed):
         """What reading k finds in site's tables themselves, but for a missing element's nil."""
         if site == GLOBALS:
             # the builtins are globals too, though nothing in the cart assigns them
@@ -4447,7 +4463,7 @@ class _Solver:
                 for position in keys:
                     self.edge(self.position(site, position), node)
             case Primitive.STRING:
-                self.edge(self.node(("fields", site)), node)
+                self.edge(self.nodes.fields[site], node)
                 self.edge(self.strings(site), node)
                 self.add(node, NIL_VALUE)
             case _:
@@ -4466,75 +4482,76 @@ class _Solver:
         keys = range(high, low - 1, -bound.stride) if bound.from_high else range(low, high + 1, bound.stride)
         return Positions(tuple(sorted(keys)))
 
-    def bounded_read(self, key: tuple, sites: Batch, k: Keyed, result: int, mode: ir.IndexMode):
+    def bounded_read(self, key: tuple, sites: Batch, k: Keyed, result: NodeId, mode: ir.IndexMode):
         """What a bounded read of an element from sites' tables gives at this access, following __index chains, into
         result. What the access's __index calls give comes in once any table it reads asks a function, and the
         functions along the chains of all of them are gathered for the access: an access reading many tables would
         otherwise keep a node and its watchers for each, holding what every one of them can find."""
         bound = self.bounded[key].range()
-        self.edge(self.batch_union(("bounded lookups", bound, k, mode), sites,
+        self.edge(self.batch_union(Batched(self.nodes.bounded_lookups, bound, k, mode), sites,
                                    lambda site: self.bounded_lookup(bound, site, k, mode)), result)
         if mode != ir.IndexMode.LUA:
             return
-        read_keys = self.node(("read keys", key))
+        read_keys = self.nodes.read_keys[key]
         self.add(read_keys, {Primitive.NUMBER if isinstance(k, Positions) else k})
-        functions = self.node(("bounded chain functions", key))
-        asked = self.node(("bounded asking functions", key))
+        functions = self.nodes.bounded_chain_functions[key]
+        asked = self.nodes.bounded_asking_functions[key]
         if self.once(("bounded read", key)):
             # the access calls the __index functions along the chains, though only a miss of every table up to one
             # gives what it gives; only once a function is there: most tables have none, and would build the call
             # for nothing
             self.watch(functions, lambda _new: self.index_call(key, functions, read_keys))
-            results = self.node(("index results", key))
+            results = self.nodes.index_results[key]
             self.watch(asked, lambda _new: self.edge(results, result))
-        self.edge(self.batch_union(("chains functions", b"__index"), sites,
+        self.edge(self.batch_union(Batched(self.nodes.chains_functions, b"__index"), sites,
                                    lambda site: self.chain_functions(site, b"__index")), functions)
-        self.edge(self.batch_union(("chains handlers", b"__index"), sites,
+        self.edge(self.batch_union(Batched(self.nodes.chains_handlers, b"__index"), sites,
                                    lambda site: self.chain_handlers(site, b"__index")),
-                  self.node((ACCESS_HANDLERS[b"__index"], key)))
-        self.edge(self.batch_union(("askings functions", bound), sites,
+                  self.nodes.index_handlers[key])
+        self.edge(self.batch_union(Batched(self.nodes.askings_functions, bound), sites,
                                    lambda site: self.asking_functions(bound, site)), asked)
 
-    def asking_functions(self, bound: Range, site: int) -> int:
+    def asking_functions(self, bound: Range, site: int) -> NodeId:
         """The tables a read of an element bound holds for asks __index of (asking) whose __index can be a
         function, which every access of the same range from site's tables shares."""
-        node = self.node(("asking functions", bound, site))
+        node = self.nodes.asking_functions[bound, site]
         if self.once(("asking functions", bound, site)):
             self.handled_tables(self.asking(bound, site), b"__index", node)
         return node
 
-    def bounded_lookup(self, bound: Range, site: int, k: Keyed, mode: ir.IndexMode) -> int:
+    def bounded_lookup(self, bound: Range, site: int, k: Keyed, mode: ir.IndexMode) -> NodeId:
         """What a read of an element bound holds for finds from site's tables, following __index tables, but for
         what __index functions give. Every access of the same range shares it: told apart, each would follow the
         chains again, which become one cycle when every table's __index can be every other table."""
-        node = self.node(("bounded lookup", bound, site, k, mode))
+        node = self.nodes.bounded_lookup[bound, site, k, mode]
         if not self.once(("bounded lookup", bound, site, k, mode)):
             return node
-        self.edge(node, self.node(("lookup", site, k, mode)))
+        self.edge(node, self.nodes.lookup[site, k, mode])
         self.slots_read(node, site, k)
         missing = self.missing(bound, site)
         self.watch(missing, lambda _new: self.add(node, NIL_VALUE))
         if mode == ir.IndexMode.LUA:
             # a read that finds its element never asks __index, so what that gives waits on a miss
-            asked = self.node(("bounded asked", bound, site, k, mode))
+            asked = self.nodes.bounded_asked[bound, site, k, mode]
             self.watch(missing, lambda _new: self.edge(asked, node))
             # a table there is where the read goes on
             self.each_batch(self.handlers(site, b"__index"), lambda handlers: self.edge(self.batch_union(
-                ("bounded lookups", bound, k, mode), handlers, lambda handler: self.bounded_lookup(bound, handler, k, mode)),
-                asked))
+                Batched(self.nodes.bounded_lookups, bound, k, mode), handlers,
+                lambda handler: self.bounded_lookup(bound, handler, k, mode)), asked))
         return node
 
-    def asking(self, bound: Range, site: int) -> int:
+    def asking(self, bound: Range, site: int) -> NodeId:
         """The tables a read of an element bound holds for asks __index of, from site's tables on: those it misses
         an element of, after missing one in each table before them along the chain."""
-        node = self.node(("asking", bound, site))
+        node = self.nodes.asking[bound, site]
         if not self.once(("asking", bound, site)):
             return node
 
         def missed(_new):
             self.add(node, {Table(site)})
             self.each_batch(self.handlers(site, b"__index"), lambda handlers: self.edge(
-                self.batch_union(("askings", bound), handlers, lambda handler: self.asking(bound, handler)), node))
+                self.batch_union(Batched(self.nodes.askings, bound), handlers,
+                                 lambda handler: self.asking(bound, handler)), node))
         self.watch(self.missing(bound, site), missed)
         return node
 
@@ -4546,23 +4563,23 @@ class _Solver:
             return False
         return ArrayFacts(not self.bits_held(self.resized(site)), bool(self.bits_held(self.handlers(site, b"__len"))),
                           bool(self.bits_held(self.elements(site)) & self.bits(NIL_VALUE)),
-                          self.held(self.node(("lengths", site)))).within(bound)
+                          self.held(self.nodes.lengths[site])).within(bound)
 
-    def unpacked_missing(self, position: Range, target: int, site: int) -> None:
+    def unpacked_missing(self, position: Range, target: NodeId, site: int) -> None:
         """target is nil once site's tables can miss the element at position."""
         self.watch(self.missing(position, site), _Bits(lambda _new: self.add_bits(target, self.nil_bit or self.bits(NIL_VALUE))))
 
-    def missing(self, bound: Range, site: int) -> int:
+    def missing(self, bound: Range, site: int) -> NodeId:
         """Whether a read the bound holds for can miss an element of site's tables, as soon as within() no longer
         holds; it only ever stops holding, as what it asks of only grows."""
-        node = self.node(("missing", bound, site))
+        node = self.nodes.missing[bound, site]
         if not self.once(("missing", bound, site)):
             return node
 
         def check(_new):
             if not self.bits_held(node) and not self.within(site, bound):
                 self.add(node, {Primitive.TRUE})
-        for watched in (self.resized(site), self.handlers(site, b"__len"), self.node(("lengths", site)),
+        for watched in (self.resized(site), self.handlers(site, b"__len"), self.nodes.lengths[site],
                         self.elements(site)):
             self.watch(watched, check)
         check(frozenset())
@@ -4575,7 +4592,7 @@ class _Solver:
         found = self.bounds.get((function.function, at))
         if found is None:
             return
-        walks = [(self.node(("walking", function, loop)), frozenset({Walking(kind)}))
+        walks = [(self.nodes.loop_walks[function, loop], frozenset({Walking(kind)}))
                  for loop, kind in self.bound_conditions.get((function.function, at), ())]
         if any(self.held(node) != walk for node, walk in walks):
             return
@@ -4588,7 +4605,7 @@ class _Solver:
         for node, _ in walks:
             self.watch(node, check)
 
-    def lapse_read(self, key: tuple, owner: int, field_key: int, result: int, mode: ir.IndexMode):
+    def lapse_read(self, key: tuple, owner: NodeId, field_key: NodeId, result: NodeId, mode: ir.IndexMode):
         """What a read whose bound lapsed does without it: asks __index, and finds nil past the end of its tables
         and of strings."""
         def react(sites, keys):
@@ -4596,21 +4613,21 @@ class _Solver:
                 if mode == ir.IndexMode.LUA:
                     self.chain_calls(b"__index", key, sites, k, field_key, result)
                 if _numbered(k):
-                    self.edge(self.batch_union(("site lookups", k, mode), sites,
+                    self.edge(self.batch_union(Batched(self.nodes.site_lookups, k, mode), sites,
                                                partial(self.site_lookup, k=k, mode=mode)), result)
         self.tables_and_keys(owner, field_key, react, _layout_key)
         if mode == ir.IndexMode.LUA:
             self.watch(owner, lambda new: self.add(result, NIL_VALUE)
                        if any(isinstance(o, Str) or o == Primitive.STRING for o in new) else None)
 
-    def resized(self, site: int) -> int:
+    def resized(self, site: int) -> NodeId:
         """Whether anything writes number keys to site's tables after they're built, or a builtin changes their
         elements."""
-        return self.node(("resized", site))
+        return self.nodes.resized[site]
 
-    def scattered(self, site: int) -> int:
+    def scattered(self, site: int) -> NodeId:
         """ValueFlow.scattered"""
-        return self.node(("scattered", site))
+        return self.nodes.scattered[site]
 
     def stores_at_end(self, function: int, op: ir.StoreIndex[ir.Solved]) -> bool:
         found = self.end_store_ops.get(function)
@@ -4625,11 +4642,11 @@ class _Solver:
         if ends == NumberStore.ANYWHERE:
             self.add(self.scattered(site), {Primitive.TRUE})
 
-    def holes_with_nil(self, node: int, site: int):
+    def holes_with_nil(self, node: NodeId, site: int):
         """What node holds is written to elements of site's tables anywhere but at their end: a nil leaves a hole."""
         self.watch(node, lambda new: self.add(self.scattered(site), {Primitive.TRUE}) if Primitive.NIL in new else None)
 
-    def write(self, key: tuple, owner: int, field_key: int, value: int, mode: ir.IndexMode):
+    def write(self, key: tuple, owner: NodeId, field_key: NodeId, value: NodeId, mode: ir.IndexMode):
         def react(sites, keys):
             for k in keys:
                 if mode == ir.IndexMode.LUA:
@@ -4652,8 +4669,8 @@ class _Solver:
             return None
         return found.step
 
-    def copy_entries(self, key: tuple[object, ...], function: int, step: ir.Value, owner: int, field_key: int,
-                     value: int, mode: ir.IndexMode) -> None:
+    def copy_entries(self, key: tuple[object, ...], function: int, step: ir.Value, owner: NodeId, field_key: NodeId,
+                     value: NodeId, mode: ir.IndexMode) -> None:
         """A write of a key with its value, both of the entry a pairs or next walk gives at one step, which copies
         the walked tables' entries into those it writes: each name gets what the walked tables hold under it, rather
         than every value under every name. Where the loop can be anything else, a __pairs's say, its key and value
@@ -4671,7 +4688,7 @@ class _Solver:
         def uncorrelated() -> None:
             if not copy.widened:
                 copy.widened = True
-                copied = self.node(("copied elements", key))
+                copied = self.nodes.copied_elements[key]
                 self.edge(value, copied)
                 self.write(key, owner, field_key, copied, mode)
 
@@ -4683,8 +4700,8 @@ class _Solver:
         def custom(new: frozenset[AbstractValue]) -> None:
             if any(map(_callable, new)):
                 uncorrelated()
-        self.watch(self.node(("walking", function, ops[step].loop)), walks)
-        self.watch(self.node(("custom handlers", "custom", function, step)), custom)
+        self.watch(self.nodes.loop_walks[function, ops[step].loop], walks)
+        self.watch(self.nodes.custom_handlers[("custom", function, step)], custom)
 
         # the access's own call of __newindex takes any of its keys with any of its values, as a write's does
         def keyed(sites: Batch, keys: frozenset[Keyed]) -> None:
@@ -4718,11 +4735,11 @@ class _Solver:
                 return
             copy.batches.append(batch)
             copy.written += len(batch)
-            self.add(self.node(("normal access", key)), {Primitive.TRUE})
+            self.add(self.nodes.normal_access[key], {Primitive.TRUE})
             if GLOBALS in batch and copy.names:
                 self.record_write(key, frozenset(copy.names))
             if copy.numbered:
-                self.stored_numbers(key, batch, mode, self.node(("copied elements", key)), None)
+                self.stored_numbers(key, batch, mode, self.nodes.copied_elements[key], None)
             for site in tuple(copy.sources):
                 self.copy_tables(key, copy, site, batch, mode)
         self.each_table(self.v(function, start.result), walked)
@@ -4764,7 +4781,7 @@ class _Solver:
                 self.record_write(key, frozenset(names))
         if not numbered:
             return
-        elements = self.node(("copied elements", key))
+        elements = self.nodes.copied_elements[key]
         self.edge_without(self.elements(site), elements, NIL_VALUE)
         if copy.numbered:
             return
@@ -4805,7 +4822,8 @@ class _Solver:
         if held == CopiedName.UNDER_ANY_STRING:
             self.copy_strings(site, batch, mode, self.field(site, name.value))
             return
-        stored = self.batch_spread(("sites stored", name, mode), batch, partial(self.site_stored, k=name, mode=mode))
+        stored = self.batch_spread(Batched(self.nodes.sites_stored, name, mode), batch,
+                                   partial(self.site_stored, k=name, mode=mode))
         self.edge_without(self.field(site, name.value), stored, NIL_VALUE)
         self.edge_without(self.strings(site), stored, NIL_VALUE)
 
@@ -4830,24 +4848,24 @@ class _Solver:
                         self.escaping_writes.add(key)
                     self.copy_strings(site, batch, mode, self.strings(site))
                 elif layout == OTHER_KEYS:
-                    self.add(self.batch_spread(("tables keys",), batch, self.table_keys), {k})
+                    self.add(self.batch_spread(Batched(self.nodes.tables_keys), batch, self.table_keys), {k})
                     self.edge_without(self.others(site), self.batch_spread(
-                        ("sites stored", layout, mode), batch, partial(self.site_stored, k=layout, mode=mode)),
-                        NIL_VALUE)
+                        Batched(self.nodes.sites_stored, layout, mode), batch,
+                        partial(self.site_stored, k=layout, mode=mode)), NIL_VALUE)
         self.watch(self.table_keys(site), keys)
 
-    def copy_strings(self, site: int, batch: frozenset[int], mode: ir.IndexMode, values: int) -> None:
+    def copy_strings(self, site: int, batch: frozenset[int], mode: ir.IndexMode, values: NodeId) -> None:
         """A copy writing values of site's tables to batch's under any string."""
-        stored = self.batch_spread(("sites stored", Primitive.STRING, mode), batch,
+        stored = self.batch_spread(Batched(self.nodes.sites_stored, Primitive.STRING, mode), batch,
                                    partial(self.site_stored, k=Primitive.STRING, mode=mode))
         self.edge_without(values, stored, NIL_VALUE)
 
-    def store_sites(self, key: tuple, sites: Batch, k: Keyed, value: int, mode: ir.IndexMode):
+    def store_sites(self, key: tuple, sites: Batch, k: Keyed, value: NodeId, mode: ir.IndexMode):
         if k == Primitive.NIL:
             return
         if isinstance(k, Str) or k == Primitive.STRING:
             self.global_stored(key, sites, k)
-        self.add(self.node(("normal access", key)), {Primitive.TRUE})
+        self.add(self.nodes.normal_access[key], {Primitive.TRUE})
         if isinstance(k, Positions) or k == Primitive.NUMBER:
             self.stored_numbers(key, sites, mode, value, k if isinstance(k, Positions) else self.bound_positions(key))
             return
@@ -4855,8 +4873,8 @@ class _Solver:
             self.edge(value, self.sites_stored(k, mode, sites))
             return
         if _layout_key(k) == OTHER_KEYS:
-            self.add(self.batch_spread(("tables keys",), sites, self.table_keys), {k})
-        stored = self.batch_spread(("sites stored", _layout_key(k), mode), sites,
+            self.add(self.batch_spread(Batched(self.nodes.tables_keys), sites, self.table_keys), {k})
+        stored = self.batch_spread(Batched(self.nodes.sites_stored, _layout_key(k), mode), sites,
                                    lambda site: self.site_stored(site, _layout_key(k), mode))
         self.edge(value, stored)
         if isinstance(sites, EscapedTables) and k == Primitive.STRING and self.once(("escaped misses", mode)):
@@ -4874,7 +4892,7 @@ class _Solver:
         if name == Primitive.STRING:
             self.escaping_writes.add(key)
 
-    def stored_numbers(self, key: tuple, sites: Batch, mode: ir.IndexMode, value: int,
+    def stored_numbers(self, key: tuple, sites: Batch, mode: ir.IndexMode, value: NodeId,
                        where: Optional[Positions]):
         """What a write with number keys at this access stores in sites' tables, at the positions where or at any
         key. Every access writing at their end or not, as the same sizing (number_sizing), shares one node for each
@@ -4884,7 +4902,7 @@ class _Solver:
             raise AssertionError(f"an access writing number keys stores more than one value: {key}")
         # the __newindex functions along the chains are the access's own call (chain_calls), as for any other key
         if mode == ir.IndexMode.LUA:
-            self.add(self.node(("written keys", key)), NUMBER)
+            self.add(self.nodes.written_keys[key], NUMBER)
         ends = NumberStore.AT_END if key in self.end_stores else NumberStore.ANYWHERE
         sizing = self.number_sizing(key)
         if isinstance(sizing, Bound):
@@ -4907,20 +4925,18 @@ class _Solver:
             self.edge(self.number_writes[key], self.numbers_stored(sites, ends, mode, Sizing.RESIZES, None))
 
     def numbers_stored(self, sites: Batch, ends: NumberStore, mode: ir.IndexMode,
-                       sizing: "Sizing | Bound", where: Optional[Positions]) -> int:
+                       sizing: "Sizing | Bound", where: Optional[Positions]) -> NodeId:
         """What writes with number keys store in sites' tables, following __newindex tables, where ends tells
         whether they write at their end and sizing how they change their length (size_elements). Every access
         writing the same way joins the node, as each that does writes all of sites' tables."""
-        return self.batch_spread(("numbers stored", ends, mode, sizing, where), sites,
+        return self.batch_spread(Batched(self.nodes.numbers_stored, ends, mode, sizing, where), sites,
                                  lambda site: self.number_stored(site, ends, mode, sizing, where))
 
     def number_stored(self, site: int, ends: NumberStore, mode: ir.IndexMode, sizing: "Sizing | Bound",
-                      where: Optional[Positions]) -> int:
+                      where: Optional[Positions]) -> NodeId:
         """What writes with number keys store in site's tables, as numbers_stored: anywhere but at their end, a nil
         leaves a hole."""
-        key = ("number stored", site, ends, mode, sizing, where)
-        fresh = key not in self.ids
-        node = self.node(key)
+        node, fresh = self.nodes.number_stored.made_now((site, ends, mode, sizing, where))
         if not fresh:
             return node
         self.edge(node, self.stored_elements(site, where))
@@ -4931,18 +4947,16 @@ class _Solver:
         self.size_elements(site, ends, sizing)
         if mode == ir.IndexMode.LUA:
             self.each_batch(self.handlers(site, b"__newindex"), lambda handlers: self.edge(node, self.batch_spread(
-                ("numbers chained", ends, mode, sizing, where), handlers,
+                Batched(self.nodes.numbers_chained, ends, mode, sizing, where), handlers,
                 lambda handler: self.number_chained(handler, ends, mode, sizing, where))))
         return node
 
     def number_chained(self, site: int, ends: NumberStore, mode: ir.IndexMode, sizing: "Sizing | Bound",
-                       where: Optional[Positions]) -> int:
+                       where: Optional[Positions]) -> NodeId:
         """What writes with number keys store in site's tables as a table along the __newindex chain of those they
         write: it's scattered whichever, as #t+1 is past the end of t, not of the table its __newindex takes the
         write to."""
-        key = ("number chained", site, ends, mode, sizing, where)
-        fresh = key not in self.ids
-        node = self.node(key)
+        node, fresh = self.nodes.number_chained.made_now((site, ends, mode, sizing, where))
         if fresh:
             self.add(self.scattered(site), {Primitive.TRUE})
             self.edge(node, self.number_stored(site, ends, mode, sizing, where))
@@ -4960,13 +4974,13 @@ class _Solver:
         assert isinstance(sizing, Bound)
         if not self.once(("sized within", sizing, ends, site)):
             return
-        lengths = self.node(("lengths", site))
+        lengths = self.nodes.lengths[site]
         self.watch(lengths, lambda _new: None if all(sizing.within(length.n) for length in self.held(lengths))
                    else self.resize(site, ends))
 
-    def site_stored(self, site: int, k: AbstractValue, mode: ir.IndexMode) -> int:
+    def site_stored(self, site: int, k: AbstractValue, mode: ir.IndexMode) -> NodeId:
         """What writes with k other than a number store in site's tables, following __newindex tables."""
-        node = self.node(("site stored", site, k, mode))
+        node = self.nodes.site_stored[site, k, mode]
         if not self.once(("site stored", site, k, mode)):
             return node
         if mode != ir.IndexMode.LUA:
@@ -4979,23 +4993,22 @@ class _Solver:
                           lambda: self.join(node, self.merged_stored(k), Flow.OUT))
         return node
 
-    def sites_stored(self, k: AbstractValue, mode: ir.IndexMode, sites: Batch) -> int:
+    def sites_stored(self, k: AbstractValue, mode: ir.IndexMode, sites: Batch) -> NodeId:
         """What writes with k other than a number store in sites' tables, made once for the batch."""
         if isinstance(sites, EscapedTables) and isinstance(k, Str):
             return self.escaped_stored(k, mode)
-        return self.batch_spread(("sites stored", k, mode), sites, lambda site: self.site_stored(site, k, mode))
+        return self.batch_spread(Batched(self.nodes.sites_stored, k, mode), sites,
+                                 lambda site: self.site_stored(site, k, mode))
 
-    def escaped_stored(self, k: Str, mode: ir.IndexMode) -> int:
+    def escaped_stored(self, k: Str, mode: ir.IndexMode) -> NodeId:
         """What writes with the constant string k store in every escaped table, following __newindex tables: each
         holds it under k, and it goes on to the tables the metatables of any of them hold under __newindex. That is
         the same for every escaped table, so it is done once for all of them rather than for each, but for those
         whose chain merged (follow_chain), which each write as one table of the merged chains would."""
-        key = ("escaped stored", k, mode)
-        fresh = key not in self.ids
-        node = self.node(key)
+        node, fresh = self.nodes.escaped_stored.made_now((k, mode))
         if not fresh:
             return node
-        self.edge(node, self.batch_spread(("escaped written", k), EscapedTables.ALL,
+        self.edge(node, self.batch_spread(Batched(self.nodes.escaped_written, k), EscapedTables.ALL,
                                           lambda site: self.written_field(site, k.value)))
         if mode != ir.IndexMode.LUA:
             return node
@@ -5019,17 +5032,17 @@ class _Solver:
         for k, mode, node in self.escaped_stores:
             self.edge(node, self.site_stored(site, k, mode))
 
-    def merged_stored(self, k: AbstractValue) -> int:
+    def merged_stored(self, k: AbstractValue) -> NodeId:
         """What writes with k other than a number store in the tables of every merged chain of __newindex tables."""
-        node = self.node(("merged stored", k))
+        node = self.nodes.merged_stored[k]
         if self.once(("merged stored", k)):
-            self.each_table(self.node(("merged chain", b"__newindex")),
+            self.each_table(self.nodes.merged_chain[b"__newindex"],
                             lambda c: self.edge(node, self.slot_written(c, k)))
         return node
 
-    def slot_written(self, site: int, k: AbstractValue) -> int:
+    def slot_written(self, site: int, k: AbstractValue) -> NodeId:
         """What writes with k other than a number store in site's tables themselves."""
-        node = self.node(("slot written", site, k))
+        node = self.nodes.slot_written[site, k]
         if not self.once(("slot written", site, k)):
             return node
         match k:
@@ -5042,7 +5055,7 @@ class _Solver:
                 self.edge(node, self.others(site))
         return node
 
-    def each_table(self, node: int, react: Callable[[int], None]):
+    def each_table(self, node: NodeId, react: Callable[[int], None]):
         self.watch(node, lambda new: [react(t.site) for t in new if isinstance(t, Table)])
 
     def global_name(self, name: str) -> Str:
@@ -5071,7 +5084,7 @@ class _Solver:
             found = self.bits_sites[tables] = self.table_sites(self.decode_bits(tables))
         return found
 
-    def each_batch(self, node: int, react: Callable[[Batch], None]):
+    def each_batch(self, node: NodeId, react: Callable[[Batch], None]):
         """Calls react with the sites of the tables node gains, as they come in together, and with the escaped tables
         once it gains their bit."""
         self.watch(node, _Sites(react))
@@ -5086,7 +5099,7 @@ class _Solver:
                 react(sites)
         self.watch(self.top_root, _Bits(tables))
 
-    def each_constructor_batch(self, node: int, react: Callable[[frozenset[int]], None]) -> None:
+    def each_constructor_batch(self, node: NodeId, react: Callable[[frozenset[int]], None]) -> None:
         """Calls react with the constructors of the tables node gains, a clone's as the table it clones, as they
         come in together."""
         def gained(new: int) -> None:
@@ -5103,44 +5116,36 @@ class _Solver:
             react(found)
         self.watch(node, _Bits(gained))
 
-    def batch_spread(self, family: tuple, sites: Batch, member: Callable[[int], int]) -> int:
+    def batch_spread(self, family: BatchFamily, sites: Batch, member: Callable[[int], NodeId]) -> NodeId:
         """A node whose values go to member's node of each of sites, made once for the batch (batch_union)."""
         if isinstance(sites, EscapedTables):
-            key = family + (sites,)
-            fresh = key not in self.ids
-            node = self.node(key)
+            node, fresh = family(sites)
             if fresh:
                 self.each_escaped(lambda batch: self.edge(node, self.batch_spread(family, batch, member)))
             return node
         if len(sites) == 1:
             (site,) = sites
             return member(site)
-        key = family + (sites,)
-        fresh = key not in self.ids
-        node = self.node(key)
+        node, fresh = family(sites)
         if fresh:
             for site in sorted(sites):
                 self.edge(node, member(site))
         return node
 
-    def batch_union(self, family: tuple, sites: Batch, member: Callable[[int], int]) -> int:
+    def batch_union(self, family: BatchFamily, sites: Batch, member: Callable[[int], NodeId]) -> NodeId:
         """What member's node of each of sites holds, gathered once for the batch: the tables a node gains come in
         the same batches for the many nodes the same values reach, along chains of __index tables say, so each of
         them joins the batch rather than each of its tables. Every node holding the escaped tables joins one node
         of the family, which joins each batch of them as they escape."""
         if isinstance(sites, EscapedTables):
-            key = family + (sites,)
-            fresh = key not in self.ids
-            node = self.node(key)
+            node, fresh = family(sites)
             if fresh:
                 self.each_escaped(lambda batch: self.edge(self.batch_union(family, batch, member), node))
             return node
         if len(sites) == 1:
             (site,) = sites
             return member(site)
-        key = family + (sites,)
-        fresh = key not in self.ids
-        node = self.node(key)
+        node, fresh = family(sites)
         if fresh:
             for site in sorted(sites):
                 self.edge(member(site), node)
@@ -5148,15 +5153,15 @@ class _Solver:
 
     # ---- operations ----
 
-    def binding_node(self, function: int, binding) -> Optional[int]:
+    def binding_node(self, function: int, binding) -> Optional[NodeId]:
         match binding:
             case LocalRef(var) | UpvalueRef(var):
                 return self.var(var)
             case ir.Cell(index):
-                return self.node(("cell", function, index))
+                return self.nodes.cell_var[function, index]
         return None
 
-    def global_input(self, function: Context, name: str, result: int):
+    def global_input(self, function: Context, name: str, result: NodeId):
         self.edge(self.field(GLOBALS, p8scii.encode(name)), result)
         self.edge(self.strings(GLOBALS), result)
         if self.is_builtin(name):
@@ -5164,7 +5169,7 @@ class _Solver:
             return
         self.start_value(name, result)
 
-    def start_value(self, name: str, result: int):
+    def start_value(self, name: str, result: NodeId):
         if name in self.initialized:
             self.start_reads[name].append(result)
             return
@@ -5239,16 +5244,15 @@ class _Solver:
             case ir.Direct():
                 own = _OwnCall(op.arguments, None, None, 0)
             case ir.Indirect(called):
-                own = _OwnCall(op.arguments, ("v", function, called), None, 0)
+                own = _OwnCall(op.arguments, self.nodes.v[function, called], None, 0)
             case ir.Method():
-                own = _OwnCall(op.arguments, ("method", function, op.result), None, 0)
+                own = _OwnCall(op.arguments, self.nodes.method[function, op.result], None, 0)
             case ir.Builtin(builtin):
                 own = _OwnCall(op.arguments, None, builtin, 0)
             case _:
                 raise AssertionError(op.target)
         self.own_calls[function, op.result] = own
-        self.effect_graph.own_call(function, op.result, op.arguments, own.builtin,
-                                   None if own.callees is None else self.node(own.callees))
+        self.effect_graph.own_call(function, op.result, op.arguments, own.builtin, own.callees)
         match op.target:
             case ir.Direct(callee):
                 self.invoke(key, Fn(callee), args, result, through_value=False)
@@ -5262,9 +5266,9 @@ class _Solver:
                 else:
                     self.invoke_each(key, self.v(function, callee), args, result)
             case ir.Method(name):
-                method = self.node(("method", function, op.result))
+                method = self.nodes.method[function, op.result]
                 if isinstance(function, Context):
-                    self.edge(method, self.node(("method", function.function, op.result)))
+                    self.edge(method, self.nodes.method[function.function, op.result])
                 receivers = self.v(function, op.arguments.prefix[0])
                 self.read(key, receivers, self.constant_node(frozenset({Str(name)})), method, ir.IndexMode.LUA)
                 self.method_call(key, key, receivers, name, method, args, result)
@@ -5313,26 +5317,25 @@ class _Solver:
         if operator == "..":
             if len(op.inputs) == 2:
                 assert isinstance(function, Context)
-                self.own_calls[function, op.result] = _OwnCall(
-                    ir.Arguments(op.inputs), ("operator handlers", "operator", function, op.result, 1), None, 1)
-                self.effect_graph.own_call(function, op.result, ir.Arguments(op.inputs), None,
-                                           self.node(("operator handlers", "operator", function, op.result, 1)))
+                handlers = self.nodes.operator_handlers[("operator", function, op.result, 1)]
+                self.own_calls[function, op.result] = _OwnCall(ir.Arguments(op.inputs), handlers, None, 1)
+                self.effect_graph.own_call(function, op.result, ir.Arguments(op.inputs), None, handlers)
             left = inputs[0]
             for step, right in enumerate(inputs[1:], 1):
-                target = result if step == len(inputs) - 1 else self.node(("concat", function, op.result, step))
+                target = result if step == len(inputs) - 1 else self.nodes.concat[function, op.result, step]
                 self.compute_operands(function, op, [left, right], target, step)
                 left = target
             return
         arguments = op.handler_arguments()
         assert arguments is not None, "only a chain of concatenations passes what isn't an operand"
         assert isinstance(function, Context)
-        self.own_calls[function, op.result] = _OwnCall(
-            arguments, ("operator handlers", "operator", function, op.result, 0), None, 0)
-        self.effect_graph.own_call(function, op.result, arguments, None,
-                                   self.node(("operator handlers", "operator", function, op.result, 0)))
+        handlers = self.nodes.operator_handlers[("operator", function, op.result, 0)]
+        self.own_calls[function, op.result] = _OwnCall(arguments, handlers, None, 0)
+        self.effect_graph.own_call(function, op.result, arguments, None, handlers)
         self.compute_operands(function, op, [self.v(function, value) for value in arguments.prefix], result, 0)
 
-    def compute_operands(self, function: int, op: ir.Compute[ir.Solved], inputs: list[int], result: int, step: int):
+    def compute_operands(self, function: int, op: ir.Compute[ir.Solved], inputs: list[NodeId], result: NodeId,
+                         step: int):
         operator = op.operator.value
         if operator in COMPARISON:
             gives = BOOLEAN
@@ -5347,9 +5350,9 @@ class _Solver:
         args = self.values_bundle(("operands", function, op.result, step), inputs)
         bundle = ("operator", function, op.result, step)
         # every operand's metamethod gets the same arguments, so one call of each, whichever tables it serves
-        handlers = self.node(("operator handlers",) + bundle)
+        handlers = self.nodes.operator_handlers[bundle]
         if isinstance(function, Context):
-            self.edge(handlers, self.node(("operator", function.function, op.result)))
+            self.edge(handlers, self.nodes.operator[function.function, op.result])
         self.invoke_each(bundle, handlers, args, bundle, FUN | TAB, METAMETHODS_MEGAMORPHIC)
 
         # once every operand has a value, each value an operand gains is all there is to look at: an operand of
@@ -5377,7 +5380,7 @@ class _Solver:
                 untabled[i] = untabled[i] or bool(group & ~self.table_bits)
                 sites = self.bits_table_sites(group)
                 if sites:
-                    self.edge(self.batch_union(("tables handlers", name), sites,
+                    self.edge(self.batch_union(Batched(self.nodes.tables_handlers, name), sites,
                                                lambda site: self.handlers(site, name)), handlers)
             # # of a table is its length unless __len answers
             if gave or equality or not (operator == "#" or all(untabled)):
@@ -5401,7 +5404,7 @@ class _Solver:
         else:
             self.edge(self.pos(bundle, 0), result)
 
-    def concat_at_rest(self, function: int, op: ir.Compute[ir.Solved], inputs: list[int], result: int,
+    def concat_at_rest(self, function: int, op: ir.Compute[ir.Solved], inputs: list[NodeId], result: NodeId,
                        step: int) -> None:
         """A concatenation of two constants gives the text pico-8 makes of them, once the solve has nothing else to
         do and they are still the same (fold_builtin): STRING takes the place of no text, which would stay once an
@@ -5411,7 +5414,7 @@ class _Solver:
         # it runs no metamethod, so what follows it runs on meanwhile; an earlier step of a chain gives only the next
         # step's operand, and the chain still stops at a later step no value of whose operands it can take
         if step == len(op.inputs) - 1:
-            self.add(self.node(("normal operation", function, op.result)), {Primitive.TRUE})
+            self.add(self.nodes.normal_operation[function, op.result], {Primitive.TRUE})
 
         def decided() -> Optional[Callable[[], None]]:
             constants = self.constants_held(inputs)
@@ -5436,7 +5439,7 @@ class _Solver:
             # every entry positional: the length is the count, or waits on the trailing call's results
             self.dense_sites.add(site)
             if (function.function, result) not in self.appended:
-                self.add(self.node(("lengths", site)), {Length(op.array)})
+                self.add(self.nodes.lengths[site], {Length(op.array)})
         self.add(self.v(function, result), {Table(site)})
 
     def folded_stores(self, function: int, op: ir.FoldedAllocate[ir.Solved]) -> None:
@@ -5461,19 +5464,19 @@ class _Solver:
         for k, (values, held) in stored.items():
             access = ("folded store", function, op.result, k)
             self.construction_stores.add(access)
-            node = self.node(("folded stored", function, op.result, k))
+            node = self.nodes.folded_stored[function, op.result, k]
             self.add(node, values)
             for value in held:
                 self.edge(self.v(function, value), node)
             self.write(access, owner, self.constant_node(frozenset({k})), node, ir.IndexMode.RAW)
 
-    def callee_node(self, function: Context, call: ir.Call[ir.Solved]) -> int:
+    def callee_node(self, function: Context, call: ir.Call[ir.Solved]) -> NodeId:
         """What the call can call."""
         match call.target:
             case ir.Indirect(value):
                 return self.v(function, value)
             case ir.Method():
-                return self.node(("method", function, call.result))
+                return self.nodes.method[function, call.result]
             case ir.Builtin(name):
                 return self.constant_node(frozenset({Native(name)}))
             case ir.Direct(callee):
@@ -5484,8 +5487,8 @@ class _Solver:
         """Finds in this context which loop the generic for is, from what its values can be (walk_of), and gives its
         start the table such a loop walks."""
         lowered = self.functions[function]
-        walking = self.node(("walking", function, op.loop))
-        self.edge(walking, self.node(("walking", function.function, op.loop)))
+        walking = self.nodes.loop_walks[function, op.loop]
+        self.edge(walking, self.nodes.loop_walks[function.function, op.loop])
         made = self.made.get(lowered.index)
         if made is None:
             made = self.made[lowered.index] = {o.result: o for block in lowered.blocks for o in block.operations
@@ -5499,6 +5502,7 @@ class _Solver:
 
         def classify(_new):
             if op.origin == ir.IterationOrigin.CALL:
+                assert callee is not None, "a call's loop is of the call"
                 found = call_walk_of(self.held(callee), callee_value)
             else:
                 found = walk_of(self.held(callee) if callee is not None else None, callee_value, self.held(functions),
@@ -5506,8 +5510,12 @@ class _Solver:
             if found is not None:
                 self.add(walking, {found})
         # a call's loop is decided by what it calls alone
-        deciding = (callee,) if op.origin == ir.IterationOrigin.CALL else \
-            (functions, controls) if callee is None else (functions, controls, callee)
+        deciding: tuple[NodeId, ...]
+        if op.origin == ir.IterationOrigin.CALL:
+            assert callee is not None, "a call's loop is of the call"
+            deciding = (callee,)
+        else:
+            deciding = (functions, controls) if callee is None else (functions, controls, callee)
         for node in deciding:
             self.watch(node, classify)
 
@@ -5525,8 +5533,8 @@ class _Solver:
         """A generic for's step: the loop of each builtin it was found to be in this context, and the call of its
         function in every context once it was found to be anything else anywhere."""
         start = self.starts[self.functions[function].index, op.start]
-        walking = self.node(("walking", function, op.loop))
-        everywhere = self.node(("walking", function.function, op.loop))
+        walking = self.nodes.loop_walks[function, op.loop]
+        everywhere = self.nodes.loop_walks[function.function, op.loop]
 
         def walked(new):
             for walk in new:
@@ -5541,7 +5549,7 @@ class _Solver:
                     self.add_count(bundle, VARYING)
                     for target in self.positions(bundle):
                         self.add(target, NIL_VALUE)
-                    self.add(self.node(("normal", bundle)), {Primitive.TRUE})
+                    self.add(self.nodes.normal[bundle], {Primitive.TRUE})
             self.watch(walking, ended)
             return
 
@@ -5550,7 +5558,7 @@ class _Solver:
             if (len(found) > 1 or CALLING in found) and self.once(("calling step", function, op.result)):
                 self.call(function, ir.step_call(start, op))
                 self.edge(self.pos(("b", function, op.result), 1),
-                          self.node(("iteration value", function, op.result, 1)))
+                          self.nodes.iteration_value[function, op.result, 1])
         self.watch(everywhere, calling)
 
     def iterate(self, function: Context, result: ir.Value, kind: ir.IteratorKind, state: ir.Value, control: ir.Value):
@@ -5560,10 +5568,10 @@ class _Solver:
         self.edge(targets[0], self.v(function, result))
         for j in range(REST + 1):
             self.add(targets[j], NIL_VALUE)
-        valid_second = self.node(("iteration value", function, result, 1))
+        valid_second = self.nodes.iteration_value[function, result, 1]
         if kind.visit == ir.Visit.ELEMENTS:
             self.add(valid_second, NIL_VALUE)
-        normal = self.node(("normal", bundle))
+        normal = self.nodes.normal[bundle]
         def states(values):
             # pico-8 iterates nil as an empty table, with all, ipairs and pairs alike, where next and inext refuse it
             if any(isinstance(value, Table) or value == Primitive.NIL and kind.walks_nil for value in values):
@@ -5592,9 +5600,9 @@ class _Solver:
             # __pairs gives the triple the loop then calls, as a generic for-in would; the handlers of every table
             # the loop can walk are one call of it, which told apart by table would repeat each for every one
             key = ("custom", function, result)
-            tables_node = self.node(("custom tables",) + key)
+            tables_node = self.nodes.custom_tables[key]
             self.add(tables_node, {Table(site)})
-            handlers = self.node(("custom handlers",) + key)
+            handlers = self.nodes.custom_handlers[key]
             self.edge(self.handlers(site, custom), handlers)
             if not self.once(key):
                 return
@@ -5680,14 +5688,15 @@ class _Solver:
                     self.add(self.table_keys(site), NUMBER)
                     if (function, bundle) not in self.bundles:
                         self.edge(self.v(function, bundle), self.unpositioned(site))
-                        self.add(self.node(("lengths", site)), {Length(start)})
+                        self.add(self.nodes.lengths[site], {Length(start)})
                         return
                     def counted(count):
                         given = REST + 1 if count.value is None else min(count.value, REST + 1)
                         for j in range(given):
                             self.edge(self.bundled(function, bundle, j), self.unpositioned(site))
                             self.holes_with_nil(self.bundled(function, bundle, j), site)
-                        self.add(self.node(("lengths", site)), {Length(None if count.value is None else start - 1 + count.value)})
+                        self.add(self.nodes.lengths[site],
+                                 {Length(None if count.value is None else start - 1 + count.value)})
                         if count.value is None:
                             self.add(self.resized(site), {Primitive.TRUE})
                     self.watch_count(("b", function, bundle), counted)
@@ -5725,7 +5734,7 @@ class _Solver:
                 self.edge_without(self.bundled(function, bundle, 0), self.v(function, result), NIL_VALUE)
                 self.entry_picks[self.v(function, result)] = _EntryPick(bundle, EntryPart.KEY)
             case ir.IterationPick(result, bundle, 1) if (function, bundle) in self.steps:
-                self.edge(self.node(("iteration value", function, bundle, 1)), self.v(function, result))
+                self.edge(self.nodes.iteration_value[function, bundle, 1], self.v(function, result))
                 self.entry_picks[self.v(function, result)] = _EntryPick(bundle, EntryPart.VALUE)
             case ir.Pick(result, bundle, index):
                 self.edge(self.bundled(function, bundle, index), self.v(function, result))
@@ -5790,18 +5799,18 @@ class _Solver:
             if block.index != entry_index and predecessors[block.index] == 1:
                 continue
             self.block_bindings[function, block.index] = {
-                binding: self.node(("binding", function, block.index, binding)) for binding in bindings}
+                binding: self.nodes.binding_at[function, block.index, binding] for binding in bindings}
         entry = self.block_bindings[function, lowered.blocks[0].index]
         for binding in bindings:
             if binding in lowered.params:
-                self.edge(self.node(("param", function, lowered.params.index(binding))), entry[binding])
+                self.edge(self.nodes.param[function, lowered.params.index(binding)], entry[binding])
             elif isinstance(binding, GlobalRef):
                 self.global_input(function, binding.name, entry[binding])
             else:
                 self.add(entry[binding], NIL_VALUE)
         self.activate(function, lowered.blocks[0].index)
 
-    def globals_written(self, written: frozenset, after: dict[Str, int]):
+    def globals_written(self, written: frozenset, after: dict[Str, NodeId]):
         """An operation wrote the globals named in written, so each node after it in after can be what was written."""
         if Primitive.STRING in written:
             for name, target in after.items():
@@ -5809,9 +5818,9 @@ class _Solver:
                 self.edge(self.strings(GLOBALS), target)
             return
         for name in written:
-            target = after.get(name)
-            if target is not None:
-                self.edge(self.field(GLOBALS, name.value), target)
+            written_to = after.get(name)
+            if written_to is not None:
+                self.edge(self.field(GLOBALS, name.value), written_to)
 
     def activate_edge(self, function: Context, predecessor: int, target: int):
         if not self.once(("cfg edge", function, predecessor, target)):
@@ -5828,7 +5837,7 @@ class _Solver:
         # the variables the branch narrows, each of which must hold something of a kind it lets through for the
         # branch to be taken: a branch narrowing one to nothing is never taken, and its block would otherwise run
         # with values that never come
-        narrowed: list[tuple[int, int]] = []
+        narrowed: list[tuple[NodeId, int]] = []
         for binding, source in previous.items():
             restriction = restrictions.get(binding)
             if restriction is None:
@@ -5853,7 +5862,7 @@ class _Solver:
                     self.edge(source, incoming[binding])
                 continue
             if shared:
-                incoming[binding] = self.node(("binding", function, target, binding))
+                incoming[binding] = self.nodes.binding_at[function, target, binding]
             self.narrow(original, incoming[binding], allowed)
             narrowed.append((original, allowed.mask))
             if isinstance(binding, GlobalRef):
@@ -5901,7 +5910,7 @@ class _Solver:
         for index, (original, mask) in enumerate(narrowed):
             self.watch(original, lambda new, index=index, mask=mask: passed(index, mask, new))
 
-    def narrow(self, source: int, dest: int, narrowing: Narrowing):
+    def narrow(self, source: NodeId, dest: NodeId, narrowing: Narrowing):
         """dest gets what source holds that narrowing lets through."""
         if not narrowing.tests:
             self.watch(source, _Kinds(dest, narrowing.mask))
@@ -6096,7 +6105,7 @@ class _Solver:
                 marker = id(op) if isinstance(op, (ir.StoreIndex, ir.Store)) else op.result
                 point = (function, index, offset)
                 self.operation_points[function, marker] = point
-                writes = self.node(("operation writes", *point))
+                writes = self.nodes.operation_writes[point]
                 # reading or writing a variable runs no code, so only one through an _ENV table can change a global
                 runs_code = not isinstance(op, (ir.Load, ir.Store)) or isinstance(op.binding, EnvRef)
                 after: dict[Str, int] = {}
@@ -6108,7 +6117,7 @@ class _Solver:
                         self.global_previous[source][1].append(writes)
                         after[self.global_name(binding.name)] = source
                         continue
-                    target = self.node(("global after", *point, binding))
+                    target = self.nodes.global_after[function, index, offset, binding]
                     self.global_previous[target] = (source, [writes], binding)
                     self.unread_globals.add(target)
                     self.edge(source, target)
@@ -6121,13 +6130,13 @@ class _Solver:
                 self.read(("env", function, op.result), bindings[op.binding.env],
                           self.constant_node(frozenset({self.global_name(op.binding.name)})),
                           self.v(function, op.result), ir.IndexMode.LUA)
-                suspend(self.node(("normal access", ("env", function, op.result))))
+                suspend(self.nodes.normal_access[("env", function, op.result)])
                 return
             if isinstance(op, ir.Store) and isinstance(op.binding, EnvRef) and op.binding.env in bindings:
                 self.write(("env", function, id(op)), bindings[op.binding.env],
                            self.constant_node(frozenset({self.global_name(op.binding.name)})),
                            self.v(function, op.value), ir.IndexMode.LUA)
-                suspend(self.node(("normal access", ("env", function, id(op)))))
+                suspend(self.nodes.normal_access[("env", function, id(op))])
                 return
             if isinstance(op, ir.Load) and op.binding in bindings:
                 self.unread_globals.discard(bindings[op.binding])
@@ -6140,27 +6149,27 @@ class _Solver:
                     self.edge(bindings[op.binding], self.var(op.binding.var))
                 elif isinstance(op.binding, GlobalRef):
                     self.store(function, op)
-                    self.add(self.node(("global writes", function)), {self.global_name(op.binding.name)})
+                    self.add(self.nodes.global_writes[function], {self.global_name(op.binding.name)})
                 continue
             if not isinstance(op, ir.Phi):
                 self.operation(function, op)
             if isinstance(op, ir.Load) and isinstance(op.binding, EnvRef):
-                suspend(self.node(("normal access", ("env", function, op.result))))
+                suspend(self.nodes.normal_access[("env", function, op.result)])
                 return
             if isinstance(op, ir.Store) and isinstance(op.binding, EnvRef):
-                suspend(self.node(("normal access", ("env", function, id(op)))))
+                suspend(self.nodes.normal_access[("env", function, id(op))])
                 return
             if isinstance(op, (ir.Call, ir.IterationStep)):
-                suspend(self.node(("normal", ("b", function, op.result))))
+                suspend(self.nodes.normal[("b", function, op.result)])
                 return
             if isinstance(op, ir.LoadIndex):
-                suspend(self.node(("normal access", ("load", function, op.result))))
+                suspend(self.nodes.normal_access[("load", function, op.result)])
                 return
             if isinstance(op, ir.StoreIndex):
-                suspend(self.node(("normal access", ("store", function, id(op)))))
+                suspend(self.nodes.normal_access[("store", function, id(op))])
                 return
             if isinstance(op, (ir.Compute, ir.Random, ir.SetMetatable)):
-                signal = self.node(("normal operation", function, op.result))
+                signal = self.nodes.normal_operation[function, op.result]
                 self.watch(self.v(function, op.result), lambda _new: self.add(signal, {Primitive.TRUE}))
                 suspend(signal)
                 return
@@ -6170,8 +6179,8 @@ class _Solver:
         # the blocks after this one start from these nodes, which their operations mustn't add to
         self.unread_globals.difference_update(bindings.values())
         match block.end:
-            case ir.Jump(target):
-                self.activate_edge(function, index, target)
+            case ir.Jump(following):
+                self.activate_edge(function, index, following)
             case ir.Branch(value, yes, no, condition):
                 def branch(values):
                     falsy = NIL_VALUE if condition == ir.Condition.NON_NIL else NIL_VALUE | {Primitive.FALSE}
@@ -6182,7 +6191,7 @@ class _Solver:
                 self.watch(self.v(function, value), branch)
             case ir.Return(values, _):
                 self.spread(function, values, ("ret", function))
-                self.add(self.node(("normal return", function)), {Primitive.TRUE})
+                self.add(self.nodes.normal_return[function], {Primitive.TRUE})
 
     # ---- builtins ----
 
@@ -6194,11 +6203,11 @@ class _Solver:
             elif value != Primitive.NIL:
                 self.cart_names_unknown = True
 
-    def split_pieces(self, site: int, args: list[int], arity: tuple) -> None:
+    def split_pieces(self, site: int, args: list[NodeId], arity: tuple) -> None:
         """The kinds and count of the pieces split gives of each choice of what its arguments hold, of a constant
         text as the evaluator splits it: none of the pieces is taken as a value, so a cart splitting many texts
         doesn't make as many values."""
-        lengths = self.node(("lengths", site))
+        lengths = self.nodes.lengths[site]
         unknown_length = self.bits({Length(None)})
 
         # what an argument gains is split with everything the others hold: what it held before was split with them
@@ -6308,7 +6317,7 @@ class _Solver:
                 self.fact_sites[found] = self.context_depth[maker]
         return found
 
-    def builtin(self, name: str, args: list[int], result: tuple, key: tuple, arity: ResultCount, fewest: int,
+    def builtin(self, name: str, args: list[NodeId], result: tuple, key: tuple, arity: ResultCount, fewest: int,
                 called: BuiltinCall = BuiltinCall.THROUGH_VALUE):
         """A call of builtin `name`, passing `arity` arguments, at least `fewest` of them where that varies."""
         if self.facts[name].array_writes:
@@ -6317,7 +6326,7 @@ class _Solver:
             if name not in ("del", "deli"):
                 self.each_table(args[0], lambda s: self.add(self.scattered(s), {Primitive.TRUE}))
         out = self.positions(result)
-        normal = self.node(("normal", result))
+        normal = self.nodes.normal[result]
         builtin_count = self.facts[name].results_for(arity, fewest)
         entries = self.direct.get(name, ())
         needed = max((len(entry.entry.params) for entry in entries), default=0)
@@ -6328,7 +6337,7 @@ class _Solver:
             if builtin_count != VARYING:
                 self.add_count(result, builtin_count)
                 return
-            arity_found = self.counts.get(self.keys[args[0]][0])
+            arity_found = self.counts.get(self.bundle_of(args[0]))
             if arity_found is None:
                 return
             # what the call passes can settle a count that varies with it
@@ -6363,7 +6372,7 @@ class _Solver:
             # many as the evaluator gave (give_folded)
             if name not in ("split", "count"):
                 self.watch(normal, publish_count)
-                self.watch_count(self.keys[args[0]][0], publish_count)
+                self.watch_count(self.bundle_of(args[0]), publish_count)
                 for argument in set(tracked_args):
                     self.watch(argument, publish_count)
             # load() names the cart to start first, reload() the one to read from fourth
@@ -6374,8 +6383,8 @@ class _Solver:
                 case "setmetatable":
                     # pico-8 raises for a first argument that isn't a table and a second that is neither nil nor a
                     # table, so a call through a value reaching it with anything else installs and gives nothing
-                    given = self.node(("set tables", key))
-                    installing = self.node(("set metatables", key))
+                    given = self.nodes.set_tables[key]
+                    installing = self.nodes.set_metatables[key]
                     self.watch(args[0], _Bits(lambda new: self.add_bits(given, new & self.table_bits)))
                     self.watch(args[1], _Bits(lambda new: self.add_bits(installing, new & (self.table_bits | self.nil_bit))))
                     self.each_table(given, lambda s: self.edge(installing, self.metatable(s)))
@@ -6414,7 +6423,7 @@ class _Solver:
                 case "unpack":
                     # every element can be at any position: gathered first, a table's elements are one edge rather than
                     # one for each position
-                    unpacked = self.node(("unpacked", result))
+                    unpacked = self.nodes.unpacked[result]
                     for j in range(REST + 1):
                         self.edge(unpacked, out[j])
                     self.each_table(args[0], lambda s: self.edge(self.elements(s), unpacked))
@@ -6428,7 +6437,7 @@ class _Solver:
                     def bounded(count: ResultCount) -> None:
                         if count != ResultCount(1):
                             gives(NIL_VALUE)
-                    self.watch_count(self.keys[args[0]][0], bounded)
+                    self.watch_count(self.bundle_of(args[0]), bounded)
                 case "select":
                     for j in range(REST + 1):
                         for source in args[1:]:
@@ -6460,7 +6469,7 @@ class _Solver:
                     # anything else
                     self.dense_sites.add(site)
                     self.add(self.table_keys(site), NUMBER)
-                    self.split_pieces(site, args[:3], self.keys[args[0]][0])
+                    self.split_pieces(site, args[:3], self.bundle_of(args[0]))
 
                     def split_result(texts):
                         if any(splits(text) for text in texts):
@@ -6472,7 +6481,7 @@ class _Solver:
                     self.watch(args[0], split_result)
                     nil_after(1)
                 case "all":
-                    self.edge(args[0], self.node(("iterated", site)))
+                    self.edge(args[0], self.nodes.iterated[site])
                     self.add(out[0], {Iterator(site)})
                     nil_after(1)
                 case "pairs" | "ipairs":
@@ -6509,7 +6518,7 @@ class _Solver:
                     nil_after(1)
                     gives(NIL_VALUE, 0, 0)
                 case "del" | "count":
-                    searched = self.node(("searched",) + key)
+                    searched = self.nodes.searched[key]
                     self.edge(args[1], searched)
                     self.each_table(args[0], lambda s: self.edge(self.elements(s), searched))
                     if name == "del":
@@ -6553,7 +6562,7 @@ class _Solver:
                             made = self.builtin_site(("cocreate", key[1].function, key[2]))
                         else:
                             kept.add(site)
-                    self.edge(args[0], self.node(("body", made)))
+                    self.edge(args[0], self.nodes.coroutine_body[made])
                     self.add(out[0], {Coroutine(made)})
                     nil_after(1)
                 case "coresume":
@@ -6561,18 +6570,19 @@ class _Solver:
                     # an error ending the coroutine comes back from coresume too, so the call always continues; the
                     # coroutine's yields continue only once it can suspend or finish
                     self.add(normal, {Primitive.TRUE})
-                    suspended = self.node(("suspended or finished", result))
+                    suspended = self.nodes.suspended_or_finished[result]
 
                     def coroutines(new):
                         for c in new:
                             if not isinstance(c, Coroutine):
                                 continue
                             finished = ("finished", c.site, key)
-                            self.invoke_each(("start", c.site) + key, self.node(("body", c.site)), resumed, finished)
-                            self.edge(self.node(("normal", finished)), suspended)
-                            self.edge(self.node(("yield control", c.site)), suspended)
+                            self.invoke_each(("start", c.site) + key, self.nodes.coroutine_body[c.site], resumed,
+                                             finished)
+                            self.edge(self.nodes.normal[finished], suspended)
+                            self.edge(self.nodes.yield_control[c.site], suspended)
                             self.watch(suspended, lambda _new, site=c.site:
-                                       self.add(self.node(("resume control", site)), {Primitive.TRUE}))
+                                       self.add(self.nodes.resume_control[site], {Primitive.TRUE}))
                             for j in range(REST + 1):
                                 self.edge(resumed[j], self.pos(("resumed", c.site), j))
                                 self.edge(self.pos(("yielded", c.site), j), out[min(j + 1, REST)])
@@ -6588,12 +6598,12 @@ class _Solver:
                             for coroutine in coroutines:
                                 if not isinstance(coroutine, Coroutine):
                                     continue
-                                self.add(self.node(("yield control", coroutine.site)), {Primitive.TRUE})
-                                self.edge(self.node(("resume control", coroutine.site)), normal)
+                                self.add(self.nodes.yield_control[coroutine.site], {Primitive.TRUE})
+                                self.edge(self.nodes.resume_control[coroutine.site], normal)
                                 for j in range(REST + 1):
                                     self.edge(args[j], self.pos(("yielded", coroutine.site), j))
                                     self.edge(self.pos(("resumed", coroutine.site), j), out[j])
-                        self.watch(self.node(("coroutines", context)), yielding)
+                        self.watch(self.nodes.coroutines[context], yielding)
                     gives(NIL_VALUE)
                 case "trace":
                     # a message that isn't text comes back as it is, from the first argument or, after a coroutine, the
@@ -6651,7 +6661,7 @@ class _Solver:
             return
         # the arguments end with a call's results, as many as it gives: taken once the solve has nothing else to
         # do, so a count that later varies leaves no folds it was taken for behind (fold_builtin)
-        bundle = self.keys[args[0]][0]
+        bundle = self.bundle_of(args[0])
         taken: Optional[ResultCount] = None
 
         def counted(count: ResultCount) -> None:
@@ -6702,7 +6712,7 @@ class _Solver:
             return None
         return results[0]
 
-    def folded_arguments(self, key: tuple[object, ...], nodes: list[int]) -> Optional[tuple[Folded, ...]]:
+    def folded_arguments(self, key: tuple[object, ...], nodes: list[NodeId]) -> Optional[tuple[Folded, ...]]:
         """The arguments of the call of key as the evaluator takes them, if each holds one constant, or is the
         table of a call handed to it (handed_table)."""
         found: list[Folded] = []
@@ -6720,7 +6730,7 @@ class _Solver:
             found.append(folded(value))
         return tuple(found)
 
-    def constants_held(self, nodes: Iterable[int]) -> Optional[tuple[AbstractValue, ...]]:
+    def constants_held(self, nodes: Iterable[NodeId]) -> Optional[tuple[AbstractValue, ...]]:
         """The constant each node holds, if each holds one and nothing else."""
         found = []
         for node in nodes:
@@ -6733,8 +6743,8 @@ class _Solver:
             found.append(value)
         return tuple(found)
 
-    def fold_builtin(self, name: str, args: list[int], key: tuple[object, ...], result: tuple[object, ...], site: int,
-                     generic: Callable[[], None]) -> None:
+    def fold_builtin(self, name: str, args: list[NodeId], key: tuple[object, ...], result: tuple[object, ...],
+                     site: int, generic: Callable[[], None]) -> None:
         """A builtin call whose arguments each hold one constant gives what the evaluator does with them, and once
         one holds anything else what the builtin's own model gives. What the evaluator gave is taken only once the
         solve has nothing else to do and the arguments still hold the same, as every decision taken then is taken
@@ -6795,7 +6805,7 @@ class _Solver:
         assert previous == evaluation, f"{key} folded two ways"
         out = self.positions(result)
         # the evaluator gave what it returned: a builtin that can fail, as assert, didn't
-        self.add(self.node(("normal", result)), {Primitive.TRUE})
+        self.add(self.nodes.normal[result], {Primitive.TRUE})
         self.add_count(result, ResultCount(len(evaluation.results)))
         for index, item in enumerate(evaluation.results):
             self.add(out[min(index, REST)], {self.folded_value(site, item)})
@@ -6806,7 +6816,7 @@ class _Solver:
         """What the evaluator gave a call of more results than FOLDED_PIECES, as their count and kinds: the call stays
         one the cart makes, as a constant for each result would only be code."""
         out = self.positions(result)
-        self.add(self.node(("normal", result)), {Primitive.TRUE})
+        self.add(self.nodes.normal[result], {Primitive.TRUE})
         self.add_count(result, ResultCount(len(evaluation.results)))
         for index, item in enumerate(evaluation.results):
             assert not isinstance(item, FoldedTable), "a call of that many results giving a table takes its model"
@@ -6824,7 +6834,7 @@ class _Solver:
             self.keyed_sites.add(site)
         if not allocation.keys and not allocation.hash and allocation.array:
             self.dense_sites.add(site)
-            self.add(self.node(("lengths", site)), {Length(allocation.array)})
+            self.add(self.nodes.lengths[site], {Length(allocation.array)})
         self.absence.made_with(site, (k for k, _ in item.hash if isinstance(k, bytes)))
         # past FOLDED_PIECES its numbers are any number, as folded_stores has them
         shaped = len(item.array) + len(item.hash) > FOLDED_PIECES
@@ -6862,7 +6872,7 @@ class _Solver:
                     return None
         return texts[0] + texts[1]
 
-    def console(self, name: str, out: list[int], arity: ResultCount, fewest: int):
+    def console(self, name: str, out: list[NodeId], arity: ResultCount, fewest: int):
         """A builtin that only talks to the console: what its direct entries or facts say it gives, from the entries
         a call passing arity arguments, at least fewest of them, can reach when that's known; a call no entry takes
         goes through the builtin's generic entry, which its facts describe."""
@@ -6979,9 +6989,9 @@ def solve(res: Resolution, functions: dict[int, ir.Function[ir.Solved]], is_buil
             return
         solver.invoke_each(("entry", "_init"), solver.field(GLOBALS, p8scii.encode("_init")), nothing,
                            ("entry result", "_init"))
-        solver.watch(solver.node(("normal", ("entry result", "_init"))), start_entries)
+        solver.watch(solver.nodes.normal[("entry result", "_init")], start_entries)
 
-    solver.watch(solver.node(("normal", ("main result",))), start_engine)
+    solver.watch(solver.nodes.normal[("main result",)], start_engine)
     # the start order follows calls through values to what the solve found they reach, which depends on which
     # globals start nil: so every global starts out initialized, and those the start order then finds read
     # first gain nil, until nothing changes. Up to the first read of a global still taken to be initialized that
@@ -7022,7 +7032,7 @@ def solve_roots(res: Resolution, functions: dict[int, ir.Function[ir.Solved]], i
     return _finish(solver)
 
 
-def _targets(targets: None | int | set[int], find: Callable[[int], int]) -> Iterable[int]:
+def _targets(targets: None | NodeId | set[NodeId], find: Callable[[NodeId], NodeId]) -> Iterable[NodeId]:
     if targets is None:
         return ()
     if isinstance(targets, int):
@@ -7163,7 +7173,7 @@ def _folded_calls(solver: _Solver) \
     return calls, bits, sites
 
 
-def _escaped_kinds(solver: _Solver, node: int) -> int:
+def _escaped_kinds(solver: _Solver, node: NodeId) -> int:
     """The kinds whose escaped values node holds as their bit."""
     tops = solver.sets[solver.find(node)] & solver.top_bits
     return sum(escaping for escaping, bit in solver.top_bit.items() if tops & bit)
@@ -7175,91 +7185,102 @@ def _published(solver: _Solver, constructors: Mapping[int, int], retired: Set[Co
     those holding the bit of escaped values (Escapes.held)."""
     sets = SolvedSets()
     escaping = bool(solver.top_bits)
-    site_sets = {family.value: family for family in SiteSet}
     # a retired context is in no fact: what it found, the context its call left it for found as well
     retired_nodes = {node for context in retired for node in solver.context_nodes[context]}
-    for key, index in solver.ids.items():
-        head = key[0]
-        if type(head) is tuple:
-            if head[0] != "b" and head[0] != "ret" or index in retired_nodes:
+    for node, key in zip(cast("Iterable[NodeId]", range(len(solver.keys))), solver.keys):
+        if type(key) is Position:
+            bundle = key.bundle
+            if bundle[0] != "b" and bundle[0] != "ret" or node in retired_nodes:
                 continue
-            held = solver.bits_held(index)
+            held = solver.bits_held(node)
             if not held:
                 continue
-            if type(head[1]) is not Context:
+            context = bundle[1]
+            if type(context) is not Context:
                 continue
-            if head[0] == "b":
-                sets.bundle_positions[head[1], head[2], key[1]] = held
+            if bundle[0] == "b":
+                sets.bundle_positions[context, bundle[2], key.index] = held
             else:
-                sets.context_results[head[1], key[1]] = held
-            if escaping and (tops := _escaped_kinds(solver, index)):
-                fact: tuple[str, object] = ("bundle_positions", (head[1].function, head[2], key[1])) \
-                    if head[0] == "b" else ("function_results", (head[1].function, key[1]))
+                sets.context_results[context, key.index] = held
+            if escaping and (tops := _escaped_kinds(solver, node)):
+                fact: tuple[str, object] = ("bundle_positions", (context.function, bundle[2], key.index)) \
+                    if bundle[0] == "b" else ("function_results", (context.function, key.index))
                 held_escaped[fact] = held_escaped.get(fact, 0) | tops
             continue
-        if head not in _PUBLISHED or index in retired_nodes:
+        if type(key) not in _PUBLISHED or node in retired_nodes:
             continue
-        held = solver.bits_held(index)
+        held = solver.bits_held(node)
         if not held:
             continue
-        if escaping and (tops := _escaped_kinds(solver, index)):
+        if escaping and (tops := _escaped_kinds(solver, node)):
             named = _published_key(key, constructors)
             if named is not None:
                 held_escaped[named] = held_escaped.get(named, 0) | tops
-        match head:
+        match key:
             # a function's values are joined from its contexts' (_finish), as only some are joined as the solve runs
-            case "v":
-                if type(key[1]) is Context:
-                    sets.context_values[key[1], key[2]] = held
-            case "field":
-                published = (constructors.get(key[1], key[1]), key[2])
+            case V(function, value):
+                if type(function) is Context:
+                    sets.context_values[function, value] = held
+            case Field(site, name):
+                published = (constructors.get(site, site), name)
                 sets.fields[published] = sets.fields.get(published, 0) | held
-            case "lookup":
-                looked_up = (constructors.get(key[1], key[1]), key[2], key[3])
+            case Lookup(site, k, mode):
+                looked_up = (constructors.get(site, site), k, mode)
                 sets.lookups[looked_up] = sets.lookups.get(looked_up, 0) | held
-            case "param":
-                if type(key[1]) is Context:
-                    sets.parameters[key[1], key[2]] = held
-            case "var":
-                sets.variables[key[1]] = held
-            case "method" | "operator" | "walking":
-                if type(key[1]) is not Context:
-                    table = sets.methods if head == "method" else sets.operators if head == "operator" else sets.walks
-                    table[key[1], key[2]] = held
-            case "coroutines":
-                sets.coroutine_contexts.add(key[1])
-            case "index handlers" | "newindex handlers":
-                access, context, at = key[1]
-                sets.access_handlers[head, access, context, at] = held
-            case _:
-                family = (site_sets[head], constructors.get(key[1], key[1]))
+            case Param(function, parameter):
+                if type(function) is Context:
+                    sets.parameters[function, parameter] = held
+            case Variable(var):
+                sets.variables[var] = held
+            case Method(function, result):
+                if isinstance(function, int):
+                    sets.methods[function, result] = held
+            case Operator(function, result):
+                if isinstance(function, int):
+                    sets.operators[function, result] = held
+            case LoopWalks(function, loop):
+                if isinstance(function, int):
+                    sets.walks[function, loop] = held
+            case Coroutines(Context() as frame):
+                sets.coroutine_contexts.add(frame)
+            case AccessHandlers((access, context, at)):
+                name = b"__index" if isinstance(key, IndexHandlers) else b"__newindex"
+                sets.access_handlers[name, access, context, at] = held
+            case Elem(site) | Strings(site) | Others(site) | Keys(site) | Meta(site) | Lengths(site) | Resized(site) \
+                    | Scattered(site) | CoroutineBody(site):
+                family = (_SITE_SETS[type(key)], constructors.get(site, site))
                 sets.site_sets[family] = sets.site_sets.get(family, 0) | held
-    for key, count in solver.counts.items():
-        if key[0] == "ret" and type(key[1]) is Context and key[1] not in retired:
-            sets.return_counts[key[1]] = count
-        elif key[0] == "b" and type(key[1]) is Context and key[1] not in retired:
-            sets.call_counts[key[1], key[2]] = count
+    for bundle, count in solver.counts.items():
+        if bundle[0] == "ret" and type(bundle[1]) is Context and bundle[1] not in retired:
+            sets.return_counts[bundle[1]] = count
+        elif bundle[0] == "b" and type(bundle[1]) is Context and bundle[1] not in retired:
+            sets.call_counts[bundle[1], bundle[2]] = count
     return sets
 
 
-_SITE_FAMILIES = frozenset(family.value for family in SiteSet)
+# the set of each published family of a site's nodes
+_SITE_SETS: dict[type[NodeKey], SiteSet] = {
+    Elem: SiteSet.ELEMENTS, Strings: SiteSet.STRINGS, Others: SiteSet.OTHERS, Keys: SiteSet.KEYS,
+    Meta: SiteSet.METATABLES, Lengths: SiteSet.LENGTHS, Resized: SiteSet.RESIZED, Scattered: SiteSet.SCATTERED,
+    CoroutineBody: SiteSet.BODIES}
 
 
-def _published_key(key: tuple[object, ...], constructors: Mapping[int, int]) -> Optional[tuple[str, object]]:
+def _published_key(key: NodeKey, constructors: Mapping[int, int]) -> Optional[tuple[str, object]]:
     """The published fact a node of a family _PUBLISHED names is part of, as Escapes.held names it."""
     match key:
-        case ("v", Context() as context, value):
+        case V(Context() as context, value):
             return "function_values", (context.function, value)
-        case ("field", int(site), name):
+        case Field(site, name):
             return "fields", (constructors.get(site, site), name)
-        case ("lookup", int(site), k, mode):
+        case Lookup(site, k, mode):
             return "lookups", (constructors.get(site, site), k, mode)
-        case ("param", Context() as context, index):
+        case Param(Context() as context, index):
             return "parameters", (context.function, index)
-        case ("var", variable):
+        case Variable(variable):
             return "variables", variable
-        case (str(family), int(site)) if family in _SITE_FAMILIES:
-            return "site_sets", (SiteSet(family), constructors.get(site, site))
+        case Elem(site) | Strings(site) | Others(site) | Keys(site) | Meta(site) | Lengths(site) | Resized(site) \
+                | Scattered(site) | CoroutineBody(site):
+            return "site_sets", (_SITE_SETS[type(key)], constructors.get(site, site))
     return None
 
 
@@ -7290,9 +7311,8 @@ def _finish(solver: _Solver) -> ValueFlow:
     solver.run()
     folded_calls, folded_values, folded_sites = _folded_calls(solver)
     fields: dict[int, list[bytes]] = defaultdict(list)
-    for key in solver.ids:
-        if key[0] == "field":
-            fields[key[1]].append(key[2])
+    for site, name in solver.nodes.field:
+        fields[site].append(name)
     # by site, its names by the bit of each name's string: each access's keys are matched with all of them at once
     names: dict[int, tuple[int, dict[int, bytes]]] = {}
     for site, held_names in fields.items():
@@ -7396,7 +7416,7 @@ def _own_calls(solver: _Solver) -> tuple[dict[tuple[Context, ir.Value], OwnCall]
             calls[key] = OwnCall(call.arguments, None, ())
             continue
         # following the call made the node
-        bits = solver.bits_held(solver.ids[call.callees])
+        bits = solver.bits_held(call.callees)
         found = callees.get(bits)
         if found is None:
             called = _called(solver.decode(bits))

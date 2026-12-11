@@ -66,7 +66,7 @@ def test_numbers_compare_equal_only_where_they_can_be_the_same():
 
 def test_a_set_holds_one_number_at_most():
     solver = valueflow._Solver(None, {}, {}, lambda name: False, {}, {}, set(), NO_FOLDING)
-    node = solver.node(("test",))
+    node = solver.nodes.variable[0]
     solver.add(node, {ONE})
     solver.run()
     assert solver.held(node) == {ONE}
@@ -74,7 +74,7 @@ def test_a_set_holds_one_number_at_most():
     solver.run()
     assert solver.held(node) == {Primitive.NUMBER, Primitive.NIL}
     # and gives way to any number at once
-    other = solver.node(("other",))
+    other = solver.nodes.variable[1]
     solver.add(other, {Primitive.NUMBER})
     solver.add(other, {ONE})
     solver.run()

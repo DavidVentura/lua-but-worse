@@ -10,7 +10,8 @@ from .function_index import FunctionIndex, OperationKey as OperationKey, operati
 from .lattice import NIL, NONE, NUM, SCALAR, Body, Contents, Shapes, NO_SHAPES, TypeSummaries, constant_type, only
 from .results import ResultCount
 from .resolve import Binding, LocalRef, Resolution
-from .valueflow import REST, AccessChain, Context, Table
+from .nodes import Context
+from .valueflow import REST, AccessChain, Table
 from .invocation import Invocations
 
 if TYPE_CHECKING:

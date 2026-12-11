@@ -7,6 +7,7 @@ import weakref
 import pytest
 
 from lbw import ir, valueflow
+from lbw.nodes import Context, FunctionsHandled, Lookup, Param
 from lbw.cartfold import Folding
 from lbw.codegen import CartGen
 from lbw.compile import builtins_from
@@ -69,8 +70,7 @@ def solved_with_solver(monkeypatch, src: str):
     return flow, infos, solvers[-1]
 
 
-def held(solver, key: tuple) -> frozenset:
-    node = solver.ids.get(key)
+def held(solver, node) -> frozenset:
     return solver.held(node) if node is not None else frozenset()
 
 
@@ -715,10 +715,10 @@ def test_coroutine_yields_and_resumes_are_scoped_to_the_coroutine(monkeypatch):
     ''')
     one, = (value for value in flow.variable(variable(infos, "main", "one")) if isinstance(value, valueflow.Coroutine))
     two, = (value for value in flow.variable(variable(infos, "main", "two")) if isinstance(value, valueflow.Coroutine))
-    assert held(solver, (("yielded", one.site), 0)) == {ONE}
-    assert held(solver, (("yielded", two.site), 0)) == {Str(b"x")}
-    assert Str(b"y") not in held(solver, (("resumed", one.site), 0))
-    assert Primitive.NUMBER not in held(solver, (("resumed", two.site), 0))
+    assert held(solver, solver.nodes.position.get((("yielded", one.site), 0))) == {ONE}
+    assert held(solver, solver.nodes.position.get((("yielded", two.site), 0))) == {Str(b"x")}
+    assert Str(b"y") not in held(solver, solver.nodes.position.get((("resumed", one.site), 0)))
+    assert Primitive.NUMBER not in held(solver, solver.nodes.position.get((("resumed", two.site), 0)))
 
 
 def test_coroutine_context_reaches_metamethod_callbacks(monkeypatch):
@@ -730,7 +730,7 @@ def test_coroutine_context_reaches_metamethod_callbacks(monkeypatch):
     end
     ''')
     co, = (value for value in flow.variable(variable(infos, "main", "co")) if isinstance(value, valueflow.Coroutine))
-    assert Str(b"from callback") in held(solver, (("yielded", co.site), 0))
+    assert Str(b"from callback") in held(solver, solver.nodes.position.get((("yielded", co.site), 0)))
 
 
 def test_nonreturning_operator_with_scalar_operand_does_not_continue():
@@ -1140,7 +1140,7 @@ def test_a_read_along_a_chain_of_more_index_tables_than_megamorphic_finds_the_la
       return v
     end
     ''')
-    assert held(solver, ("merged chain", b"__index"))
+    assert held(solver, solver.nodes.merged_chain.get(b"__index"))
     assert Str(b"found") in flow.variable(variable(infos, "main", "v"))
 
 
@@ -1194,14 +1194,16 @@ def published(flow) -> dict[str, object]:
 
 def held_sets(solver) -> dict[tuple, frozenset]:
     retired = {node for context in solver.retired for node in solver.context_nodes[context]}
-    return {key: solver.held(node) for key, node in solver.ids.items() if node not in retired and solver.bits_held(node)}
+    return {(type(key), *(getattr(key, f.name) for f in dataclasses.fields(key))): solver.held(node)
+            for node, key in enumerate(solver.keys)
+            if node not in retired and solver.bits_held(node)}
 
 
 def test_an_edge_without_nil_passes_values_on_without_decoding_them(monkeypatch):
     # the reads of a cart whose every table can hold every value pass very many values on through these edges, at
     # every step, and decoding them to take nil out and encoding the rest again cost as much as all of them
     solver = valueflow._Solver(None, {}, {}, lambda name: False, {}, {}, set(), NO_FOLDING)
-    source, target = solver.node(("source",)), solver.node(("target",))
+    source, target = solver.nodes.variable[0], solver.nodes.variable[1]
     solver.edge_without(source, target, valueflow.NIL_VALUE)
     texts = {Str(b"w%d" % i) for i in range(100)}
     decoded = []
@@ -1363,10 +1365,10 @@ def test_a_call_made_in_every_context_of_its_caller_hands_its_callee_the_argumen
     """)
     solver = solvers[-1]
     inner = function(infos, "inner").index
-    contexts = [key[1] for key in solver.ids if key[0] == "param" and isinstance(key[1], valueflow.Context)
-                and key[1].function == inner and key[1].site[0] == "call"]
+    contexts = [key.function for key in solver.keys if isinstance(key, Param) and isinstance(key.function, Context)
+                and key.function.function == inner and key.function.site[0] == "call"]
     assert len(contexts) == 1
-    param = solver.find(solver.ids["param", contexts[0], 0])
+    param = solver.find(solver.nodes.param[contexts[0], 0])
     sources = [node for node, targets in enumerate(solver.edges) if targets is not None
                and param in valueflow._targets(targets, solver.find)]
     assert len(sources) == 1
@@ -1389,7 +1391,7 @@ def test_a_bounded_read_gathers_what_the_tables_it_reads_ask_rather_than_a_node_
     read = flow.variable(variable(infos, "main", "v"))
     # make's table misses the elements below 3, which its __index answers
     assert Str(b"fallback") in read and Primitive.NUMBER in read, read
-    assert not [key for key in solver.ids if key[0] == "lookup" and isinstance(key[1], tuple)]
+    assert not [key for key in solver.keys if isinstance(key, Lookup) and isinstance(key.site, tuple)]
 
 
 def test_calls_of_a_table_made_before_it_has_a_call_handler_reach_the_handler_once_it_does():
@@ -1575,7 +1577,7 @@ def test_the_tables_of_every_chain_whose_index_can_be_a_function_are_found_in_on
     flow, _ = solved("function main()\n" + "\n".join(chain + made) + "\nend")
     assert Str(b"found") in flow.global_("x")
     solver = solvers[-1]
-    handled = [key for key in solver.ids if key[0] in ("functions handled", "function handled")]
+    handled = [key for key in solver.keys if isinstance(key, FunctionsHandled)]
     assert len(handled) <= 2, handled
 
 
@@ -1634,7 +1636,7 @@ def test_an_access_reading_many_tables_calls_their_index_functions_without_a_cal
     solver = solvers[-1]
     calls = [key for key in solver.done if isinstance(key, tuple) and key[0] in ("index call", "index summary")]
     assert len(calls) <= 4, calls
-    handlers = {solver.find(index) for key, index in solver.ids.items() if key[0] == "index handlers"}
+    handlers = {solver.find(index) for index in solver.nodes.index_handlers.values()}
     joined = [node for node, targets in enumerate(solver.edges) if targets is not None
               and handlers & set(valueflow._targets(targets, solver.find))]
     assert len(joined) <= 4, len(joined)
@@ -1833,7 +1835,7 @@ def test_an_existing_keyed_call_accepts_new_bundles_and_their_later_values(monke
     args = solver.values_bundle(("later arguments",), [frozenset({Str(b"new bundle")})])
     solver.invoke_function(key, call.callee, args, result, call.entry == valueflow.EntryMode.GENERIC)
     solver.run()
-    assert Str(b"new bundle") in held(solver, (result, 0))
+    assert Str(b"new bundle") in held(solver, solver.nodes.position.get((result, 0)))
     solver.add(args[0], {Str(b"later value")})
     solver.run()
-    assert {ONE, Str(b"new bundle"), Str(b"later value")} <= held(solver, (result, 0))
+    assert {ONE, Str(b"new bundle"), Str(b"later value")} <= held(solver, solver.nodes.position.get((result, 0)))
