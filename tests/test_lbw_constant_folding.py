@@ -176,7 +176,8 @@ def test_a_builtin_given_several_constants_at_once_is_its_own_model():
     ''')
     info = next(info for info in valueflow._infos(cart.res).values() if info.node is not None and info.node.name == "main")
     var = next(var for var in info.locals if var.name == "first")
-    assert not any(isinstance(value, (Num, Str)) for value in cart.flow.variable(var))
+    # the call stays, and what it gives at each position is the pieces of each text there
+    assert cart.flow.variable(var) == {Num(1 << 16), Str(b"x")}
     assert any(isinstance(op, ir.Call) and isinstance(op.target, ir.Builtin) and op.target.name == "split"
                for op in operations(cart, "main"))
 

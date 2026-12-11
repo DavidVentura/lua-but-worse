@@ -443,6 +443,32 @@ def test_split_of_a_constant_string_knows_its_pieces():
     assert kinds("c") == STR
 
 
+def test_split_of_several_constant_strings_keeps_each_piece_at_its_position():
+    flow, infos = solved('''
+    function make(keys, ...)
+      local t, values = {}, {...}
+      for i, k in ipairs(split(keys)) do t[k] = values[i] end
+      return t
+    end
+    function main()
+      local p = make(rnd() < 0.5 and "x,y,2" or "c,x", 1, 2, 3)
+      local a = split(rnd() < 0.5 and "x,y,2" or "c,x")
+      local first, second, third, any, drw = a[1], a[2], a[3], a[flr(rnd(3))], p.drw
+      return 0
+    end
+    ''')
+    def held(name):
+        return flow.variable(variable(infos, "main", name))
+    assert held("first") == {Str(b"x"), Str(b"c")}
+    assert held("second") == {Str(b"y"), Str(b"x")}
+    assert held("third") == {Num(2 << 16), Primitive.NIL}
+    assert held("any") == {Str(b"x"), Str(b"y"), Str(b"c"), Num(2 << 16), Primitive.NIL}
+    # the keys a table is built under are the pieces, so a name no text has is never written
+    assert held("drw") == {Primitive.NIL}
+    # the pieces are texts the call makes as it runs, which are counted
+    assert {b"x", b"y", b"c"} <= flow.made_texts
+
+
 def test_a_read_at_a_position_finds_what_writes_at_it_put_there():
     flow, infos = solved('''
     t, moved, set, appended, inserted = {"name", 1, 2}, {"name", 1}, {}, {"name", true}, {"name", true}

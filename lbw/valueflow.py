@@ -1978,10 +1978,11 @@ class _Solver:
         # what the evaluator gave each builtin call it folded, and those that took the builtin's own model too
         self.builtin_folds: dict[tuple[object, ...], Evaluation] = {}
         self.generic_builtins: set[tuple[object, ...]] = set()
-        # the texts concatenations gave as constants
-        self.concatenated_texts: set[bytes] = set()
-        # what split gives each text by each separator, as kinds of its pieces and their count (split_shape)
-        self.split_shapes: dict[tuple[AbstractValue, AbstractValue, bool], tuple[frozenset[AbstractValue], Length]] = {}
+        # the texts the cart's code makes as it runs that the solve holds as constants: what concatenations and the
+        # split calls it doesn't fold give (ValueFlow.made_texts)
+        self.made_texts: set[bytes] = set()
+        # what split gives each text by each separator, its pieces where they are constants (split_shape)
+        self.split_shapes: dict[tuple[AbstractValue, AbstractValue, bool], Optional[tuple[AbstractValue, ...]]] = {}
         # by function, and by each context of one as well
         self.functions: dict[int | Context, ir.Function[ir.Solved]] = {index: function for index, function in functions.items()}
         self.infos: dict[int | Context, FunctionInfo] = {index: info for index, info in infos.items()}
@@ -5895,7 +5896,7 @@ class _Solver:
                 return lambda: self.add(result, STRING)
 
             def concatenated() -> None:
-                self.concatenated_texts.add(text)
+                self.made_texts.add(text)
                 self.add(result, {Str(text)})
             return concatenated
         self.at_rest.append(decided)
@@ -6758,9 +6759,9 @@ class _Solver:
                 self.cart_names_unknown = True
 
     def split_pieces(self, site: int, args: list[NodeId], arity: tuple) -> None:
-        """The kinds and count of the pieces split gives of each choice of what its arguments hold, of a constant
-        text as the evaluator splits it: none of the pieces is taken as a value, so a cart splitting many texts
-        doesn't make as many values."""
+        """The pieces split gives of each choice of what its arguments hold and how many there are: of a constant
+        text by a constant separator each piece the evaluator splits it into, at its position, and of anything else
+        pieces of their kinds at any position."""
         lengths = self.nodes.lengths[site]
         unknown_length = self.bits({Length(None)})
 
@@ -6775,52 +6776,61 @@ class _Solver:
             nil_converts = {True, False} if passed.value is None else {passed.value < 3}
             conversions = {flag for convert in held[2]
                            for flag in (nil_converts if convert == Primitive.NIL else {convert != Primitive.FALSE})}
-            every_kind = self.bits(NUMBER | STRING if True in conversions else STRING)
-            # an unknown length is any length, and the pieces are of no other kinds (ArrayFacts.within): what a
-            # choice adds then changes no answer, so a cart splitting many texts by many separators stops early
-            open_kinds = self.bits_held(self.unpositioned(site)) & every_kind != every_kind
+            every_kind = NUMBER | STRING if True in conversions else STRING
+            # an unknown length is any length, and every position holds what any position does then
+            # (ArrayFacts.within): what a choice adds then changes no answer, so a cart splitting many texts by many
+            # separators stops early
+            open_kinds = self.bits_held(self.unpositioned(site)) & self.bits(every_kind) != self.bits(every_kind)
             open_lengths = not self.bits_held(lengths) & unknown_length
             if not open_kinds and not open_lengths:
                 return
-            kinds: set[AbstractValue] = set()
+            # the pieces in the order of the texts and separators, as the order values are first met numbers them
+            anywhere: dict[AbstractValue, None] = {}
+            placed: dict[int, dict[AbstractValue, None]] = defaultdict(dict)
             found: set[Length] = set()
-            for text in held[0]:
+            for text in self.met_order(held[0]):
                 if not splits(text):
                     continue
-                for separator in held[1]:
-                    for converting in conversions:
-                        shape = self.split_shape(text, separator, converting)
-                        kinds |= shape[0]
-                        found.add(shape[1])
-                if Length(None) in found and self.bits(kinds) & every_kind == every_kind:
+                for separator in self.met_order(held[1]):
+                    for converting in sorted(conversions):
+                        pieces = self.split_shape(text, separator, converting)
+                        if pieces is None:
+                            anywhere.update(dict.fromkeys(NUMBER | STRING if converting else STRING))
+                            found.add(Length(None))
+                            continue
+                        found.add(Length(len(pieces)))
+                        for index, piece in enumerate(pieces, 1):
+                            (placed[index] if index <= POSITION_KEYS else anywhere)[piece] = None
+                if Length(None) in found and anywhere.keys() >= every_kind:
                     break
-            self.add(self.unpositioned(site), frozenset(kinds))
+            self.add(self.unpositioned(site), anywhere)
+            for index, there in placed.items():
+                self.add(self.position(site, index), there)
             self.add(lengths, frozenset(found))
         for position, node in enumerate(args):
             self.watch(node, partial(react, position))
         self.watch_count(arity, lambda _count: react(0, self.held(args[0])))
 
     def split_shape(self, text: AbstractValue, separator: AbstractValue, converting: bool) \
-            -> tuple[frozenset[AbstractValue], Length]:
-        """The kinds of the pieces split gives of text by separator, converting those reading as numbers if
-        converting, and how many there are."""
+            -> Optional[tuple[AbstractValue, ...]]:
+        """The pieces split gives of text by separator, converting those reading as numbers if converting, or None
+        where they aren't constants."""
         # each choice comes again for every value another argument gains
-        found = self.split_shapes.get((text, separator, converting))
-        if found is not None:
-            return found
-        unknown = (NUMBER | STRING if converting else STRING), Length(None)
-        if text in (Primitive.NUMBER, Primitive.STRING) or separator in (Primitive.NUMBER, Primitive.STRING):
-            found = unknown
-        else:
+        if (text, separator, converting) in self.split_shapes:
+            return self.split_shapes[text, separator, converting]
+        found: Optional[tuple[AbstractValue, ...]] = None
+        if text not in (Primitive.NUMBER, Primitive.STRING) and separator not in (Primitive.NUMBER, Primitive.STRING):
             # pico-8 splits at commas by anything that is neither text nor a number
             by = folded(separator) if isinstance(separator, (Num, Str)) else None
             evaluation = self.folder.fold("split", (folded(text), by, converting))
-            if evaluation is None or not isinstance(evaluation.results[0], FoldedTable):
-                found = unknown
-            else:
+            if evaluation is not None and isinstance(evaluation.results[0], FoldedTable):
                 pieces = evaluation.results[0].array
-                found = frozenset(Primitive.STRING if isinstance(piece, bytes) else Primitive.NUMBER
-                                  for piece in pieces), Length(len(pieces))
+                # past FOLDED_PIECES its numbers are any number, as folded_value has a folded table's
+                shaped = len(pieces) > FOLDED_PIECES
+                found = tuple(Primitive.NUMBER if shaped and isinstance(piece, int) else constant(piece)
+                              for piece in pieces if not isinstance(piece, FoldedTable))
+                assert len(found) == len(pieces), "split gives a table of strings and numbers"
+                self.made_texts.update(piece.value for piece in found if isinstance(piece, Str))
         self.split_shapes[text, separator, converting] = found
         return found
 
@@ -7298,6 +7308,10 @@ class _Solver:
                 return None
             found.append(folded(value))
         return tuple(found)
+
+    def met_order(self, values: Iterable[AbstractValue]) -> list[AbstractValue]:
+        """Values the solve holds, in the order it first met them, which no hash seed changes."""
+        return sorted(values, key=self.index.__getitem__)
 
     def constants_held(self, nodes: Iterable[NodeId]) -> Optional[tuple[AbstractValue, ...]]:
         """The constant each node holds, if each holds one and nothing else."""
@@ -8015,7 +8029,7 @@ def _finish(solver: _Solver) -> ValueFlow:
 
 def _made_texts(solver: _Solver, folded_calls: dict[tuple[int, ir.Value], "FoldedCall"]) -> frozenset[bytes]:
     """ValueFlow.made_texts."""
-    texts = set(solver.concatenated_texts)
+    texts = set(solver.made_texts)
     pending: list[Folded] = []
     for key, evaluation in solver.builtin_folds.items():
         context = key[1]
