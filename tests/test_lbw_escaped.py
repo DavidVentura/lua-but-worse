@@ -236,6 +236,39 @@ def test_watchers_of_nil_and_of_sites_never_follow_escaped_values(monkeypatch):
     assert not any(isinstance(react, (valueflow._Nil, valueflow._Sites)) for react, _, _ in solver.top_watchers.values())
 
 
+def test_a_table_escaping_after_a_node_holding_the_bit_took_it_is_told_to_its_watchers_as_the_bit(monkeypatch):
+    checked = []
+    finish = valueflow._finish
+
+    def escaping_late(solver):
+        if not checked:
+            checked.append(solver)
+            (kept,) = solver.held(solver.nodes.field[valueflow.GLOBALS, b"kept"])
+            kept_bits = solver.bits((kept,))
+            assert not kept_bits & solver.escaped_values(solver.escaped_tables_bit)
+            told: list = []
+            node = solver.nodes.const[frozenset({kept})]
+            solver.watch(node, valueflow._Sites(told.append))
+            solver.add_bits(node, solver.escaped_tables_bit | kept_bits)
+            solver.add_bits(solver.top_root, kept_bits)
+            solver.run_to_rest()
+            # escaped before the node passed it on: the bit stands for it, and only the bit is told
+            assert told == [EscapedTables.ALL]
+            later: list = []
+            solver.watch(node, valueflow._Sites(later.append))
+            solver.run_to_rest()
+            assert later == [EscapedTables.ALL]
+        return finish(solver)
+    monkeypatch.setattr(valueflow, "_finish", escaping_late)
+    solved('''
+function _init()
+    _ENV["f"..flr(rnd(2))] = {}
+    kept = {}
+end
+''')
+    assert checked
+
+
 def test_the_writes_to_the_same_tables_under_the_same_keys_are_found_once():
     from lbw.effect_flow import _ItemGraph
     graph = _ItemGraph()

@@ -2456,6 +2456,19 @@ class _Solver:
         escaped = self.escaped_cache.get(tops)
         return new ^ (new & (self.escaped_values(tops) if escaped is None else escaped))
 
+    def pooled(self, node: NodeId, bits: int) -> int:
+        """bits, of what node, a representative other than the root holding the bits of some kinds' escaped values,
+        holds, without the values of those kinds that escaped since node took them, which node drops for good."""
+        # a value reaching a node before it reaches the root is held by itself until then, and told as itself to
+        # what watches the node, which builds its own work for it beside what it builds for the bit: from the moment
+        # the value escapes the bit stands for it, and what the bit is told of the root's values tells it
+        escaped = self.escaped_values(self.sets[node] & self.top_bits)
+        held = self.sets[node]
+        stale = held & escaped
+        if stale:
+            self.sets[node] = held ^ stale
+        return bits ^ (bits & escaped)
+
     def numbered(self, node: NodeId, new: int) -> int:
         """What of new a representative node gains, numbers met: a node holding one number holds Num, one holding two
         or Num and Primitive.NUMBER holds Primitive.NUMBER, and passes that on in place of the Num it held. What took
@@ -2539,7 +2552,7 @@ class _Solver:
         if node == self.top_root:
             bits &= ~self.top_bits
         if bits & self.top_bits:
-            bits = self.past_tops(react, bits, node)
+            bits = self.past_tops(react, self.pooled(node, bits), node)
         if bits:
             self.reactions.append((react, bits))
 
@@ -2892,12 +2905,17 @@ class _Solver:
             if node == self.top_root:
                 self.top_pending |= new & ~self.top_bits
                 new &= ~self.top_bits
-            elif new & self.top_bits and self.watchers[node] is not None:
-                for react in self.watchers_in_order(self.watchers[node]):
-                    told = self.past_tops(react, new, node)
-                    if told:
-                        self.react(react, told)
+            elif self.watchers[node] is None:
                 continue
+            elif self.sets[node] & self.top_bits:
+                # what the edges were passed is the same pooled or not, as each target holds the bits node does
+                new = self.pooled(node, new)
+                if new & self.top_bits:
+                    for react in self.watchers_in_order(self.watchers[node]):
+                        told = self.past_tops(react, new, node)
+                        if told:
+                            self.react(react, told)
+                    continue
             if new and self.watchers[node] is not None:
                 values = None
                 for react in self.watchers_in_order(self.watchers[node]):
@@ -3131,6 +3149,9 @@ class _Solver:
             self.escaped_cache.clear()
             # the watchers of escaped values were told what the root had passed on: the rest comes from the others
             self.top_pending = merged & ~delivered & ~self.top_bits
+        elif merged & self.top_bits:
+            # the escaped values one of them held by themselves are the bit's in what they hold together (pooled)
+            merged ^= merged & self.escaped_values(merged & self.top_bits)
         # what a watcher of the root is told holds no bit of escaped values, the root holding each of them itself
         told = ~self.top_bits if head == self.top_root else -1
         # the head keeps its own edges and watchers: joining a node to one that passes its values to many (join)
