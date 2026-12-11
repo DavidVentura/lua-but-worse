@@ -1225,6 +1225,28 @@ def test_pairs_body_filters_native_nil_but_keeps_custom_iterator_nil():
     assert Primitive.NIL in flow.variable(variable(infos, "main", "custom"))
 
 
+def test_pairs_and_ipairs_of_nil_give_a_function_of_their_own_that_gives_nothing():
+    flow, infos = solved('''
+    function main(t)
+      local f,s,c=pairs(nil)
+      local g,u,d=ipairs(nil)
+      local nothing=f({1})
+      for k,v in f,s,c do local never=v end
+      local h,r,e=pairs({1})
+      local refused=pairs(3)
+    end
+    ''')
+    pairs_empty = valueflow.EmptyIterator(ir.IteratorKind.PAIRS)
+    assert flow.variable(variable(infos, "main", "f")) == {pairs_empty}
+    assert flow.variable(variable(infos, "main", "g")) == {valueflow.EmptyIterator(ir.IteratorKind.IPAIRS)}
+    for name in ("s", "c", "u", "d", "nothing"):
+        assert flow.variable(variable(infos, "main", name)) == {Primitive.NIL}
+    assert not flow.variable(variable(infos, "main", "never"))
+    assert flow.variable(variable(infos, "main", "h")) == {valueflow.Native("next")}
+    # pico-8's pairs refuses what is neither a table nor nil
+    assert not flow.variable(variable(infos, "main", "refused"))
+
+
 def test_global_guard_survives_pure_operations_and_respects_later_writes():
     flow, infos = solved('''
     function change() shared="changed" end

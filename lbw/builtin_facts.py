@@ -177,11 +177,12 @@ BUILTINS = {
     "all": Builtin(results=ResultCount(1), type=FUN, retains=Retains.EVERYTHING, reads=False, writes=False,
                    array_writes=False, allocates=True, external=False, suspends=False, calls=Calls.NEVER,
                    numeric=None, fails=True),
-    # pairs and ipairs look their table's metatable up for __pairs and __ipairs, and give three values either way
-    "pairs": Builtin(results=ResultCount(3), type=ANY, retains=Retains.EVERYTHING, reads=True, writes=False,
+    # pairs and ipairs look their table's metatable up for __pairs and __ipairs, and give three values either way,
+    # but one for nil
+    "pairs": Builtin(results=VARYING, type=ANY, retains=Retains.EVERYTHING, reads=True, writes=False,
                      array_writes=False, allocates=True, external=False, suspends=False, calls=Calls.ITERATION,
                      numeric=None, fails=True),
-    "ipairs": Builtin(results=ResultCount(3), type=ANY, retains=Retains.EVERYTHING, reads=True, writes=False,
+    "ipairs": Builtin(results=VARYING, type=ANY, retains=Retains.EVERYTHING, reads=True, writes=False,
                       array_writes=False, allocates=True, external=False, suspends=False, calls=Calls.ITERATION,
                       numeric=None, fails=True),
     # sub of something that is neither a string nor a number gives nothing, and ord gives one result per char

@@ -3,7 +3,15 @@
 #include "rt.h"
 
 // the runtime's own functions without upvalues, whose pinned closures have the handles before the cart's
-typedef enum { RT_CLOSURE_NEXT, RT_CLOSURE_EMPTY_ITER, RT_CLOSURE_IPAIRS_ITER, RT_RUNTIME_CLOSURES } rt_runtime_closure;
+// (all, pairs and ipairs each give a function of their own for nil, which pico-8 tells apart)
+typedef enum {
+    RT_CLOSURE_NEXT,
+    RT_CLOSURE_INEXT,
+    RT_CLOSURE_ALL_EMPTY,
+    RT_CLOSURE_PAIRS_EMPTY,
+    RT_CLOSURE_IPAIRS_EMPTY,
+    RT_RUNTIME_CLOSURES
+} rt_runtime_closure;
 
 typedef enum { RT_ITERATE_PAIRS, RT_ITERATE_IPAIRS } rt_iteration;
 // pico-8, like Lua 5.2, lets a table's metatable give its own pairs (__pairs) and ipairs (__ipairs): if t's does,

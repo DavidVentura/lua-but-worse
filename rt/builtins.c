@@ -427,16 +427,23 @@ void rt_all_check(rt_value t) {
     if (t.tag != RT_NIL && !rt_is_str(t)) arg_table(&t, 1, 0, "all");
 }
 
+// pico-8's pairs and ipairs take nil, giving a function that gives nothing, and a table, and refuse anything else
+static void iterated_check(rt_value t, const char* fname) {
+    if (t.tag != RT_NIL && !rt_is_table(t)) {
+        rt_raise("bad argument #0 to '%s' (table expected, got %s)", fname, rt_typename(t));
+    }
+}
+
 // pairs(t) as a loop compiled to iterate t itself: nil ends at once, and anything else that isn't a table is what
-// next refuses at the first step
+// pairs refuses
 void rt_pairs_check(rt_value t) {
-    if (t.tag != RT_NIL) arg_table(&t, 1, 0, "next");
+    iterated_check(t, "_pairs");
 }
 
 // ipairs(t) as a loop compiled to walk t itself: nil ends at once, and anything else that isn't a table is what
-// inext refuses at the first step
+// ipairs refuses
 void rt_ipairs_check(rt_value t) {
-    if (t.tag != RT_NIL) arg_table(&t, 1, 0, "inext");
+    iterated_check(t, "_ipairs");
 }
 
 // `for k, v in next, t` and `inext, t` compiled to walk t itself: their first step refuses nil too
@@ -505,7 +512,7 @@ rt_value rt_std_all(rt_value t) {
     rt_all_check(t);
     if (t.tag == RT_NIL) {
         rt_value f = RT_NIL_V;
-        rt_closure_static(&f, empty_iter, RT_CLOSURE_EMPTY_ITER);
+        rt_closure_static(&f, empty_iter, RT_CLOSURE_ALL_EMPTY);
         return f;
     }
     static const uint32_t unboxed[1] = {0};
@@ -542,14 +549,15 @@ static void next_closure(rt_closure* self, rt_value* out, uint8_t nout, const rt
 void rt_bi_pairs(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
     if (rt_iteration_mm(out, nout, rt_arg(args, nargs, 0), RT_ITERATE_PAIRS)) return;
     rt_value results[3] = {RT_NIL_V, rt_arg(args, nargs, 0), RT_NIL_V};
-    // pico-8's pairs(nil) gives an iterator that ends at once, which isn't next: next(nil) is an error
+    rt_pairs_check(results[1]);
+    // pico-8's pairs(nil) gives only an iterator that ends at once, which isn't next: next(nil) is an error
     if (results[1].tag == RT_NIL) {
-        rt_closure_static(&results[0], empty_iter, RT_CLOSURE_EMPTY_ITER);
-    } else {
-        rt_closure_static(&results[0], next_closure, RT_CLOSURE_NEXT);
+        rt_closure_static(&results[0], empty_iter, RT_CLOSURE_PAIRS_EMPTY);
+        rt_return(out, nout, results, 1);
+        return;
     }
+    rt_closure_static(&results[0], next_closure, RT_CLOSURE_NEXT);
     rt_return(out, nout, results, 3);
-    rt_release(&results[0]);
 }
 
 // the entry after index i of t's sequence, and that index; `for k, v in inext, t` starts it from nil. ipairs
@@ -571,19 +579,22 @@ void rt_bi_inext(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nar
     rt_release(&kv[1]);
 }
 
-static void ipairs_iter(rt_closure* self, rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
-    // pico-8's ipairs(nil) runs no iterations, where inext(nil) is an error
-    if (rt_arg(args, nargs, 0).tag == RT_NIL) {
-        ret1(out, nout, RT_NIL_V);
-        return;
-    }
+// `inext` as a function value, for the iterator ipairs() returns
+static void inext_closure(rt_closure* self, rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
     rt_bi_inext(out, nout, args, nargs);
 }
 
 void rt_bi_ipairs(rt_value* out, uint8_t nout, const rt_value* args, uint16_t nargs) {
     if (rt_iteration_mm(out, nout, rt_arg(args, nargs, 0), RT_ITERATE_IPAIRS)) return;
     rt_value results[3] = {RT_NIL_V, rt_arg(args, nargs, 0), RT_INT(0)};
-    rt_closure_static(&results[0], ipairs_iter, RT_CLOSURE_IPAIRS_ITER);
+    rt_ipairs_check(results[1]);
+    // pico-8's ipairs(nil) gives only an iterator that ends at once, which isn't inext: inext(nil) is an error
+    if (results[1].tag == RT_NIL) {
+        rt_closure_static(&results[0], empty_iter, RT_CLOSURE_IPAIRS_EMPTY);
+        rt_return(out, nout, results, 1);
+        return;
+    }
+    rt_closure_static(&results[0], inext_closure, RT_CLOSURE_INEXT);
     rt_return(out, nout, results, 3);
 }
 

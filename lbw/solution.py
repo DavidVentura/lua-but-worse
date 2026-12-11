@@ -30,7 +30,7 @@ from .resolve import GlobalRef, Var
 from .results import ResultCount
 from .slots import Bound, Counting, Elements, Holds, Kept, SlotKind
 from .table_writes import Key, KeyClass, Summary
-from .valueflow import GLOBALS, OTHER_KEYS, REST, AbstractValue, Coroutine, Fn, Iterator, Length, Native, Num, \
+from .valueflow import GLOBALS, OTHER_KEYS, REST, AbstractValue, Coroutine, EmptyIterator, Fn, Iterator, Length, Native, Num, \
     Positions, Primitive, Shuffled, SiteSet, Str, Table, ValueFlow, Walking, Worklist, WorklistOrder
 
 FORMAT = 3
@@ -254,6 +254,8 @@ class _Names:
                 return f"n:{name}"
             case Iterator(site):
                 return f"i:{self.site(site)}"
+            case EmptyIterator(kind):
+                return f"e:{kind.name.lower()}"
             case Coroutine(site):
                 return f"co:{self.site(site)}"
             case Walking(kind):
@@ -675,7 +677,7 @@ class Change:
     detail: str
 
 
-_KIND_PREFIXES = {"s:": STR, "num:": NUM, "t:": TAB, "f:": FUN, "n:": FUN, "i:": FUN, "co:": THREAD}
+_KIND_PREFIXES = {"s:": STR, "num:": NUM, "t:": TAB, "f:": FUN, "n:": FUN, "i:": FUN, "e:": FUN, "co:": THREAD}
 _KIND_NAMES = {NIL: "nil", FALSE: "false", TRUE: "true", NUM: "number", STR: "string", TAB: "table", FUN: "function",
                THREAD: "thread"}
 _KINDS = {name: bit for bit, name in _KIND_NAMES.items()}

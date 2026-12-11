@@ -9,7 +9,7 @@ from .flow_facts import FunctionFacts
 from .lattice import ANY, FUN, NONE, SCALAR, STR, Body, only
 from .resolve import LocalRef
 from .slots import Counts
-from .valueflow import AbstractValue, Fn, Native, Num, Primitive, Str, Table, ValueFlow, kind
+from .valueflow import AbstractValue, EmptyIterator, Fn, Native, Num, Primitive, Str, Table, ValueFlow, kind
 
 if TYPE_CHECKING:
     from .bindings import Live
@@ -50,7 +50,7 @@ def immortal(value: AbstractValue, captured_functions: frozenset[int], pinned: C
     # counted unless the cart registered the same text as a constant
     if isinstance(value, Str):
         return value.value not in made_texts
-    if isinstance(value, (Primitive, Num, Native)):
+    if isinstance(value, (Primitive, Num, Native, EmptyIterator)):
         return value != Primitive.STRING
     if isinstance(value, Fn):
         return value.function not in captured_functions

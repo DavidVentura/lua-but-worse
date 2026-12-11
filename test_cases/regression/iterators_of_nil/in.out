@@ -1,0 +1,29 @@
+0|22|
+0|22|
+1|1|3|3|
+function|function|
+
+
+
+0|0|
+
+
+
+0|0|
+true|true|false|false|false|false|false|
+true|true|
+false|bad argument #0 to '_pairs' (table expected, got number)|
+false|bad argument #0 to '_ipairs' (table expected, got number)|
+false|bad argument #0 to '_pairs' (table expected, got number)|
+false|bad argument #0 to '_ipairs' (table expected, got number)|
+false|bad argument #0 to '_pairs' (table expected, got number)|
+false|bad argument #0 to '_pairs' (table expected, got string)|
+false|bad argument #0 to '_ipairs' (table expected, got string)|
+false|bad argument #0 to '_pairs' (table expected, got string)|
+false|bad argument #0 to '_ipairs' (table expected, got string)|
+false|bad argument #0 to '_pairs' (table expected, got string)|
+false|bad argument #0 to '_pairs' (table expected, got boolean)|
+false|bad argument #0 to '_ipairs' (table expected, got boolean)|
+false|bad argument #0 to '_pairs' (table expected, got boolean)|
+false|bad argument #0 to '_ipairs' (table expected, got boolean)|
+false|bad argument #0 to '_pairs' (table expected, got boolean)|

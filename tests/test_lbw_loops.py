@@ -201,7 +201,7 @@ def test_next_walks_its_table_even_where_a_metatable_has_pairs(tmp_path, run_car
 
 
 @pytest.mark.parametrize('iterate,error', [
-    ('ipairs(n)', "bad argument #1 to 'inext' (table expected, got number)"),
+    ('ipairs(n)', "bad argument #0 to '_ipairs' (table expected, got number)"),
     ('next,n', "bad argument #1 to 'next' (table expected, got number)"),
     ('next,nil', "bad argument #1 to 'next' (table expected, got nil)"),
     ('inext,nil', "bad argument #1 to 'inext' (table expected, got nil)"),

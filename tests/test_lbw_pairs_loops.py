@@ -153,7 +153,7 @@ def test_loop_over_a_table_its_body_drops(tmp_path, run_cart):
     assert lines(source, tmp_path, run_cart) == ['6']
 
 
-def test_pairs_of_nil_runs_no_iterations_and_of_a_number_fails_as_next(tmp_path, run_cart):
+def test_pairs_of_nil_runs_no_iterations_and_of_a_number_fails_as_pico8s_pairs_does(tmp_path, run_cart):
     source = '''
     function main()
         local t=nil
@@ -167,7 +167,7 @@ def test_pairs_of_nil_runs_no_iterations_and_of_a_number_fails_as_next(tmp_path,
     run = run_cart(source, tmp_path)
     assert run.stdout.splitlines()[0] == 'done'
     assert run.returncode != 0
-    assert "bad argument #1 to 'next' (table expected, got number)" in run.stdout + run.stderr
+    assert "bad argument #0 to '_pairs' (table expected, got number)" in run.stdout + run.stderr
 
 
 def test_pairs_honours_a_metatables_pairs(tmp_path, run_cart):

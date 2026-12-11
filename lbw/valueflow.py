@@ -137,6 +137,16 @@ class Iterator:
 
 
 @dataclass(frozen=True)
+class EmptyIterator:
+    """What pairs or ipairs (kind) gives for nil: a function of each builtin's own, the same one every time, which
+    gives nothing whatever it is called with."""
+    kind: ir.IteratorKind
+
+    def __post_init__(self) -> None:
+        assert self.kind in (ir.IteratorKind.PAIRS, ir.IteratorKind.IPAIRS), self.kind
+
+
+@dataclass(frozen=True)
 class Coroutine:
     """The coroutines one cocreate call makes."""
     site: int
@@ -186,7 +196,7 @@ class ExplicitRoot:
             raise ValueError("root argument count does not match its values")
 
 
-AbstractValue = Primitive | Num | Str | Table | Fn | Native | Iterator | Coroutine
+AbstractValue = Primitive | Num | Str | Table | Fn | Native | Iterator | EmptyIterator | Coroutine
 
 
 class EveryGlobal(Enum):
@@ -252,7 +262,7 @@ ESCAPED_INTO = Strings(GLOBALS)
 # what of anything no node holds as escaped values: every number, string, nil and boolean
 UNESCAPED_ANYTHING = NIL_VALUE | NUMBER | BOOLEAN | STRING
 # the kind of each type of value of those kinds, but for Primitive.STRING
-_ESCAPING = {Table: TAB, Fn: FUN, Native: FUN, Iterator: FUN, Str: STR, Coroutine: THREAD}
+_ESCAPING = {Table: TAB, Fn: FUN, Native: FUN, Iterator: FUN, EmptyIterator: FUN, Str: STR, Coroutine: THREAD}
 # calls whose callee can be more functions than this are merged with each other (_Solver.megamorphic)
 MEGAMORPHIC = 64
 # how many times a node gains values between two searches for cycles, for each edge the last one went over
@@ -359,11 +369,11 @@ def _number_key(k: AbstractValue) -> Keyed:
 
 def _functions(value: AbstractValue) -> bool:
     """What a metamethod's value must be for pico-8 to call it."""
-    return isinstance(value, (Fn, Native, Iterator))
+    return isinstance(value, (Fn, Native, Iterator, EmptyIterator))
 
 
 def _callable(value: AbstractValue) -> bool:
-    return isinstance(value, (Fn, Native, Iterator, Table))
+    return isinstance(value, (Fn, Native, Iterator, EmptyIterator, Table))
 
 
 def kind(value: AbstractValue) -> int:
@@ -377,7 +387,7 @@ def kind(value: AbstractValue) -> int:
             return STR
         case Table():
             return TAB
-        case Fn() | Native() | Iterator():
+        case Fn() | Native() | Iterator() | EmptyIterator():
             return FUN
         case Coroutine():
             return THREAD
@@ -395,7 +405,7 @@ def _lattice_kind(value: object) -> int:
             return STR
         case Table():
             return TAB
-        case Fn() | Native() | Iterator():
+        case Fn() | Native() | Iterator() | EmptyIterator():
             return FUN
         case Coroutine():
             return THREAD
@@ -403,7 +413,8 @@ def _lattice_kind(value: object) -> int:
 
 
 # the lattice kind of the values of each type but Primitive, whose members each have their own (_KIND)
-_TYPE_KIND: dict[type, int] = {Num: NUM, Str: STR, Table: TAB, Fn: FUN, Native: FUN, Iterator: FUN, Coroutine: THREAD}
+_TYPE_KIND: dict[type, int] = {Num: NUM, Str: STR, Table: TAB, Fn: FUN, Native: FUN, Iterator: FUN, EmptyIterator: FUN,
+                               Coroutine: THREAD}
 
 
 def kinds(values: Iterable[AbstractValue]) -> int:
@@ -641,7 +652,7 @@ def raw_equality(left: frozenset, right: frozenset, single_sites: set[int]) -> f
 def _one_object(value: AbstractValue, single_sites: set[int]) -> bool:
     """Whether everything the value stands for is one Lua value, which is then always equal to itself."""
     # a builtin stands for what behaves as it does: pairs gives a function stepping as next does, which isn't next
-    return value in (Primitive.NIL, Primitive.FALSE, Primitive.TRUE) or isinstance(value, (Num, Str)) \
+    return value in (Primitive.NIL, Primitive.FALSE, Primitive.TRUE) or isinstance(value, (Num, Str, EmptyIterator)) \
         or isinstance(value, Table) and value.site in single_sites
 
 
@@ -3784,6 +3795,11 @@ class _Solver:
                     # foreach compares with); such calls are one call of it in the context that started them
                     key = ("native", name, self.frame(key))
                 self.builtin(name, args, result, key, VARYING, 0)
+            case EmptyIterator():
+                self.add_count(result, ResultCount(0))
+                self.add(self.nodes.normal[result], {Primitive.TRUE})
+                for j in range(REST + 1):
+                    self.add(self.pos(result, j), NIL_VALUE)
             case Iterator(site):
                 self.add_count(result, VARYING)
                 self.add(self.nodes.normal[result], {Primitive.TRUE})
@@ -7574,7 +7590,7 @@ class _Solver:
                 self.add_count(result, VARYING)
                 return
             self.add_count(result, ResultCount(int(entry.entry.result.name != "NONE")))
-        if name not in ("assert", "coresume", "yield", "setmetatable"):
+        if name not in ("assert", "coresume", "yield", "setmetatable", "pairs", "ipairs"):
             self.add(normal, {Primitive.TRUE})
         # a call in the cart is a site of its own; a builtin the cart's values make run elsewhere (as __index, from
         # foreach) shares one per builtin, so the tables it makes can't make it run somewhere new forever
@@ -7590,7 +7606,7 @@ class _Solver:
         def generic() -> None:
             # split's and count's follow what they're given, which their own cases publish, and a folded call's is as
             # many as the evaluator gave (give_folded)
-            if name not in ("split", "count"):
+            if name not in ("split", "count", "pairs", "ipairs"):
                 self.watch(normal, publish_count)
                 self.watch_count(self.bundle_of(args[0]), publish_count)
                 for argument in set(tracked_args):
@@ -7706,10 +7722,24 @@ class _Solver:
                     self.add(out[0], {Iterator(site)})
                     nil_after(1)
                 case "pairs" | "ipairs":
-                    self.add(out[0], {Native("next" if name == "pairs" else "inext")})
-                    self.edge(args[0], out[1])
-                    self.add(out[2], NIL_VALUE if name == "pairs" else NUMBER)
-                    metamethod = ir.IteratorKind[name.upper()].metamethod
+                    iteration = ir.IteratorKind[name.upper()]
+
+                    # a table gives the step, itself and the control value before its first key; nil gives one
+                    # function of the builtin's own that gives nothing, and anything else is refused
+                    def walked(new: frozenset[AbstractValue]) -> None:
+                        if any(isinstance(value, Table) for value in new):
+                            self.add(out[0], {Native("next" if name == "pairs" else "inext")})
+                            self.add(out[2], NIL_VALUE if name == "pairs" else NUMBER)
+                            self.add_count(result, ResultCount(3))
+                            self.add(normal, {Primitive.TRUE})
+                        if Primitive.NIL in new:
+                            self.add(out[0], {EmptyIterator(iteration)})
+                            gives(NIL_VALUE, 1, 2)
+                            self.add_count(result, ResultCount(1))
+                            self.add(normal, {Primitive.TRUE})
+                    self.watch(args[0], walked)
+                    self.each_table(args[0], lambda s: self.add(out[1], {Table(s)}))
+                    metamethod = iteration.metamethod
                     assert metamethod is not None, "pairs and ipairs can be taken over"
                     triple = self.iteration_triple(("custom",) + key, metamethod, args[0])
                     for index in range(3):

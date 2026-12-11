@@ -10,9 +10,8 @@ from .slots import Kept, Repr as SlotRepr, SlotKind
 from .render_base import Renderer, AllLoop, WalkLoop, CalledLoop, IteratorSlots, WALK_CHECKS, Emitted
 
 
-# the runtime's own closures the solve takes as a builtin: pairs gives next as the step, and a function that ends at
-# once for nil, and ipairs gives inext as its step, but for nil, which it ends at once too
-RUNTIME_CLOSURES = {"next": ("RT_CLOSURE_NEXT", "RT_CLOSURE_EMPTY_ITER"), "inext": ("RT_CLOSURE_IPAIRS_ITER",)}
+# the runtime's own closures the solve takes as a builtin: pairs gives next as the step, and ipairs inext
+RUNTIME_CLOSURES = {"next": ("RT_CLOSURE_NEXT",), "inext": ("RT_CLOSURE_INEXT",)}
 
 
 class Loops(Renderer):
