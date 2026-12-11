@@ -532,9 +532,20 @@ class IteratorState(Generic[Stage]):
     result: Value
     kind: IteratorKind
     table: Value
-    # the value the loop's builtin is called through or steps with, where it may be nil: calling that errors before
-    # the loop starts, as the call would
-    called: Optional[Value] = None
+    # the value the loop's builtin is called through or steps with, where it may be another value: the loop is the
+    # builtin's only when the value is that builtin, and anything else it can be is no function the loop calls
+    # (ValueFlow.walks_of), which calling errors for before the loop starts, as the generic loop's call would
+    called: Optional[Value]
+    origin: IterationOrigin
+
+    @property
+    def builtin(self) -> str:
+        """The builtin whose loop this is: foreach for a call's, else the one starting or stepping the loop."""
+        if self.origin == IterationOrigin.CALL:
+            each = self.kind.each
+            assert each is not None, "a call's loop is a builtin's that calls a function with each value"
+            return each
+        return self.kind.builtin
 
 
 # whether calling the value runs the function this operation is in, with the same upvalues: a tail call of it is

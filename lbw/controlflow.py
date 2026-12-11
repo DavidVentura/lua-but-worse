@@ -8,7 +8,7 @@ from .known import settle
 from .lattice import Body
 from .flow_facts import Ran, Reach, body_ran, operation_key
 from .nodes import Context
-from .valueflow import Primitive, ValueFlow
+from .valueflow import Native, ValueFlow
 
 
 @dataclass(frozen=True)
@@ -172,8 +172,9 @@ def walked(function: ir.Function[ir.Solved], blocks: list[ir.Block[ir.Solved]],
                 uses[value] = uses.get(value, 0) + 1
     made: dict[int, list[ir.Operation[ir.Lowered]]] = {}
 
-    def nil_called(value: ir.Value) -> Optional[ir.Value]:
-        return value if Primitive.NIL in flow.value(fid, value) else None
+    def other_than(value: ir.Value, builtin: str) -> Optional[ir.Value]:
+        # the loop is the builtin's for that builtin alone, so a value that can be anything else is told apart from it
+        return None if flow.value(fid, value) == {Native(builtin)} else value
 
     def becomes(op: ir.Operation[ir.Solved], *operations: ir.Operation[ir.Lowered]) -> None:
         made[id(op)] = list(operations)
@@ -198,8 +199,10 @@ def walked(function: ir.Function[ir.Solved], blocks: list[ir.Block[ir.Solved]],
         if kind is not None:
             # foreach gives nothing, which the statement's call still picks its first of
             becomes(call, ir.Constant(call.result, None))
-            called = nil_called(call.target.value) if isinstance(call.target, ir.Indirect) else None
-            becomes(start, ir.IteratorState(start.result, kind, start.argument, called))
+            builtin = kind.each
+            assert builtin is not None, "a call's loop is a builtin's that calls a function with each value"
+            called = other_than(call.target.value, builtin) if isinstance(call.target, ir.Indirect) else None
+            becomes(start, ir.IteratorState(start.result, kind, start.argument, called, start.origin))
             body = by_index.get(header.end.yes)
             if body is not None:
                 each = next(op for op in body.operations if isinstance(op, ir.Call))
@@ -223,17 +226,18 @@ def walked(function: ir.Function[ir.Solved], blocks: list[ir.Block[ir.Solved]],
             becomes(start)
             continue
         if not kind.called:
-            becomes(start, ir.IteratorState(start.result, kind, start.invariant, nil_called(start.function)))
+            becomes(start, ir.IteratorState(start.result, kind, start.invariant,
+                                            other_than(start.function, kind.builtin), start.origin))
             continue
         assert start.call is not None and start.argument is not None
         call = definitions[start.call]
         assert isinstance(call, ir.Call)
-        called = nil_called(call.target.value) if isinstance(call.target, ir.Indirect) else None
+        called = other_than(call.target.value, kind.builtin) if isinstance(call.target, ir.Indirect) else None
         becomes(call)
         for picked in (start.function, start.invariant):
             assert isinstance(definitions[picked], ir.Pick) and uses[picked] == 1, "a loop's own value used elsewhere"
             becomes(definitions[picked])
-        becomes(definitions[start.control], ir.IteratorState(start.result, kind, start.argument, called))
+        becomes(definitions[start.control], ir.IteratorState(start.result, kind, start.argument, called, start.origin))
         if kind.metamethod is not None:
             becomes(start, ir.IteratorControl(start.control, kind, start.result))
         else:

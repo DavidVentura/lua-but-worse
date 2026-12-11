@@ -1,0 +1,13 @@
+true|15|
+false|attempt to call a number value|
+true|32|
+false|attempt to call a string value|
+true|15|
+false|attempt to call a boolean value|
+true|15|
+true|9|
+false|attempt to call a number value|
+true|15|
+false|attempt to call a number value|
+true|15|
+false|attempt to call a number value|

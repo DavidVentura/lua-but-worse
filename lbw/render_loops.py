@@ -10,6 +10,11 @@ from .slots import Kept, Repr as SlotRepr, SlotKind
 from .render_base import Renderer, AllLoop, WalkLoop, CalledLoop, IteratorSlots, WALK_CHECKS, Emitted
 
 
+# the runtime's own closures the solve takes as a builtin: pairs gives next as the step, and a function that ends at
+# once for nil, and ipairs gives inext as its step, but for nil, which it ends at once too
+RUNTIME_CLOSURES = {"next": ("RT_CLOSURE_NEXT", "RT_CLOSURE_EMPTY_ITER"), "inext": ("RT_CLOSURE_IPAIRS_ITER",)}
+
+
 class Loops(Renderer):
     def numeric_state(self, state: ir.Value, start: ir.Value, stop: ir.Value, step: ir.Value) -> None:
         bounds = []
@@ -57,9 +62,7 @@ class Loops(Renderer):
     def iterator_state(self, op: ir.IteratorState[ir.Lowered]) -> None:
         state: IteratorSlots
         if op.called is not None:
-            # calling nil errors before the arguments are looked at, with the message the dynamic call gives
-            called = self.value_c(op.called)
-            self.emit(f"if ({called}.tag == RT_NIL) rt_call(NULL, 0, {called}, NULL, 0);")
+            self.other_than_builtin(op, op.called)
         plan = self.iterator_plans[op.result]
         match plan:
             case AllWalk():
@@ -97,6 +100,15 @@ class Loops(Renderer):
                 self.emit(f"{self.cart.builtin_symbol(builtin)}(&{self.slot_ref(base)}, 3, {array}, 1);")
                 state = CalledLoop(base)
         self.iterators[op.result] = state
+
+    def other_than_builtin(self, op: ir.IteratorState[ir.Lowered], called: ir.Value) -> None:
+        """The loop's start where what it calls may be other than its builtin, which can then be nothing callable
+        (IteratorState.called): calling it errors before the loop starts."""
+        value = self.value_c(called)
+        handles = [self.cart.closure_handle(self.cart.builtin_wrapper(op.builtin)), *RUNTIME_CLOSURES.get(op.builtin, ())]
+        identities = [f"{value}.idx == {handle}" for handle in handles]
+        identity = identities[0] if len(identities) == 1 else f"({' || '.join(identities)})"
+        self.emit(f"if (!({value}.tag == RT_FUN_PINNED && {identity})) rt_call_fails({value});")
 
     @staticmethod
     def walk_length(table: str) -> str:

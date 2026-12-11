@@ -2955,6 +2955,14 @@ void rt_call(rt_value* out, uint8_t nout, rt_value f, const rt_value* args, uint
     c->fn(c, out, nout, args, nargs);
 }
 
+// A builtin's loop compiled to walk its table, started from another value f. The compiler makes such a loop only
+// where nothing callable but the builtin starts it: a function called in the builtin's place gives its results beside
+// the builtin's to the loop's step, which makes the loop the generic one. So f can't be called, and calling it errors.
+RT_COLD void rt_call_fails(rt_value f) {
+    if (!rt_is_fun(f) && metamethod(f, NAME_CALL).tag == RT_NIL) rt_raise("attempt to call a %s value", rt_typename(f));
+    rt_error("a loop calls a %s the compiler found it never calls", rt_typename(f));
+}
+
 // calls an owned method with the arguments, the receiver first, and releases it
 static void call_owned_method(rt_value* out, uint8_t nout, rt_value method, rt_value name, const rt_value* args,
                               uint16_t nargs) {
