@@ -5,11 +5,11 @@ every binding a function stores to (whether what it stores outlasts the frame)."
 from typing import AbstractSet
 
 from .ir import Cell
-from .nodes import Asking, Askings, BindingAt, Chain, Chained, Chains, CustomTables, EscapedHandled, \
-    EscapedHandledChain, EscapedKeyedChain, EscapedStored, EscapedWritten, IndexTables, KeyedChain, KeyedChains, \
-    MergedChain, MergedStored, NewindexTables, NodeKey, Normal, NormalAccess, NormalOperation, NormalReturn, \
-    NumberChained, NumbersChained, NumberStored, NumbersStored, Param, Position, SiteStored, SitesStored, SlotWritten, \
-    TablesKeys, V, Variable
+from .nodes import Asking, Askings, BindingAt, Chain, Chained, Chains, Correlated, CorrelatedOrigins, CustomTables, \
+    EscapedHandled, EscapedHandledChain, EscapedKeyedChain, EscapedStored, EscapedWritten, IndexTables, KeyedChain, \
+    KeyedChains, MergedChain, MergedStored, NewindexTables, NodeKey, Normal, NormalAccess, NormalOperation, \
+    NormalReturn, NumberChained, NumbersChained, NumberStored, NumbersStored, Param, Position, SiteStored, \
+    SitesStored, SlotWritten, TablesKeys, V, Variable
 from .resolve import LocalRef
 
 # the nodes a call's run keeps to itself, through which a table it made can't be reached once it has returned: one
@@ -44,6 +44,6 @@ def node_lasts(key: NodeKey, captured: AbstractSet[int]) -> bool:
             return bundle[0] not in CALL_BUNDLES
         case Variable(var):
             return var in captured
-        case BindingAt(binding=binding):
+        case BindingAt(binding=binding) | Correlated(binding=binding) | CorrelatedOrigins(binding=binding):
             return binding_lasts(binding)
     return not isinstance(key, _KEPT_BY_RUNS)

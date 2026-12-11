@@ -1,10 +1,76 @@
 """Branches on the same value of a local agree, so an arm of one knows what the others decided of the other locals
-(correlation.py)."""
+(correlation.py): what the solve gives a local entering the arm is only what those origins can give."""
+from conftest import EVALUATOR
 from lbw import correlation, ir
-from lbw.lattice import ANY
+from lbw.lattice import ANY, NIL, NUM, TAB
+from lbw.solution import dump
 from lbw.parser import parse
 from lbw.resolve import resolve
+from test_lbw_narrowing import reads
 from test_lbw_valueflow import solving
+
+DECLARE = '''
+function pars(n) if n=="{}" then return {} end return n end
+function dclr(n)
+  local n,t,e=unpack(split(n,"|"))
+  n,t=split(n),split(t)
+  local d=e and {} or _ENV
+  for e=1,#n do d[n[e]]=pars(t[e]) end
+  if e then
+    if e=="out" then return d end
+    _ENV[e]=d
+  end
+end
+local tail = rnd(1) > 0.5 and "|pt" or rnd(1) > 0.5 and "|out" or ""
+local q = dclr("x,y|3,4"..tail)
+print(q and q.x)
+print(pt and pt.y)
+print(x)
+'''
+
+
+def test_the_table_a_declaring_helper_stores_under_a_name_is_never_the_global_table():
+    found = dump(EVALUATOR, DECLARE, "declare", [])
+    # d is _ENV only where e is nil, and e is a name or "out" in the arms storing or returning d
+    assert "t:G" not in found.sets["escaped values"]["table"]
+    assert "t:G" not in found.sets["strings"]["G"]
+    assert not any("t:G" in values for key, values in found.sets["result"].items() if key.startswith("f2 "))
+
+
+def test_a_guard_tested_again_leaves_what_its_first_test_stored():
+    assert reads("""
+    function probe(p)
+        local v
+        if p then v = {} end
+        printh(v)
+        if p then printh(v) else printh(v) end
+    end
+    """, "v") == [TAB | NIL, TAB, NIL]
+
+
+def test_a_value_tested_again_in_a_loop_keeps_what_earlier_turns_stored():
+    # e is 1 from an earlier turn whatever z is now: only z's own turn is decided by its test
+    assert reads("""
+    function probe(list)
+        local e = {}
+        for z in all(list) do
+            if z == "b" then e = 1 end
+            if z == "a" then printh(e) end
+        end
+    end
+    """, "e") == [NUM | TAB]
+
+
+def test_a_dispatch_chain_takes_an_arm_of_the_value_it_tested():
+    assert reads("""
+    function probe(op)
+        local r
+        if op == 1 then r = {} elseif op == 2 then r = 2 else r = nil end
+        printh(r)
+        if op == 1 then printh(r) elseif op == 2 then printh(r) end
+    end
+    probe(flr(rnd(3)))
+    """, "r") == [TAB | NUM | NIL, TAB, NUM]
 
 
 def lowered(source: str) -> list[ir.Function]:

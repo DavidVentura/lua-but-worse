@@ -220,6 +220,23 @@ class BindingAt(InFunction):
 
 
 @node_key
+class CorrelatedOrigins(InFunction):
+    """What the origins can give that a branch's arm leaves a local, by what other branches on the tested value
+    decided (correlation.py)."""
+    predecessor: int
+    target: int
+    binding: Binding
+
+
+@node_key
+class Correlated(InFunction):
+    """What a local holds entering a branch's arm that its origins there (CorrelatedOrigins) can give."""
+    predecessor: int
+    target: int
+    binding: Binding
+
+
+@node_key
 class CellVar(InFunction):
     cell: int
 
@@ -933,6 +950,8 @@ class Nodes:
         self.variable = Family1(Variable, graph)
         self.param = Family(Param, graph)
         self.binding_at = Family(BindingAt, graph)
+        self.correlated_origins = Family(CorrelatedOrigins, graph)
+        self.correlated = Family(Correlated, graph)
         self.cell_var = Family(CellVar, graph)
         self.global_after = Family(GlobalAfter, graph)
         self.operation_writes = Family(OperationWrites, graph)

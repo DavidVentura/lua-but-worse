@@ -37,6 +37,7 @@ from .lattice import ANY, ARITHMETIC, BITWISE, BOOL, COMPARISON, FALSE, FUN, MET
     NUM, STR, TAB, THREAD, TRUE, Body, Contents, FunctionRecord, Parameters, Shapes, TypeSummaries, operator_metamethods
 from .bounds import Bound, Condition, Range, access_bounds
 from .absence import Absence, Observed, MISSING_ALL
+from .correlation import Arm, Narrowed, Origin, Parameter, Unset, arm_narrowings
 from .demand import relevance
 from .heap import node_lasts
 from .nodes import (AccessHandlers, AtPosition, BatchFamily, Batched, BundleKey, ClonedNode, Const, Context, CoroutineBody,
@@ -1253,6 +1254,16 @@ class _Within:
     other: NodeId
 
 
+@final
+@dataclass(frozen=True)
+class _Meet:
+    """A watcher passing on what its node gains that other holds too, as the lattice has it: a number one holds is in
+    the other's Primitive.NUMBER, a string in its Primitive.STRING. Two of them, one on each node, give target what
+    both nodes hold."""
+    target: NodeId
+    other: NodeId
+
+
 @dataclass(frozen=True)
 class BuiltinMade:
     """A table, iterator or coroutine a builtin call makes, by the call as the source has it: what a context's key
@@ -1485,10 +1496,10 @@ WorklistOrder = Worklist | Shuffled
 # metatable, and a reaction of each site's own for each batch it is in would be held for the whole solve
 _Waiting = Callable[[], None] | tuple[Callable[[int], NodeId], NodeId]
 
-_Watcher = Callable[[frozenset[AbstractValue]], None] | _Without | _Kinds | _Within | _Admit | _Relabel | _Bits | _Sites \
-    | _Tops | _Nil
+_Watcher = Callable[[frozenset[AbstractValue]], None] | _Without | _Kinds | _Within | _Meet | _Admit | _Relabel | _Bits \
+    | _Sites | _Tops | _Nil
 # the watchers told bits rather than values
-_ENCODED_WATCHERS = frozenset({_Without, _Kinds, _Within, _Admit, _Relabel, _Bits, _Sites, _Nil})
+_ENCODED_WATCHERS = frozenset({_Without, _Kinds, _Within, _Meet, _Admit, _Relabel, _Bits, _Sites, _Nil})
 _Reaction = tuple[_Watcher, int]
 _CountReaction = tuple[Callable[[ResultCount], None], ResultCount]
 _Queued = TypeVar("_Queued")
@@ -1877,6 +1888,9 @@ class _Solver:
         # those nodes nothing has read yet, which the next such operation in the same block can add to
         self.unread_globals: set[NodeId] = set()
         self.layouts: dict[int, tuple[dict, dict, dict]] = {}
+        # by lowered function, what each arm of its branches leaves the locals other branches on the tested value
+        # decided (correlation.py)
+        self.correlations: dict[int, dict[Arm, Narrowed]] = {}
         # by site, the calls of its tables, kept until a __call of them can be called: one watcher of the site's
         # handlers waits for all of them, as a call can reach most of a cart's tables and most never get a __call
         self.table_calls: dict[int, list[_TableCall]] = {}
@@ -2131,6 +2145,28 @@ class _Solver:
         self.sets[node] = held & ~self.num_bits
         self.delta[node] &= ~self.num_bits
         return new & ~self.num_bits | self.number_bit
+
+    def met(self, bits: int, other: NodeId) -> int:
+        """What of bits, none of them the bit of escaped values, other holds too: a number other holds as
+        Primitive.NUMBER, as it can be any, and so a string as Primitive.STRING; and the numbers or strings other holds
+        where bits holds Primitive.NUMBER or Primitive.STRING."""
+        held = self.bits_held(other)
+        met = bits & held
+        for primitive, kind in ((Primitive.NUMBER, NUM), (Primitive.STRING, STR)):
+            index = self.index.get(primitive)
+            if index is None:
+                continue
+            any_bit = 1 << index
+            if held & any_bit:
+                met |= bits & self.lattice_mask(kind)
+            if bits & any_bit:
+                met |= held & self.lattice_mask(kind)
+        return met
+
+    def edge_meet(self, source: NodeId, other: NodeId, target: NodeId) -> None:
+        """target gets what source and other both hold, as the lattice has it (_Meet)."""
+        self.watch(source, _Meet(target, other))
+        self.watch(other, _Meet(target, source))
 
     def edge_without(self, source: NodeId, target: NodeId, excluded: frozenset):
         if self.once(("without", source, target)):
@@ -2550,6 +2586,9 @@ class _Solver:
                     if type(react) is _Within:
                         self.add_bits(react.target, new & self.bits_held(react.other))
                         continue
+                    if type(react) is _Meet:
+                        self.add_bits(react.target, self.met(new, react.other))
+                        continue
                     if type(react) is _Admit:
                         self.add_bits(react.target, self.admit(react.admitted, new))
                         continue
@@ -2580,6 +2619,8 @@ class _Solver:
             self.add_bits(react.target, bits & self.lattice_mask(react.kinds))
         elif type(react) is _Within:
             self.add_bits(react.target, bits & self.bits_held(react.other))
+        elif type(react) is _Meet:
+            self.add_bits(react.target, self.met(bits, react.other))
         elif type(react) is _Admit:
             self.add_bits(react.target, self.admit(react.admitted, bits))
         elif type(react) is _Relabel:
@@ -2626,6 +2667,13 @@ class _Solver:
             for escaping, bit in self.top_bit.items():
                 if tops & bit and not escaping & excluded:
                     passing |= bit
+            if passing:
+                self.add_bits(react.target, passing)
+            tops &= ~passing
+        elif type(react) is _Meet:
+            # the escaped values of a kind both nodes hold as its bit are the bit's in what both hold
+            other = react.other if self.representative[react.other] == react.other else self.find(react.other)
+            passing = tops & self.sets[other]
             if passing:
                 self.add_bits(react.target, passing)
             tops &= ~passing
@@ -5862,11 +5910,29 @@ class _Solver:
             self.block_bindings[function, target] = {}
         incoming = self.block_bindings[function, target]
         restrictions = self.branch_restriction(function, predecessor, target)
+        correlated: dict[LocalRef, tuple[Origin, ...]] = {}
+        branch = self.block_definitions[function, predecessor].end
+        if isinstance(branch, ir.Branch) and branch.yes != branch.no:
+            lowered = self.functions[function]
+            correlations = self.correlations.get(lowered.index)
+            if correlations is None:
+                correlations = self.correlations[lowered.index] = arm_narrowings(lowered)
+            if correlations:
+                correlated = dict(correlations.get(Arm(predecessor, target), ()))
         # the variables the branch narrows, each of which must hold something of a kind it lets through for the
         # branch to be taken: a branch narrowing one to nothing is never taken, and its block would otherwise run
         # with values that never come
         narrowed: list[tuple[NodeId, int]] = []
-        for binding, source in previous.items():
+        for binding, origins in correlated.items():
+            # a branch narrows only the variable it tests, never one the arm's correlations are of
+            assert binding not in restrictions
+            met = self.correlated(function, predecessor, target, binding, previous[binding], origins)
+            if shared:
+                incoming[binding] = met
+            else:
+                self.edge(met, incoming[binding])
+        for binding, source in previous.items() if not correlated else \
+                [(binding, source) for binding, source in previous.items() if binding not in correlated]:
             restriction = restrictions.get(binding)
             if restriction is None:
                 if shared:
@@ -5937,6 +6003,24 @@ class _Solver:
                 taken()
         for index, (original, mask) in enumerate(narrowed):
             self.watch(original, lambda new, index=index, mask=mask: passed(index, mask, new))
+
+    def correlated(self, function: Context, predecessor: int, target: int, binding: LocalRef, source: NodeId,
+                   origins: tuple[Origin, ...]) -> NodeId:
+        """The node of what binding holds entering target from predecessor: what source holds that origins can give."""
+        given = self.nodes.correlated_origins[function, predecessor, target, binding]
+        for origin in origins:
+            if isinstance(origin.source, Unset):
+                self.add(given, NIL_VALUE)
+                continue
+            node = self.nodes.param[function, origin.source.index] if isinstance(origin.source, Parameter) \
+                else self.v(function, origin.source)
+            if origin.kinds == ANY:
+                self.edge(node, given)
+            else:
+                self.watch(node, _Kinds(given, origin.kinds))
+        met = self.nodes.correlated[function, predecessor, target, binding]
+        self.edge_meet(source, given, met)
+        return met
 
     def narrow(self, source: NodeId, dest: NodeId, narrowing: Narrowing):
         """dest gets what source holds that narrowing lets through."""
