@@ -3808,6 +3808,10 @@ class _Solver:
                 for j in range(REST + 1):
                     self.add(self.pos(result, j), NIL_VALUE)
             case Iterator(site):
+                if key[0] in BUILTIN_CALLS:
+                    # its steps compare through __eq (stepped), whose handlers can be this iterator again, so its key
+                    # would grow without end as a builtin's does
+                    key = ("native", callee, self.frame(key))
                 self.add_count(result, VARYING)
                 self.add(self.nodes.normal[result], {Primitive.TRUE})
                 def iterated(new):

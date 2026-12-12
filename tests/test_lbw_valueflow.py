@@ -1408,6 +1408,20 @@ def test_a_builtin_comparing_with_itself_as_eq_settles():
     assert flow.invoked
 
 
+def test_an_iterator_comparing_with_itself_as_eq_settles():
+    flow, _ = solved('''
+    mt={}
+    a=setmetatable({},mt) b=setmetatable({},mt)
+    t={a,b}
+    mt.__eq=all(t)
+    function main()
+      del(t,a)
+      return count(t,b)
+    end
+    ''')
+    assert flow.invoked
+
+
 def test_builtins_coroutines_start_in_one_frame_with_different_arguments_are_one_call_of_it():
     flow, infos = solved('''
     a={} b={}
